@@ -16,6 +16,11 @@ is exact for the input integers and preserves truncation towards zero. Column di
 and other integer widths keep their corresponding integer arithmetic. Cases for literal
 and column division are in the [native Criterion suite](../benchmarks/native-criterion.md).
 
+For INT, `(value / d) * d` with the same nonzero literal `d` uses one kernel. The
+portable path subtracts the signed remainder. On AVX2 x86-64 the batch kernel can
+multiply its packed quotients before storing the result. This keeps Flink's truncation
+toward zero, NULLs, and wrapping behavior at signed integer limits.
+
 Integer `/`, `MOD`, and `%` inside `AND` or `OR` stay native when the divisor is a nonzero
 integer literal and their operands contain no fallible division. Other divisor shapes fall back
 at planning time, including in projections, filters, and nested expressions. DataFusion's batch
@@ -384,9 +389,12 @@ inside AND/OR stays on Flink to preserve row short-circuiting; TRY_CAST and lega
 can compose natively. NOT NULL sink enforcement remains Flink's ERROR/DROP policy.
 Native integer-parse failures preserve Flink's `NumberFormatException` and parse message
 through JNI. Successful results and NULL-on-error policies match as well.
+For INT, a batch of at least 32 two-byte values with no NULLs can parse adjacent ASCII
+digit pairs directly. On AVX2 x86-64 this validates and converts 16 pairs per chunk.
+Batches with other text or layouts use the ordinary Flink-compatible parser.
 
 Integer formatting writes canonical decimal text from a reusable stack buffer directly into
-Arrow offsets/values, sharing sliced input validity. It preserves signed minima and zero.
+Arrow offsets/values at the input's integer width, sharing sliced input validity. It preserves signed minima and zero.
 `VARCHAR(n)` truncates to `n` characters; `CHAR(n)` also pads shorter results with spaces.
 Legacy mode leaves the formatted text unchanged regardless of the declared length, matching
 Flink. Other TRY_CAST pairs, except the integer, BOOLEAN and temporal forms described here and

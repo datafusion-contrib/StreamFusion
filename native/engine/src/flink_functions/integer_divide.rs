@@ -32,6 +32,35 @@ pub(crate) fn function(types: &[DataType]) -> Option<ScalarUDF> {
     ))
 }
 
+pub(crate) fn round_to_multiple_function() -> ScalarUDF {
+    super::udf_with_hints(
+        "flink_integer_round_to_multiple",
+        vec![DataType::Int32; 2],
+        DataType::Int32,
+        round_to_multiple,
+        vec![Hint::Pad, Hint::AcceptsSingular],
+    )
+}
+
+fn round_to_multiple(args: &[ArrayRef]) -> Result<ArrayRef> {
+    let values = as_primitive_array::<Int32Type>(&args[0])?;
+    let divisor = as_primitive_array::<Int32Type>(&args[1])?.value(0);
+    if matches!(divisor, -1 | 1) {
+        return Ok(Arc::clone(&args[0]));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if values.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available. The planner supplies a nonzero literal and units
+        // were handled above.
+        let rounded = unsafe { divide_i32_avx2::<true>(values.values(), divisor) };
+        return Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+            rounded.into(),
+            values.nulls().cloned(),
+        )));
+    }
+    Ok(Arc::new(values.unary::<_, Int32Type>(|v| v - v % divisor)))
+}
+
 fn divide(args: &[ArrayRef]) -> Result<ArrayRef> {
     #[cfg(target_arch = "x86_64")]
     if args[0].data_type() == &DataType::Int32
@@ -43,7 +72,7 @@ fn divide(args: &[ArrayRef]) -> Result<ArrayRef> {
         if !matches!(divisor, -1..=1) && std::is_x86_feature_detected!("avx2") {
             let left = as_primitive_array::<Int32Type>(&args[0])?;
             // SAFETY: AVX2 is available, and the divisor is neither zero nor a unit.
-            let values = unsafe { divide_i32_avx2(left.values(), divisor) };
+            let values = unsafe { divide_i32_avx2::<false>(left.values(), divisor) };
             return Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
                 values.into(),
                 left.nulls().cloned(),
@@ -93,16 +122,17 @@ fn divide(args: &[ArrayRef]) -> Result<ArrayRef> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn divide_i32_avx2(values: &[i32], divisor: i32) -> Vec<i32> {
+fn divide_i32_avx2<const MULTIPLY_BACK: bool>(values: &[i32], divisor: i32) -> Vec<i32> {
     use std::arch::x86_64::{
         _mm256_cvtepi32_pd, _mm256_cvttpd_epi32, _mm256_div_pd, _mm256_set1_pd, _mm_loadu_si128,
-        _mm_storeu_si128,
+        _mm_mullo_epi32, _mm_set1_epi32, _mm_storeu_si128,
     };
 
     // i32 operands and integral quotients are exact in f64. A nonintegral quotient is
     // at least 1/abs(divisor) from an integer, while rounding changes it by less than
     // 2^-20/abs(divisor). Truncating therefore gives the same signed integer quotient.
     let divisor_vector = _mm256_set1_pd(f64::from(divisor));
+    let multiplier = _mm_set1_epi32(divisor);
     let mut output = Vec::<i32>::with_capacity(values.len());
     let mut chunks = values.chunks_exact(4);
     for chunk in chunks.by_ref() {
@@ -110,16 +140,25 @@ fn divide_i32_avx2(values: &[i32], divisor: i32) -> Vec<i32> {
         // for every input value, and the unaligned store initializes the next four.
         unsafe {
             let input = _mm_loadu_si128(chunk.as_ptr().cast());
-            let quotient = _mm256_div_pd(_mm256_cvtepi32_pd(input), divisor_vector);
+            let quotient =
+                _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_cvtepi32_pd(input), divisor_vector));
+            let result = if MULTIPLY_BACK {
+                _mm_mullo_epi32(quotient, multiplier)
+            } else {
+                quotient
+            };
             let next = output.len();
-            _mm_storeu_si128(
-                output.as_mut_ptr().add(next).cast(),
-                _mm256_cvttpd_epi32(quotient),
-            );
+            _mm_storeu_si128(output.as_mut_ptr().add(next).cast(), result);
             output.set_len(next + 4);
         }
     }
-    output.extend(chunks.remainder().iter().map(|&value| value / divisor));
+    output.extend(chunks.remainder().iter().map(|&value| {
+        if MULTIPLY_BACK {
+            value - value % divisor
+        } else {
+            value / divisor
+        }
+    }));
     output
 }
 
@@ -127,6 +166,38 @@ fn divide_i32_avx2(values: &[i32], divisor: i32) -> Vec<i32> {
 mod tests {
     use super::*;
     use arrow::array::{Int32Array, Int64Array};
+
+    #[test]
+    fn round_to_multiple_preserves_signed_wrapping_and_nulls() {
+        let input = Int32Array::from_iter(
+            [
+                None,
+                Some(i32::MIN),
+                Some(-31),
+                Some(-1),
+                Some(0),
+                Some(31),
+                Some(i32::MAX),
+            ]
+            .into_iter()
+            .cycle()
+            .take(68),
+        )
+        .slice(1, 67);
+        for divisor in [1, -1, i32::MIN, -15, 15, i32::MAX] {
+            let expected = Int32Array::from_iter(
+                input
+                    .iter()
+                    .map(|v| v.map(|v| v.wrapping_div(divisor).wrapping_mul(divisor))),
+            );
+            let result = round_to_multiple(&[
+                Arc::new(input.clone()),
+                Arc::new(Int32Array::from(vec![divisor])),
+            ])
+            .unwrap();
+            assert_eq!(result.as_ref(), &expected);
+        }
+    }
 
     #[test]
     fn singular_divisor_handles_slices_nulls_and_signed_edges() {

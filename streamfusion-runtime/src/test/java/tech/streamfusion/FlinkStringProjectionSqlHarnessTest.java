@@ -7,14 +7,16 @@ import java.util.Locale;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.types.Row;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class FlinkStringProjectionSqlHarnessTest {
-  @Test
-  void logProjectionMatchesFlinkAcrossMinuteBucketsAndStringBranches() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void logProjectionMatchesFlinkAcrossMinuteBucketsAndStringBranches(boolean nullableTimestamp) {
     var comparison =
         NativeFailureParity.run(
-            FlinkStringProjectionSqlHarnessTest::inputs,
+            () -> inputs(nullableTimestamp),
             "SELECT id, CASE WHEN host IS NULL OR CHAR_LENGTH(TRIM(host)) = 0"
                 + " OR path IS NULL OR CHAR_LENGTH(TRIM(path)) = 0 THEN message"
                 + " ELSE CONCAT(host, ',', path, ',', message) END, "
@@ -28,7 +30,7 @@ class FlinkStringProjectionSqlHarnessTest {
     assertTrue(nativeRun.plan().contains("jvmFunctions=[]"), nativeRun.plan());
   }
 
-  private static TableEnvironment inputs() {
+  private static TableEnvironment inputs(boolean nullableTimestamp) {
     String[] hosts = {null, "", " ".repeat(65), " h ", "主機", "\t"};
     String[] paths = {"/索引", null, " ", "", "/test", "\u00a0"};
     var rows = new ArrayList<Row>();
@@ -39,7 +41,9 @@ class FlinkStringProjectionSqlHarnessTest {
               hosts[id % hosts.length],
               paths[id / hosts.length % paths.length],
               id % 7 == 0 ? null : "content 😀",
-              id % 61 == 0 ? null : String.format(Locale.ROOT, "2026113020%02d00", id % 60)));
+              nullableTimestamp && id % 61 == 0
+                  ? null
+                  : String.format(Locale.ROOT, "2026113020%02d00", id % 60)));
     }
     return BuiltinFunctionParity.environment(
         DataTypes.ROW(

@@ -416,6 +416,99 @@ fn string_literal_bounds(c: &mut Criterion) {
     group.finish();
 }
 
+fn minute_casts_and_arithmetic(c: &mut Criterion) {
+    use Arg::{Column, Int32};
+    let mut group = c.benchmark_group("engine/minute_casts_and_arithmetic");
+    for rows in [1024, 16384] {
+        let dense = StringArray::from_iter((0..rows).map(|row| Some(format!("{:02}", row % 60))));
+        let mixed = StringArray::from_iter((0..rows).map(|row| match row % 7 {
+            0 => None,
+            1 => Some(" -5.1 ".into()),
+            _ => Some(format!("{:02}", row % 60)),
+        }));
+        let integers = Int32Array::from_iter((0..rows).map(|row| {
+            (row % 7 != 0).then_some(match row % 29 {
+                0 => i32::MIN,
+                1 => i32::MAX,
+                _ => row as i32 % 120 - 60,
+            })
+        }));
+        let batch = RecordBatch::try_from_iter(vec![
+            ("dense", Arc::new(dense) as ArrayRef),
+            ("mixed", Arc::new(mixed) as ArrayRef),
+            ("integers", Arc::new(integers.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        let plan = |name: &str, kind, op, args| {
+            Plan {
+                name: name.into(),
+                kind,
+                op,
+                args,
+            }
+            .compile()
+        };
+        let bucket = CalcProgram::new(
+            vec![6, 6, 0, 7, 7],
+            vec![2, 3, 2, 0, 0],
+            vec![2, 2, 0, 0, 0],
+            vec![15],
+            vec![],
+            vec![],
+        );
+        group.throughput(Throughput::Elements(rows as u64));
+        for (name, mut operator, expected) in [
+            (
+                "parse_two_digits",
+                plan("parse_two_digits", 33, 2, vec![Column(0)]),
+                Arc::new(Int32Array::from_iter(
+                    (0..rows).map(|row| Some(row as i32 % 60)),
+                )) as ArrayRef,
+            ),
+            (
+                "parse_mixed",
+                plan("parse_mixed", 33, 2, vec![Column(1)]),
+                Arc::new(Int32Array::from_iter((0..rows).map(|row| match row % 7 {
+                    0 => None,
+                    1 => Some(-5),
+                    _ => Some(row as i32 % 60),
+                }))),
+            ),
+            (
+                "format_integer",
+                plan("format_integer", 34, i64::from(i32::MAX), vec![Column(2)]),
+                Arc::new(StringArray::from_iter(
+                    integers.iter().map(|v| v.map(|v| v.to_string())),
+                )),
+            ),
+            (
+                "multiply_literal",
+                plan("multiply_literal", 6, 2, vec![Column(2), Int32(15)]),
+                Arc::new(Int32Array::from_iter(
+                    integers.iter().map(|v| v.map(|v| v.wrapping_mul(15))),
+                )),
+            ),
+            (
+                "divide_multiply_literal",
+                bucket,
+                Arc::new(Int32Array::from_iter(
+                    integers.iter().map(|v| v.map(|v| v / 15 * 15)),
+                )),
+            ),
+        ] {
+            operator.run(batch.clone());
+            let (output, allocations) = measure(|| operator.run(batch.clone()));
+            assert_eq!(output.column(0).as_ref(), expected.as_ref());
+            let label = format!("{name}/rows={rows}");
+            report(&label, batch.columns(), output.columns(), allocations);
+            group.bench_function(label, |b| {
+                b.iter(|| std::hint::black_box(operator.run(std::hint::black_box(batch.clone()))))
+            });
+        }
+    }
+    group.finish();
+}
+
 fn numeric_casts(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/numeric_casts");
     for rows in [16, 1024, 16384] {
@@ -491,6 +584,7 @@ criterion_group!(
     integer_literal_division,
     case_concat,
     string_literal_bounds,
+    minute_casts_and_arithmetic,
     numeric_casts
 );
 criterion_main!(benches);

@@ -884,6 +884,11 @@ fn build_typed_call(
             return fused;
         }
     }
+    if op == scalar_op::MULTIPLY {
+        if let Some(fused) = build_integer_round_to_multiple(schema, &args) {
+            return fused;
+        }
+    }
     if matches!(
         op,
         scalar_op::ASCII
@@ -940,6 +945,39 @@ fn build_typed_call(
         }
     }
     build_call(op, args)
+}
+
+fn build_integer_round_to_multiple(
+    schema: &SchemaRef,
+    args: &[datafusion::prelude::Expr],
+) -> Option<datafusion::prelude::Expr> {
+    use datafusion::logical_expr::ExprSchemable;
+    use datafusion::prelude::Expr;
+
+    let [Expr::ScalarFunction(divide), multiplier @ Expr::Literal(ScalarValue::Int32(Some(multiple)), _)] =
+        args
+    else {
+        return None;
+    };
+    if *multiple == 0 || divide.name() != "flink_integer_divide" {
+        return None;
+    }
+    let [value, Expr::Literal(ScalarValue::Int32(Some(divisor)), _)] = divide.args.as_slice()
+    else {
+        return None;
+    };
+    if divisor != multiple
+        || value
+            .get_type(&DFSchema::try_from(Arc::clone(schema)).ok()?)
+            .ok()?
+            != DataType::Int32
+    {
+        return None;
+    }
+    Some(
+        crate::flink_functions::integer_divide::round_to_multiple_function()
+            .call(vec![value.clone(), multiplier.clone()]),
+    )
 }
 
 fn build_case_concat(

@@ -142,11 +142,73 @@ checks passed on Flink 1.18.1 and 2.2.1.
 | `CHAR_LENGTH(TRIM(s)) = 0` | One space scan with runtime AVX2 dispatch for eligible x86-64 inputs |
 | `CASE … ELSE CONCAT(…) END` | Direct conditional output for UTF-8 columns and literal separators |
 | `SUBSTR` | Scalar literal bounds and byte indexing for ASCII prefixes |
-| String to `INT` | Flink-compatible signed integer parsing |
+| String to `INT` | AVX2 dispatch for dense two-digit batches, with Flink-compatible general parsing |
 | `/ 15` | Scalar divisor with runtime packed division for eligible x86-64 `INT` batches |
 | `* 15` | Arrow wrapping primitive multiplication |
-| `INT` to `VARCHAR` | Integer formatting into the Arrow value buffer |
+| `/ 15 * 15` | Combined INT division and multiplication with runtime AVX2 dispatch |
+| `INT` to `VARCHAR` | Formats the original INT values directly into the Arrow value buffer |
 | `LPAD` | One prepared fill for short literal ASCII padding |
+
+### Minute casts and arithmetic
+
+`python3 bin/bench-native.py --bench calc_expressions --filter minute_casts_and_arithmetic`
+compares prepared Arrow batches. The cast fixtures use dense two-digit text and mixed
+text with NULLs and signed fractional strings. Integer inputs include NULLs and signed
+limits. The benchmark checks every output against its scalar result.
+
+Two alternating release pairs on the M4 used Rust 1.95, the counting system allocator,
+and builds without RocksDB. The baseline was `112c40bdb`. The table shows median ranges.
+
+| Expression | Rows | Baseline | Candidate |
+| --- | ---: | ---: | ---: |
+| Dense two-digit CAST to INT | 1,024 | 4.57–4.80 µs | 1.22–1.29 µs |
+| | 16,384 | 69.4–69.5 µs | 12.7–12.8 µs |
+| Mixed CAST to INT | 1,024 | 5.12–5.19 µs | 4.52–4.81 µs |
+| | 16,384 | 73.4–73.5 µs | 64.1–65.0 µs |
+| CAST INT to VARCHAR | 1,024 | 6.72–6.81 µs | 5.33–5.36 µs |
+| | 16,384 | 117.1–124.5 µs | 79.6–80.5 µs |
+| `v * 15` wrapping multiplication control | 1,024 | 0.387–0.389 µs | 0.388–0.434 µs |
+| | 16,384 | 1.19–1.20 µs | 1.24–1.28 µs |
+| `(v / 15) * 15` | 1,024 | 1.14–1.15 µs | 0.947–0.951 µs |
+| | 16,384 | 9.22–12.49 µs | 8.59–8.63 µs |
+
+At 16,384 rows, requested allocation fell from 329 kB to 198 kB for formatting and
+from 133 kB to 67 kB for combined arithmetic. The mixed parser recognizes two-digit rows
+inside those batches and retains the original Flink parser for signed text,
+fractional text, ASCII-space trimming and error handling.
+
+The isolated x86-64 correctness check ran the AVX2 digit and arithmetic kernels
+under QEMU 8.0.5. It checked both sides of the ASCII digit range, unaligned inputs,
+lane boundaries and vector tails. The arithmetic covered over two million signed
+cases with positive and negative divisors, including signed limits.
+
+The conversion-inclusive comparison used JDK 17, released Flink 2.2.1, parallelism one,
+500,000 source rows, width 16, two warm-up jobs and three measured jobs per fork.
+The native forks required both transposes, an empty JVM function list and positive Calc
+work. The comparison against stock and canonical preceded a separate alternating replay
+of the predecessor and final candidate under the same configuration.
+
+| Engine | Series | Range of fork medians | Full measured range |
+| --- | --- | ---: | ---: |
+| Stock Flink | Canonical comparison | 0.462–0.479 s | 0.448–0.490 s |
+| Canonical StreamFusion at `50498f1f6` | Canonical comparison | 0.268–0.270 s | 0.252–0.331 s |
+| StreamFusion at `112c40bdb` | Final replay | 0.242–0.249 s | 0.227–0.252 s |
+| StreamFusion with cast and arithmetic changes | Final replay | 0.237–0.243 s | 0.225–0.249 s |
+
+The native fork medians were about 2–3% lower in the final replay, with overlap
+in the individual job times. A separate four-second warmed sample on four million
+rows showed 96 native Calc frame samples. The direct conditional concatenation
+and substring kernels appeared in 29 and 27 inclusive frame samples respectively.
+The pipeline timings are M4 measurements. Real x86-64 AVX2 throughput remains unmeasured.
+
+### SQL module coverage
+
+Flink 1.18.1's core-only session rejects `LENGTH` on the original character inputs.
+With released Hive 3.1.3 loaded and `USE MODULES core, hive`, the original SQL
+matched the `CHAR_LENGTH` form in the smoke fixture. StreamFusion matched that Hive
+result using NativeCalc with `jvmFunctions=[LENGTH]`. The JVM callback remains part
+of the Hive route. The prepared and pipeline performance harnesses exercise the
+core `CHAR_LENGTH` form. [Flink module resolution](https://nightlies.apache.org/flink/flink-docs-release-2.2/docs/dev/table/modules/)
 
 ## Release measurements
 
