@@ -26,6 +26,9 @@ A comparison of `CHAR_LENGTH(TRIM(s))` with zero can scan the original bytes for
 without creating a trimmed string. This applies to default both-end trimming over direct
 string columns and preserves NULL. For eligible buffers the x86-64 path checks 32 bytes at a
 time with AVX2. Short strings and CPUs without AVX2 use the same early-exit byte scan.
+An isolated x86-64 correctness probe executed this kernel and the packed INT division
+kernel under QEMU 8.0.5 with AVX2 enabled. It checked unaligned buffers, individual
+non-space bytes, vector tails, and more than two million signed division cases.
 
 The string projection pipeline benchmark combines this predicate with conditional
 concatenation, timestamp substrings, integer arithmetic and padding. It keeps the row
@@ -41,7 +44,7 @@ SF_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench,benchmarks \
 Use `-Dstring.projection.engine=flink` for the stock control.
 
 An Apple M4 run used Flink 2.2.1, JDK 17, release native libraries without RocksDB,
-one task slot, 500,000 rows, and width 16. It ran stock Flink, two alternating
+parallelism one, 500,000 rows, and width 16. It ran stock Flink, two alternating
 native baseline/candidate pairs, then stock Flink again. Each fork discarded two warm-ups
 and timed three complete jobs. The baseline at `39500777a` already included the trim
 predicate. The candidate added [scalar-aware integer division](../benchmarks/native-criterion.md#integer-division-with-a-scalar-operand).
@@ -58,8 +61,50 @@ this ARM64 pipeline run.
 A separate four-second stack sample of the warmed native pipeline at four million rows
 observed 193 stacks within native Calc. Of those, 108 included CASE evaluation, with
 Arrow byte filtering, string concatenation, and merge appearing in its branches.
-SUBSTR, LPAD, and integer parsing also appeared in the projection stacks. The sample
-shows where to investigate copies and allocations next on this workload.
+SUBSTR, LPAD, and integer parsing also appeared in the projection stacks.
+
+### Conditional concatenation
+
+A one-branch CASE can write directly to one Arrow string array when its THEN expression
+is an input column and its ELSE expression is CONCAT of UTF-8 input columns and non-null
+string literals. The evaluator reads only the values from the chosen branch and reuses
+the input array when all rows choose THEN. A NULL condition chooses ELSE. A selected
+NULL string argument makes the corresponding output NULL.
+
+Run the prepared-batch comparison with
+`python3 bin/bench-native.py --bench calc_expressions --filter case_concat`.
+The benchmark supplies the CASE predicate as a precomputed Boolean column. CONCAT
+uses a 128-byte payload plus two nullable fields of the same width. It verifies every
+output against a rowwise oracle. Apple M4 release builds with the counting system
+allocator and no RocksDB were measured in two alternating pairs against `fb766a576`.
+
+| Rows | Field width | Prior median | Direct output median | Paired speedup |
+| --- | ---: | ---: | ---: | ---: |
+| 16 | 16 B | 3.77–3.81 µs | 1.59–1.60 µs | 2.36–2.39× |
+| 16 | 256 B | 4.22–4.23 µs | 1.74–1.83 µs | 2.30–2.43× |
+| 1,024 | 16 B | 37.9–45.4 µs | 17.0–19.8 µs | 2.22–2.29× |
+| 1,024 | 256 B | 61.9–104.6 µs | 22.7–31.2 µs | 2.73–3.35× |
+| 16,384 | 16 B | 952–978 µs | 385–404 µs | 2.42–2.47× |
+| 16,384 | 256 B | 2.48–2.54 ms | 0.702–0.773 ms | 3.29–3.53× |
+
+For 16,384 rows and 256-byte fields, allocation requests fell from 44.0 MB to
+14.1 MB, with the same 7.92 MB of new output buffers. The portable kernel
+reduces copies and has no CPU feature requirement.
+
+The 500,000-row pipeline comparison used the same M4 setup and Flink 2.2.1.
+Two warm-up jobs preceded three measured jobs per fork, with the same
+stock/previous/candidate/candidate/previous/stock order and 16-byte host width.
+The full projection matched stock Flink in release-library SQL tests on
+Flink 1.18.1 and 2.2.1. The harness uses `CHAR_LENGTH` for the stock Flink
+character-length function.
+A separate warmed pipeline profile observed the direct conditional concatenation
+kernel on the native Calc stack.
+
+| Engine | Range of fork medians | Full measured range |
+| --- | ---: | ---: |
+| Stock Flink | 0.465–0.483 s | 0.462–0.520 s |
+| StreamFusion at `fb766a576` | 0.254–0.264 s | 0.253–0.279 s |
+| StreamFusion with direct conditional concatenation | 0.244–0.245 s | 0.242–0.252 s |
 
 ## Release measurements
 

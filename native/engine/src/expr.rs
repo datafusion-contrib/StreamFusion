@@ -879,6 +879,11 @@ fn build_typed_call(
     args: Vec<datafusion::prelude::Expr>,
 ) -> datafusion::prelude::Expr {
     use datafusion::logical_expr::ExprSchemable;
+    if op == scalar_op::CASE {
+        if let Some(fused) = build_case_concat(schema, &args) {
+            return fused;
+        }
+    }
     if matches!(
         op,
         scalar_op::ASCII
@@ -935,6 +940,38 @@ fn build_typed_call(
         }
     }
     build_call(op, args)
+}
+
+fn build_case_concat(
+    schema: &SchemaRef,
+    args: &[datafusion::prelude::Expr],
+) -> Option<datafusion::prelude::Expr> {
+    use datafusion::logical_expr::ExprSchemable;
+    use datafusion::prelude::Expr;
+
+    let [predicate, plain @ Expr::Column(_), Expr::ScalarFunction(concat)] = args else {
+        return None;
+    };
+    if concat.name() != "flink_concat" || concat.args.is_empty() {
+        return None;
+    }
+    let schema = DFSchema::try_from(Arc::clone(schema)).ok()?;
+    // Only direct UTF-8 references and non-null string constants can be read eagerly.
+    // Other branches may perform casts, raise errors, or have effects when evaluated.
+    if plain.get_type(&schema).ok()? != DataType::Utf8
+        || !concat.args.iter().all(|arg| match arg {
+            Expr::Column(_) => arg.get_type(&schema).is_ok_and(|t| t == DataType::Utf8),
+            Expr::Literal(ScalarValue::Utf8(Some(_)), _) => true,
+            _ => false,
+        })
+    {
+        return None;
+    }
+    let inputs = [predicate.clone(), plain.clone()]
+        .into_iter()
+        .chain(concat.args.iter().cloned())
+        .collect();
+    Some(crate::flink_functions::case_concat::function(concat.args.len()).call(inputs))
 }
 
 pub(crate) fn build_call(
@@ -3088,6 +3125,78 @@ pub(crate) fn infer_expr_type(
 mod certified_builtin_tests {
     use super::*;
     use crate::calc::CalcExpression;
+
+    #[test]
+    fn compiles_case_concat_to_a_single_kernel() {
+        use arrow::array::BooleanArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("predicate", DataType::Boolean, true),
+            Field::new("plain", DataType::Utf8, true),
+            Field::new("prefix", DataType::Utf8, true),
+        ]));
+        let input = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    Some(true),
+                    None,
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("skip"),
+                    Some("字"),
+                    Some("😀"),
+                    Some("skip"),
+                    None,
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("skip"),
+                    None,
+                    Some("主機"),
+                    None,
+                    Some("skip"),
+                    Some("x"),
+                ])),
+            ],
+        )
+        .unwrap()
+        .slice(1, 5);
+        let kinds = [
+            ExpressionKind::Call,
+            ExpressionKind::InputRef,
+            ExpressionKind::InputRef,
+            ExpressionKind::Call,
+            ExpressionKind::InputRef,
+            ExpressionKind::LitString,
+            ExpressionKind::InputRef,
+        ]
+        .map(|kind| kind as i64);
+        let expr = try_compile_expr(
+            &schema,
+            &kinds,
+            &[scalar_op::CASE, 0, 1, scalar_op::CONCAT, 2, 0, 1],
+            &[3, 0, 0, 3, 0, 0, 0],
+            &[],
+            &[],
+            &[Some(",".into())],
+            0,
+        )
+        .unwrap();
+        assert!(expr.to_string().contains("flink_case_concat"), "{expr}");
+        assert_eq!(
+            expr.evaluate(&input)
+                .unwrap()
+                .into_array(input.num_rows())
+                .unwrap()
+                .as_ref(),
+            &StringArray::from(vec![Some("字"), Some("主機,😀"), None, None, None])
+        );
+    }
 
     #[test]
     fn default_trim_length_zero_compiles_to_a_blank_predicate() {

@@ -1,6 +1,6 @@
 use arrow::array::{
-    ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array,
-    RecordBatch, StringArray,
+    Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, StringArray,
 };
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use std::sync::Arc;
@@ -296,6 +296,62 @@ fn integer_literal_division(c: &mut Criterion) {
     group.finish();
 }
 
+fn case_concat(c: &mut Criterion) {
+    let mut group = c.benchmark_group("engine/case_concat");
+    for rows in [16, 1024, 16384] {
+        for width in [16, 256] {
+            let host_text = "h".repeat(width);
+            let path_text = "/".repeat(width);
+            let message_text = "payload ".repeat(16);
+            let host = StringArray::from_iter(
+                (0..rows).map(|row| (row % 17 != 0).then_some(host_text.as_str())),
+            );
+            let path = StringArray::from_iter(
+                (0..rows).map(|row| (row % 19 != 0).then_some(path_text.as_str())),
+            );
+            let message = StringArray::from_iter(
+                (0..rows).map(|row| (row % 23 != 0).then_some(message_text.as_str())),
+            );
+            let predicate =
+                BooleanArray::from_iter((0..rows).map(|row| Some(row % 11 == 0 || row % 13 == 0)));
+            let expected = StringArray::from_iter((0..rows).map(|row| {
+                let message = (!message.is_null(row)).then(|| message.value(row))?;
+                if predicate.value(row) {
+                    return Some(message.to_owned());
+                }
+                let host = (!host.is_null(row)).then(|| host.value(row))?;
+                let path = (!path.is_null(row)).then(|| path.value(row))?;
+                Some(format!("{host},{path},{message}"))
+            }));
+            let input = RecordBatch::try_from_iter(vec![
+                ("predicate", Arc::new(predicate) as ArrayRef),
+                ("message", Arc::new(message) as ArrayRef),
+                ("host", Arc::new(host) as ArrayRef),
+                ("path", Arc::new(path) as ArrayRef),
+            ])
+            .unwrap();
+            let mut operator = CalcProgram::new(
+                vec![6, 0, 0, 6, 0, 3, 0, 3, 0],
+                vec![40, 0, 1, 93, 2, 0, 3, 0, 1],
+                vec![3, 0, 0, 5, 0, 0, 0, 0, 0],
+                vec![],
+                vec![],
+                vec![Some(",".into())],
+            );
+            operator.run(input.clone());
+            let (output, allocations) = measure(|| operator.run(input.clone()));
+            assert_eq!(output.column(0).as_ref(), &expected);
+            let label = format!("rows={rows}/width={width}");
+            report(&label, input.columns(), output.columns(), allocations);
+            group.throughput(Throughput::Elements(rows as u64));
+            group.bench_function(label, |b| {
+                b.iter(|| std::hint::black_box(operator.run(std::hint::black_box(input.clone()))))
+            });
+        }
+    }
+    group.finish();
+}
+
 fn numeric_casts(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/numeric_casts");
     for rows in [16, 1024, 16384] {
@@ -369,6 +425,7 @@ criterion_group!(
     expressions,
     decimal_division,
     integer_literal_division,
+    case_concat,
     numeric_casts
 );
 criterion_main!(benches);
