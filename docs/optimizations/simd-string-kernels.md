@@ -106,6 +106,48 @@ kernel on the native Calc stack.
 | StreamFusion at `fb766a576` | 0.254–0.264 s | 0.253–0.279 s |
 | StreamFusion with direct conditional concatenation | 0.244–0.245 s | 0.242–0.252 s |
 
+### Literal substring and padding
+
+Run `python3 bin/bench-native.py --bench calc_expressions --filter string_literal_bounds`
+for prepared Arrow batches. The fixture uses a NULL every seventh row, 14-byte ASCII
+timestamps for SUBSTR, and one- or two-digit minute strings for LPAD. Each case checks
+the complete result. Apple M4 release builds with the counting system allocator and no
+RocksDB were measured in two alternating pairs against `d657aeef3`.
+
+| Expression | Rows | Prior median | Scalar literals median |
+| --- | ---: | ---: | ---: |
+| `SUBSTR(s, 0, 8)` | 16 | 0.812–0.813 µs | 0.805–0.809 µs |
+| | 1,024 | 6.46–6.47 µs | 6.01–6.04 µs |
+| | 16,384 | 91.7–92.6 µs | 85.0–85.1 µs |
+| `SUBSTR(s, 11, 2)` | 16 | 0.800–0.812 µs | 0.787–0.801 µs |
+| | 1,024 | 6.17–6.20 µs | 5.93–5.97 µs |
+| | 16,384 | 88.6–88.7 µs | 84.2–87.2 µs |
+| `LPAD(s, 2, '0')` | 16 | 1.00–1.03 µs | 0.889–0.929 µs |
+| | 1,024 | 12.10–12.11 µs | 7.83–7.88 µs |
+| | 16,384 | 183–187 µs | 115–126 µs |
+
+At 16,384 rows, requested allocation fell from 397 kB to 266 kB for the date slice,
+from 397 kB to 201 kB for the minute slice, and from 294 kB to 102 kB for LPAD.
+The 500,000-row pipeline on the same M4 and Flink 2.2.1 showed no consistent
+incremental gain. Previous StreamFusion fork medians were 0.247–0.253 s
+(full range 0.234–0.259 s), and scalar-literal fork medians were 0.248–0.253 s
+(full range 0.230–0.256 s). The measured jobs kept both transposes. Correctness
+checks passed on Flink 1.18.1 and 2.2.1.
+
+### Native paths in the log projection
+
+| SQL expression | Native path |
+| --- | --- |
+| `IS NULL` and `OR` | Arrow validity and Boolean bitmaps |
+| `CHAR_LENGTH(TRIM(s)) = 0` | One space scan with runtime AVX2 dispatch for eligible x86-64 inputs |
+| `CASE … ELSE CONCAT(…) END` | Direct conditional output for UTF-8 columns and literal separators |
+| `SUBSTR` | Scalar literal bounds and byte indexing for ASCII prefixes |
+| String to `INT` | Flink-compatible signed integer parsing |
+| `/ 15` | Scalar divisor with runtime packed division for eligible x86-64 `INT` batches |
+| `* 15` | Arrow wrapping primitive multiplication |
+| `INT` to `VARCHAR` | Integer formatting into the Arrow value buffer |
+| `LPAD` | One prepared fill for short literal ASCII padding |
+
 ## Release measurements
 
 Run the scalar group on prepared Arrow inputs. [Native Criterion methodology](../benchmarks/native-criterion.md)

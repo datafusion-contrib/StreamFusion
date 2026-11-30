@@ -14,6 +14,7 @@ enum Arg {
     Column(i64),
     String(&'static str),
     Integer(i64),
+    Int32(i32),
     Double(f64),
 }
 #[derive(Clone)]
@@ -47,6 +48,11 @@ impl Plan {
                     kinds.push(1);
                     payload.push(longs.len() as i64);
                     longs.push(*value);
+                }
+                Arg::Int32(value) => {
+                    kinds.push(7);
+                    payload.push(longs.len() as i64);
+                    longs.push(i64::from(*value));
                 }
                 Arg::Double(value) => {
                     kinds.push(2);
@@ -352,6 +358,64 @@ fn case_concat(c: &mut Criterion) {
     group.finish();
 }
 
+fn string_literal_bounds(c: &mut Criterion) {
+    use Arg::{Column, Int32, String as Text};
+    let mut group = c.benchmark_group("engine/string_literal_bounds");
+    for rows in [16, 1024, 16384] {
+        let padded = StringArray::from_iter(
+            (0..rows).map(|row| (row % 7 != 0).then(|| (row % 60).to_string())),
+        );
+        let timestamps = StringArray::from_iter(
+            (0..rows).map(|row| (row % 7 != 0).then(|| format!("2026113020{:02}00", row % 60))),
+        );
+        let inputs = RecordBatch::try_from_iter(vec![
+            ("timestamp", Arc::new(timestamps.clone()) as ArrayRef),
+            ("minutes", Arc::new(padded.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        group.throughput(Throughput::Elements(rows as u64));
+        for (name, op, args, expected) in [
+            (
+                "substring_date",
+                125,
+                vec![Column(0), Int32(0), Int32(8)],
+                StringArray::from_iter(timestamps.iter().map(|value| value.map(|s| &s[..8]))),
+            ),
+            (
+                "substring_minute",
+                125,
+                vec![Column(0), Int32(11), Int32(2)],
+                StringArray::from_iter(timestamps.iter().map(|value| value.map(|s| &s[10..12]))),
+            ),
+            (
+                "lpad_minute",
+                128,
+                vec![Column(1), Int32(2), Text("0")],
+                StringArray::from_iter(
+                    padded.iter().map(|value| value.map(|s| format!("{s:0>2}"))),
+                ),
+            ),
+        ] {
+            let mut operator = Plan {
+                name: name.into(),
+                kind: 6,
+                op,
+                args,
+            }
+            .compile();
+            operator.run(inputs.clone());
+            let (output, allocations) = measure(|| operator.run(inputs.clone()));
+            assert_eq!(output.column(0).as_ref(), &expected);
+            let label = format!("{name}/rows={rows}");
+            report(&label, inputs.columns(), output.columns(), allocations);
+            group.bench_function(label, |b| {
+                b.iter(|| std::hint::black_box(operator.run(std::hint::black_box(inputs.clone()))))
+            });
+        }
+    }
+    group.finish();
+}
+
 fn numeric_casts(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/numeric_casts");
     for rows in [16, 1024, 16384] {
@@ -426,6 +490,7 @@ criterion_group!(
     decimal_division,
     integer_literal_division,
     case_concat,
+    string_literal_bounds,
     numeric_casts
 );
 criterion_main!(benches);
