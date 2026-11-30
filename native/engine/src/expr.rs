@@ -337,6 +337,27 @@ pub(crate) fn build_expr(
         ExpressionKind::Call => {
             let op = payload[node];
             let count = child_counts[node] as usize;
+            if op == scalar_op::EQUAL && count == 2 {
+                let start = *cursor;
+                if let Some(column) = trim_length_zero_input(
+                    &kinds[start..],
+                    &payload[start..],
+                    &child_counts[start..],
+                    longs,
+                ) {
+                    let field = schema.field(column);
+                    if matches!(field.data_type(), DataType::Binary | DataType::Utf8) {
+                        *cursor += 4;
+                        let input = datafusion::prelude::Expr::Column(
+                            datafusion::common::Column::new_unqualified(field.name()),
+                        );
+                        return crate::flink_functions::byte_string_text::blank_function(
+                            field.data_type().clone(),
+                        )
+                        .call(vec![input]);
+                    }
+                }
+            }
             let mut args = Vec::with_capacity(count);
             for _ in 0..count {
                 args.push(build_expr(
@@ -779,6 +800,41 @@ pub(crate) fn build_expr(
             crate::flink_functions::clock::function(0, "UTC".into()).call(vec![])
         }
     }
+}
+
+// Default TRIM removes only ASCII spaces. Comparing its character length with zero
+// can examine the source bytes directly, including Flink's byte-backed strings.
+fn trim_length_zero_input(
+    kinds: &[i64],
+    payload: &[i64],
+    child_counts: &[i64],
+    longs: &[i64],
+) -> Option<usize> {
+    let (length, zero) = match child_counts.get(..4)? {
+        [1, 1, 0, 0] => (0, 3),
+        [0, 1, 1, 0] => (1, 0),
+        _ => return None,
+    };
+    let kind = |index: usize| ExpressionKind::from_code(kinds[index]);
+    if kind(length) == Some(ExpressionKind::Call)
+        && payload[length] == scalar_op::CHAR_LENGTH
+        && kind(length + 1) == Some(ExpressionKind::Call)
+        && payload[length + 1] == scalar_op::TRIM_WHITESPACE
+        && kind(length + 2) == Some(ExpressionKind::InputRef)
+        && matches!(
+            kind(zero),
+            Some(
+                ExpressionKind::LitTiny
+                    | ExpressionKind::LitSmall
+                    | ExpressionKind::LitInt
+                    | ExpressionKind::LitLong
+            )
+        )
+        && longs[payload[zero] as usize] == 0
+    {
+        return Some(payload[length + 2] as usize);
+    }
+    None
 }
 
 fn append_string_caches(
@@ -3032,6 +3088,57 @@ pub(crate) fn infer_expr_type(
 mod certified_builtin_tests {
     use super::*;
     use crate::calc::CalcExpression;
+
+    #[test]
+    fn default_trim_length_zero_compiles_to_a_blank_predicate() {
+        use arrow::array::{BinaryArray, BooleanArray};
+
+        let spaces = " ".repeat(65);
+        let text = [Some(""), Some(spaces.as_str()), None, Some(" \t "), Some(" 中 ")];
+        let utf8: ArrayRef = Arc::new(StringArray::from(text.to_vec()));
+        let bytes: ArrayRef = Arc::new(BinaryArray::from_iter(
+            text.map(|value| value.map(str::as_bytes)),
+        ));
+        for array in [utf8, bytes] {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "source",
+                array.data_type().clone(),
+                true,
+            )]));
+            let input = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+            let operands = [
+                (ExpressionKind::Call, scalar_op::CHAR_LENGTH, 1),
+                (ExpressionKind::Call, scalar_op::TRIM_WHITESPACE, 1),
+                (ExpressionKind::InputRef, 0, 0),
+                (ExpressionKind::LitInt, 0, 0),
+            ];
+            for rotate in [0, 3] {
+                let mut operands = operands;
+                operands.rotate_left(rotate);
+                let nodes = [(ExpressionKind::Call, scalar_op::EQUAL, 2)]
+                    .into_iter()
+                    .chain(operands);
+                let (mut kinds, mut payload, mut child_counts) = (vec![], vec![], vec![]);
+                for (kind, value, count) in nodes {
+                    kinds.push(kind as i64);
+                    payload.push(value);
+                    child_counts.push(count);
+                }
+                let expr =
+                    try_compile_expr(&schema, &kinds, &payload, &child_counts, &[0], &[], &[], 0)
+                        .unwrap();
+                assert!(expr.to_string().contains("flink_trimmed_is_empty"), "{expr}");
+                assert_eq!(
+                    expr.evaluate(&input)
+                        .unwrap()
+                        .into_array(input.num_rows())
+                        .unwrap()
+                        .as_ref(),
+                    &BooleanArray::from(vec![Some(true), Some(true), None, Some(false), Some(false)])
+                );
+            }
+        }
+    }
 
     #[test]
     fn compiled_growing_padding_replacements_do_not_call_the_jvm() {

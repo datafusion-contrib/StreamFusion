@@ -22,6 +22,24 @@ The compiler vectorizes the ASCII byte loops. On x86-64 with AVX2, case conversi
 wider loop for buffers of at least 256 bytes. On Unicode rows, reversal preserves complete code
 points and the JDK-compatible case path applies the worker's existing locale and cache rules.
 
+A comparison of `CHAR_LENGTH(TRIM(s))` with zero can scan the original bytes for a non-space
+without creating a trimmed string. This applies to default both-end trimming over direct
+string columns and preserves NULL. For eligible buffers the x86-64 path checks 32 bytes at a
+time with AVX2. Short strings and CPUs without AVX2 use the same early-exit byte scan.
+
+The string projection pipeline benchmark combines this predicate with conditional
+concatenation, timestamp substrings, integer arithmetic and padding. It keeps the row
+source and sink, and the native run checks both transposes and Calc execution. Use the
+same input width and row count for the baseline, candidate and stock Flink release runs.
+
+```sh
+SF_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench,benchmarks \
+  -Dtest=StringProjectionPipelineBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dstring.projection.engine=native -Dstring.projection.width=256
+```
+
+Use `-Dstring.projection.engine=flink` for the stock control.
+
 ## Release measurements
 
 Run the scalar group on prepared Arrow inputs. [Native Criterion methodology](../benchmarks/native-criterion.md)
