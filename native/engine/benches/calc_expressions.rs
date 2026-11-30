@@ -1,6 +1,6 @@
 use arrow::array::{
-    ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int64Array, RecordBatch,
-    StringArray,
+    ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringArray,
 };
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use std::sync::Arc;
@@ -254,6 +254,48 @@ fn decimal_division(c: &mut Criterion) {
     }
     group.finish();
 }
+fn integer_literal_division(c: &mut Criterion) {
+    let mut group = c.benchmark_group("engine/integer_literal_division");
+    for rows in [16, 1024, 16384] {
+        for null_every in [0, 7] {
+            let numerator = Int32Array::from_iter((0..rows).map(|row| {
+                (null_every == 0 || row % null_every != 0).then_some(row as i32 % 60 - 30)
+            }));
+            let input = RecordBatch::try_from_iter(vec![
+                ("minutes", Arc::new(numerator.clone()) as ArrayRef),
+                (
+                    "divisor",
+                    Arc::new(Int32Array::from(vec![15; rows])) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let expected = Int32Array::from_iter(numerator.iter().map(|v| v.map(|v| v / 15)));
+            group.throughput(Throughput::Elements(rows as u64));
+            for (name, operand, operand_value) in [("literal", 7, 0), ("column", 0, 1)] {
+                let mut operator = CalcProgram::new(
+                    vec![6, 0, operand],
+                    vec![3, 0, operand_value],
+                    vec![2, 0, 0],
+                    vec![15],
+                    vec![],
+                    vec![],
+                );
+                operator.run(input.clone());
+                let (output, allocations) = measure(|| operator.run(input.clone()));
+                assert_eq!(output.column(0).as_ref(), &expected);
+                let label = format!("{name}/rows={rows}/null_every={null_every}");
+                report(&label, input.columns(), output.columns(), allocations);
+                group.bench_function(label, |b| {
+                    b.iter(|| {
+                        std::hint::black_box(operator.run(std::hint::black_box(input.clone())))
+                    })
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 fn numeric_casts(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/numeric_casts");
     for rows in [16, 1024, 16384] {
@@ -322,5 +364,11 @@ fn numeric_casts(c: &mut Criterion) {
     }
     group.finish();
 }
-criterion_group!(benches, expressions, decimal_division, numeric_casts);
+criterion_group!(
+    benches,
+    expressions,
+    decimal_division,
+    integer_literal_division,
+    numeric_casts
+);
 criterion_main!(benches);

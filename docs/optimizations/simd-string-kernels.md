@@ -40,6 +40,27 @@ SF_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench,benchmarks \
 
 Use `-Dstring.projection.engine=flink` for the stock control.
 
+An Apple M4 run used Flink 2.2.1, JDK 17, release native libraries without RocksDB,
+one task slot, 500,000 rows, and width 16. It ran stock Flink, two alternating
+native baseline/candidate pairs, then stock Flink again. Each fork discarded two warm-ups
+and timed three complete jobs. The baseline at `39500777a` already included the trim
+predicate. The candidate added [scalar-aware integer division](../benchmarks/native-criterion.md#integer-division-with-a-scalar-operand).
+
+| Engine | Range of fork medians | Full measured range |
+| --- | ---: | ---: |
+| Stock Flink | 0.469–0.530 s | 0.468–0.547 s |
+| StreamFusion baseline | 0.261–0.263 s | 0.261–0.269 s |
+| StreamFusion with scalar-aware division | 0.264–0.266 s | 0.255–0.270 s |
+
+The prepared-batch division improvement did not produce a measurable improvement in
+this ARM64 pipeline run.
+
+A separate four-second stack sample of the warmed native pipeline at four million rows
+observed 193 stacks within native Calc. Of those, 108 included CASE evaluation, with
+Arrow byte filtering, string concatenation, and merge appearing in its branches.
+SUBSTR, LPAD, and integer parsing also appeared in the projection stacks. The sample
+shows where to investigate copies and allocations next on this workload.
+
 ## Release measurements
 
 Run the scalar group on prepared Arrow inputs. [Native Criterion methodology](../benchmarks/native-criterion.md)

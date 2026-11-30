@@ -8,6 +8,14 @@ Integer `/` truncates toward zero and wraps `MIN_VALUE / -1` back to `MIN_VALUE`
 matching Java. A non-NULL dividend divided by zero fails the job. A NULL operand
 produces NULL, including a NULL dividend with a zero divisor.
 
+The native division kernel keeps a scalar divisor as one value. This avoids filling
+a divisor column and lets the result reuse the dividend's validity bitmap. On AVX2 x86-64
+workers, a signed INT batch of at least 32 values with a scalar divisor other than
+`0`, `1`, or `-1` can compute four quotients at a time. The double-precision conversion
+is exact for the input integers and preserves truncation towards zero. Column divisors
+and other integer widths keep their corresponding integer arithmetic. Cases for literal
+and column division are in the [native Criterion suite](../benchmarks/native-criterion.md).
+
 Integer `/`, `MOD`, and `%` inside `AND` or `OR` stay native when the divisor is a nonzero
 integer literal and their operands contain no fallible division. Other divisor shapes fall back
 at planning time, including in projections, filters, and nested expressions. DataFusion's batch

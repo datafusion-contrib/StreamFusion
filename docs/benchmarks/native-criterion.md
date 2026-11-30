@@ -362,6 +362,7 @@ Some historical suites use
 | Fluss append routing/statistics | `fluss_write` | Production compacted-key hashing and Arrow bucket grouping; nullable scalar/string bounds and null counts |
 | Shared bridge transforms | `handoffs` | Timestamp unit conversion, float canonical ordering, partition splits |
 | Calc evaluation and compilation | `calc_expressions` | Arithmetic, booleans, CASE, casts, hashes, regex, date formatting/extraction, string and floating builtins; warm execution and first-batch compilation; decimal division with 64-bit and wide divisors; proven FLOAT/DOUBLE-to-DECIMAL and CHAR-to-DOUBLE batches at 16/1024/16384 rows, nullable/nonnullable, compact/wide decimal results and low/high cardinality |
+| Integer literal division | `calc_expressions` | Matched INT division by literal 15 and by a column of 15s at 16/1024/16384 rows, with nullable and non-null input |
 | Fixed binary expressions | `binary_expressions` | Production Calc casts and ELT, direct UDF scalar/array adaptation and all-scalar contracts; sliced inputs, NULLs, invalid indices, fixed/variable literals/results, widths 1/16/256, one/three scalar value arguments |
 | Calc and column movement | `data_movement` | Compiled projection, grouping-set EXPAND, inner/left array UNNEST with projected/repeated/ordinal outputs, nullable timestamp and one-field ROW expansion, UPDATE_BEFORE filtering with absent/retained/mixed/discarded row kinds at 16/1024/16384 rows and narrow/wide nullable payloads, Arrow IPC encode/decode; cached nested ROW payloads through production IPC encode/decode and changelog filtering, including generic/missing-cache rows, null parents, all root RowKinds, widths 8/264 and 16/1024/16384 rows |
 | Complex OVER COUNT | `over_complex_count` | 420 ARRAY/MAP/ROW/MULTISET and binary/interval parent-validity fixtures, nullable-key map-list transport, seven event/proctime contexts, 64/4096 rows, one/64 keys, narrow/wide payloads, frame/peer/snapshot continuation |
@@ -514,6 +515,41 @@ revision; all 96 profiles pass the released-Flink bit/schema/NULL comparisons.
 [Expanded JNI probes](double-truncate-decimal-grid-probes-2026-10-01.csv) are retained. Timing
 comparisons for the revised helper remain pending.
 
+
+## Integer division with a scalar operand
+
+The `integer_literal_division` group runs production Calc on prepared Arrow batches
+and checks every result against signed integer division. Its column control has the
+same divisor value in each row. To run the group locally:
+
+```sh
+cargo bench --manifest-path native/Cargo.toml --locked --no-default-features \
+  -p streamfusion --bench calc_expressions -- integer_literal_division
+```
+
+An Apple M4 release diagnostic compared the scalar-aware kernel with `39500777a`
+in baseline/candidate/candidate/baseline order. It used Rust 1.95 and the system
+allocator with allocation counting. The table gives the ranges of the two Criterion
+estimates for each build, in microseconds per Arrow batch.
+
+| Operand | Rows | NULL frequency | Prior | Scalar-aware |
+| --- | ---: | --- | ---: | ---: |
+| Literal | 16 | None | 0.508–0.524 | 0.442–0.512 |
+| Literal | 16 | Every seventh | 0.515–0.517 | 0.440–0.445 |
+| Literal | 1,024 | None | 1.049–1.071 | 0.940–0.951 |
+| Literal | 1,024 | Every seventh | 1.129–1.135 | 0.932–0.962 |
+| Literal | 16,384 | None | 13.000–15.654 | 8.128–8.222 |
+| Literal | 16,384 | Every seventh | 14.099–14.681 | 8.088–8.115 |
+| Column | 16 | None | 0.499–0.503 | 0.539–0.555 |
+| Column | 16 | Every seventh | 0.500–0.507 | 0.492–0.503 |
+| Column | 1,024 | None | 0.988–0.989 | 0.984–0.987 |
+| Column | 1,024 | Every seventh | 0.984–0.989 | 0.979–0.995 |
+| Column | 16,384 | None | 8.985–9.072 | 9.022–9.084 |
+| Column | 16,384 | Every seventh | 9.328–9.476 | 9.377–9.380 |
+
+The 16,384-row non-null literal case removed exactly 65,532 allocated bytes,
+the difference between a full INT column and a single INT. These measurements
+exercise the portable path on ARM64.
 
 ## Persistent keep-first deduplication probes
 
