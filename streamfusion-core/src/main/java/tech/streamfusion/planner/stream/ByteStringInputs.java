@@ -8,6 +8,7 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 import tech.streamfusion.operator.NativeUdf;
+import tech.streamfusion.planner.ByteStringSink;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.HostStringInputs;
 import tech.streamfusion.planner.common.CertifiedOp;
@@ -158,6 +159,9 @@ final class ByteStringInputs {
         if (exchange && prepared.representedStrings) return null;
         output = prepared.byteStrings;
         represented = prepared.representedStrings;
+      } else if (node instanceof ByteStringSink
+          && ((ByteStringSink) node).supportsByteStrings(prepared.representedStrings)) {
+        output = new BitSet();
       } else {
         return null;
       }

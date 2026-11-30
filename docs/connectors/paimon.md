@@ -24,6 +24,30 @@ physical type and field ID. ORC preserves the nanosecond remainder and the stock
 historical calendar and LTZ rules; its existing UTC-JVM requirement still applies.
 Native source and snapshot-reader admission remains limited to precision 6.
 
+### Byte-backed STRING writes
+
+Streaming Parquet append sinks with `write-only=true` accept top-level logical STRINGs
+carried in Arrow Binary arrays. This preserves Flink's raw STRING bytes through passthroughs
+and byte-compatible Calcs such as `CONCAT`, including malformed UTF-8, empty strings and NULLs.
+The native encoder uses the table's Parquet STRING annotation and field IDs without constructing
+an invalid Arrow Utf8 array or replacing bytes. Actual SQL BINARY columns remain unannotated
+Parquet BYTE_ARRAY. Bucket-unaware and fixed-bucket append routing retain the raw partition
+and bucket-key encoding and the existing writer-parallelism rules.
+
+The terminal byte-string capability is explicit; it does not remove the ingress guard for
+other consumers. ORC, primary-key sinks, represented/nested strings and append sinks with
+in-job compaction (`write-only=false`) retain their existing fallback for unverified byte
+inputs. Compaction and native Paimon readers still require conforming UTF-8; this write support
+does not broaden their decoding contract. The remaining relational boundaries are tracked in
+[#622](https://github.com/datafusion-contrib/StreamFusion/issues/622).
+
+`PaimonByteStringSinkTest` checks the submitted StreamGraph, native Calc consumption and
+Parquet output, stock Paimon raw-byte readback and descriptor parity, with fixed and unaware
+buckets. Native admission is coverage evidence; it is not a throughput claim. In particular,
+an all-Java comparison between different Flink distributions still needs its own profiling.
+The optional [byte-string boundary benchmark](../benchmarks/paimon-byte-strings.md) retains
+row conversion, routing, file output and commits in its complete-job measurements.
+
 ## Bounded batch source and sink
 
 Batch reads support partitioned and unpartitioned append tables and primary-key snapshots.
