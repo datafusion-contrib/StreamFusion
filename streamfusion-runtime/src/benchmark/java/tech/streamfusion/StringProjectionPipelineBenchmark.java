@@ -21,12 +21,33 @@ class StringProjectionPipelineBenchmark {
   private static final Pattern NATIVE_LENGTH =
       Pattern.compile("nativeFunctions=\\[[^\\]]*\\bLENGTH\\b");
   private static final Pattern JVM_LENGTH = Pattern.compile("jvmFunctions=\\[[^\\]]*\\bLENGTH\\b");
-  private static final String PROJECTION =
-      "CASE WHEN host IS NULL OR CHAR_LENGTH(TRIM(host)) = 0"
-          + " OR path IS NULL OR CHAR_LENGTH(TRIM(path)) = 0 THEN message"
-          + " ELSE CONCAT(host, ',', path, ',', message) END, "
-          + "SUBSTR(event_text, 0, 8), SUBSTR(event_text, 9, 2), "
-          + "LPAD(CAST(CAST(SUBSTR(event_text, 11, 2) AS INT) / 15 * 15 AS VARCHAR), 2, '0')";
+  private static final String GUARD_SQL =
+      "host IS NULL OR CHAR_LENGTH(TRIM(host)) = 0"
+          + " OR path IS NULL OR CHAR_LENGTH(TRIM(path)) = 0";
+  private static final String MESSAGE_SQL =
+      "CASE WHEN " + GUARD_SQL + " THEN message"
+          + " ELSE CONCAT(host, ',', path, ',', message) END";
+  private static final String DATE_HOUR_SQL = "SUBSTR(event_text, 0, 8), SUBSTR(event_text, 9, 2)";
+  private static final String MINUTE_SQL =
+      "LPAD(CAST(CAST(SUBSTR(event_text, 11, 2) AS INT) / 15 * 15 AS VARCHAR), 2, '0')";
+
+  private enum Projection {
+    FULL(
+        MESSAGE_SQL + ", " + DATE_HOUR_SQL + ", " + MINUTE_SQL,
+        "v STRING, ds STRING, hh STRING, mm STRING"),
+    GUARD(GUARD_SQL, "blank BOOLEAN"),
+    MESSAGE(MESSAGE_SQL, "v STRING"),
+    DATE_HOUR(DATE_HOUR_SQL, "ds STRING, hh STRING"),
+    MINUTE(MINUTE_SQL, "mm STRING");
+
+    private final String sql;
+    private final String columns;
+
+    Projection(String sql, String columns) {
+      this.sql = sql;
+      this.columns = columns;
+    }
+  }
 
   @Test
   void boundedRowSourceToRowSink() throws Exception {
@@ -39,6 +60,11 @@ class StringProjectionPipelineBenchmark {
     boolean nativeRun = engine.equals("native") || previous;
     assertTrue(nativeRun || engine.equals("flink"), "Unrecognized projection engine " + engine);
     boolean hive = Boolean.getBoolean("string.projection.hive");
+    String part = System.getProperty("string.projection.part", "full");
+    Projection projection = Projection.valueOf(part.toUpperCase(Locale.ROOT).replace('-', '_'));
+    boolean usesHiveLength = hive && projection.sql.contains("CHAR_LENGTH(");
+    String select =
+        usesHiveLength ? projection.sql.replace("CHAR_LENGTH(", "LENGTH(") : projection.sql;
     String filledHost = "h".repeat(width);
     String filledPath = "/" + "p".repeat(width);
     String blank = " ".repeat(width);
@@ -82,20 +108,22 @@ class StringProjectionPipelineBenchmark {
                 .column("event_text", DataTypes.STRING())
                 .build());
         tables.executeSql(
-            "CREATE TABLE output_rows(v STRING, ds STRING, hh STRING, mm STRING)"
+            "CREATE TABLE output_rows(" + projection.columns + ")"
                 + " WITH ('connector' = 'blackhole')");
 
-        String projection = hive ? PROJECTION.replace("CHAR_LENGTH(", "LENGTH(") : PROJECTION;
-        String statement = "INSERT INTO output_rows SELECT " + projection + " FROM inputs";
+        String statement = "INSERT INTO output_rows SELECT " + select + " FROM inputs";
         if (nativeRun) {
           String plan = NativePlanner.explain(tables, statement);
           assertTrue(plan.contains("NativeCalc"), plan);
-          if (hive && previous) {
+          if (usesHiveLength && previous) {
             assertTrue(JVM_LENGTH.matcher(plan).find(), plan);
             assertTrue(!NATIVE_LENGTH.matcher(plan).find(), plan);
           } else {
             assertTrue(
-                hive ? NATIVE_LENGTH.matcher(plan).find() : plan.contains("jvmFunctions=[]"), plan);
+                usesHiveLength
+                    ? NATIVE_LENGTH.matcher(plan).find()
+                    : plan.contains("jvmFunctions=[]"),
+                plan);
           }
           assertTrue(plan.contains("RowDataToArrow"), plan);
           assertTrue(plan.contains("ArrowToRowData"), plan);
@@ -108,8 +136,9 @@ class StringProjectionPipelineBenchmark {
         }
         System.out.printf(
             Locale.ROOT,
-            "[string-projection] engine=%s trial=%d warmup=%s rows=%d width=%d seconds=%.9f%n",
+            "[string-projection] engine=%s part=%s trial=%d warmup=%s rows=%d width=%d seconds=%.9f%n",
             engine,
+            part,
             trial,
             trial < warmups,
             rows,

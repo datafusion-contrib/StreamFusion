@@ -290,6 +290,29 @@ in each fork. The Hive mode checks for the prior JVM LENGTH route in the
 require positive native work and both transposes. Use the client-confirmed
 module and charset for the production comparison.
 
+The pipeline harness also accepts `-Dstring.projection.part=guard`, `message`,
+`date-hour`, or `minute`. These select the host/path NULL and blank predicate,
+the complete CASE/CONCAT, the two timestamp slices, or the complete minute bucket.
+Each selection runs over the same source data and uses a row sink with the
+corresponding output schema. Use the same selection on all three engines and
+compare medians within that selection. Each run includes job setup and row
+conversion. Criterion measures kernel latency on prepared batches.
+
+The full projection and its four components ran on the M4 with 500,000 rows and
+256-byte hosts, Flink 1.18.1 with Hive 3.1.3, and JDK 17 with UTF-8. Both
+StreamFusion revisions used Rust 1.95 release builds with the system allocator
+and RocksDB disabled. The runs reused the Maven-resolved test classpath and
+JVM settings in fresh JUnit forks, with two warm-ups and three measured jobs in
+each fork. The table gives each engine's range of fork medians, in milliseconds.
+
+| Pipeline selection | Stock Flink | StreamFusion at `50498f1f6` | Optimized StreamFusion |
+| --- | ---: | ---: | ---: |
+| Full original Hive projection | 747.7–749.9 | 460.0–467.7 | 274.1–278.8 |
+| Host/path NULL and blank predicate | 598.3–612.5 | 293.5–293.6 | 152.8–158.8 |
+| CASE and CONCAT with the predicate | 644.8–700.3 | 386.5–387.0 | 204.4–213.4 |
+| Date and hour SUBSTR | 482.8–511.1 | 152.6–155.0 | 153.5–155.9 |
+| Minute slice, casts, arithmetic, and LPAD | 496.2–498.3 | 132.4–138.5 | 126.7–132.8 |
+
 The M4 prepared-batch comparison used Rust 1.95, the counting system allocator,
 release builds without RocksDB and two alternating pairs. Both revisions passed
 all 60 fixture checks across `projection_text` and `string_literal_bounds`.
