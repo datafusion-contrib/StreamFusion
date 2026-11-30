@@ -567,6 +567,7 @@ pub(crate) fn build_expr(
                 udf_data_type(longs[arg + 1])
             };
             let count = child_counts[node] as usize;
+            let first_child = *cursor;
             let mut children = Vec::with_capacity(count);
             for _ in 0..count {
                 children.push(build_expr(
@@ -579,6 +580,16 @@ pub(crate) fn build_expr(
                     strings,
                     cursor,
                 ));
+            }
+            if kind == ExpressionKind::CertifiedBuiltin
+                && longs[arg + 2] == certified_op::HIVE_TRIM_EMPTY
+                && count == 1
+                && ExpressionKind::from_code(kinds[first_child]) == Some(ExpressionKind::InputRef)
+                && schema.field(payload[first_child] as usize).data_type() == &DataType::Utf8
+            {
+                // The worker binding kept the certificate enabled for UTF-8.
+                return crate::flink_functions::byte_string_text::blank_function(DataType::Utf8)
+                    .call(children);
             }
             let mut function = JvmUdf::new(id, return_type, row_result);
             if kind == ExpressionKind::DecimalRoundText {
@@ -3163,6 +3174,54 @@ pub(crate) fn infer_expr_type(
 mod certified_builtin_tests {
     use super::*;
     use crate::calc::CalcExpression;
+
+    #[test]
+    fn hive_trim_certificate_lowers_only_enabled_utf8_input() {
+        use arrow::array::BooleanArray;
+
+        for (datatype, certificate, native) in [
+            (DataType::Utf8, certified_op::HIVE_TRIM_EMPTY, true),
+            (DataType::Utf8, 0, false),
+            (DataType::Binary, certified_op::HIVE_TRIM_EMPTY, false),
+        ] {
+            let schema = Arc::new(Schema::new(vec![Field::new("text", datatype, true)]));
+            let expr = try_compile_expr(
+                &schema,
+                &[ExpressionKind::CertifiedBuiltin as i64, ExpressionKind::InputRef as i64],
+                &[0, 0],
+                &[1, 0],
+                &[i64::from(i32::MAX), 4, certificate],
+                &[],
+                &[],
+                0,
+            )
+            .unwrap();
+            if native {
+                assert!(expr.to_string().contains("flink_trimmed_is_empty"), "{expr}");
+                let spaces = " ".repeat(65);
+                let batch = RecordBatch::try_new(
+                    schema,
+                    vec![Arc::new(StringArray::from(vec![
+                        Some(""),
+                        Some(spaces.as_str()),
+                        None,
+                        Some(" \u{a0} "),
+                    ]))],
+                )
+                .unwrap();
+                assert_eq!(
+                    expr.evaluate(&batch)
+                        .unwrap()
+                        .into_array(batch.num_rows())
+                        .unwrap()
+                        .as_ref(),
+                    &BooleanArray::from(vec![Some(true), Some(true), None, Some(false)])
+                );
+            } else {
+                assert!(expr.to_string().contains("jvm_udf"), "{expr}");
+            }
+        }
+    }
 
     #[test]
     fn compiles_case_concat_to_a_single_kernel() {

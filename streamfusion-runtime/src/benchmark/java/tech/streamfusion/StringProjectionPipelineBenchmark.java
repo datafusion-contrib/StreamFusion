@@ -3,6 +3,7 @@ package tech.streamfusion;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Locale;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.Configuration;
@@ -17,6 +18,8 @@ import tech.streamfusion.planner.NativePlanner;
 /** Fused log projection over a row source and a blackhole row sink. */
 @EnabledIfEnvironmentVariable(named = "SF_BENCHMARK", matches = "true")
 class StringProjectionPipelineBenchmark {
+  private static final Pattern NATIVE_LENGTH =
+      Pattern.compile("nativeFunctions=\\[[^\\]]*\\bLENGTH\\b");
   private static final String PROJECTION =
       "CASE WHEN host IS NULL OR CHAR_LENGTH(TRIM(host)) = 0"
           + " OR path IS NULL OR CHAR_LENGTH(TRIM(path)) = 0 THEN message"
@@ -31,6 +34,7 @@ class StringProjectionPipelineBenchmark {
     int warmups = Integer.getInteger("string.projection.warmups", 2);
     int runs = Integer.getInteger("string.projection.runs", 5);
     boolean nativeRun = System.getProperty("string.projection.engine", "native").equals("native");
+    boolean hive = Boolean.getBoolean("string.projection.hive");
     String filledHost = "h".repeat(width);
     String filledPath = "/" + "p".repeat(width);
     String blank = " ".repeat(width);
@@ -44,6 +48,10 @@ class StringProjectionPipelineBenchmark {
       try (var metrics = new RecoveryExecutionMetrics()) {
         var env = metrics.environment(new Configuration(), 1, 0);
         var tables = StreamTableEnvironment.create(env);
+        if (hive) {
+          tables.executeSql("LOAD MODULE hive WITH ('hive-version' = '3.1.3')");
+          tables.executeSql("USE MODULES core, hive");
+        }
         var source =
             env.fromSequence(0, rows - 1)
                 .map(
@@ -73,11 +81,13 @@ class StringProjectionPipelineBenchmark {
             "CREATE TABLE output_rows(v STRING, ds STRING, hh STRING, mm STRING)"
                 + " WITH ('connector' = 'blackhole')");
 
-        String statement = "INSERT INTO output_rows SELECT " + PROJECTION + " FROM inputs";
+        String projection = hive ? PROJECTION.replace("CHAR_LENGTH(", "LENGTH(") : PROJECTION;
+        String statement = "INSERT INTO output_rows SELECT " + projection + " FROM inputs";
         if (nativeRun) {
           String plan = NativePlanner.explain(tables, statement);
           assertTrue(plan.contains("NativeCalc"), plan);
-          assertTrue(plan.contains("jvmFunctions=[]"), plan);
+          assertTrue(
+              hive ? NATIVE_LENGTH.matcher(plan).find() : plan.contains("jvmFunctions=[]"), plan);
           assertTrue(plan.contains("RowDataToArrow"), plan);
           assertTrue(plan.contains("ArrowToRowData"), plan);
         }

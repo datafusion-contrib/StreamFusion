@@ -205,10 +205,50 @@ The pipeline timings are M4 measurements. Real x86-64 AVX2 throughput remains un
 
 Flink 1.18.1's core-only session rejects `LENGTH` on the original character inputs.
 With released Hive 3.1.3 loaded and `USE MODULES core, hive`, the original SQL
-matched the `CHAR_LENGTH` form in the smoke fixture. StreamFusion matched that Hive
-result using NativeCalc with `jvmFunctions=[LENGTH]`. The JVM callback remains part
-of the Hive route. The prepared and pipeline performance harnesses exercise the
-core `CHAR_LENGTH` form. [Flink module resolution](https://nightlies.apache.org/flink/flink-docs-release-2.2/docs/dev/table/modules/)
+matched the `CHAR_LENGTH` form in the UTF-8 parity fixture. For this Hive builtin,
+`LENGTH(TRIM(s)) = 0` on a direct VARCHAR column uses the existing space scan on
+UTF-8 workers and Arrow UTF-8 input. The worker retains the generated Flink evaluator
+for other charsets or input layouts. The plan lists LENGTH in both the native and
+JVM function sets because it carries the fallback. Same-named user functions use
+their own evaluator. [Flink module resolution](https://nightlies.apache.org/flink/flink-docs-release-2.2/docs/dev/table/modules/)
+
+The Hive parity test exercises both UTF-8 and ISO-8859-1 JVMs with a string that
+produces different Hive results between the two encodings. It also checks NULLs,
+long strings of ASCII spaces, tabs, Unicode, and the complete projection.
+
+On Apple M4, the exact Hive SQL benchmark used JDK 17 with UTF-8, Flink 1.18.1
+with the released Hive 3.1.3 SQL connector, parallelism one, and 500,000 rows.
+Release native builds used the system allocator without RocksDB. Both native
+engines ran with the row source and sink and verified both transposes and positive
+native Calc work. Two warm-ups preceded three measured jobs per fork. Runs
+were ordered stock, predecessor, candidate, candidate, predecessor, stock
+for each host width. Paths include a leading slash. The predecessor was `5c215550b`.
+
+| Host width | Stock Flink median | Prior StreamFusion median | Direct blank check median |
+| --- | ---: | ---: | ---: |
+| 16 B | 0.503–0.524 s | 0.307–0.315 s | 0.226–0.240 s |
+| 256 B | 0.752–0.795 s | 0.406–0.411 s | 0.276–0.280 s |
+
+Complete measured ranges in the same order were 0.501–0.532 s,
+0.305–0.318 s, and 0.223–0.243 s at width 16, and 0.749–0.799 s,
+0.404–0.413 s, and 0.274–0.286 s at width 256. An initial candidate
+that requested extra Java string-cache columns took 0.363–0.374 s and
+0.492–0.509 s in the two fixtures. The default trim examines its input
+bytes and produces a separate value, so the final certificate does not
+request these columns. A warmed four-second profile with three million rows
+and width 64 included 110 native Calc frame samples. SUBSTR and direct CASE
+concatenation appeared in 27 and 19 inclusive samples respectively.
+Real x86-64 AVX2 throughput remains unmeasured.
+
+For the optional Hive test or benchmark, attach the released
+`flink-sql-connector-hive-3.1.3_2.12:1.18.1` jar as
+`-Dmaven.test.additionalClasspath="$STREAMFUSION_HIVE_TEST_JAR"` with `-Pflink-1.18`.
+Run `FlinkStringProjectionSqlHarnessTest` with either UTF-8 or ISO-8859-1
+as the worker JVM's `-Dfile.encoding`. On JDK 17 include
+`--add-opens=java.base/java.net=ALL-UNNAMED` in `sf.extraJvmArgs` for Hive.
+For `StringProjectionPipelineBenchmark`, add
+`-Dstring.projection.hive=true` to enable the original spelling.
+[Surefire test classpath option](https://maven.apache.org/surefire/maven-surefire-plugin/test-mojo.html#additionalClasspathElements)
 
 ## Release measurements
 

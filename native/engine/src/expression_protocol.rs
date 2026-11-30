@@ -165,6 +165,7 @@ pub(crate) mod certified_op {
     pub(crate) const TRIM: i64 = 13;
     pub(crate) const LTRIM: i64 = 14;
     pub(crate) const RTRIM: i64 = 15;
+    pub(crate) const HIVE_TRIM_EMPTY: i64 = 16;
     pub(crate) const LPAD_EQUAL: i64 = 20;
     pub(crate) const RPAD_EQUAL: i64 = 21;
     pub(crate) const OVERLAY_EQUAL: i64 = 22;

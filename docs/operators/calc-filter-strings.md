@@ -752,6 +752,11 @@ on excluded rows and empty batches skip projections. Computed trim sets and
 consumers outside the verified native compositions can invoke generated Flink expressions.
 See the [SQL TRIM release measurements](../benchmarks/scalar-functions.md#runtime-sql-trim).
 
+For Hive 3.1.3's resolved `LENGTH` builtin, `LENGTH(TRIM(s)) = 0` over a direct
+VARCHAR column can scan the original Arrow UTF-8 bytes for spaces. The worker's
+default charset must be UTF-8. Other worker charsets keep Hive's original
+evaluator. See the [module coverage and pipeline comparison](../optimizations/simd-string-kernels.md#sql-module-coverage).
+
 ### ELT {#elt}
 
 The binary-result overload uses a native columnar selector. Dynamic INT indices retain
