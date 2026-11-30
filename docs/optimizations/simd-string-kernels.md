@@ -250,6 +250,69 @@ For `StringProjectionPipelineBenchmark`, add
 `-Dstring.projection.hive=true` to enable the original spelling.
 [Surefire test classpath option](https://maven.apache.org/surefire/maven-surefire-plugin/test-mojo.html#additionalClasspathElements)
 
+### Matched projection measurements
+
+The prepared `projection_text` cases isolate IS NULL, OR, TRIM, CHAR_LENGTH,
+`CHAR_LENGTH(TRIM(s)) = 0`, the two-column NULL/blank predicate, CASE, and CONCAT.
+Each case checks every result against a scalar oracle. The fixtures include NULLs,
+empty strings, tabs, Unicode, all-space values and a non-space byte at the end of a
+field. Width 33 exercises a 32-byte AVX2 chunk followed by a one-byte tail. The
+`case_concat` group measures the actual fused branch and `string_literal_bounds`
+covers all three SUBSTR offsets and LPAD.
+
+On the controlled x86-64 host, record the CPU model, Rust and Java versions, Git
+revisions and Cargo flags. The benchmark prints `PROJECTION_RUNTIME_AVX2` from the
+running Rust process. Use the same settings for both native revisions so the
+baseline binary can still exercise runtime feature dispatch.
+
+Use canonical revision `50498f1f6` as the previous implementation for the combined
+optimization. Copy the candidate's `native/engine/benches/calc_expressions.rs` and
+`streamfusion-runtime/src/benchmark/java/tech/streamfusion/StringProjectionPipelineBenchmark.java`
+to a separate checkout of that revision. Build both revisions with the same
+release settings and use the same fixtures on both. A shared Cargo target
+directory can reuse dependencies across sequential builds.
+
+```sh
+python3 bin/bench-native.py --bench calc_expressions \
+  --filter 'engine/(projection_text|case_concat|string_literal_bounds|integer_literal_division|minute_casts_and_arithmetic)'
+```
+
+Run two alternating native pairs. Keep each run's estimates and allocation
+report under a distinct output location. These are prepared Arrow measurements
+of the native revisions.
+
+For the whole query, run the pipeline harness in this order for each width
+`flink, previous, native, native, previous, flink`. Use the canonical checkout
+for `previous` and the candidate checkout for `native` and `flink`. Use the same
+released Flink configuration, row count, width, warmup count and trial count
+in each fork. The Hive mode checks for the prior JVM LENGTH route in the
+`previous` run and the native LENGTH certificate in the `native` run. Both runs
+require positive native work and both transposes. Use the client-confirmed
+module and charset for the production comparison.
+
+The M4 prepared-batch comparison used Rust 1.95, the counting system allocator,
+release builds without RocksDB and two alternating pairs. Both revisions passed
+all 60 fixture checks across `projection_text` and `string_literal_bounds`.
+The table gives the range of fork medians in microseconds for 16,384 prepared rows.
+
+| Expression | Canonical width 16 | Candidate width 16 | Canonical width 256 | Candidate width 256 |
+| --- | ---: | ---: | ---: | ---: |
+| IS NULL | 0.308–0.315 | 0.316–0.338 | 0.308–0.309 | 0.306–0.309 |
+| OR | 0.679 | 0.675–0.681 | 0.669–0.682 | 0.678 |
+| TRIM | 108–144 | 110–144 | 446–457 | 403–470 |
+| CHAR_LENGTH | 21.5 | 21.4 | 122–124 | 123–124 |
+| Blank check | 128–134 | 52.9–53.0 | 516–583 | 232–234 |
+| Complete host/path predicate | 241–381 | 95.2–101.7 | 992–1,014 | 342–343 |
+| CASE with plain column branches | 194–200 | 202–205 | 653–728 | 489–743 |
+| Standalone CONCAT | 205–285 | 207 | 629–631 | 615–688 |
+
+At width 256 the requested allocation fell from 8.53 MB to 26.2 kB for the
+blank check and from 17.1 MB to 69.0 kB for the host/path predicate. The
+isolated TRIM, CHAR_LENGTH, CASE, CONCAT and bitmap operations serve as controls.
+The hour SUBSTR fixture went from 89.4–89.9 µs to 79.7–82.4 µs with its
+14-byte timestamp input. All three end-to-end Hive harness roles passed the
+10,000-row smoke run. The prepared timing results are ARM64 measurements.
+
 ## Release measurements
 
 Run the scalar group on prepared Arrow inputs. [Native Criterion methodology](../benchmarks/native-criterion.md)

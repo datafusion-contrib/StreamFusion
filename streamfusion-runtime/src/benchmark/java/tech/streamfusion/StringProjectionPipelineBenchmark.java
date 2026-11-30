@@ -20,6 +20,7 @@ import tech.streamfusion.planner.NativePlanner;
 class StringProjectionPipelineBenchmark {
   private static final Pattern NATIVE_LENGTH =
       Pattern.compile("nativeFunctions=\\[[^\\]]*\\bLENGTH\\b");
+  private static final Pattern JVM_LENGTH = Pattern.compile("jvmFunctions=\\[[^\\]]*\\bLENGTH\\b");
   private static final String PROJECTION =
       "CASE WHEN host IS NULL OR CHAR_LENGTH(TRIM(host)) = 0"
           + " OR path IS NULL OR CHAR_LENGTH(TRIM(path)) = 0 THEN message"
@@ -33,7 +34,10 @@ class StringProjectionPipelineBenchmark {
     int width = Integer.getInteger("string.projection.width", 16);
     int warmups = Integer.getInteger("string.projection.warmups", 2);
     int runs = Integer.getInteger("string.projection.runs", 5);
-    boolean nativeRun = System.getProperty("string.projection.engine", "native").equals("native");
+    String engine = System.getProperty("string.projection.engine", "native");
+    boolean previous = engine.equals("previous");
+    boolean nativeRun = engine.equals("native") || previous;
+    assertTrue(nativeRun || engine.equals("flink"), "Unrecognized projection engine " + engine);
     boolean hive = Boolean.getBoolean("string.projection.hive");
     String filledHost = "h".repeat(width);
     String filledPath = "/" + "p".repeat(width);
@@ -86,8 +90,13 @@ class StringProjectionPipelineBenchmark {
         if (nativeRun) {
           String plan = NativePlanner.explain(tables, statement);
           assertTrue(plan.contains("NativeCalc"), plan);
-          assertTrue(
-              hive ? NATIVE_LENGTH.matcher(plan).find() : plan.contains("jvmFunctions=[]"), plan);
+          if (hive && previous) {
+            assertTrue(JVM_LENGTH.matcher(plan).find(), plan);
+            assertTrue(!NATIVE_LENGTH.matcher(plan).find(), plan);
+          } else {
+            assertTrue(
+                hive ? NATIVE_LENGTH.matcher(plan).find() : plan.contains("jvmFunctions=[]"), plan);
+          }
           assertTrue(plan.contains("RowDataToArrow"), plan);
           assertTrue(plan.contains("ArrowToRowData"), plan);
         }
@@ -100,7 +109,7 @@ class StringProjectionPipelineBenchmark {
         System.out.printf(
             Locale.ROOT,
             "[string-projection] engine=%s trial=%d warmup=%s rows=%d width=%d seconds=%.9f%n",
-            nativeRun ? "native" : "flink",
+            engine,
             trial,
             trial < warmups,
             rows,

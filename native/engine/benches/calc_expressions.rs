@@ -358,6 +358,179 @@ fn case_concat(c: &mut Criterion) {
     group.finish();
 }
 
+fn projection_text(c: &mut Criterion) {
+    #[cfg(target_arch = "x86_64")]
+    eprintln!(
+        "PROJECTION_RUNTIME_AVX2={}",
+        std::is_x86_feature_detected!("avx2")
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    eprintln!("PROJECTION_RUNTIME_AVX2=unavailable_on_this_architecture");
+
+    let mut group = c.benchmark_group("engine/projection_text");
+    let column = |index| (0, index, 0);
+    let call = |op, count| (6, op, count);
+    let blank = |index| {
+        [
+            call(14, 2),
+            call(52, 1),
+            call(54, 1),
+            column(index),
+            (7, 0, 0),
+        ]
+    };
+    let compile = |nodes: &[(i64, i64, i64)]| {
+        CalcProgram::new(
+            nodes.iter().map(|&(kind, _, _)| kind).collect(),
+            nodes.iter().map(|&(_, value, _)| value).collect(),
+            nodes.iter().map(|&(_, _, children)| children).collect(),
+            vec![0],
+            vec![],
+            vec![Some(",".into())],
+        )
+    };
+
+    for rows in [1024, 16384] {
+        for width in [16, 33, 256] {
+            let host_text = "h".repeat(width);
+            let path_text = format!("/{}", "p".repeat(width));
+            let spaces = " ".repeat(width);
+            let late_hit = format!("{}x", " ".repeat(width - 1));
+            let host = StringArray::from_iter((0..rows).map(|row| match row % 13 {
+                0 => None,
+                1 => Some(""),
+                2 => Some(spaces.as_str()),
+                3 => Some(late_hit.as_str()),
+                4 => Some("\t"),
+                5 => Some("\u{a0}界"),
+                _ => Some(host_text.as_str()),
+            }));
+            let path = StringArray::from_iter((0..rows).map(|row| match row % 19 {
+                0 => None,
+                1 => Some(spaces.as_str()),
+                _ => Some(path_text.as_str()),
+            }));
+            let message = StringArray::from_iter(
+                (0..rows).map(|row| (row % 23 != 0).then_some("received log line")),
+            );
+            let host_blank = BooleanArray::from_iter(
+                host.iter()
+                    .map(|s| s.map(|s| s.trim_matches(' ').is_empty())),
+            );
+            let path_blank = BooleanArray::from_iter(
+                path.iter()
+                    .map(|s| s.map(|s| s.trim_matches(' ').is_empty())),
+            );
+            let either_blank =
+                BooleanArray::from_iter(host_blank.iter().zip(path_blank.iter()).map(
+                    |(host, path)| match (host, path) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    },
+                ));
+            let use_message = BooleanArray::from_iter(
+                host_blank
+                    .iter()
+                    .zip(path_blank.iter())
+                    .map(|(host, path)| Some(host.unwrap_or(true) || path.unwrap_or(true))),
+            );
+            let guard = [call(21, 2), call(21, 2), call(30, 1), column(0)]
+                .into_iter()
+                .chain(blank(0))
+                .chain([call(21, 2), call(30, 1), column(1)])
+                .chain(blank(1))
+                .collect::<Vec<_>>();
+            let cases = [
+                (
+                    "is_null",
+                    compile(&[call(30, 1), column(0)]),
+                    Arc::new(BooleanArray::from_iter(
+                        host.iter().map(|s| Some(s.is_none())),
+                    )) as ArrayRef,
+                ),
+                (
+                    "or",
+                    compile(&[call(21, 2), column(3), column(4)]),
+                    Arc::new(either_blank),
+                ),
+                (
+                    "trim",
+                    compile(&[call(54, 1), column(0)]),
+                    Arc::new(StringArray::from_iter(
+                        host.iter().map(|s| s.map(|s| s.trim_matches(' '))),
+                    )),
+                ),
+                (
+                    "char_length",
+                    compile(&[call(52, 1), column(0)]),
+                    Arc::new(Int32Array::from_iter(
+                        host.iter().map(|s| s.map(|s| s.chars().count() as i32)),
+                    )),
+                ),
+                ("blank", compile(&blank(0)), Arc::new(host_blank.clone())),
+                ("guard", compile(&guard), Arc::new(use_message.clone())),
+                (
+                    "case",
+                    compile(&[call(40, 3), column(5), column(2), column(0)]),
+                    Arc::new(StringArray::from_iter(
+                        message.iter().zip(host.iter()).enumerate().map(
+                            |(row, (message, host))| {
+                                if use_message.value(row) {
+                                    message
+                                } else {
+                                    host
+                                }
+                            },
+                        ),
+                    )),
+                ),
+                (
+                    "concat",
+                    compile(&[
+                        call(93, 5),
+                        column(0),
+                        (3, 0, 0),
+                        column(1),
+                        (3, 0, 0),
+                        column(2),
+                    ]),
+                    Arc::new(StringArray::from_iter(
+                        host.iter().zip(path.iter()).zip(message.iter()).map(
+                            |((host, path), message)| {
+                                Some(format!("{},{},{}", host?, path?, message?))
+                            },
+                        ),
+                    )),
+                ),
+            ];
+            let batch = RecordBatch::try_from_iter(vec![
+                ("host", Arc::new(host) as ArrayRef),
+                ("path", Arc::new(path) as ArrayRef),
+                ("message", Arc::new(message) as ArrayRef),
+                ("host_blank", Arc::new(host_blank) as ArrayRef),
+                ("path_blank", Arc::new(path_blank) as ArrayRef),
+                ("use_message", Arc::new(use_message) as ArrayRef),
+            ])
+            .unwrap();
+            group.throughput(Throughput::Elements(rows as u64));
+            for (name, mut operator, expected) in cases {
+                operator.run(batch.clone());
+                let (output, allocations) = measure(|| operator.run(batch.clone()));
+                assert_eq!(output.column(0).as_ref(), expected.as_ref(), "{name}");
+                let label = format!("{name}/rows={rows}/width={width}");
+                report(&label, batch.columns(), output.columns(), allocations);
+                group.bench_function(label, |b| {
+                    b.iter(|| {
+                        std::hint::black_box(operator.run(std::hint::black_box(batch.clone())))
+                    })
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 fn string_literal_bounds(c: &mut Criterion) {
     use Arg::{Column, Int32, String as Text};
     let mut group = c.benchmark_group("engine/string_literal_bounds");
@@ -380,6 +553,12 @@ fn string_literal_bounds(c: &mut Criterion) {
                 125,
                 vec![Column(0), Int32(0), Int32(8)],
                 StringArray::from_iter(timestamps.iter().map(|value| value.map(|s| &s[..8]))),
+            ),
+            (
+                "substring_hour",
+                125,
+                vec![Column(0), Int32(9), Int32(2)],
+                StringArray::from_iter(timestamps.iter().map(|value| value.map(|s| &s[8..10]))),
             ),
             (
                 "substring_minute",
@@ -583,6 +762,7 @@ criterion_group!(
     decimal_division,
     integer_literal_division,
     case_concat,
+    projection_text,
     string_literal_bounds,
     minute_casts_and_arithmetic,
     numeric_casts
