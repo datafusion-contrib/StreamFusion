@@ -151,6 +151,22 @@ public final class RowDataArrowConverter {
         rows);
   }
 
+  /** Transfers the data vectors to a root without the transport-only row kind. */
+  static VectorSchemaRoot withoutRowKinds(VectorSchemaRoot root) {
+    FieldVector rowKinds = root.getVector(ROW_KIND_COLUMN);
+    if (rowKinds == null) return root;
+    var vectors = new ArrayList<>(root.getFieldVectors());
+    int index = vectors.indexOf(rowKinds);
+    vectors.remove(index);
+    var fields = new ArrayList<>(root.getSchema().getFields());
+    fields.remove(index);
+    var schema = new org.apache.arrow.vector.types.pojo.Schema(
+        fields, root.getSchema().getCustomMetadata());
+    var data = new VectorSchemaRoot(schema, vectors, root.getRowCount());
+    rowKinds.close();
+    return data;
+  }
+
   /**
    * Reads the rows of an Arrow batch back into independent {@link RowData}s under {@code rowType}.
    * The Arrow buffers are read through the vendored columnar reader (no per-cell hand-copy), then

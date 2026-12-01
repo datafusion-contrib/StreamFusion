@@ -224,6 +224,145 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
+  @CsvSource({"false,cdc", "true,cdc", "false,append", "true,append"})
+  void boundedChangeWindowPreservesBatchSqlSemantics(boolean timestamps, String mode)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source
+          + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+          + " PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='west') PARTITION(ds='east')");
+      for (boolean nativeRun : List.of(false, true)) {
+        try (var storage = new OdpsBoundedChangeReadFixture(endpoint, source, mode)) {
+          var tables = createSqlTables(false, nativeRun);
+          tables.getConfig().set("parallelism.default", "1");
+          String window = timestamps
+              ? "'scan.incremental-between-timestamp'='2026-01-01 00:00:00,2026-01-02 00:00:00'"
+              : "'scan.incremental-between'='10,11'";
+          tables.executeSql(
+              "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                  + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                  + options(storage.endpoint(), source) + ",'scan.mode'='incremental',"
+                  + "'scan.incremental.mode'='" + mode + "'," + window + ")");
+          String raw = "SELECT id,quantity FROM src WHERE ds='west'";
+          String filter = raw + " AND quantity>=10";
+          String projected = "SELECT id,quantity+1 FROM src WHERE ds='west'";
+          String aggregate = "SELECT SUM(id),SUM(quantity) FROM src WHERE ds='west'";
+          for (String query : List.of(raw, filter, projected, aggregate)) {
+            String plan = tables.explainSql(query);
+            assertEquals(nativeRun, plan.contains("NativeConnectorSource"), plan);
+          }
+          var rawExpected = mode.equals("cdc")
+              ? List.of("+I17:10", "-U17:10", "+U17:20", "-D17:20")
+              : List.of("+I17:10", "+I17:20");
+          var projectedExpected = mode.equals("cdc")
+              ? List.of("+I17:11", "+I17:11", "+I17:21", "+I17:21")
+              : List.of("+I17:11", "+I17:21");
+          assertEquals(rawExpected, batchChanges(tables, raw));
+          assertEquals(rawExpected, batchChanges(tables, filter));
+          assertEquals(projectedExpected, batchChanges(tables, projected));
+          assertEquals(List.of(mode.equals("cdc") ? "+I68:60" : "+I34:30"),
+              batchChanges(tables, aggregate));
+          assertEquals(4, storage.sessions.size());
+          assertEquals(4, storage.dataRequests.size());
+          for (var session : storage.sessions) {
+            assertEquals("[\"id\",\"quantity\"]", session.getAsJsonArray("RequiredDataColumns").toString());
+            var partitions = session.getAsJsonArray("RequiredPartitions");
+            assertEquals(1, partitions.size());
+            assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
+            var request = session.getAsJsonObject("IncrementalReadOptions");
+            assertTrue(request.get("Mode").getAsString().equalsIgnoreCase(mode), request::toString);
+            if (timestamps) {
+              assertTrue(request.has("StartTimeStamp") && request.has("EndTimeStamp"), request::toString);
+            } else {
+              assertEquals(10, request.get("StartVersion").getAsInt());
+              assertEquals(11, request.get("EndVersion").getAsInt());
+            }
+          }
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  private static List<String> batchChanges(TableEnvironment tables, String query) throws Exception {
+    var observed = new ArrayList<String>();
+    try (var rows = tables.executeSql(query).collect()) {
+      while (rows.hasNext()) {
+        var row = rows.next();
+        observed.add(row.getKind().shortString() + row.getField(0) + ":" + row.getField(1));
+      }
+    }
+    return observed;
+  }
+
+  @Test
+  void uncachedTunnelAppendPreservesTheReleasedRowKindCheck() throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    var targets = new ArrayList<String>();
+    try {
+      sql(odps, "CREATE TABLE " + source
+          + "(id BIGINT NOT NULL,quantity BIGINT,PRIMARY KEY(id))"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      for (boolean nativeRun : List.of(false, true)) {
+        try (var storage = new OdpsBoundedChangeReadFixture(endpoint, source, "cdc")) {
+          var tables = createSqlTables(false, nativeRun);
+          tables.getConfig().set("parallelism.default", "1");
+          tables.executeSql(
+              "CREATE TABLE src(id BIGINT NOT NULL,quantity BIGINT,PRIMARY KEY(id) NOT ENFORCED)"
+                  + " WITH (" + options(storage.endpoint(), source) + ",'scan.mode'='incremental',"
+                  + "'scan.incremental.mode'='cdc','scan.incremental-between'='10,11')");
+          for (String alias : List.of("raw_changes", "projected_changes")) {
+            String target = base + "_" + nativeRun + "_" + alias;
+            sql(odps, "CREATE TABLE " + target + "(id BIGINT NOT NULL,quantity BIGINT)");
+            targets.add(target);
+            tables.executeSql(
+                "CREATE TABLE " + alias + "(id BIGINT NOT NULL,quantity BIGINT) WITH ("
+                    + options(endpoint, target)
+                    + ",'sink.coordinator.enable'='true','sink.standalone.enable'='true',"
+                    + "'insert.arrow-writer.enable'='true')");
+          }
+          String raw = "INSERT INTO raw_changes SELECT id,quantity FROM src";
+          assertOdpsOperators(tables, raw, nativeRun);
+          var failure =
+              assertThrows(Exception.class, () -> tables.executeSql(raw).await(30, TimeUnit.SECONDS));
+          assertTrue(ExceptionUtils.findThrowable(failure, UnsupportedOperationException.class)
+              .isPresent(), failure.toString());
+          assertEquals(List.of(), readback(odps, endpoint, base + "_" + nativeRun + "_raw_changes"));
+
+          String projected = "INSERT INTO projected_changes SELECT id,quantity+1 FROM src";
+          assertOdpsOperators(tables, projected, nativeRun);
+          tables.executeSql(projected).await(30, TimeUnit.SECONDS);
+          var tunnel = new TableTunnel(odps);
+          tunnel.setEndpoint(endpoint);
+          var download = tunnel.createDownloadSession(
+              "test_project", base + "_" + nativeRun + "_projected_changes");
+          var quantities = new ArrayList<Long>();
+          try (var reader = download.openRecordReader(0, download.getRecordCount())) {
+            for (var row = reader.read(); row != null; row = reader.read()) {
+              assertEquals(17L, row.getBigint(0));
+              quantities.add(row.getBigint(1));
+            }
+          }
+          quantities.sort(Long::compare);
+          assertEquals(List.of(11L, 11L, 21L, 21L), quantities);
+        }
+      }
+    } finally {
+      targets.add(source);
+      for (String table : targets) sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void projectedBucketSnapshotFeedsAnArrowAppendSink(boolean streaming) throws Exception {
     String endpoint = endpoint();

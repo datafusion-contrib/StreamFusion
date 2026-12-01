@@ -74,8 +74,15 @@ reader. Loopback SQL tests cover reading from a snapshot version and starting
 with a full snapshot before following changes. Both verify identical inserts,
 update-before, update-after and deletes and check projection and partition
 pruning across discovery windows. Live Storage CDC still needs qualification.
-Bounded incremental windows, latest-partition discovery, and continuous scans
-with connector metadata or pushed watermarks use the stock path.
+Bounded incremental reads accept the connector's version and timestamp windows
+for append and CDC. The Storage request keeps projection and partition pruning.
+An unmodified scan or filter-only batch Calc forwards CDC row kinds. A batch Calc
+that builds new projected rows follows Flink's insert-row convention. The
+uncached Tunnel INSERT writer applies the same insert-only check as the released
+writer before routing batches. The fixed-window Arrow responses are verified
+locally. Live version and timestamp windows still need service qualification.
+Latest-partition discovery and continuous scans with connector metadata or
+pushed watermarks use the stock path.
 A loopback fixture using the released Java SDK verifies that a projected incremental
 read keeps both supported operation-column layouts aligned with their rows when an
 indexed split resumes with different Arrow batch boundaries and a local row cap.

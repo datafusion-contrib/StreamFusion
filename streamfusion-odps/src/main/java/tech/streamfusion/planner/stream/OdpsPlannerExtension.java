@@ -15,7 +15,6 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.odps.source.ContinuousOdpsSource;
 import org.apache.flink.odps.source.OdpsSourceBase;
-import org.apache.flink.odps.source.OdpsStartupMode;
 import org.apache.flink.odps.table.OdpsDynamicTableSink;
 import org.apache.flink.odps.table.OdpsDynamicTableSource;
 import org.apache.flink.odps.table.OdpsOptions;
@@ -180,8 +179,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
         return null;
       }
       var options = new Configuration((Configuration) field(copy, "flinkConf"));
-      if (options.get(OdpsOptions.SCAN_MODE) == OdpsStartupMode.INCREMENTAL
-          || options.get(OdpsOptions.SCAN_PARTITION_LATEST)) {
+      if (options.get(OdpsOptions.SCAN_PARTITION_LATEST)) {
         return null;
       }
       WatermarkAlignmentParams alignment = null;

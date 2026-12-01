@@ -16,21 +16,24 @@ import tech.streamfusion.planner.common.NativePlanDetails;
 final class BatchPhysicalNativeCalc extends BatchPhysicalNativeSingleRel
     implements ColumnarInput, ColumnarOutput {
   private final CalcSpec specification;
+  private final boolean dropRowKind;
 
   BatchPhysicalNativeCalc(Calc original, RelNode input, CalcSpec specification) {
-    this(original, input, specification,
+    this(original, input, specification, !original.getProgram().projectsOnlyIdentity(),
         NativePlanDetails.from(original).withFunctions(specification.expression()));
   }
 
   private BatchPhysicalNativeCalc(
-      RelNode original, RelNode input, CalcSpec specification, NativePlanDetails details) {
+      RelNode original, RelNode input, CalcSpec specification, boolean dropRowKind,
+      NativePlanDetails details) {
     super(original, input, details);
     this.specification = specification;
+    this.dropRowKind = dropRowKind;
   }
 
   @Override
   public RelNode copy(RelTraitSet traits, List<RelNode> inputs) {
-    var copy = new BatchPhysicalNativeCalc(this, inputs.get(0), specification, details);
+    var copy = new BatchPhysicalNativeCalc(this, inputs.get(0), specification, dropRowKind, details);
     copy.traitSet = traits;
     return copy;
   }
@@ -42,6 +45,6 @@ final class BatchPhysicalNativeCalc extends BatchPhysicalNativeSingleRel
         new CommonCalcExecNode(
             ShortcutUtils.unwrapTableConfig(this),
             inputProperty(InputProperty.DamBehavior.PIPELINED),
-            getRelDetailedDescription(), specification));
+            getRelDetailedDescription(), specification, dropRowKind));
   }
 }

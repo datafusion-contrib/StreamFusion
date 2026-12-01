@@ -116,7 +116,7 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
     }
   }
 
-  private static byte[] encode(long[] quantities, byte[] kinds) throws IOException {
+  static byte[] encode(long[] quantities, byte[] kinds) throws IOException {
     var bytes = new ByteArrayOutputStream();
     try (var allocator = new RootAllocator()) {
       var ids = new BigIntVector("id", allocator);

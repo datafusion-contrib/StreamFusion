@@ -24,8 +24,10 @@ import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 import org.apache.flink.streaming.api.operators.StreamOperatorFactory;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.types.RowKind;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ColumnarRecordMetrics;
+import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 
 /** Uses the coordinated Tunnel writer's checkpoint and block protocol with Arrow batches. */
@@ -139,6 +141,19 @@ public final class OdpsTunnelArrowWriter {
       if (root.getRowCount() == 0) {
         root.close();
         return;
+      }
+      // The released uncached InsertFunction rejects retractions before writing any row.
+      var kinds = (org.apache.arrow.vector.TinyIntVector)
+          root.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
+      if (kinds != null) {
+        byte insert = RowKind.INSERT.toByteValue();
+        for (int row = 0; row < root.getRowCount(); row++) {
+          if (kinds.get(row) != insert) {
+            try (root) {
+              throw new UnsupportedOperationException("MaxCompute Tunnel INSERT requires insert rows");
+            }
+          }
+        }
       }
       if (!isDynamicPartition) {
         enqueue(partition, root);

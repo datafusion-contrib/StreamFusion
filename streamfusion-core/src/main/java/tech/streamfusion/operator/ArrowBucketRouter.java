@@ -5,7 +5,6 @@ import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.CDataDictionaryProvider;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
-import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
@@ -95,7 +94,9 @@ public class ArrowBucketRouter extends FlinkStreamOperator<BucketedArrowBatch>
   public void processElement(StreamRecord<ArrowBatch> element) {
     ColumnarRecordMetrics.countIngested(getMetricGroup(), element.getValue().rowCount());
     VectorSchemaRoot in =
-        keepRowKinds ? element.getValue().root() : withoutRowKinds(element.getValue().root());
+        keepRowKinds
+            ? element.getValue().root()
+            : RowDataArrowConverter.withoutRowKinds(element.getValue().root());
     BufferAllocator inAllocator =
         in.getFieldVectors().isEmpty() ? allocator : in.getFieldVectors().get(0).getAllocator();
     long route;
@@ -148,13 +149,4 @@ public class ArrowBucketRouter extends FlinkStreamOperator<BucketedArrowBatch>
     }
   }
 
-  private static VectorSchemaRoot withoutRowKinds(VectorSchemaRoot root) {
-    FieldVector rowKinds = root.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
-    if (rowKinds == null) {
-      return root;
-    }
-    VectorSchemaRoot data = root.removeVector(root.getFieldVectors().indexOf(rowKinds));
-    rowKinds.close();
-    return data;
-  }
 }

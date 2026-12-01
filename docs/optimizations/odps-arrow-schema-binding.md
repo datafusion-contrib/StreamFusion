@@ -449,6 +449,22 @@ row-to-Arrow samples. JFR sampled conversions at the Flink SQL collection
 boundary. The run describes local pipeline behavior. Live MaxCompute CDC and
 service throughput require separate qualification.
 
+## Bounded change windows
+
+A release build on Flink 1.18.1 and JDK 17 projected 8,192 ordered
+CDC records from one fixed version window. The loopback Storage endpoint
+supplied the Arrow payload. Each route verified every projected value and
+the insert row kind assigned by Flink batch projection. After one warmup and
+three alternating timed trials per route, medians from SQL submission through
+result collection were 507 ms for stock Flink (506–510 ms), 508 ms with the
+stock source and native planner (505–509 ms), and 519 ms with the native
+source (508–531 ms).
+
+The stock source with native calculation had 27 row-to-Arrow allocation
+samples. The native source and calculation had zero. Arrow-to-row samples
+were at the SQL collection boundary. This measures the local query and
+does not establish live MaxCompute throughput.
+
 ## Source disk spill
 
 Projected SQL reads with the SDK spill memory capacity set to zero produce the
