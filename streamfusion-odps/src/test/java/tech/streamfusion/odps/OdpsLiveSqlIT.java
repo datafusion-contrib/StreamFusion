@@ -1,0 +1,379 @@
+package tech.streamfusion.odps;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.aliyun.credentials.api.ICredentials;
+import com.aliyun.credentials.api.ICredentialsProvider;
+import flink.connector.odps.com.aliyun.odps.Odps;
+import flink.connector.odps.com.aliyun.odps.PartitionSpec;
+import flink.connector.odps.com.aliyun.odps.credentials.Credentials;
+import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
+import flink.connector.odps.com.aliyun.odps.task.SQLTask;
+import flink.connector.odps.com.aliyun.odps.tunnel.TableTunnel;
+import java.net.URI;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import org.apache.flink.api.dag.Transformation;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.odps.util.OdpsConf;
+import org.apache.flink.odps.util.OdpsUtils;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.api.TableResult;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.api.internal.TableEnvironmentImpl;
+import org.apache.flink.table.operations.ModifyOperation;
+import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.NativePlannerTestEnvironment;
+import tech.streamfusion.planner.NativePlanner;
+
+/** Compares the two SQL runtimes against dedicated, short-lived MaxCompute tables. */
+@EnabledIfSystemProperty(named = "maxcompute.e2e.allow-write", matches = "true")
+@Timeout(420)
+public class OdpsLiveSqlIT {
+  private static final String PARTITIONED = " PARTITIONED BY (ds STRING)";
+  private static final String PARTITION_KEYS = " PARTITIONED BY (ds)";
+  private static final String DELTA =
+      " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')";
+  private static final String CHANGE_LOG =
+      " TBLPROPERTIES('transactional'='true','write.bucket.num'='4',"
+          + "'acid.cdc.mode.enable'='true','acid.cdc.build.async'='false',"
+          + "'cdc.insert.into.passthrough.enable'='true')";
+  private static final String DATA = "id BIGINT,payload STRING,quantity BIGINT";
+  private static final String KEYED_DATA = "id BIGINT NOT NULL,payload STRING,quantity BIGINT";
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void projectedAppendRoundTrip(boolean nativeRun, boolean tunnel) throws Exception {
+    try (var service = new Service()) {
+      String input = service.create("(" + DATA + ")" + PARTITIONED);
+      String output = service.create("(id BIGINT,quantity BIGINT)" + PARTITIONED);
+      service.addPartitions(input);
+      service.addPartitions(output);
+      service.insert(input, "west", "(1,'discard',10),(2,'discard',20)");
+      service.insert(input, "east", "(90,'ignored partition',90)");
+
+      var tables = batch(nativeRun);
+      tables.executeSql("CREATE TABLE src(" + DATA + ",ds STRING)" + PARTITION_KEYS
+          + service.options(input, "'scan.mode'='bounded','splitstrategy'='ROW_OFFSET'"));
+      tables.executeSql("CREATE TABLE dst(id BIGINT,quantity BIGINT,ds STRING)" + PARTITION_KEYS
+          + service.options(output, "'sink.coordinator.enable'='" + tunnel
+              + "','insert.arrow-writer.enable'='true'"));
+      String query = "INSERT INTO dst SELECT id,quantity+1,ds FROM src WHERE ds='west'";
+      assertColumnarInsert(tables, query, nativeRun);
+      awaitInsert(tables.executeSql(query));
+      assertEquals(List.of("1:11", "2:21"), service.readback(output, "west"));
+      assertEquals(List.of(), service.readback(output, "east"));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void physicalBucketsAndChangeWindows(boolean nativeRun) throws Exception {
+    try (var service = new Service()) {
+      String table = service.create("(" + KEYED_DATA + ",PRIMARY KEY(id))"
+          + PARTITIONED + CHANGE_LOG);
+      service.addPartitions(table);
+      service.insert(table, "west", "(17,'unselected',10)");
+      service.insert(table, "east", "(90,'ignored partition',90)");
+      long start = service.version(table);
+
+      var bounded = batch(nativeRun);
+      bounded.executeSql("CREATE TABLE bucket_scan(" + KEYED_DATA + ",ds STRING,"
+          + "bucket INT METADATA FROM 'bucket_id' VIRTUAL,PRIMARY KEY(id) NOT ENFORCED)"
+          + PARTITION_KEYS
+          + service.options(table, "'scan.mode'='bounded','splitstrategy'='BUCKET'"));
+      String buckets = "SELECT id,quantity,bucket FROM bucket_scan WHERE ds='west'";
+      assertSource(bounded, buckets, nativeRun);
+      try (var rows = bounded.executeSql(buckets).collect()) {
+        assertTrue(rows.hasNext());
+        Row row = rows.next();
+        assertEquals(17L, row.getField(0));
+        assertEquals(10L, row.getField(1));
+        int bucket = (int) row.getField(2);
+        assertTrue(bucket >= 0, "Expected a physical bucket, received " + bucket);
+        assertFalse(rows.hasNext());
+      }
+
+      service.sql("UPDATE " + service.qualified(table) + " SET quantity=20"
+          + " WHERE ds='west' AND id=17");
+      service.sql("DELETE FROM " + service.qualified(table) + " WHERE ds='west' AND id=17");
+      long end = service.version(table);
+      assertTrue(end > start);
+      String scan = "CREATE TABLE changes(" + KEYED_DATA + ",ds STRING,"
+          + "PRIMARY KEY(id) NOT ENFORCED)" + PARTITION_KEYS;
+      bounded.executeSql(scan + service.options(table, "'scan.mode'='incremental',"
+          + "'scan.incremental.mode'='cdc','scan.incremental-between'='" + start + "," + end + "'"));
+      String changes = "SELECT id,quantity FROM changes WHERE ds='west'";
+      assertSource(bounded, changes, nativeRun);
+      assertEquals(List.of("-U17:10", "+U17:20", "-D17:20"),
+          readChanges(bounded.executeSql(changes), -1));
+
+      var continuous = streaming(nativeRun);
+      continuous.executeSql(scan + service.options(table, "'scan.mode'='from-snapshot',"
+          + "'scan.incremental.mode'='cdc','scan.snapshot-version'='" + end + "',"
+          + "'continuousDiscoveryInterval'='30 s'"));
+      assertSource(continuous, changes, nativeRun);
+      var running = continuous.executeSql(changes);
+      try {
+        service.insert(table, "west", "(23,'unselected',30)");
+        assertEquals(List.of("+I23:30"), readChanges(running, 1));
+      } finally {
+        cancelRunning(running);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void realTimeUpsertsPersistInTheirPartitions(boolean nativeRun) throws Exception {
+    try (var service = new Service()) {
+      String input = service.create("(" + DATA + ")" + PARTITIONED);
+      String output = service.create("(id BIGINT NOT NULL,quantity BIGINT,PRIMARY KEY(id))"
+          + PARTITIONED + DELTA);
+      service.addPartitions(input);
+      service.addPartitions(output);
+      service.insert(input, "west", "(17,'unselected',99)");
+      service.insert(input, "east", "(17,'unselected',77)");
+      service.insert(output, "west", "(17,10),(18,30)");
+      service.insert(output, "east", "(17,11)");
+
+      var tables = streaming(nativeRun);
+      tables.getConfig().set("table.exec.resource.default-parallelism", "2");
+      tables.executeSql("CREATE TABLE src(" + DATA + ",ds STRING)" + PARTITION_KEYS
+          + service.options(input, "'scan.mode'='bounded','splitstrategy'='BYTE_SIZE'"));
+      tables.executeSql("CREATE TABLE dst(id BIGINT NOT NULL,quantity BIGINT,ds STRING,"
+          + "PRIMARY KEY(id,ds) NOT ENFORCED)" + PARTITION_KEYS
+          + service.options(output, "'sink.coordinator.enable'='false','sink.operation'='upsert',"
+              + "'sink.parallelism'='2'"));
+      String query = "INSERT INTO dst SELECT id,quantity,ds FROM src";
+      assertColumnarInsert(tables, query, nativeRun);
+      awaitInsert(tables.executeSql(query));
+      assertEquals(List.of("17:99", "18:30"), service.readback(output, "west"));
+      assertEquals(List.of("17:77"), service.readback(output, "east"));
+    }
+  }
+
+  private static TableEnvironment batch(boolean nativeRun) throws Exception {
+    return nativeRun
+        ? NativePlannerTestEnvironment.createBatch(new Configuration())
+        : TableEnvironment.create(EnvironmentSettings.inBatchMode());
+  }
+
+  private static StreamTableEnvironment streaming(boolean nativeRun) {
+    var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+    runtime.setParallelism(1);
+    var tables = StreamTableEnvironment.create(runtime);
+    if (nativeRun) NativePlanner.install(tables);
+    return tables;
+  }
+
+  private static void assertColumnarInsert(TableEnvironment tables, String query, boolean nativeRun) {
+    var planner = ((TableEnvironmentImpl) tables).getPlanner();
+    var operation = (ModifyOperation) planner.getParser().parse(query).get(0);
+    var names = planner.translate(List.of(operation)).stream()
+        .flatMap(transformation -> transformation.getTransitivePredecessors().stream())
+        .map(Transformation::getName).collect(Collectors.toList());
+    assertEquals(nativeRun, names.contains("NativeOdpsSource"), names.toString());
+    assertEquals(nativeRun, names.stream().anyMatch(name -> name.contains("NativeOdpsSink")),
+        names.toString());
+    if (nativeRun) {
+      assertFalse(names.stream().anyMatch(name -> name.contains("ArrowToRowData")
+          || name.contains("RowDataToArrow")), names.toString());
+    }
+  }
+
+  private static void assertSource(TableEnvironment tables, String query, boolean nativeRun) {
+    String plan = tables.explainSql(query);
+    assertEquals(nativeRun,
+        plan.contains("NativeConnectorSource") || plan.contains("NativeOdpsSource"), plan);
+  }
+
+  private static List<String> readChanges(TableResult result, int limit) throws Exception {
+    var captured = new ArrayList<String>();
+    try (var rows = result.collect()) {
+      while ((limit < 0 || captured.size() < limit) && rows.hasNext()) {
+        Row row = rows.next();
+        captured.add(row.getKind().shortString() + row.getField(0) + ":" + row.getField(1));
+      }
+    }
+    return captured;
+  }
+
+  private static void awaitInsert(TableResult result) throws Exception {
+    try {
+      result.await(120, TimeUnit.SECONDS);
+    } catch (Exception failure) {
+      try {
+        cancelRunning(result);
+      } catch (Exception cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
+    }
+  }
+
+  private static void cancelRunning(TableResult result) throws Exception {
+    var job = result.getJobClient().orElseThrow();
+    try {
+      if (!job.getJobStatus().get(20, TimeUnit.SECONDS).isGloballyTerminalState()) {
+        job.cancel().get(30, TimeUnit.SECONDS);
+      }
+    } catch (IllegalStateException closed) {
+      // Closing the result can already have stopped the local MiniCluster.
+    }
+  }
+
+  /** Flink sees the provider class name while the task obtains credentials from its environment. */
+  public static final class EnvironmentCredentials implements ICredentialsProvider {
+    @Override
+    public ICredentials getCredentials() {
+      return new Credentials(required("ODPS_ACCESS_ID"), required("ODPS_ACCESS_KEY"),
+          System.getenv("ODPS_SECURITY_TOKEN"));
+    }
+
+    @Override
+    public String getProviderName() {
+      return "streamfusion-maxcompute-e2e";
+    }
+
+    @Override
+    public void close() {}
+  }
+
+  private static final class Service implements AutoCloseable {
+    private final String project = identifier(required("MAXCOMPUTE_PROJECT"));
+    private final String schema = identifier(System.getenv().getOrDefault("MAXCOMPUTE_SCHEMA", "default"));
+    private final String endpoint = endpoint(required("MAXCOMPUTE_ENDPOINT"));
+    private final String tunnelEndpoint = System.getenv("MAXCOMPUTE_TUNNEL_ENDPOINT");
+    private final String region = System.getenv("ODPS_REGION_ID");
+    private final ArrayDeque<String> tables = new ArrayDeque<>();
+    private final Odps odps;
+
+    Service() {
+      required("ODPS_ACCESS_ID");
+      required("ODPS_ACCESS_KEY");
+      var conf = new OdpsConf(null, null, endpoint, project,
+          tunnelEndpoint == null ? null : endpoint(tunnelEndpoint));
+      conf.setCredentialsProviderClass(EnvironmentCredentials.class.getName());
+      conf.setRegionId(region);
+      conf.setSignatureCorporation("aliyun");
+      odps = OdpsUtils.getOdps(conf);
+      odps.setCurrentSchema(schema);
+    }
+
+    String create(String declaration) throws Exception {
+      String table = "sf_e2e_" + UUID.randomUUID().toString().replace("-", "");
+      assertFalse(odps.tables().exists(project, schema, table));
+      tables.addLast(table);
+      sql("CREATE TABLE " + qualified(table) + declaration + " LIFECYCLE 1");
+      return table;
+    }
+
+    String qualified(String table) {
+      return project + "." + schema + "." + table;
+    }
+
+    String options(String table, String extra) {
+      return " WITH ('connector'='maxcompute','table.name'=" + literal(qualified(table))
+          + ",'odps.project.name'=" + literal(project) + ",'odps.end.point'=" + literal(endpoint)
+          + ",'odps.namespace.schema'='true'"
+          + ",'odps.credentials.provider'=" + literal(EnvironmentCredentials.class.getName())
+          + (tunnelEndpoint == null ? "" : ",'odps.tunnel.end.point'=" + literal(tunnelEndpoint))
+          + (region == null ? "" : ",'odps.region.id'=" + literal(region))
+          + "," + extra + ")";
+    }
+
+    void sql(String statement) throws Exception {
+      SQLTask.run(odps, project, statement, Map.of("odps.namespace.schema", "true",
+          "odps.sql.allow.namespace.schema", "true", "odps.sql.type.system.odps2", "true"), null)
+          .waitForSuccess();
+    }
+
+    void addPartitions(String table) throws Exception {
+      sql("ALTER TABLE " + qualified(table) + " ADD PARTITION(ds='west') PARTITION(ds='east')");
+    }
+
+    void insert(String table, String partition, String values) throws Exception {
+      sql("INSERT INTO " + qualified(table) + " PARTITION(ds=" + literal(partition) + ") VALUES " + values);
+    }
+
+    long version(String table) throws Exception {
+      Long value = OdpsUtils.getLatestVersion(odps, TableIdentifier.of(project, schema, table));
+      assertNotNull(value, "MaxCompute returned no table version");
+      return value;
+    }
+
+    List<String> readback(String table, String partition) throws Exception {
+      var tunnel = new TableTunnel(odps);
+      if (tunnelEndpoint != null) tunnel.setEndpoint(tunnelEndpoint);
+      var session = tunnel.createDownloadSession(project, schema, table,
+          new PartitionSpec("ds=" + literal(partition)), false);
+      long count = session.getRecordCount();
+      if (count == 0) return List.of();
+      var rows = new ArrayList<String>();
+      try (var reader = session.openRecordReader(0, count)) {
+        for (var row = reader.read(); row != null; row = reader.read()) {
+          rows.add(row.getBigint(0) + ":" + row.getBigint(1));
+        }
+      }
+      rows.sort(String::compareTo);
+      return rows;
+    }
+
+    @Override
+    public void close() throws Exception {
+      Exception failure = null;
+      while (!tables.isEmpty()) {
+        try {
+          sql("DROP TABLE IF EXISTS " + qualified(tables.removeLast()));
+        } catch (Exception cleanup) {
+          if (failure == null) failure = cleanup;
+          else failure.addSuppressed(cleanup);
+        }
+      }
+      if (failure != null) throw failure;
+    }
+  }
+
+  private static String required(String key) {
+    String value = System.getenv(key);
+    if (value == null || value.isBlank()) throw new IllegalArgumentException("Set " + key);
+    return value;
+  }
+
+  private static String identifier(String value) {
+    if (!value.matches("[A-Za-z][A-Za-z0-9_]*")) {
+      throw new IllegalArgumentException("MaxCompute project and schema must be SQL identifiers");
+    }
+    return value;
+  }
+
+  private static String endpoint(String value) {
+    URI uri = URI.create(value);
+    if (!("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+        || uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null
+        || uri.getFragment() != null) {
+      throw new IllegalArgumentException("MaxCompute endpoint must be an HTTP or HTTPS service URL");
+    }
+    return value;
+  }
+
+  private static String literal(String value) {
+    return "'" + value.replace("'", "''") + "'";
+  }
+}

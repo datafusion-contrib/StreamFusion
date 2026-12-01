@@ -445,5 +445,35 @@ The proposed emulator 1.2.1 release covers ACID version-window reads. Its releas
 preparation still lists timestamp windows and physical split planning outside
 that coverage. [Emulator 1.2.1 release preparation](https://github.com/dingxin-tech/maxcompute-emulator/pull/23)
 
+## Live-service qualification
+
+`OdpsLiveSqlIT` runs stock and native Flink 1.18.1 against a disposable
+MaxCompute test project. It checks projected append through Storage and Tunnel,
+physical bucket metadata, bounded CDC version windows, continuous version
+discovery, and persisted partitioned real-time upserts. Append and upsert jobs
+also check the submitted graph for native ODPS operators and Arrow continuity.
+Each invocation creates uniquely named tables with a one-day lifecycle and drops
+them at teardown.
+The CDC checks require a project with the MaxCompute CDC feature enabled.
+[Alibaba Cloud CDC guide](https://www.alibabacloud.com/help/en/maxcompute/change-data-capture)
+
+Provide `MAXCOMPUTE_PROJECT`, `MAXCOMPUTE_ENDPOINT`, `ODPS_ACCESS_ID` and
+`ODPS_ACCESS_KEY` in the test process environment. Set `ODPS_SECURITY_TOKEN`
+for temporary credentials. `MAXCOMPUTE_SCHEMA` defaults to `default`.
+`MAXCOMPUTE_TUNNEL_ENDPOINT` and `ODPS_REGION_ID` are optional.
+The Flink SQL configuration carries the credential provider class name.
+The provider reads the credential values from the environment.
+
+```sh
+mvn -Pflink-1.18,odps,bench -pl streamfusion-odps -am test \
+  -Dtest=OdpsLiveSqlIT -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dmaxcompute.e2e.allow-write=true
+```
+
+Local verification checked the opt-in and passed all four append cases against
+the pinned emulator. Both real-time upsert cases reached the Storage API and
+received the emulator's static-partition error. The live cases still need a
+service run.
+
 The [Arrow schema binding profile](../optimizations/odps-arrow-schema-binding.md) records the
 read and write allocation diagnostic.
