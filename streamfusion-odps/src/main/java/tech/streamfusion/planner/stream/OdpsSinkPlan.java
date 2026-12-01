@@ -108,6 +108,11 @@ final class OdpsSinkPlan {
         && ((OdpsTransactionalUpsertSink) writer).usesSharedBatch();
   }
 
+  boolean acceptsUnsortedBatchPartitions() {
+    // The Storage append writer sends partition values in each Arrow batch for server routing.
+    return writer instanceof OdpsArrowSink || usesSharedBatch();
+  }
+
   boolean usesSharedSessions() {
     return writer instanceof OdpsTransactionalUpsertSink
         && ((OdpsTransactionalUpsertSink) writer).usesSharedSessions();

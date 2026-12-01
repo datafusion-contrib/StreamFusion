@@ -79,6 +79,26 @@ and 28 CPU samples on grouping stacks. With the direct comparison it recorded tw
 samples and three CPU samples. Both versions verified the same partition and original vectors
 for every batch. This probe isolated grouping from Flink and service I/O.
 
+## Batch partition grouping
+
+The Storage append writer can send several partitions in a single Arrow batch.
+The shared batch upsert writer already routes batches by partition. For these
+writers, planning removes the partition-key grouping sort even after compute
+lowering has turned it into a blocking native sort. The rule keeps sorts with a
+row limit or offset and leaves partition exchanges in place.
+
+The pinned emulator's dynamic Storage append case preserved all four rows
+across three partitions, including the default partition for a null key. The
+submitted graph went from one blocking native sort to zero. The catalog SQL
+fixture also checks the selected partition when an ordered limit determines
+which row is written.
+
+A JDK 17 recording across 38 focused SQL invocations captured 94 allocation
+samples on native ODPS reader stacks, 43 on the Storage writer, 12 on the
+Tunnel Arrow writer and three on the shared upsert writer. SDK socket polling
+accounted for five of six native-method samples under the Storage writer.
+The recording includes planning, fixture startup, and the stock SQL cases.
+
 ## Checkpointed upsert profile
 
 Two small JDK 17 Flight Recorder runs exercised checkpointed Arrow upserts against the emulator,

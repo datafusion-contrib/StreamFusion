@@ -5,7 +5,9 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import org.apache.calcite.rel.RelNode;
 import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSort;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalTableSourceScan;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
@@ -69,8 +71,11 @@ final class BatchConnectorPlans {
         target = provider.prepareBatchSink((BatchPhysicalSink) target, config);
         var sink = provider.planBatchSink((BatchPhysicalSink) target, config);
         if (sink != null) {
-          target =
-              new BatchPhysicalNativeConnectorSink(target, sink.input(target.getInput(0)), sink);
+          RelNode input = sink.input(target.getInput(0));
+          if (sink.acceptsUnsortedPartitions()) {
+            input = withoutPartitionSort((BatchPhysicalSink) target, input);
+          }
+          target = new BatchPhysicalNativeConnectorSink(target, input, sink);
           break;
         }
       }
@@ -101,6 +106,34 @@ final class BatchConnectorPlans {
     var result = changed ? target.copy(target.getTraitSet(), inputs) : target;
     rewritten.put(node, result);
     return result;
+  }
+
+  private static RelNode withoutPartitionSort(BatchPhysicalSink sink, RelNode input) {
+    if (!(sink.contextResolvedTable().getResolvedTable() instanceof ResolvedCatalogTable)) {
+      return input;
+    }
+    var table = (ResolvedCatalogTable) sink.contextResolvedTable().getResolvedTable();
+    List<String> partitions = table.getPartitionKeys();
+    if (partitions.isEmpty()) return input;
+    // Compute lowering may already have substituted the sort below a row boundary.
+    RelNode candidate = input instanceof BatchPhysicalArrowToRowData ? input.getInput(0) : input;
+    if (candidate instanceof BatchPhysicalNativeSort) {
+      var sort = (BatchPhysicalNativeSort) candidate;
+      if (sort.isUnboundedOn(partitions)) return sort.getInput();
+    }
+    if (candidate instanceof BatchPhysicalSort) {
+      var sort = (BatchPhysicalSort) candidate;
+      var fields = sort.getRowType().getFieldNames();
+      var collation = sort.getCollation().getFieldCollations();
+      if (sort.offset == null
+          && sort.fetch == null
+          && !collation.isEmpty()
+          && collation.stream()
+              .allMatch(field -> partitions.contains(fields.get(field.getFieldIndex())))) {
+        return sort.getInput();
+      }
+    }
+    return input;
   }
 
   private static void count(

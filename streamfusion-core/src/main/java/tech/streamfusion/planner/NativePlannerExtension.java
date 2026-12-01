@@ -54,6 +54,11 @@ public interface NativePlannerExtension {
       return original;
     }
 
+    /** Whether the writer can accept input without a sort that groups only partition keys. */
+    default boolean acceptsUnsortedPartitions() {
+      return false;
+    }
+
     org.apache.flink.api.dag.Transformation<?> translate(
         org.apache.flink.table.planner.delegation.PlannerBase planner,
         org.apache.flink.api.dag.Transformation<tech.streamfusion.operator.ArrowBatch> input,

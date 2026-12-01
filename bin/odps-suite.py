@@ -126,6 +126,68 @@ def native_nodes(path):
     return result
 
 
+def verify_upstream_native_jobs(path):
+    source, sink = "NativeOdpsSource", "NativeOdpsSink"
+    conversions = ("ArrowToRowData", "RowDataToArrow")
+    options_case = "readsOnlySelectedPartitionsWithProjectionAndLimit"
+    partition_case = "sqlRoutesRowsToTheirDeclaredPartitions"
+    round_trip_case = "flinkSqlReadsTransformsAndWritesAllTypes"
+    expected = {
+        ("EmulatorSourceSqlOptionsITCase", f"{options_case}[{route}/streaming={mode}]"): (
+            (source,), ("RowDataToArrow",)
+        )
+        for route in ("pruned", "static", "all")
+        for mode in ("false", "true")
+    }
+    expected.update({
+        ("EmulatorPartitionSqlITCase", f"{partition_case}[modern/static]"):
+            ((sink,), ()),
+        ("EmulatorPartitionSqlITCase", f"{partition_case}[modern/dynamic]"):
+            ((sink,), ("NativeSort", "Sort[")),
+        ("EmulatorArraySqlITCase", f"{round_trip_case}[arrow]"):
+            ((source, sink), conversions),
+        ("EmulatorArraySqlITCase", f"{round_trip_case}[modern]"):
+            ((source, sink), conversions),
+        ("EmulatorArraySqlITCase", f"{round_trip_case}[cached]"):
+            ((source,), ()),
+    })
+    arrow_writers = ("arrow", "standalone-arrow", "modern")
+    record_writers = ("record", "standalone-record", "cached", "stream-record", "stream-arrow")
+    for mode in arrow_writers + record_writers:
+        route = ((source, sink), conversions) if mode in arrow_writers else ((source,), ())
+        for parallelism in (1, 2):
+            expected["EmulatorWriteModesITCase", f"{round_trip_case}[{mode}/{parallelism}]"] = route
+    verified = set()
+    for report in path.glob("*.json"):
+        data = json.loads(report.read_text())
+        runner = re.search(
+            r"\[runner:org\.apache\.flink\.odps\.test\.emulator\.(\w+)\]", data["junit_id"]
+        )
+        if runner is None or data["junit_status"] != "SUCCESSFUL":
+            continue
+        case = (runner.group(1), data["display_name"])
+        if case not in expected:
+            continue
+        required, excluded = expected[case]
+        for job in data["jobs"].values():
+            if job.get("status") != "SUCCEEDED":
+                continue
+            names = [node["name"] for node in job.get("graph", {}).get("nodes", [])]
+            if (
+                all(any(operator in name for name in names) for operator in required)
+                and not any(operator in name for operator in excluded for name in names)
+            ):
+                verified.add(case)
+                break
+    for suite, invocation in sorted(expected.keys() - verified):
+        print(f"Missing native job evidence for {suite}.{invocation}", flush=True)
+    print(
+        f"Verified native jobs in {len(verified)}/{len(expected)} targeted upstream invocations.",
+        flush=True,
+    )
+    return verified == expected.keys()
+
+
 def run_suite(build_native, classes, modes):
     base = [
         "mvn", "-B", "-ntp", "-Pflink-1.18,odps,odps-upstream", "-pl", "streamfusion-odps", "-am",
@@ -192,6 +254,7 @@ def run_suite(build_native, classes, modes):
             nodes = native_nodes(path / "sql-inventory")
             print(f"Native ODPS nodes in successful submitted jobs: {dict(nodes)}.", flush=True)
             incomplete |= not all(nodes[name] > 0 for name in ("NativeOdpsSource", "NativeOdpsSink"))
+            incomplete |= not verify_upstream_native_jobs(path / "sql-inventory")
     if incomplete:
         raise SystemExit("MaxCompute SQL verification did not pass.")
 

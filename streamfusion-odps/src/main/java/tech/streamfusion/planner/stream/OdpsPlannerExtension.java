@@ -25,12 +25,10 @@ import org.apache.flink.odps.util.OdpsUtils;
 import org.apache.flink.table.api.TableSchema;
 import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.catalog.ResolvedSchema;
-import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.connector.source.SourceProvider;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.delegation.PlannerBase;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
-import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSort;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalTableSourceScan;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalTableSourceScan;
@@ -97,11 +95,11 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     try {
       var plan = OdpsSinkPlan.capture(sink);
       if (plan == null) return null;
-      if (!plan.usesSharedBatch()) return plan::translate;
+      if (!plan.acceptsUnsortedBatchPartitions()) return plan::translate;
       return new BatchSink() {
         @Override
-        public RelNode input(RelNode original) {
-          return removePartitionSort(sink, original);
+        public boolean acceptsUnsortedPartitions() {
+          return true;
         }
 
         @Override
@@ -113,25 +111,6 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     } catch (IllegalArgumentException incompatible) {
       return null;
     }
-  }
-
-  private static RelNode removePartitionSort(BatchPhysicalSink sink, RelNode input) {
-    if (!(input instanceof BatchPhysicalSort)
-        || !(sink.contextResolvedTable().getResolvedTable() instanceof ResolvedCatalogTable)) {
-      return input;
-    }
-    var sort = (BatchPhysicalSort) input;
-    if (sort.offset != null || sort.fetch != null) return input;
-    var table = (ResolvedCatalogTable) sink.contextResolvedTable().getResolvedTable();
-    var partitionKeys = table.getPartitionKeys();
-    var fields = sort.getRowType().getFieldNames();
-    // Flink adds a sort to group rows for the stock sink. The shared writer routes Arrow
-    // batches itself. Ordering across partitions cannot affect the result of an upsert.
-    if (sort.getCollation().getFieldCollations().stream()
-        .allMatch(field -> partitionKeys.contains(fields.get(field.getFieldIndex())))) {
-      return sort.getInput();
-    }
-    return input;
   }
 
   private org.apache.calcite.rel.RelNode streamSink(

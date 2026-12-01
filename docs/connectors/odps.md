@@ -12,6 +12,8 @@ shaded SDK classes in the stock connector JAR. The adapter uses core's native li
 Enable StreamFusion as usual and continue using `'connector' = 'maxcompute'` or the
 MaxCompute catalog in SQL.
 `-Dstreamfusion.odps.enabled=false` selects stock MaxCompute source and sink perimeters.
+The emulator tests run catalog-backed batch and streaming SQL with per-statement
+`OPTIONS` hints, partition pruning, and native Arrow reads and writes.
 
 ## SQL source
 
@@ -70,6 +72,8 @@ Partition grouping requires at least one dynamic partition column.
 Use `'sink.coordinator.enable' = 'false'` to select the Storage API. The adapter supplies
 Arrow batches to the released connector's real-time writer. It uses the SDK's buffers, retries,
 flush, and session lifecycle. It generates an Arrow operation column for primary-key writes.
+Batch append sends mixed-partition Arrow batches to that writer for server-side routing.
+The planner removes the partition-key grouping sort and preserves ordered limits.
 The bucket router reads key vector values using the stock connector's ODPS hash rules and
 groups Arrow batches by writer. The dynamic shuffle uses the released connector's
 assignment coordinator and updates at checkpoint boundaries. When a batch has one destination,
@@ -179,6 +183,11 @@ Upstream upsert tests that inject a Tunnel-specific fault retain the Tunnel sink
 duration of that case. Native source acceleration can still run. The separate Storage
 tests exercise the Arrow sink and its fault rules. Each mode uses a separate loopback-only,
 digest-pinned emulator.
+
+The harness validates the submitted job separately for each of 27 upstream SQL
+invocations covering source options, array round trips, partition writes, and
+the writer-mode matrix. Eligible Arrow round trips must use both ODPS operators
+in the same job with no row conversion between them.
 
 A repeat of the pinned suite ran all 214 invocations across 21 classes in each mode.
 Stock Flink and StreamFusion both passed 210, with identical invocation identities and

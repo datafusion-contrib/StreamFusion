@@ -45,6 +45,14 @@ final class BatchPhysicalNativeSort extends BatchPhysicalNativeSingleRel
     this.end = end;
   }
 
+  boolean isUnboundedOn(List<String> keys) {
+    var fields = getRowType().getFieldNames();
+    return offset == 0
+        && end < 0
+        && columns.length > 0
+        && java.util.Arrays.stream(columns).allMatch(ordinal -> keys.contains(fields.get(ordinal)));
+  }
+
   @Override
   public RelNode copy(RelTraitSet traits, List<RelNode> inputs) {
     var copy =

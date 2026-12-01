@@ -42,6 +42,8 @@ import org.apache.flink.runtime.checkpoint.Checkpoints;
 import org.apache.flink.runtime.jobgraph.SavepointConfigOptions;
 import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
+import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.api.internal.TableEnvironmentImpl;
@@ -76,6 +78,80 @@ class OdpsSqlIT {
       assertEquals(List.of(2L, 4L), readback(odps, endpoint, stock));
       assertEquals(readback(odps, endpoint, stock), readback(odps, endpoint, accelerated));
     } finally {
+      for (String table : List.of(accelerated, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true", "false"})
+  void catalogTablesApplySqlOptionsAndKeepProjectionColumnar(boolean streaming, @TempDir Path conf)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_input";
+    String stock = base + "_stock";
+    String accelerated = base + "_arrow";
+    Files.writeString(
+        conf.resolve("odps.conf"),
+        "odps.access.id=test-ak\nodps.access.key=test-sk\nodps.project.name=test_project\n"
+            + "odps.end.point=" + endpoint + "\nodps.tunnel.end.point=" + endpoint + "\n");
+    String enabledSetting = "streamfusion.odps.enabled";
+    String previousSetting = System.getProperty(enabledSetting);
+    try {
+      sql(odps, "CREATE TABLE " + source + "(payload STRING,id BIGINT) PARTITIONED BY (ds STRING)");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='west') VALUES ('ignored',1),('wide',3)");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='east') VALUES ('excluded',100)");
+      for (String target : List.of(stock, accelerated)) {
+        boolean nativeRun = target.equals(accelerated);
+        System.setProperty(enabledSetting, Boolean.toString(nativeRun));
+        sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY (ds STRING)");
+        var tables =
+            TableEnvironment.create(
+                streaming ? EnvironmentSettings.inStreamingMode() : EnvironmentSettings.inBatchMode());
+        tables.getConfig().set("parallelism.default", "2");
+        tables.getConfig().set("table.dynamic-table-options.enabled", "true");
+        if (nativeRun) NativePlanner.install(tables);
+        tables.executeSql(
+            "CREATE CATALOG warehouse WITH ('type'='maxcompute','default-database'='test_project',"
+                + "'odps-conf-dir'='" + conf.toString().replace("'", "''") + "')");
+        String write =
+            "INSERT INTO warehouse.test_project." + target
+                + " /*+ OPTIONS('sink.coordinator.enable'='false') */ "
+                + "SELECT id+1,ds FROM warehouse.test_project." + source
+                + " /*+ OPTIONS('scan.mode'='bounded','splitstrategy'='ROW_OFFSET') */ ";
+        String insert = write + "WHERE ds='west'";
+        var planner = ((TableEnvironmentImpl) tables).getPlanner();
+        var operation = (ModifyOperation) planner.getParser().parse(insert).get(0);
+        var operators =
+            planner.translate(List.of(operation)).stream()
+                .flatMap(transform -> transform.getTransitivePredecessors().stream())
+                .map(org.apache.flink.api.dag.Transformation::getName)
+                .collect(java.util.stream.Collectors.toList());
+        assertEquals(nativeRun, operators.contains("NativeOdpsSource"), operators.toString());
+        assertEquals(
+            nativeRun,
+            operators.stream().anyMatch(name -> name.contains("NativeOdpsSink")),
+            operators.toString());
+        if (nativeRun) {
+          assertFalse(
+              operators.stream()
+                  .anyMatch(
+                      name -> name.contains("RowDataToArrow") || name.contains("ArrowToRowData")),
+              operators.toString());
+        }
+        tables.executeSql(insert).await(45, TimeUnit.SECONDS);
+        assertEquals(List.of(2L, 4L), readback(odps, endpoint, target, "west"));
+        if (!streaming) {
+          tables.executeSql(write + "ORDER BY ds LIMIT 1").await(45, TimeUnit.SECONDS);
+          assertEquals(List.of(101L), readback(odps, endpoint, target, "east"));
+        }
+      }
+    } finally {
+      if (previousSetting == null) System.clearProperty(enabledSetting);
+      else System.setProperty(enabledSetting, previousSetting);
       for (String table : List.of(accelerated, stock, source)) {
         sql(odps, "DROP TABLE IF EXISTS " + table);
       }
