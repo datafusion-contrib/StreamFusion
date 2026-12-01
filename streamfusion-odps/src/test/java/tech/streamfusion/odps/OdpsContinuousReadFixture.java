@@ -15,7 +15,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Pattern;
 
 /** Simulates two committed versions while the released connector runs discovery and split IO. */
 final class OdpsContinuousReadFixture implements AutoCloseable {
@@ -30,7 +29,6 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
   }
 
   private final OdpsReadWireFixture wire;
-  private final Pattern latestVersionQuery;
   private final AtomicInteger latestVersion = new AtomicInteger(11);
   private final boolean startWithSnapshot;
   private final byte[] first;
@@ -42,16 +40,17 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
   OdpsContinuousReadFixture(String emulator, String table, boolean startWithSnapshot)
       throws IOException {
     this.startWithSnapshot = startWithSnapshot;
-    latestVersionQuery = Pattern.compile(
-        "(?i)\\bselect\\s+get_latest_version\\s*\\(\\s*(?:'|&apos;)"
-            + Pattern.quote("test_project.default." + table) + "(?:'|&apos;)\\s*\\)\\s*;?");
     first = startWithSnapshot
         ? encode(new long[] {10}, new byte[0])
         : encode(new long[] {10, 10, 20}, new byte[] {2, 16, 8});
     second = startWithSnapshot
         ? encode(new long[] {10, 20, 20}, new byte[] {16, 8, 4})
         : encode(new long[] {20}, new byte[] {4});
-    wire = new OdpsReadWireFixture(emulator, table, this::storage, this::replaceVersionQuery);
+    wire = new OdpsReadWireFixture(emulator, table, this::storage,
+        OdpsReadWireFixture.latestVersionQuery(table, () -> {
+          versionQueries.incrementAndGet();
+          return latestVersion.get();
+        }));
   }
 
   String endpoint() {
@@ -61,15 +60,6 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
   @Override
   public void close() {
     wire.close();
-  }
-
-  private byte[] replaceVersionQuery(byte[] body) {
-    String text = new String(body, StandardCharsets.UTF_8);
-    var match = latestVersionQuery.matcher(text);
-    if (!match.find()) return body;
-    versionQueries.incrementAndGet();
-    return match.replaceFirst("SELECT " + latestVersion.get() + " AS version;")
-        .getBytes(StandardCharsets.UTF_8);
   }
 
   private void storage(HttpExchange exchange) throws IOException {

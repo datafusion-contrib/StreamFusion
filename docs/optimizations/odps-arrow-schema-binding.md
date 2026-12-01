@@ -449,6 +449,21 @@ row-to-Arrow samples. JFR sampled conversions at the Flink SQL collection
 boundary. The run describes local pipeline behavior. Live MaxCompute CDC and
 service throughput require separate qualification.
 
+## Latest-partition handoff
+
+A release-build Flink 1.18.1 SQL job verified 4,096 projected records from
+each of two published partitions. The emulator supplied the catalog
+and a loopback endpoint supplied the Storage cutoff and CDC payload.
+Stock Flink, StreamFusion with the stock source, and StreamFusion with
+the Arrow source each waited about 29.8 seconds from publication to the
+first read of the new partition under the connector's 30-second discovery
+interval. The profile ran once per route and describes the local handoff.
+
+The prior stock-source route had 34 row-to-Arrow allocation samples before
+native calculation. The Arrow source had zero. Both native-calculation
+routes used row conversion at the SQL collection boundary. Production
+partition discovery and service throughput remain separate measurements.
+
 ## Bounded change windows
 
 A release build on Flink 1.18.1 and JDK 17 projected 8,192 ordered

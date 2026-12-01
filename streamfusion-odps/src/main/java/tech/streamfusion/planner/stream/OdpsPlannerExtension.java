@@ -179,9 +179,6 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
         return null;
       }
       var options = new Configuration((Configuration) field(copy, "flinkConf"));
-      if (options.get(OdpsOptions.SCAN_PARTITION_LATEST)) {
-        return null;
-      }
       WatermarkAlignmentParams alignment = null;
       if (watermark != null) {
         var strategy = (WatermarkStrategy<?>) field(copy, "watermarkStrategy");

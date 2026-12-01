@@ -81,8 +81,14 @@ that builds new projected rows follows Flink's insert-row convention. The
 uncached Tunnel INSERT writer applies the same insert-only check as the released
 writer before routing batches. The fixed-window Arrow responses are verified
 locally. Live version and timestamp windows still need service qualification.
-Latest-partition discovery and continuous scans with connector metadata or
-pushed watermarks use the stock path.
+The opt-in `scan.partition.latest` mode uses the released enumerator's
+partition discovery and version windows with the Arrow reader. Before
+acknowledging a switch, the reader closes the old fetcher and drops unread
+batches. SQL parity tests publish a new partition through the emulator
+catalog, verify the projected CDC session for that partition, and check
+that the retired partition is never reopened. Live CDC and Delta
+materialized views still need service qualification. Continuous scans
+with connector metadata or pushed watermarks use the stock path.
 A loopback fixture using the released Java SDK verifies that a projected incremental
 read keeps both supported operation-column layouts aligned with their rows when an
 indexed split resumes with different Arrow batch boundaries and a local row cap.

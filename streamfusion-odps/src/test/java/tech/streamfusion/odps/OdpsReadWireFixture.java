@@ -9,10 +9,13 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.IntSupplier;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 
 /** Proxies catalog requests to the pinned emulator and serves Storage API test responses. */
 final class OdpsReadWireFixture implements AutoCloseable {
@@ -81,5 +84,17 @@ final class OdpsReadWireFixture implements AutoCloseable {
     exchange.getResponseHeaders().set("Content-Type", contentType);
     exchange.sendResponseHeaders(200, bytes.length);
     exchange.getResponseBody().write(bytes);
+  }
+
+  static UnaryOperator<byte[]> latestVersionQuery(String table, IntSupplier version) {
+    var query = Pattern.compile(
+        "(?i)\\bselect\\s+get_latest_version\\s*\\(\\s*(?:'|&apos;)"
+            + Pattern.quote("test_project.default." + table) + "(?:'|&apos;)\\s*\\)\\s*;?");
+    return body -> {
+      var match = query.matcher(new String(body, StandardCharsets.UTF_8));
+      if (!match.find()) return body;
+      return match.replaceFirst("SELECT " + version.getAsInt() + " AS version;")
+          .getBytes(StandardCharsets.UTF_8);
+    };
   }
 }

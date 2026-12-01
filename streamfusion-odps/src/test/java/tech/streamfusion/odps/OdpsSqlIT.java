@@ -192,8 +192,7 @@ class OdpsSqlIT {
           try (var rows = result.collect()) {
             for (int index = 0; index < expected.size(); index++) {
               assertTrue(rows.hasNext());
-              var row = rows.next();
-              observed.add(row.getKind().shortString() + row.getField(0) + ":" + row.getField(1));
+              observed.add(changeRecord(rows.next()));
             }
           }
           assertEquals(expected, observed);
@@ -294,8 +293,7 @@ class OdpsSqlIT {
     var observed = new ArrayList<String>();
     try (var rows = tables.executeSql(query).collect()) {
       while (rows.hasNext()) {
-        var row = rows.next();
-        observed.add(row.getKind().shortString() + row.getField(0) + ":" + row.getField(1));
+        observed.add(changeRecord(rows.next()));
       }
     }
     return observed;
@@ -360,6 +358,76 @@ class OdpsSqlIT {
       targets.add(source);
       for (String table : targets) sql(odps, "DROP TABLE IF EXISTS " + table);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void latestPartitionSqlFollowsPublicationAndLeavesTheOldPartition(boolean nativeRun)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source
+          + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+          + " PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='a')");
+      try (var storage = new OdpsLatestPartitionReadFixture(endpoint, source)) {
+        var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+        runtime.setParallelism(1);
+        var tables = StreamTableEnvironment.create(runtime);
+        if (nativeRun) NativePlanner.install(tables);
+        tables.executeSql(
+            "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                + options(storage.endpoint(), source) + ",'scan.mode'='from-snapshot',"
+                + "'scan.snapshot-version'='10','scan.incremental.mode'='cdc',"
+                + "'scan.partition.latest'='true','scan.partition.ready-mode'='partition-visible',"
+                + "'continuousDiscoveryInterval'='30 s')");
+        String query = "SELECT id,quantity+1 FROM src";
+        String plan = tables.explainSql(query);
+        assertEquals(nativeRun, plan.contains("NativeOdpsSource"), plan);
+        if (nativeRun) {
+          assertTrue(plan.contains("NativeCalc"), plan);
+          assertFalse(plan.contains("RowDataToArrow"), plan);
+        }
+        var remainder = List.of("+I17:101", "-U17:101", "+U17:201", "-D17:201");
+        try (var rows = tables.executeSql(query).collect()) {
+          assertTrue(rows.hasNext());
+          assertEquals("+I17:11", changeRecord(rows.next()));
+          sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='b')");
+          sql(odps, "INSERT INTO " + source + " PARTITION(ds='a') VALUES (17,'late',99)");
+          storage.advanceToSecondVersion();
+          for (var expected : remainder) {
+            assertTrue(rows.hasNext());
+            assertEquals(expected, changeRecord(rows.next()));
+          }
+        }
+        assertTrue(storage.probes.get() >= 2);
+        var windows = List.copyOf(storage.windows);
+        assertEquals(2, windows.size());
+        for (int index = 0; index < windows.size(); index++) {
+          var window = windows.get(index);
+          assertEquals("[\"id\",\"quantity\"]", window.getAsJsonArray("RequiredDataColumns").toString());
+          var partition = window.getAsJsonArray("RequiredPartitions");
+          assertEquals(1, partition.size());
+          assertEquals(index == 0 ? "a" : "b", new PartitionSpec(partition.get(0).getAsString()).get("ds"));
+          var options = window.getAsJsonObject("IncrementalReadOptions");
+          assertEquals(10, options.get("StartVersion").getAsInt());
+          assertEquals(11 + index, options.get("EndVersion").getAsInt());
+        }
+        assertEquals(2, storage.dataRequests.size());
+        assertTrue(storage.dataRequests.stream()
+            .noneMatch(uri -> uri.getQuery().contains("session_id=a-12")));
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  private static String changeRecord(Row row) {
+    return row.getKind().shortString() + row.getField(0) + ":" + row.getField(1);
   }
 
   @ParameterizedTest
