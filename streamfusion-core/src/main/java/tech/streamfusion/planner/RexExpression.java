@@ -266,12 +266,7 @@ final class RexExpression implements EncodedExpression {
 
   @Override
   public boolean requiresOriginalStringInputs() {
-    return writer.containsKind(KIND_CERTIFIED_BUILTIN)
-        || writer.containsKind(ExpressionKind.STRING_FUSION.code())
-        || writer.containsKind(ExpressionKind.REPRESENTED_STRING_CASE.code())
-        || writer.containsKind(ExpressionKind.REPRESENTED_STRING_EDIT.code())
-        || writer.containsKind(ExpressionKind.STRING_TRIM.code())
-        || writer.containsKind(ExpressionKind.STRING_COMPARISON.code());
+    return ExpressionPlanning.requiresOriginalStringInputs(kinds(), payload(), longs());
   }
 
   @Override
@@ -1773,6 +1768,10 @@ final class RexExpression implements EncodedExpression {
   }
 
   private boolean emitCall(RexCall call) {
+    var hiveTrimInput = HiveTrimLength.input(call);
+    if (hiveTrimInput != null) {
+      return emitCertifiedBuiltin(call, CertifiedOp.HIVE_TRIM_EMPTY, null, hiveTrimInput);
+    }
     int trim = nativeTrimOperation(call);
     if (trim != 0) {
       var args = call.getOperands();
@@ -5035,11 +5034,17 @@ final class RexExpression implements EncodedExpression {
   }
 
   private boolean emitCertifiedBuiltin(RexCall call, int operation, NativeStringFusion fusion) {
+    return emitCertifiedBuiltin(call, operation, fusion, null);
+  }
+
+  private boolean emitCertifiedBuiltin(
+      RexCall call, int operation, NativeStringFusion fusion, RexInputRef hiveTrimInput) {
     if (!validateHostStringInputs(call)) return false;
     boolean trim = operation >= CertifiedOp.TRIM && operation <= CertifiedOp.RTRIM;
     boolean sqlTrim = trim && isRuntimeSqlTrim(call);
     List<RexNode> operands =
-        sqlTrim ? call.getOperands().subList(1, 3)
+        hiveTrimInput != null ? List.of(hiveTrimInput)
+            : sqlTrim ? call.getOperands().subList(1, 3)
             : trim ? List.of(call.getOperands().get(1), call.getOperands().get(0))
                 : fusion == null ? call.getOperands() : fusion.operands;
     List<RexNode> references = new ArrayList<>();
@@ -5049,7 +5054,7 @@ final class RexExpression implements EncodedExpression {
       RexNode operand = operands.get(i);
       codes[i] = hostCastTypeCode(operand.getType());
       if (codes[i] < 0) return emitHostExpression(call, fusion != null, false);
-      if ((fusion != null || trim)
+      if ((fusion != null || trim || hiveTrimInput != null)
           && codes[i] == tech.streamfusion.operator.NativeUdf.TYPE_STRING) {
         codes[i] = tech.streamfusion.operator.NativeUdf.TYPE_INTERNAL;
       }
@@ -5068,25 +5073,31 @@ final class RexExpression implements EncodedExpression {
     try {
       if (sqlTrim) references.add(0, call.getOperands().get(0));
       else if (trim) java.util.Collections.swap(references, 0, 1);
+      var expression = hiveTrimInput != null
+          ? call.accept(new org.apache.calcite.rex.RexShuttle() {
+              @Override
+              public RexNode visitInputRef(RexInputRef input) {
+                return references.get(0);
+              }
+            })
+          : fusion == null ? call.clone(call.getType(), references) : fusion.expression(references);
       var function =
           FlinkExpressionGenerator.generate(
-              fusion == null ? call.clone(call.getType(), references) : fusion.expression(references),
+              expression,
               types.toArray(org.apache.flink.table.types.logical.LogicalType[]::new),
               temporalConfig,
               expressionClassLoader,
               byteTrimResult);
       for (var dependency : function.functions()) if (!claimUdfEvaluation(dependency)) return false;
-      index =
-          addUdf(
-              tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(
-                  function,
-                  FlinkExpressionFunction.class.getMethod("eval", Object[].class),
-                  codes,
-                  returnCode));
+      var eval = FlinkExpressionFunction.class.getMethod("eval", Object[].class);
+      index = addUdf(hiveTrimInput == null
+          ? tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(function, eval, codes, returnCode)
+          : tech.streamfusion.operator.NativeUdf.Descriptor.forUtf8CertifiedFunction(function, eval, codes, returnCode));
     } catch (Exception e) {
       return reject("certified builtin evaluator unavailable: " + e.getMessage());
     }
-    jvmFunctionCalls.add(call.getOperator().getName());
+    if (hiveTrimInput != null) nativeFunctionCalls.add("LENGTH");
+    jvmFunctionCalls.add(hiveTrimInput == null ? call.getOperator().getName() : "LENGTH");
     add(KIND_CERTIFIED_BUILTIN, writer.longCount(), operands.size());
     writer.appendLong((long) index);
     writer.appendLong((long) returnCode);

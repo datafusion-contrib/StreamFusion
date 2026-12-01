@@ -1,19 +1,26 @@
-use arrow::array::{Array, ArrayRef, StringBuilder};
+use arrow::array::{Array, ArrayRef, StringArray, StringBuilder};
 use arrow::datatypes::DataType;
 use datafusion::common::{
     cast::{as_int32_array, as_string_array},
     exec_datafusion_err, exec_err, Result,
 };
-use datafusion::logical_expr::ScalarUDF;
+use datafusion::logical_expr::{function::Hint, ScalarUDF};
 use std::fmt::Write;
 use std::sync::Arc;
 
+const ASCII_PAD_LIMIT: usize = 64;
+
 pub(crate) fn function() -> ScalarUDF {
-    super::udf(
-        "flink_lpad",
+    padding_function::<true>("flink_lpad")
+}
+
+pub(super) fn padding_function<const LEFT: bool>(name: &str) -> ScalarUDF {
+    super::udf_with_hints(
+        name,
         vec![DataType::Utf8, DataType::Int32, DataType::Utf8],
         DataType::Utf8,
-        |args| pad(args, true),
+        |args| pad(args, LEFT),
+        vec![Hint::Pad, Hint::AcceptsSingular, Hint::AcceptsSingular],
     )
 }
 
@@ -24,20 +31,30 @@ pub(super) fn pad(args: &[ArrayRef], left: bool) -> Result<ArrayRef> {
     let input = as_string_array(input)?;
     let length = as_int32_array(length)?;
     let padding = as_string_array(padding)?;
+    if length.len() == 1 && !length.is_null(0) && padding.len() == 1 && !padding.is_null(0) {
+        let width = length.value(0);
+        if let [byte] = padding.value(0).as_bytes() {
+            if (0..=ASCII_PAD_LIMIT as i32).contains(&width) && byte.is_ascii() {
+                return pad_ascii_literal(input, width as usize, *byte, left);
+            }
+        }
+    }
     let mut output = StringBuilder::with_capacity(input.len(), input.values().len());
     for row in 0..input.len() {
+        let length_row = if length.len() == 1 { 0 } else { row };
+        let padding_row = if padding.len() == 1 { 0 } else { row };
         if input.is_null(row)
-            || length.is_null(row)
-            || padding.is_null(row)
-            || length.value(row) < 0
-            || padding.value(row).is_empty()
+            || length.is_null(length_row)
+            || padding.is_null(padding_row)
+            || length.value(length_row) < 0
+            || padding.value(padding_row).is_empty()
         {
             output.append_null();
             continue;
         }
-        let count = length.value(row) as usize;
+        let count = length.value(length_row) as usize;
         let base = Utf16Prefix::new(input.value(row), count);
-        let pattern = padding.value(row);
+        let pattern = padding.value(padding_row);
         let pattern_units = if pattern.is_ascii() {
             pattern.len()
         } else {
@@ -68,6 +85,31 @@ pub(super) fn pad(args: &[ArrayRef], left: bool) -> Result<ArrayRef> {
     Ok(Arc::new(output.finish()))
 }
 
+fn pad_ascii_literal(input: &StringArray, width: usize, byte: u8, left: bool) -> Result<ArrayRef> {
+    let fill = [byte; ASCII_PAD_LIMIT];
+    let fill = std::str::from_utf8(&fill[..width]).expect("ASCII padding");
+    let estimated_bytes = input.len().saturating_mul(width).min(i32::MAX as usize);
+    let mut output = StringBuilder::with_capacity(input.len(), estimated_bytes);
+    for value in input {
+        let Some(value) = value else {
+            output.append_null();
+            continue;
+        };
+        let base = Utf16Prefix::new(value, width);
+        let pad = &fill[..width - base.units];
+        super::check_string_capacity(output.values_slice().len(), base.byte_len() + pad.len())?;
+        if left {
+            output.write_str(pad)?;
+        }
+        base.append_to(&mut output)?;
+        if !left {
+            output.write_str(pad)?;
+        }
+        output.append_value("");
+    }
+    Ok(Arc::new(output.finish()))
+}
+
 pub(super) struct Utf16Prefix<'a> {
     pub(super) text: &'a str,
     pub(super) units: usize,
@@ -76,8 +118,8 @@ pub(super) struct Utf16Prefix<'a> {
 
 impl<'a> Utf16Prefix<'a> {
     pub(super) fn new(value: &'a str, limit: usize) -> Self {
-        if value.is_ascii() {
-            let units = value.len().min(limit);
+        let units = value.len().min(limit);
+        if value.as_bytes()[..units].is_ascii() {
             return Self {
                 text: &value[..units],
                 units,
@@ -127,7 +169,27 @@ impl<'a> Utf16Prefix<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Int32Array, StringArray};
+    use arrow::array::Int32Array;
+
+    #[test]
+    fn padding_accepts_scalar_width_and_ascii_fill() {
+        let input: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("1"),
+            Some("25"),
+            Some("1😀"),
+            Some("😀é"),
+            None,
+        ]));
+        let width: ArrayRef = Arc::new(Int32Array::from(vec![2]));
+        let fill: ArrayRef = Arc::new(StringArray::from(vec!["0"]));
+        for (left, padded) in [(true, "01"), (false, "10")] {
+            let actual = pad(&[input.clone(), width.clone(), fill.clone()], left).unwrap();
+            assert_eq!(
+                actual.as_ref(),
+                &StringArray::from(vec![Some(padded), Some("25"), Some("1?"), Some("😀"), None])
+            );
+        }
+    }
 
     #[test]
     fn padding_cuts_utf16_surrogates_and_preserves_nulls_and_slices() {

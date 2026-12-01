@@ -1,8 +1,8 @@
-use arrow::array::{Array, ArrayRef, PrimitiveBuilder, StringArray};
+use arrow::array::{Array, ArrayRef, PrimitiveArray, PrimitiveBuilder, StringArray};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Int16Type, Int32Type, Int64Type, Int8Type};
 use datafusion::common::{
-    cast::{as_int64_array, as_string_array},
+    cast::{as_primitive_array, as_string_array},
     exec_err, Result,
 };
 use datafusion::logical_expr::{
@@ -22,7 +22,16 @@ pub(crate) fn parse_function(target: DataType, null_on_error: bool) -> ScalarUDF
 
 pub(crate) fn format_function(length: usize, pad: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(IntegerString {
-        signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+        signature: Signature::uniform(
+            1,
+            vec![
+                DataType::Int64,
+                DataType::Int32,
+                DataType::Int16,
+                DataType::Int8,
+            ],
+            Volatility::Immutable,
+        ),
         operation: Operation::Format { length, pad },
     })
 }
@@ -83,13 +92,95 @@ impl IntegerString {
             } => match target {
                 DataType::Int8 => parse_array::<Int8Type>(input, null_on_error),
                 DataType::Int16 => parse_array::<Int16Type>(input, null_on_error),
-                DataType::Int32 => parse_array::<Int32Type>(input, null_on_error),
+                DataType::Int32 => parse_i32_array(input, null_on_error),
                 DataType::Int64 => parse_array::<Int64Type>(input, null_on_error),
                 _ => exec_err!("Unsupported integer target: {target}"),
             },
             Operation::Format { length, pad } => format_array(input, length, pad),
         }
     }
+}
+
+fn parse_i32_array(input: &ArrayRef, null_on_error: bool) -> Result<ArrayRef> {
+    let strings = as_string_array(input)?;
+    if strings.len() >= 32 && strings.null_count() == 0 {
+        let offsets = strings.value_offsets();
+        let start = offsets[0] as usize;
+        let end = offsets[strings.len()] as usize;
+        if strings.len().checked_mul(2) == Some(end - start)
+            && offsets.windows(2).all(|pair| pair[1] - pair[0] == 2)
+        {
+            let bytes = &strings.value_data()[start..end];
+            let mut values = vec![0; strings.len()];
+            #[cfg(target_arch = "x86_64")]
+            let valid = if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: the host supports AVX2 and each output has two input bytes.
+                unsafe { parse_digit_pairs_avx2(bytes, &mut values) }
+            } else {
+                parse_digit_pairs(bytes, &mut values)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let valid = parse_digit_pairs(bytes, &mut values);
+
+            if valid {
+                return Ok(Arc::new(arrow::array::Int32Array::from(values)));
+            }
+        }
+    }
+    parse_array::<Int32Type>(input, null_on_error)
+}
+
+fn parse_digit_pairs(bytes: &[u8], output: &mut [i32]) -> bool {
+    for (pair, result) in bytes.chunks_exact(2).zip(output) {
+        let Some(value) = parse_digit_pair(pair) else {
+            return false;
+        };
+        *result = value;
+    }
+    true
+}
+
+#[inline]
+fn parse_digit_pair(bytes: &[u8]) -> Option<i32> {
+    let [tens, ones] = bytes else {
+        return None;
+    };
+    let tens = tens.wrapping_sub(b'0');
+    let ones = ones.wrapping_sub(b'0');
+    (tens <= 9 && ones <= 9).then(|| i32::from(tens) * 10 + i32::from(ones))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn parse_digit_pairs_avx2(bytes: &[u8], output: &mut [i32]) -> bool {
+    use std::arch::x86_64::{
+        _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepu16_epi32, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_maddubs_epi16, _mm256_min_epu8, _mm256_movemask_epi8,
+        _mm256_set1_epi16, _mm256_set1_epi8, _mm256_storeu_si256, _mm256_sub_epi8,
+    };
+
+    let zero = _mm256_set1_epi8(b'0' as i8);
+    let nine = _mm256_set1_epi8(9);
+    let weights = _mm256_set1_epi16(0x010a);
+    let mut inputs = bytes.chunks_exact(32);
+    let mut results = output.chunks_exact_mut(16);
+    for (input, result) in inputs.by_ref().zip(results.by_ref()) {
+        // SAFETY: the input chunk has 32 bytes. The load is unaligned.
+        let ascii = unsafe { _mm256_loadu_si256(input.as_ptr().cast()) };
+        let digits = _mm256_sub_epi8(ascii, zero);
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(digits, nine), digits)) != -1 {
+            return false;
+        }
+        let pairs = _mm256_maddubs_epi16(digits, weights);
+        let low = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(pairs));
+        let high = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(pairs));
+        // SAFETY: each store writes eight i32s inside the 16-value output chunk.
+        unsafe {
+            _mm256_storeu_si256(result.as_mut_ptr().cast(), low);
+            _mm256_storeu_si256(result.as_mut_ptr().add(8).cast(), high);
+        }
+    }
+    parse_digit_pairs(inputs.remainder(), results.into_remainder())
 }
 
 fn parse_array<T: ArrowPrimitiveType>(input: &ArrayRef, null_on_error: bool) -> Result<ArrayRef>
@@ -103,17 +194,27 @@ where
             result.append_null();
             continue;
         };
-        // BinaryStringData.trim removes only ASCII spaces, not tabs or Unicode whitespace.
-        let trimmed = value.trim_matches(' ');
-        let parsed =
-            parse(trimmed).and_then(|value| T::Native::try_from(value).map_err(|_| "Overflow."));
+        let short = if T::DATA_TYPE == DataType::Int32 {
+            parse_digit_pair(value.as_bytes())
+        } else {
+            None
+        };
+        let (text, parsed) = match short {
+            Some(value_as_int) => (value, Ok(i64::from(value_as_int))),
+            None => {
+                // BinaryStringData.trim removes only ASCII spaces.
+                let trimmed = value.trim_matches(' ');
+                (trimmed, parse(trimmed))
+            }
+        };
+        let parsed = parsed.and_then(|value| T::Native::try_from(value).map_err(|_| "Overflow."));
         match parsed {
             Ok(value) => result.append_value(value),
             Err(_) if null_on_error => result.append_null(),
             Err(reason) => {
                 return Err(datafusion::common::DataFusionError::External(Box::new(
                     streamfusion_bridge::FlinkException::number_format(format!(
-                        "For input string: '{trimmed}'. {reason}"
+                        "For input string: '{text}'. {reason}"
                     )),
                 )))
             }
@@ -161,7 +262,23 @@ fn parse(value: &str) -> std::result::Result<i64, &'static str> {
 }
 
 fn format_array(input: &ArrayRef, length: usize, pad: bool) -> Result<ArrayRef> {
-    let input = as_int64_array(input)?;
+    match input.data_type() {
+        DataType::Int8 => format_primitive(as_primitive_array::<Int8Type>(input)?, length, pad),
+        DataType::Int16 => format_primitive(as_primitive_array::<Int16Type>(input)?, length, pad),
+        DataType::Int32 => format_primitive(as_primitive_array::<Int32Type>(input)?, length, pad),
+        DataType::Int64 => format_primitive(as_primitive_array::<Int64Type>(input)?, length, pad),
+        other => exec_err!("Unsupported integer formatting input: {other}"),
+    }
+}
+
+fn format_primitive<T: ArrowPrimitiveType>(
+    input: &PrimitiveArray<T>,
+    length: usize,
+    pad: bool,
+) -> Result<ArrayRef>
+where
+    T::Native: itoa::Integer,
+{
     let mut offsets = Vec::with_capacity(input.len() + 1);
     offsets.push(0_i32);
     let mut bytes = Vec::with_capacity(input.len().saturating_mul(8));
@@ -178,17 +295,50 @@ fn format_array(input: &ArrayRef, length: usize, pad: bool) -> Result<ArrayRef> 
         }
         offsets.push(bytes.len() as i32);
     }
-    Ok(Arc::new(StringArray::new(
-        OffsetBuffer::new(offsets.into()),
-        bytes.into(),
-        input.nulls().cloned(),
-    )))
+    // SAFETY: itoa and ASCII space padding produce valid UTF-8. Capacity is checked
+    // before writing each row, and validity is shared with the input array.
+    Ok(Arc::new(unsafe {
+        StringArray::new_unchecked(
+            OffsetBuffer::new(offsets.into()),
+            bytes.into(),
+            input.nulls().cloned(),
+        )
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::{Int32Array, Int64Array, StringArray};
+
+    #[test]
+    fn fixed_width_integer_cast_keeps_flink_fallback_semantics() {
+        let values: Vec<_> = (0..103)
+            .map(|value| format!("{:02}", value % 100))
+            .collect();
+        let input: ArrayRef = Arc::new(StringArray::from_iter_values(&values).slice(1, 99));
+        let expected = Int32Array::from_iter_values(1..100);
+        assert_eq!(parse_i32_array(&input, false).unwrap().as_ref(), &expected);
+
+        for index in [0, 15, 16, 31, 60, 102] {
+            for unmatched in ["+5", "-3", ".2", " 5", "é", "xx"] {
+                let mut input = values.clone();
+                input[index] = unmatched.into();
+                let input: ArrayRef = Arc::new(StringArray::from_iter_values(input));
+                for null_on_error in [false, true] {
+                    let fast = parse_i32_array(&input, null_on_error);
+                    let expected = parse_array::<Int32Type>(&input, null_on_error);
+                    match (fast, expected) {
+                        (Ok(fast), Ok(expected)) => assert_eq!(fast.as_ref(), expected.as_ref()),
+                        (Err(fast), Err(expected)) => {
+                            assert_eq!(fast.to_string(), expected.to_string())
+                        }
+                        outcome => panic!("{outcome:?}"),
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sliced_arrays_preserve_nulls_and_widths() {

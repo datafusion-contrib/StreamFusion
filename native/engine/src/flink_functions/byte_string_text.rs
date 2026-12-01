@@ -1,4 +1,6 @@
-use arrow::array::{Array, ArrayRef, BinaryArray, BinaryBuilder, Int32Array, StringArray};
+use arrow::array::{
+    Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, Int32Array, StringArray,
+};
 use arrow::datatypes::DataType;
 use datafusion::common::{
     cast::{as_binary_array, as_string_array},
@@ -33,6 +35,60 @@ pub(crate) fn space_trim_function(operation: i64) -> ScalarUDF {
         _ => ("flink_btrim_space_bytes", space_trim::<true, true>),
     };
     super::udf(name, vec![DataType::Binary], DataType::Binary, trim)
+}
+
+pub(crate) fn blank_function(input: DataType) -> ScalarUDF {
+    let check: fn(&[ArrayRef]) -> Result<ArrayRef> = match input {
+        DataType::Binary => |args| {
+            Ok(Arc::new(BooleanArray::from_iter(
+                as_binary_array(&args[0])?
+                    .iter()
+                    .map(|value| value.map(all_spaces)),
+            )))
+        },
+        DataType::Utf8 => |args| {
+            Ok(Arc::new(BooleanArray::from_iter(
+                as_string_array(&args[0])?
+                    .iter()
+                    .map(|value| value.map(|text| all_spaces(text.as_bytes()))),
+            )))
+        },
+        _ => unreachable!("space-only check expects a character string"),
+    };
+    super::udf(
+        "flink_trimmed_is_empty",
+        vec![input],
+        DataType::Boolean,
+        check,
+    )
+}
+
+fn all_spaces(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 32 && bytes[0] == b' ' && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available on this CPU.
+        return unsafe { all_spaces_avx2(bytes) };
+    }
+    bytes.iter().all(|&byte| byte == b' ')
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn all_spaces_avx2(bytes: &[u8]) -> bool {
+    use std::arch::x86_64::{
+        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+    };
+
+    let spaces = _mm256_set1_epi8(b' ' as i8);
+    let mut chunks = bytes.chunks_exact(32);
+    for chunk in chunks.by_ref() {
+        // SAFETY: Each chunk has 32 readable bytes and the load permits unaligned input.
+        let input = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(input, spaces)) != -1 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&byte| byte == b' ')
 }
 
 fn space_trim<const LEADING: bool, const TRAILING: bool>(args: &[ArrayRef]) -> Result<ArrayRef> {
@@ -252,6 +308,20 @@ pub(super) fn flink_char_width(first: u8) -> usize {
 mod tests {
     use super::*;
     use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+
+    #[test]
+    fn all_spaces_handles_unaligned_input_and_vector_boundaries() {
+        let mut values = [b' '; 99];
+        for len in [0, 1, 31, 32, 33, 63, 64, 65, 98] {
+            let input = &mut values[1..1 + len];
+            assert!(all_spaces(input), "{len}");
+            for index in 0..len {
+                input[index] = 0xff;
+                assert!(!all_spaces(input), "{len} at {index}");
+                input[index] = b' ';
+            }
+        }
+    }
 
     #[test]
     fn utf8_view_reuses_values_offsets_and_nulls() {

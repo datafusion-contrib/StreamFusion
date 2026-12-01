@@ -5,6 +5,7 @@ import java.lang.reflect.Array;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -233,6 +234,7 @@ public final class NativeUdf {
     private final Class<?>[] paramTypes;
     private final int[] argTypes;
     private final int returnType;
+    private final boolean utf8Certified;
 
     private Descriptor(
         ScalarFunction function,
@@ -240,20 +242,29 @@ public final class NativeUdf {
         String methodName,
         Class<?>[] paramTypes,
         int[] argTypes,
-        int returnType) {
+        int returnType,
+        boolean utf8Certified) {
       this.function = function;
       this.methodClass = methodClass;
       this.methodName = methodName;
       this.paramTypes = paramTypes;
       this.argTypes = argTypes;
       this.returnType = returnType;
+      this.utf8Certified = utf8Certified;
     }
 
     /** A user {@link ScalarFunction}, invoked via the given {@code eval} overload. */
     public static Descriptor forFunction(
         ScalarFunction function, Method eval, int[] argTypes, int returnType) {
       return new Descriptor(
-          function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType);
+          function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, false);
+    }
+
+    /** A certified evaluator whose native shortcut requires a UTF-8 worker default charset. */
+    public static Descriptor forUtf8CertifiedFunction(
+        ScalarFunction function, Method eval, int[] argTypes, int returnType) {
+      return new Descriptor(
+          function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, true);
     }
 
     /** A builtin backed by a {@code static} method (e.g. {@code UPPER}, {@code REGEXP_EXTRACT}). */
@@ -264,7 +275,8 @@ public final class NativeUdf {
           staticMethod.getName(),
           staticMethod.getParameterTypes(),
           argTypes,
-          returnType);
+          returnType,
+          false);
     }
 
     /** Resolves the method on this JVM and registers it, returning the task-local runtime id. */
@@ -388,8 +400,15 @@ public final class NativeUdf {
           return longs;
         }
         long[] patched = longs.clone();
+        boolean utf8 = StandardCharsets.UTF_8.equals(Charset.defaultCharset());
         for (int slot : idSlots) {
-          patched[slot] = runtimeIds[(int) longs[slot]];
+          int descriptor = (int) longs[slot];
+          patched[slot] = runtimeIds[descriptor];
+          if (!utf8 && descriptors[descriptor].utf8Certified) {
+            // A certified node stores [function id, result type, certificate]. Zero retains
+            // its generated Flink evaluator and original string arguments.
+            patched[slot + 2] = 0;
+          }
         }
         return patched;
       } catch (RuntimeException | Error failure) {
