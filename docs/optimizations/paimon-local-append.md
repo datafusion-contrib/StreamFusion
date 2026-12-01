@@ -11,6 +11,11 @@ input parallelism, while the custom shuffle targets the configured writers. Expl
 dynamic partition strategies, fixed/dynamic buckets and postpone routing keep their separate
 required exchanges.
 
+The local routing shortcut improved complete-job throughput 1.16× in a four-million-row
+streaming SQL benchmark. The benchmark also covers 24 active partitions and a single writer.
+See the [streaming Paimon log sink benchmark](../benchmarks/paimon-log-sink.md) for the
+profile and matched trials.
+
 ## Structural evidence
 
 The plan regression builds stock and native jobs with input parallelism 3 or 786 and a

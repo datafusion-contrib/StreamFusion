@@ -88,7 +88,8 @@ default before native routing. Shared plan tests compare actual stock/native Job
 for partitioned/unpartitioned tables, input parallelism 3 or 786, and unchanged/smaller/larger
 writer counts. Checkpoint recovery tests compare complete committed rows and NULLs with stock
 and require native Parquet output. See [local append routing](../optimizations/paimon-local-append.md)
-for the structural reduction and its measurement limits.
+for the job graph and [the complete streaming log-sink benchmark](../benchmarks/paimon-log-sink.md)
+for measured throughput and profiles.
 
 Continuous tails, periodic watermarks and consumer-retention cursors apply to streaming jobs.
 Batch reads retain the other source type, format, option and split-level fallbacks below.
