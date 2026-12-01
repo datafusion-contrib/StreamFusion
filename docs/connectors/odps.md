@@ -131,17 +131,23 @@ duration of that case. Native source acceleration can still run. The separate St
 tests exercise the Arrow sink and its fault rules. Each mode uses a separate loopback-only,
 digest-pinned emulator.
 
-An isolated run of the pinned suite on an earlier integration build ran all 214 invocations
-across 21 classes in each mode. Stock Flink and StreamFusion both passed 210. Two
-`EmulatorYieldMitigationITCase` invocations and two `EmulatorYieldRecoveryITCase`
-invocations timed out in both modes. The released artifact predates the
-[coordinated-writer mailbox fix](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/26ee09e).
-The run recorded 255 native MaxCompute source nodes and 81 native sink nodes in successful
-jobs. The harness retains the original assertions and returns failure for this matrix.
+A repeat of the pinned suite ran all 214 invocations across 21 classes in each mode.
+Stock Flink and StreamFusion both passed 210, with identical invocation identities and
+failures. Each passed all 24 concurrent-writer cases, 12 recovery cases and 84 injected
+write-fault cases. Two `EmulatorYieldMitigationITCase` invocations and two
+`EmulatorYieldRecoveryITCase` invocations timed out while waiting for an upload-session
+acknowledgment through the released DataStream record writer. The released artifact
+predates the [coordinated-writer mailbox fix](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/26ee09e).
+The native run at `37767f61a` recorded 278 native MaxCompute source nodes and 171 native
+sink nodes in successful submitted jobs. The harness retains the original assertions
+and returns failure for this matrix.
 
-The focused Storage regression passed 66 cases, including 33 upstream cases for partitions,
-upserts, recovery and Tunnel faults. A packaged run of five file-cached Storage cases verified
-the final adapter, including restoration of in-flight Arrow after an unaligned checkpoint.
+That run also exposed a timing assumption in the adapter's unaligned recovery fixture.
+The first checkpoint could finish before the injected session delay fired. The fixture
+now waits for the fault and selects a retained checkpoint with actual channel state.
+All 36 adapter tests passed separately at `895720b32`, including cached and uncached
+restores, the planner-validation checks, and the delayed Tunnel Arrow burst. An earlier
+packaged run also passed five file-cached Storage cases.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
 Partitioned real-time upsert also requires service validation. See the
