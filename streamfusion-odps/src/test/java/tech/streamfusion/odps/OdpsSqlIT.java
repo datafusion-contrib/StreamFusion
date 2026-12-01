@@ -160,6 +160,71 @@ class OdpsSqlIT {
 
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
+  void continuousProjectionKeepsRowKindsAcrossDiscovery(boolean startWithSnapshot) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source
+          + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+          + " PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='west') PARTITION(ds='east')");
+      for (boolean nativeRun : List.of(false, true)) {
+        try (var storage = new OdpsContinuousReadFixture(endpoint, source, startWithSnapshot)) {
+          var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+          runtime.setParallelism(1);
+          var tables = StreamTableEnvironment.create(runtime);
+          if (nativeRun) NativePlanner.install(tables);
+          String startup = startWithSnapshot ? "'scan.mode'='latest-full'"
+              : "'scan.mode'='from-snapshot','scan.snapshot-version'='10'";
+          tables.executeSql(
+              "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                  + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                  + options(storage.endpoint(), source)
+                  + "," + startup + ",'scan.incremental.mode'='cdc','continuousDiscoveryInterval'='30 s')");
+          String query = "SELECT id,quantity+1 FROM src WHERE ds='west'";
+          String plan = tables.explainSql(query);
+          assertEquals(nativeRun, plan.contains("NativeOdpsSource"), plan);
+          var expected = List.of("+I17:11", "-U17:11", "+U17:21", "-D17:21");
+          var observed = new ArrayList<String>();
+          var result = tables.executeSql(query);
+          try (var rows = result.collect()) {
+            for (int index = 0; index < expected.size(); index++) {
+              assertTrue(rows.hasNext());
+              var row = rows.next();
+              observed.add(row.getKind().shortString() + row.getField(0) + ":" + row.getField(1));
+            }
+          }
+          assertEquals(expected, observed);
+          assertTrue(storage.versionQueries.get() >= 2);
+          var sessions = List.copyOf(storage.sessions);
+          assertEquals(
+              List.of(startWithSnapshot ? "batch_read" : "incremental_read", "incremental_read"),
+              sessions.stream().map(session -> session.type).collect(java.util.stream.Collectors.toList()));
+          for (var session : sessions) {
+            assertEquals("[\"id\",\"quantity\"]",
+                session.request.getAsJsonArray("RequiredDataColumns").toString());
+            var partitions = session.request.getAsJsonArray("RequiredPartitions");
+            assertEquals(1, partitions.size());
+            assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
+          }
+          if (!startWithSnapshot) {
+            assertEquals(10, sessions.get(0).request
+                .getAsJsonObject("IncrementalReadOptions").get("StartVersion").getAsInt());
+          }
+          assertEquals(11, sessions.get(1).request
+              .getAsJsonObject("IncrementalReadOptions").get("StartVersion").getAsInt());
+          assertEquals(2, storage.dataRequests.size());
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
   void projectedBucketSnapshotFeedsAnArrowAppendSink(boolean streaming) throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);

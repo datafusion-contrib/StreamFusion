@@ -1,0 +1,85 @@
+package tech.streamfusion.odps;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.Locale;
+import java.util.Set;
+import java.util.function.UnaryOperator;
+
+/** Proxies catalog requests to the pinned emulator and serves Storage API test responses. */
+final class OdpsReadWireFixture implements AutoCloseable {
+  private static final Set<String> TRANSPORT_HEADERS =
+      Set.of("connection", "content-length", "expect", "host", "transfer-encoding", "upgrade");
+  private static final HttpClient HTTP = HttpClient.newHttpClient();
+
+  private final HttpServer server;
+  private final URI emulator;
+  private final UnaryOperator<byte[]> catalogBody;
+
+  OdpsReadWireFixture(
+      String emulator, String table, HttpHandler storage, UnaryOperator<byte[]> catalogBody)
+      throws IOException {
+    this.emulator = URI.create(emulator);
+    this.catalogBody = catalogBody;
+    server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/api/storage/v1/projects/test_project/schemas/default/tables/" + table, storage);
+    server.createContext("/", this::catalog);
+    server.start();
+  }
+
+  String endpoint() {
+    return "http://127.0.0.1:" + server.getAddress().getPort();
+  }
+
+  @Override
+  public void close() {
+    server.stop(0);
+  }
+
+  private void catalog(HttpExchange exchange) throws IOException {
+    try {
+      byte[] body = catalogBody.apply(exchange.getRequestBody().readAllBytes());
+      var request =
+          HttpRequest.newBuilder(emulator.resolve(exchange.getRequestURI()))
+              .timeout(Duration.ofSeconds(10))
+              .method(
+                  exchange.getRequestMethod(),
+                  body.length == 0 ? HttpRequest.BodyPublishers.noBody()
+                      : HttpRequest.BodyPublishers.ofByteArray(body));
+      exchange.getRequestHeaders().forEach(
+          (name, values) -> {
+            if (!TRANSPORT_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
+              values.forEach(value -> request.header(name, value));
+            }
+          });
+      var response = HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+      response.headers().map().forEach(
+          (name, values) -> {
+            if (!TRANSPORT_HEADERS.contains(name)) exchange.getResponseHeaders().put(name, values);
+          });
+      byte[] bytes = response.body();
+      exchange.sendResponseHeaders(response.statusCode(), bytes.length == 0 ? -1 : bytes.length);
+      exchange.getResponseBody().write(bytes);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IOException(interrupted);
+    } finally {
+      exchange.close();
+    }
+  }
+
+  static void respond(HttpExchange exchange, String contentType, byte[] bytes) throws IOException {
+    exchange.getResponseHeaders().set("Content-Type", contentType);
+    exchange.sendResponseHeaders(200, bytes.length);
+    exchange.getResponseBody().write(bytes);
+  }
+}

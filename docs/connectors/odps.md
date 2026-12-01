@@ -68,8 +68,14 @@ distinct through the Arrow append sink. A serialized checkpoint fixture
 restores an indexed bucket split with different Arrow batch boundaries and
 keeps both bucket metadata values aligned with the surviving rows.
 Physical bucket planning still needs live MaxCompute qualification.
-Incremental reads and continuous discovery use the stock path pending
-service qualification.
+Continuous transactional-table scans can reuse the released connector's
+version discovery, bucket assignment and checkpoint serializers with the Arrow
+reader. Loopback SQL tests cover reading from a snapshot version and starting
+with a full snapshot before following changes. Both verify identical inserts,
+update-before, update-after and deletes and check projection and partition
+pruning across discovery windows. Live Storage CDC still needs qualification.
+Bounded incremental windows, latest-partition discovery, and continuous scans
+with connector metadata or pushed watermarks use the stock path.
 A loopback fixture using the released Java SDK verifies that a projected incremental
 read keeps both supported operation-column layouts aligned with their rows when an
 indexed split resumes with different Arrow batch boundaries and a local row cap.

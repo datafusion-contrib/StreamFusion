@@ -13,6 +13,7 @@ import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.odps.source.ContinuousOdpsSource;
 import org.apache.flink.odps.source.OdpsSourceBase;
 import org.apache.flink.odps.source.OdpsStartupMode;
 import org.apache.flink.odps.table.OdpsDynamicTableSink;
@@ -142,7 +143,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     var table = scan.getTable().unwrap(TableSourceTable.class);
     if (!sourceEnabled() || !isSource(table, OdpsDynamicTableSource.class)) return null;
     var type = FlinkTypeFactory$.MODULE$.toLogicalRowType(scan.getRowType());
-    var source = source(table, type, null);
+    var source = source(table, type, null, true);
     if (source == null) return null;
     return (planner, input, output, rows) -> source.addTo(planner.getExecEnv(), "NativeOdpsSource");
   }
@@ -155,7 +156,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
       return null;
     }
     var type = FlinkTypeFactory$.MODULE$.toLogicalRowType(scan.getRowType());
-    var source = source(scan.getTable().unwrap(TableSourceTable.class), type, watermark);
+    var source = source(scan.getTable().unwrap(TableSourceTable.class), type, watermark, false);
     if (source == null) {
       context.decline("MaxCompute scan has no verified Arrow layout or source mode");
       return null;
@@ -165,7 +166,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
   }
 
   private static OdpsArrowSource<?> source(
-      TableSourceTable table, RowType type, ScanWatermarkSpec watermark) {
+      TableSourceTable table, RowType type, ScanWatermarkSpec watermark, boolean batch) {
     if (type.getFieldCount() == 0
         || type.getChildren().stream().anyMatch(child -> !supportsSourceType(child))) {
       return null;
@@ -197,8 +198,15 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
       var provider = copy.getScanRuntimeProvider(ScanRuntimeProviderContext.INSTANCE);
       if (!(provider instanceof SourceProvider)) return null;
       var delegate = ((SourceProvider) provider).createSource();
-      if (!(delegate instanceof OdpsSourceBase)
-          || delegate.getBoundedness() != Boundedness.BOUNDED) return null;
+      if (!(delegate instanceof OdpsSourceBase)) return null;
+      boolean bounded = delegate.getBoundedness() == Boundedness.BOUNDED;
+      if (!bounded
+          && (batch
+              || !(delegate instanceof ContinuousOdpsSource)
+              || watermark != null
+              || !metadata.isEmpty())) {
+        return null;
+      }
       var limit = (Long) field(copy, "limit");
       return new OdpsArrowSource<>(
           (OdpsSourceBase<?>) delegate,
@@ -210,7 +218,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
           watermark == null ? -1 : watermark.rowtimeIndex,
           watermark == null ? null : watermark.expression,
           watermark == null ? 0 : watermark.idleTimeoutMillis,
-          limit != null && limit >= 0 ? limit : null,
+          bounded && limit != null && limit >= 0 ? limit : null,
           watermark != null && watermark.emitOnEvent,
           alignment);
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {

@@ -432,6 +432,23 @@ SDK's Arrow IPC upload buffer. These measurements describe the local SQL
 pipeline and append emulator. Physical bucket planning and service throughput
 need live qualification.
 
+## Continuous version discovery
+
+A release build on Flink 1.18.1 and JDK 17 processed 8,192 ordered CDC events
+across two version windows and verified the key, value and row kind of every
+event. A loopback fixture supplied the version number and Storage CDC payload.
+The released connector ran its SQL version lookups, split assignment and Arrow
+readers. Each route ran one warmup, three alternating timed trials and a
+separate JFR trial. Medians from SQL submission through collection of the last
+event were 617 ms for stock Flink (610–630 ms), 633 ms with the stock source
+and native planner (620–645 ms), and 629 ms with the native source (622–652 ms).
+
+The previous route had 32 allocation samples in row-to-Arrow conversion.
+The native source fed the calculation directly in Arrow and had zero
+row-to-Arrow samples. JFR sampled conversions at the Flink SQL collection
+boundary. The run describes local pipeline behavior. Live MaxCompute CDC and
+service throughput require separate qualification.
+
 ## Source disk spill
 
 Projected SQL reads with the SDK spill memory capacity set to zero produce the
