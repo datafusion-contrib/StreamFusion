@@ -295,7 +295,7 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
       FieldVector vector, int row, LogicalType type, TimestampAccessor timestamps) {
     if (vector.isNull(row)) return null;
     if (timestamps != null) return timestamps.getTimestamp(row);
-    if (type.isAnyOf(LogicalTypeRoot.CHAR, LogicalTypeRoot.VARCHAR)) {
+    if (type.is(LogicalTypeRoot.CHAR) || type.is(LogicalTypeRoot.VARCHAR)) {
       return asString((BaseVariableWidthVector) vector, row);
     }
     if (vector instanceof DateDayVector) return ((DateDayVector) vector).get(row);

@@ -133,6 +133,13 @@ samples included the SDK Arrow writer. The runtime recorded no row/Arrow transpo
 The planner still resolved the stock scan's metadata while explaining the native source.
 This short correctness workload provides stack evidence.
 
+A 25-second JDK 17 recording during the emulator adapter suite sampled 28
+allocations on native reader stacks, 57 on append writer stacks and 204 on
+staged upsert writer stacks. The bucket shuffle capture included two allocation
+samples for the temporary logical-type enum array used to identify string keys.
+Direct type comparisons remove that allocation from each non-null scalar key
+check. Routing parity checks use the released partition and bucket selector.
+
 ## Shared streaming upsert profile
 
 A short JDK 17 Flight Recorder run covered two-bucket writes, periodic checkpoints,
