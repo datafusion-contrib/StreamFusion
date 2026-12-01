@@ -168,7 +168,7 @@ class OdpsSqlIT {
   }
 
   @Test
-  void tunnelPartitionsKeepBatchesColumnarInCoordinatedAndStandaloneModes() throws Exception {
+  void tunnelPartitionsKeepBatchesColumnarThroughRoutingAndWrites() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -176,12 +176,14 @@ class OdpsSqlIT {
     try {
       sql(odps, "CREATE TABLE " + source + "(id BIGINT, ds STRING)");
       sql(odps, "INSERT INTO " + source + " VALUES (1,'a'),(2,'b'),(3,NULL),(4,'')");
-      for (boolean standalone : List.of(false, true)) {
-        String target = base + "_" + standalone;
+      for (String mode : List.of("coordinated", "standalone", "grouped")) {
+        boolean standalone = mode.equals("standalone");
+        boolean group = mode.equals("grouped");
+        String target = base + "_" + mode;
         try {
           sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY(ds STRING)");
           var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
-          runtime.setParallelism(1);
+          runtime.setParallelism(group ? 2 : 1);
           var tables = StreamTableEnvironment.create(runtime);
           var planner = NativePlanner.install(tables);
           tables.executeSql(
@@ -195,6 +197,8 @@ class OdpsSqlIT {
                   + "'insert.arrow-writer.enable'='true','sink.partition.default-value'='missing',"
                   + "'sink.standalone.enable'='"
                   + standalone
+                  + "','sink.group-partition.enable'='"
+                  + group
                   + "')");
           String insert = "INSERT INTO dst SELECT id,ds FROM src";
           String plan = tables.explainSql(insert);

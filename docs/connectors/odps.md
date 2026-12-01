@@ -43,12 +43,13 @@ deletes, and routing parity with the stock partition/bucket selector. Published 
 partitioned primary-key writes through the real-time Storage API. A test against MaxCompute
 is needed to qualify that combination. The adapter retains the stock Cloud SDK writer lifecycle.
 
-Coordinated and standalone INSERT support unpartitioned, static and dynamic string-partition
-Tunnel writes when `'insert.arrow-writer.enable' = 'true'`. The adapter groups dynamic partitions
-as Arrow batches and feeds those batches into the released Tunnel writer. It retains the
-mode's session, block and checkpoint lifecycle.
+Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel writer when
+`'insert.arrow-writer.enable' = 'true'`. Coordinated, standalone and grouped modes retain
+the released connector's session, block and checkpoint lifecycle. Grouped mode sends each
+partition's Arrow batch to its assigned writer in one shuffle. The writer reads the partition
+from the first batch position.
 
-Grouped Tunnel, file-cache and Streaming Tunnel writers, partial-column mutations, and
+File-cache and Streaming Tunnel writers, partial-column mutations, and
 unsupported Flink length or null policies use stock execution. The real-time writer has
 the same at-least-once delivery as the released real-time path. SDK IPC serialization, compression and transport allocate their output buffers. The
 Arrow handoff retains compatible arrays, while physical conversion and bucket gathering

@@ -1,20 +1,15 @@
 package tech.streamfusion.odps;
 
-import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
 import flink.connector.odps.com.aliyun.odps.table.configuration.WriterOptions;
 import flink.connector.odps.com.aliyun.odps.table.write.BatchWriter;
 import flink.connector.odps.com.aliyun.odps.table.write.WriterAttemptId;
 import flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import org.apache.arrow.vector.VarCharVector;
 import org.apache.flink.odps.sink.common.AbstractWriteOperator;
 import org.apache.flink.odps.sink.common.AbstractWriteOperatorFactory;
 import org.apache.flink.odps.sink.common.OdpsWriteCoordinatorProvider;
@@ -82,10 +77,7 @@ public final class OdpsTunnelArrowWriter {
     private static final long MAILBOX_YIELD_ROWS = 10_000;
 
     private final boolean standalone;
-    private final String partitionPrefix;
-    private final String defaultPartition;
-    private final List<String> partitionFields;
-    private final int[] partitionOrdinals;
+    private final OdpsTunnelPartitions partitioning;
 
     private transient Map<String, PartitionBatches> partitions;
     private transient long pendingRows;
@@ -106,17 +98,12 @@ public final class OdpsTunnelArrowWriter {
           builder.getWriteOperationType(),
           builder.getRowType());
       standalone = builder.isStandalone();
-      String configured = builder.getPartition();
-      partitionPrefix = configured == null || configured.isEmpty() ? "" : configured + ",";
-      var fixed =
-          partitionPrefix.isEmpty() ? Set.<String>of() : new PartitionSpec(configured).keys();
-      partitionFields =
-          dataSchema.getPartitionKeys().stream()
-              .filter(name -> !fixed.contains(name))
-              .collect(java.util.stream.Collectors.toList());
-      partitionOrdinals =
-          partitionFields.stream().mapToInt(rowType.getFieldNames()::indexOf).toArray();
-      defaultPartition = builder.getConf().get(OdpsOptions.PARTITION_DEFAULT_VALUE);
+      partitioning =
+          new OdpsTunnelPartitions(
+              rowType,
+              dataSchema.getPartitionKeys(),
+              builder.getPartition(),
+              builder.getConf().get(OdpsOptions.PARTITION_DEFAULT_VALUE));
     }
 
     @Override
@@ -132,66 +119,20 @@ public final class OdpsTunnelArrowWriter {
         root.close();
         return;
       }
-      if (isDynamicPartition) {
-        groupPartitions(root);
-      } else {
+      if (!isDynamicPartition) {
         enqueue(partition, root);
-      }
-    }
-
-    private void groupPartitions(org.apache.arrow.vector.VectorSchemaRoot root) throws IOException {
-      var groups = new LinkedHashMap<String, Integer>();
-      var names = new ArrayList<String>();
-      var destinations = new int[root.getRowCount()];
-      var columns = new VarCharVector[partitionOrdinals.length];
-      boolean owned = true;
-      try {
-        for (int i = 0; i < columns.length; i++) {
-          columns[i] = (VarCharVector) root.getVector(partitionOrdinals[i]);
+      } else if (isGroupPartition) {
+        String key;
+        try {
+          key = partitioning.partitionOfGroupedBatch(root);
+        } catch (RuntimeException | Error failure) {
+          root.close();
+          throw failure;
         }
-        for (int row = 0; row < destinations.length; row++) {
-          String name = partitionFor(columns, row);
-          destinations[row] =
-              groups.computeIfAbsent(
-                  name,
-                  key -> {
-                    names.add(key);
-                    return names.size() - 1;
-                  });
-        }
-        if (names.size() == 1) {
-          owned = false;
-          enqueue(names.get(0), root);
-        } else {
-          OdpsArrowRoutes.split(
-              root,
-              destinations,
-              (group, vectors) -> {
-                try {
-                  enqueue(names.get(group), vectors);
-                } catch (IOException failure) {
-                  throw new UncheckedIOException(failure);
-                }
-              });
-        }
-      } catch (UncheckedIOException failure) {
-        throw failure.getCause();
-      } finally {
-        if (owned) root.close();
+        enqueue(key, root);
+      } else {
+        partitioning.group(root, this::enqueue);
       }
-    }
-
-    private String partitionFor(VarCharVector[] columns, int row) {
-      var spec = new StringBuilder(partitionPrefix);
-      for (int i = 0; i < columns.length; i++) {
-        if (i != 0) spec.append(',');
-        var value = columns[i].getObject(row);
-        spec.append(partitionFields.get(i))
-            .append("='")
-            .append(value == null || value.getLength() == 0 ? defaultPartition : value.toString())
-            .append('\'');
-      }
-      return spec.toString();
     }
 
     private void enqueue(String key, org.apache.arrow.vector.VectorSchemaRoot root)
@@ -200,7 +141,7 @@ public final class OdpsTunnelArrowWriter {
       batch.pending.addLast(root);
       pendingRows += root.getRowCount();
       if (!sessionRequest.containsKey(key)) {
-        if (standalone) bootstrapForGroupPartition(key);
+        if (standalone || isGroupPartition) bootstrapForGroupPartition(key);
         else sendBootstrapEvent(key);
       }
       if (ready(key)) {

@@ -36,6 +36,7 @@ import tech.streamfusion.compat.FlinkCompat;
 import tech.streamfusion.odps.OdpsArrowSink;
 import tech.streamfusion.odps.OdpsBucketRouter;
 import tech.streamfusion.odps.OdpsTunnelArrowWriter;
+import tech.streamfusion.odps.OdpsTunnelPartitions;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeConstraintEnforcer;
@@ -160,7 +161,6 @@ final class OdpsSinkPlan {
       if (coordinated) {
         if (operation != WriteOperationType.INSERT
             || options.get(OdpsOptions.SINK_FILE_CACHED_ENABLE)
-            || options.get(OdpsOptions.SINK_GROUP_PARTITION)
             || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
             || !options.get(OdpsOptions.INSERT_ARROW_WRITER_ENABLE)
             || dynamicPartitions.stream()
@@ -179,6 +179,7 @@ final class OdpsSinkPlan {
                 .setPartition(writePartition)
                 .setTableSchema(schema)
                 .setStandAlone(options.get(OdpsOptions.SINK_STANDALONE_ENABLE))
+                .setGroupPartition(options.get(OdpsOptions.SINK_GROUP_PARTITION))
                 .setDynamicPartition(!dynamicPartitions.isEmpty())
                 .setRowType(type)
                 .setWriteOptions(OdpsWriteOptions.builder().build());
@@ -295,6 +296,25 @@ final class OdpsSinkPlan {
               .partitionCustom(new OdpsBucketRouter.Destination(), ArrowBatch::keyGroup);
     }
     if (tunnel != null) {
+      if (tunnel.isGroupPartition() && tunnel.isDynamicPartition()) {
+        var partitioning =
+            new OdpsTunnelPartitions(
+                type,
+                tunnel.getDataSchema().getPartitionKeys(),
+                tunnel.getPartition(),
+                tunnel.getConf().get(OdpsOptions.PARTITION_DEFAULT_VALUE));
+        var grouped =
+            new OneInputTransformation<>(
+                input,
+                "MaxCompute Arrow Partition Router",
+                SimpleOperatorFactory.of(new OdpsTunnelPartitions.Router(partitioning, writers)),
+                ArrowBatchTypeInformation.INSTANCE,
+                input.getParallelism(),
+                false);
+        stream =
+            new DataStream<>(environment, grouped)
+                .partitionCustom(new OdpsBucketRouter.Destination(), ArrowBatch::keyGroup);
+      }
       var upload =
           new OneInputTransformation<>(
               stream.getTransformation(),
