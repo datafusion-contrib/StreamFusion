@@ -1,7 +1,9 @@
 package tech.streamfusion.planner.stream;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.List;
+import java.util.Properties;
 import java.util.Set;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.configuration.Configuration;
@@ -32,6 +34,8 @@ import tech.streamfusion.planner.common.StreamRule;
 
 /** Optional MaxCompute plans based on the released connector's SQL runtime providers. */
 public final class OdpsPlannerExtension implements NativePlannerExtension {
+  private static final boolean VERIFIED_CONNECTOR = verifiedConnector();
+
   private static final Set<LogicalTypeRoot> SCALAR_LAYOUTS =
       Set.of(
           LogicalTypeRoot.BOOLEAN,
@@ -244,7 +248,21 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
   }
 
   private static boolean enabled() {
-    return Boolean.parseBoolean(System.getProperty("streamfusion.odps.enabled", "true"));
+    return VERIFIED_CONNECTOR
+        && Boolean.parseBoolean(System.getProperty("streamfusion.odps.enabled", "true"));
+  }
+
+  private static boolean verifiedConnector() {
+    try (var resource =
+        OdpsDynamicTableSource.class.getResourceAsStream(
+            "/META-INF/maven/com.aliyun.odps/flink-connector-maxcompute/pom.properties")) {
+      if (resource == null) return false;
+      var properties = new Properties();
+      properties.load(resource);
+      return "1.0.0-1.17".equals(properties.getProperty("version"));
+    } catch (IOException unavailable) {
+      return false;
+    }
   }
 
   private static Object field(OdpsDynamicTableSource owner, String name)

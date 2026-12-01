@@ -10,6 +10,7 @@ import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import org.apache.flink.odps.sink.common.AbstractWriteFunction;
 import org.apache.flink.odps.sink.common.AbstractWriteOperator;
 import org.apache.flink.odps.sink.common.AbstractWriteOperatorFactory;
 import org.apache.flink.odps.sink.common.OdpsWriteCoordinatorProvider;
@@ -39,7 +40,11 @@ public final class OdpsTunnelArrowWriter {
     private final OdpsWriteOperatorFactoryBuilder builder;
 
     Factory(OdpsWriteOperatorFactoryBuilder builder) {
-      super(builder.getConf(), new Operator(new ArrowInsert(builder)));
+      super(
+          builder.getConf(),
+          builder.isFileCached()
+              ? operator(new OdpsCachedArrowWriter.CachedInsert(builder))
+              : operator(new ArrowInsert(builder)));
       this.builder = builder;
     }
 
@@ -49,17 +54,28 @@ public final class OdpsTunnelArrowWriter {
     }
   }
 
-  private static final class Operator extends AbstractWriteOperator<RowData> {
-    private final ArrowInsert writer;
+  interface BatchWriterFunction extends java.io.Serializable {
+    void write(ArrowBatch batch) throws IOException;
+  }
 
-    Operator(ArrowInsert writer) {
-      super(writer);
+  private static <F extends AbstractWriteFunction<RowData> & BatchWriterFunction> Operator operator(
+      F writer) {
+    return new Operator(writer, writer);
+  }
+
+  private static final class Operator extends AbstractWriteOperator<RowData> {
+    private final BatchWriterFunction writer;
+
+    Operator(AbstractWriteFunction<RowData> function, BatchWriterFunction writer) {
+      super(function);
       this.writer = writer;
     }
 
     @Override
     public void open() throws Exception {
       super.open();
+      TaskOffHeapMemory.initialize(
+          getRuntimeContext().getTaskManagerRuntimeInfo().getConfiguration());
       TaskOffHeapMemory.registerMetrics(getMetricGroup());
     }
 
@@ -73,7 +89,7 @@ public final class OdpsTunnelArrowWriter {
     }
   }
 
-  private static final class ArrowInsert extends InsertFunction {
+  private static final class ArrowInsert extends InsertFunction implements BatchWriterFunction {
     private static final long MAILBOX_YIELD_ROWS = 10_000;
 
     private final boolean standalone;
@@ -113,7 +129,8 @@ public final class OdpsTunnelArrowWriter {
       super.open(configuration);
     }
 
-    void write(ArrowBatch batch) throws IOException {
+    @Override
+    public void write(ArrowBatch batch) throws IOException {
       var root = batch.root();
       if (root.getRowCount() == 0) {
         root.close();

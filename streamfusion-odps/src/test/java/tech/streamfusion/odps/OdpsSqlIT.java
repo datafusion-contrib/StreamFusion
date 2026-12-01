@@ -9,7 +9,14 @@ import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import flink.connector.odps.com.aliyun.odps.account.AliyunAccount;
 import flink.connector.odps.com.aliyun.odps.task.SQLTask;
 import flink.connector.odps.com.aliyun.odps.tunnel.TableTunnel;
+import flink.connector.odps.com.google.gson.JsonParser;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -18,6 +25,7 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 import tech.streamfusion.planner.NativePlanner;
 
 @Timeout(120)
@@ -351,7 +359,8 @@ class OdpsSqlIT {
   }
 
   @Test
-  void tunnelPartitionsKeepBatchesColumnarThroughRoutingAndWrites() throws Exception {
+  void tunnelPartitionsKeepBatchesColumnarThroughRoutingAndWrites(@TempDir Path directory)
+      throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -359,12 +368,27 @@ class OdpsSqlIT {
     try {
       sql(odps, "CREATE TABLE " + source + "(id BIGINT, ds STRING)");
       sql(odps, "INSERT INTO " + source + " VALUES (1,'a'),(2,'b'),(3,NULL),(4,'')");
-      for (String mode : List.of("coordinated", "standalone", "grouped")) {
+      for (String mode :
+          List.of("coordinated", "standalone", "grouped", "cached", "grouped_cached")) {
         boolean standalone = mode.equals("standalone");
-        boolean group = mode.equals("grouped");
+        boolean group = mode.startsWith("grouped");
+        boolean cached = mode.endsWith("cached");
         String target = base + "_" + mode;
+        String fault = "/__test/faults/" + target;
         try {
           sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY(ds STRING)");
+          if (cached) {
+            control(
+                endpoint,
+                fault,
+                "PUT",
+                "{\"match\":{\"plane\":\"tunnel\",\"object\":\"upload\",\"action\":\"write\","
+                    + "\"project\":\"test_project\",\"table\":\""
+                    + target
+                    + "\"},"
+                    + "\"effect\":{\"type\":\"http_error\",\"status\":503,"
+                    + "\"code\":\"ServiceUnavailable\"},\"times\":1,\"ttl_seconds\":60}");
+          }
           var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
           runtime.setParallelism(group ? 2 : 1);
           var tables = StreamTableEnvironment.create(runtime);
@@ -382,22 +406,59 @@ class OdpsSqlIT {
                   + standalone
                   + "','sink.group-partition.enable'='"
                   + group
+                  + "','sink.file-cached.enable'='"
+                  + cached
+                  + "','sink.file-cached.writer.num'='1','sink.retry.delay'='10',"
+                  + "'sink.file-cached.tmp.dirs'='"
+                  + directory
                   + "')");
           String insert = "INSERT INTO dst SELECT id,ds FROM src";
           String plan = tables.explainSql(insert);
           assertArrowPlan(plan, planner.explainSummary());
           assertTrue(plan.contains("transport=[Tunnel]"), plan);
+          if (cached) assertTrue(plan.contains("fileCached=[true]"), plan);
           tables.executeSql(insert).await(60, TimeUnit.SECONDS);
           assertEquals(List.of(1L), readback(odps, endpoint, target, "a"));
           assertEquals(List.of(2L), readback(odps, endpoint, target, "b"));
           assertEquals(List.of(3L, 4L), readback(odps, endpoint, target, "missing"));
+          if (cached) {
+            assertEquals(
+                1,
+                JsonParser.parseString(control(endpoint, fault, "GET", null))
+                    .getAsJsonObject()
+                    .get("hits")
+                    .getAsInt());
+            try (var files = Files.walk(directory)) {
+              assertFalse(
+                  files.anyMatch(path -> path.getFileName().toString().endsWith(".channel")));
+            }
+          }
         } finally {
+          if (cached) control(endpoint, fault, "DELETE", null);
           sql(odps, "DROP TABLE IF EXISTS " + target);
         }
       }
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + source);
     }
+  }
+
+  private static String control(String endpoint, String path, String method, String body)
+      throws Exception {
+    var target = URI.create(endpoint + path);
+    assertEquals("127.0.0.1", target.getHost());
+    var request =
+        HttpRequest.newBuilder(target)
+            .header("Content-Type", "application/json")
+            .method(
+                method,
+                body == null
+                    ? HttpRequest.BodyPublishers.noBody()
+                    : HttpRequest.BodyPublishers.ofString(body))
+            .build();
+    var reply = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    assertTrue(reply.statusCode() >= 200 && reply.statusCode() < 300, reply.body());
+    return reply.body();
   }
 
   private static void execute(

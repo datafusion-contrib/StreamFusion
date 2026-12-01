@@ -91,6 +91,10 @@ final class OdpsSinkPlan {
     return tunnel != null;
   }
 
+  boolean fileCached() {
+    return tunnel != null && tunnel.isFileCached();
+  }
+
   boolean materializes() {
     return materializer != null;
   }
@@ -181,7 +185,6 @@ final class OdpsSinkPlan {
       String writePartition = OdpsUtils.generatePartition(staticPartition);
       if (coordinated) {
         if (operation != WriteOperationType.INSERT
-            || options.get(OdpsOptions.SINK_FILE_CACHED_ENABLE)
             || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
             || !options.get(OdpsOptions.INSERT_ARROW_WRITER_ENABLE)
             || dynamicPartitions.stream()
@@ -200,6 +203,7 @@ final class OdpsSinkPlan {
                 .setPartition(writePartition)
                 .setTableSchema(schema)
                 .setStandAlone(options.get(OdpsOptions.SINK_STANDALONE_ENABLE))
+                .setFileCached(options.get(OdpsOptions.SINK_FILE_CACHED_ENABLE))
                 .setGroupPartition(options.get(OdpsOptions.SINK_GROUP_PARTITION))
                 .setDynamicPartition(!dynamicPartitions.isEmpty())
                 .setRowType(type)
@@ -353,7 +357,7 @@ final class OdpsSinkPlan {
       var upload =
           new OneInputTransformation<>(
               stream.getTransformation(),
-              "NativeOdpsTunnelWriter",
+              tunnel.isFileCached() ? "NativeOdpsCachedTunnelWriter" : "NativeOdpsTunnelWriter",
               OdpsTunnelArrowWriter.factory(tunnel),
               TypeInformation.of(Object.class),
               writers,

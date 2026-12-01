@@ -13,6 +13,7 @@
   <properties>
     <odps.connector.version>1.0.0-1.17</odps.connector.version>
     <native.test.resource.skip>true</native.test.resource.skip>
+    <odps.test.workdir>${project.basedir}</odps.test.workdir>
     <odps.test.reports>${project.build.directory}/surefire-reports</odps.test.reports>
   </properties>
   <dependencies>
@@ -75,7 +76,10 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
-        <configuration><reportsDirectory>${odps.test.reports}</reportsDirectory></configuration>
+        <configuration>
+          <reportsDirectory>${odps.test.reports}</reportsDirectory>
+          <workingDirectory>${odps.test.workdir}</workingDirectory>
+        </configuration>
       </plugin>
     </plugins>
   </build>

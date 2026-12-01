@@ -132,7 +132,8 @@ def run_suite(build_native, classes, modes):
             try:
                 with_emulator(lambda endpoint: command(base + [
                     f"-Dtest={selection}", f"-Demulator.endpoint={endpoint}",
-                    f"-Dodps.test.reports={reports}", f"-Dsf.extraJvmArgs={jvm_arguments}",
+                    f"-Dodps.test.reports={reports}", f"-Dodps.test.workdir={fixture}",
+                    f"-Dsf.extraJvmArgs={jvm_arguments}",
                 ]))
             except subprocess.CalledProcessError:
                 incomplete = True

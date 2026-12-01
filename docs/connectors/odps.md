@@ -51,11 +51,15 @@ Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel w
 `'insert.arrow-writer.enable' = 'true'`. Coordinated, standalone and grouped modes retain
 the released connector's session, block and checkpoint lifecycle. Grouped mode sends each
 partition's Arrow batch to its assigned writer in one shuffle. The writer reads the partition
-from the first batch position.
+from the first batch position. The Arrow file-cache path preserves the released coordinator,
+executor, file rolling and retry protocol. Its spill payload is framed Arrow IPC. The grouped
+and ungrouped emulator fixtures each recover after an injected upload error and verify
+their partitions and spill cleanup.
 
 Top-level NOT NULL ERROR and DROP and Flink 1.18's TRIM_PAD length policy apply to batches
 before routing. TRIM_PAD rewrites affected CHAR, VARCHAR, BINARY and VARBINARY vectors.
-File-cache and Streaming Tunnel writers and partial-column mutations use stock execution. The real-time writer has
+Streaming Tunnel's record packs, explicitly selected record writers, coordinated primary-key
+Tunnel upserts, and partial-column mutations use stock execution. The real-time writer has
 the same at-least-once delivery as the released real-time path. SDK IPC serialization, compression and transport allocate their output buffers. The
 Arrow handoff retains compatible arrays, while physical conversion and bucket gathering
 allocate only the vectors or outputs they change.
