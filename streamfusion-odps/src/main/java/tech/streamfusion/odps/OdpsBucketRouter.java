@@ -76,6 +76,7 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
   private transient PartitionBucketStatistics statistics;
   private transient PartitionBucketAssignment pending;
   private transient long lastCheckpoint;
+  private transient int[] fixedPartitionRoutes;
 
   public OdpsBucketRouter(
       RowType schema,
@@ -214,6 +215,11 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
   }
 
   Routing destinations(VectorSchemaRoot root) {
+    boolean fixedPartition =
+        !bucketOnly
+            && partitionPositions.length == 0
+            && assignment instanceof StaticHashAssignmentSource;
+    int[] fixedRoutes = fixedPartition ? fixedPartitionRoutes() : null;
     int[] result = new int[root.getRowCount()];
     var destinations = new ArrayList<Integer>();
     int[] groups = new int[writers];
@@ -240,8 +246,12 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
             converted == null ? 0 : TypeHasher.hash(keyTypes[key].getOdpsType(), converted);
       }
       int bucket = TypeHasher.CombineHashVal(hashes) % buckets;
-      int target = bucket % writers;
-      if (!bucketOnly) {
+      int target;
+      if (bucketOnly) {
+        target = bucket % writers;
+      } else if (fixedRoutes != null) {
+        target = fixedRoutes[bucket];
+      } else {
         var key = new PartitionBucketKey(partition(partitions, row), bucket);
         if (statistics != null) statistics.increment(key, 1);
         target = assignment.route(key, writers);
@@ -253,6 +263,17 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
       result[row] = groups[target];
     }
     return new Routing(result, destinations);
+  }
+
+  private int[] fixedPartitionRoutes() {
+    if (fixedPartitionRoutes == null) {
+      var routes = new int[buckets];
+      for (int bucket = 0; bucket < routes.length; bucket++) {
+        routes[bucket] = assignment.route(new PartitionBucketKey(staticPrefix, bucket), writers);
+      }
+      fixedPartitionRoutes = routes;
+    }
+    return fixedPartitionRoutes;
   }
 
   static final class Routing {

@@ -150,6 +150,21 @@ samples for the temporary logical-type enum array used to identify string keys.
 Direct type comparisons remove that allocation from each non-null scalar key
 check. Routing parity checks use the released partition and bucket selector.
 
+## Fixed-partition bucket routing
+
+For a fixed partition, the router caches the released selector's destination for
+each bucket on the first batch. It stores one integer per bucket. Dynamic
+partition routing keeps its checkpoint-aware assignment protocol.
+
+A warmed JDK 17 allocation diagnostic routed 4,194,304 BIGINT keys per trial
+in 65,536-row Arrow batches across 257 buckets and seven writers. In three
+trials per version, median routing-thread allocations fell from 251,712,512
+to 117,456,896 bytes, or about 60 to 28 bytes per key. The destination
+checksum matched in every trial. JFR sampled 92 object arrays and three
+partition/bucket keys on the original routing stack. The lookup capture
+sampled neither. The separate emulator capture sampled 15 native read and
+21 native write allocations across five primary-key SQL cases.
+
 ## Shared streaming upsert profile
 
 A short JDK 17 Flight Recorder run covered two-bucket writes, periodic checkpoints,

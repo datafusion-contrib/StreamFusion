@@ -90,8 +90,10 @@ Arrow write. Tunnel INSERT and cached Tunnel INSERT also use the setting with
 their released writer's flush threshold. A batch within the limit is sent
 directly. Larger ones are sliced within Arrow and kept in order.
 The bucket router reads key vector values using the stock connector's ODPS hash rules and
-groups Arrow batches by writer. The dynamic shuffle uses the released connector's
-assignment coordinator and updates at checkpoint boundaries. When a batch has one destination,
+groups Arrow batches by writer. A fixed partition uses one cached destination
+per bucket, computed by the released selector. The dynamic shuffle uses the
+released connector's assignment coordinator and updates at checkpoint boundaries.
+When a batch has one destination,
 the router forwards the original vectors. Flink's upsert materializer, when required, uses native keyed state and
 Arrow exchanges. Generated ARRAY, ROW and MAP values use Arrow child buffers at the writer.
 
@@ -282,7 +284,11 @@ Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical 
 Partitioned real-time upsert also requires service validation. A direct probe
 with the released Java SDK opened both table-wide and explicitly partition-scoped
 real-time sessions. Both rejected the Arrow upsert at flush with
-`overwrite/upsert requires static partitions`. See the
+`overwrite/upsert requires static partitions`. The SDK uses the `default`
+session ID for real-time writes. The emulator creates that session on the first
+stream request and requires a session-level partition for primary-key mutations.
+The released SDK's stream creation request carries the stream ID, version, and
+delivery mode. Its `withPartition` value stays in the Arrow writer. See the
 [pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0).
 
 The emulator also rejects table DDL with TINYINT, SMALLINT, INT, BIGINT, CHAR or
