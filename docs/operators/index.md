@@ -18,9 +18,10 @@ admitted Doris Arrow writers.
 ## The all-or-nothing island
 
 A query accelerates only if it forms **one fully-columnar island**: every operator but a rowwise
-source/sink runs natively, exchanging Arrow batches, with the row↔Arrow transpose paid once at
-each host edge and never between native operators. **One unsupported interior operator drags the
-whole query back to Flink** — there's no partial acceleration of a single query. Use
+source (any input-less leaf, including a constant `VALUES` relation) or sink runs natively,
+exchanging Arrow batches, with the row↔Arrow transpose paid once at each host edge and never
+between native operators. **One unsupported interior operator drags the whole query back to
+Flink** — there's no partial acceleration of a single query. Use
 `NativePlanner.explain(...)` to see the recorded reasons for a given plan. Completed planning
 passes also log concrete fallback reasons at INFO by default, including the Flink 2.2 stock
 compiled-plan lowering path. Identical reasons within a pass are combined with their occurrence
