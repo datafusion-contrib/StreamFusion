@@ -7,6 +7,7 @@ import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.sink.AppendTableSink;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableStateManager;
+import org.apache.paimon.flink.sink.CommitterOperatorFactory;
 import org.apache.paimon.flink.sink.FlinkSink;
 import org.apache.paimon.flink.sink.StoreSinkWrite;
 import org.apache.paimon.manifest.ManifestCommittable;
@@ -57,5 +58,16 @@ public final class NativePaimonAppendSink extends AppendTableSink<BucketedArrowB
   @Override
   protected CommittableStateManager<ManifestCommittable> createCommittableStateManager() {
     return createRestoreOnlyCommittableStateManager(table);
+  }
+
+  @Override
+  protected CommitterOperatorFactory<Committable, ManifestCommittable>
+      createCommitterOperatorFactory(
+          boolean streamingCheckpointEnabled, String commitUser, @Nullable Long endInputWatermark) {
+    if (!streamingCheckpointEnabled) {
+      return super.createCommitterOperatorFactory(false, commitUser, endInputWatermark);
+    }
+    return new NativePaimonAppendCommitter.Factory(
+        table, commitUser, createCommittableStateManager(), endInputWatermark);
   }
 }

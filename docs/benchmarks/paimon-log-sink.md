@@ -158,8 +158,21 @@ array operation.
 In the final four-writer check with four active partitions and one-second checkpoints,
 one upstream `a11ca1203` trial read back 3,994,304 of 4,000,000 rows. The next three
 upstream native jobs, three stock Flink jobs, and three jobs with both changes passed
-exact readback. The readback discrepancy remains unexplained. The follow-up's speed
-measurement is the isolated Calc result above.
+exact readback. The data files from the discrepant trial had already been deleted.
+
+A controlled repeat on `a11ca1203` staggered writer completion and delivered an older
+checkpoint completion after end-of-input, before the final checkpoint. It read back
+3,957,719 rows. Parquet footers accounted for all 4,000,000 rows, and four files omitted
+from the committed snapshot contained exactly the 42,281 missing IDs. A two-row test
+reproduced the same commit ordering in released Paimon 2.1.0. Paimon published the
+early writers' files under the terminal commit identifier. When the remaining writer's
+files arrived under that same identifier, commit deduplication skipped them.
+
+The native Paimon 2.x append sink now commits early writer files with the checkpoint
+that captured them and publishes the terminal commit after the checkpoint covering
+the full input completes. All three four-million-row repeats with the forced checkpoint
+order passed exact readback with the fix. The follow-up's speed measurement is the
+isolated Calc result above.
 
 The corrected build passed 18 focused Flink 1.18 checks and 46 Flink 2.2 checks,
 including dynamic partition routing, append checkpoint recovery, and Parquet writer

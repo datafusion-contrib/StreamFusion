@@ -169,6 +169,7 @@
                                         <exclude>tech/streamfusion/paimon/PaimonSingleFileWriter.java</exclude>
                                         <exclude>tech/streamfusion/paimon/NativeAppendSinkWrite.java</exclude>
                                         <exclude>tech/streamfusion/paimon/NativeKeyValueSinkWrite.java</exclude>
+                                        <exclude>tech/streamfusion/paimon/NativePaimonAppendCommitter.java</exclude>
                                         <exclude>tech/streamfusion/paimon/NativePaimonAppendSink.java</exclude>
                                         <exclude>tech/streamfusion/paimon/NativePaimonBucketAssigner.java</exclude>
                                         <exclude>tech/streamfusion/paimon/NativePaimonBucketSink.java</exclude>
