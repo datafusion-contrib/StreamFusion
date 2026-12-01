@@ -72,10 +72,17 @@ integration test sources by rewriting shaded SDK imports. It runs the same JUnit
 in stock Flink and with StreamFusion and records native MaxCompute nodes in successful jobs.
 It uses a separate loopback-only, digest-pinned emulator per mode.
 
-The complete matrix has coverage gaps. Some upstream cases require the unreleased connector's
-coordinated-writer changes, and its pressure CI uses an emulator build with higher admission
-limits than the published image. The harness reports those failures and preserves the
-original assertions.
+An isolated run of the pinned suite on an earlier integration build ran all 214 invocations
+across 21 classes in each mode. Stock Flink and StreamFusion both passed 210. Two
+`EmulatorYieldMitigationITCase` invocations and two `EmulatorYieldRecoveryITCase`
+invocations timed out in both modes. The released artifact predates the
+[coordinated-writer mailbox fix](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/26ee09e).
+The run recorded 255 native MaxCompute source nodes and 81 native sink nodes in successful
+jobs. The harness retains the original assertions and returns failure for this matrix.
+
+Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
+Partitioned real-time upsert also requires service validation. See the
+[pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0).
 
 The [Arrow schema binding profile](../optimizations/odps-arrow-schema-binding.md) records the
 read and write allocation diagnostic.
