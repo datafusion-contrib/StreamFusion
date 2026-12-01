@@ -126,6 +126,9 @@ The released SQL upsert also accepts `sink.commit.async.enable`,
 `sink.partition.assigner.class`, and `upsert.write.bucket.num` without
 applying them to its write path. Setting any of these options keeps eligible
 cached and uncached upserts on the Arrow path.
+Non-default `upsert.writer.max-retries` selects the released coordinated writer.
+The released writer uses `max(1, retries + 1)` as the multiplier for
+`sink.read.timeout` when setting its Tunnel operation deadline.
 
 Each writer seals its Arrow streams and sends commit metadata before forwarding the
 barrier. The committer waits for every writer to move beyond the epoch and then publishes

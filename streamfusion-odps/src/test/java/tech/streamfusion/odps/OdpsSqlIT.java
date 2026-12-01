@@ -546,21 +546,31 @@ class OdpsSqlIT {
               + keyed
               + "(id BIGINT NOT NULL,v STRING, PRIMARY KEY(id)) PARTITIONED BY(ds STRING)"
               + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
-      var tables = StreamTableEnvironment.create(StreamExecutionEnvironment.getExecutionEnvironment());
+      var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+      runtime.enableCheckpointing(500);
+      var tables = StreamTableEnvironment.create(runtime);
+      tables.getConfig().set("table.dynamic-table-options.enabled", "true");
       NativePlanner.install(tables);
       tables.executeSql(
           "CREATE TABLE src(id BIGINT,v STRING) WITH ("
               + options(endpoint, plain)
               + ",'scan.mode'='bounded','splitstrategy'='BUCKET')");
+      String keyedDdl = "(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
+          + " PARTITIONED BY(ds) WITH (" + options(endpoint, keyed) + ",'sink.operation'='upsert'";
+      tables.executeSql("CREATE TABLE dst" + keyedDdl + ",'sink.coordinator.enable'='false')");
       tables.executeSql(
-          "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
-              + " PARTITIONED BY(ds) WITH ("
-              + options(endpoint, keyed)
-              + ",'sink.coordinator.enable'='false','sink.operation'='upsert')");
+          "CREATE TABLE staged" + keyedDdl + ",'sink.coordinator.enable'='true','sink.parallelism'='1')");
       String scan = tables.explainSql("SELECT id FROM src");
       assertFalse(scan.contains("NativeOdpsSource"), scan);
       String write = tables.explainSql("INSERT INTO dst PARTITION(ds='a') VALUES (1,'value')");
       assertFalse(write.contains("NativeOdpsSink"), write);
+      String staged = "INSERT INTO staged";
+      String values = " PARTITION(ds='a') VALUES (1,'value')";
+      String arrow = tables.explainSql(staged + values);
+      assertTrue(arrow.contains("transport=[Checkpointed Storage]"), arrow);
+      String deadline =
+          tables.explainSql(staged + " /*+ OPTIONS('upsert.writer.max-retries'='1') */" + values);
+      assertFalse(deadline.contains("NativeOdpsSink"), deadline);
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + keyed);
       sql(odps, "DROP TABLE IF EXISTS " + plain);
