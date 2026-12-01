@@ -296,11 +296,7 @@ public final class OdpsTransactionalUpsertSink
                     .withAutoFlushEnabled(false)
                     .build();
         try (var template = writer.createVectorSchemaRoot()) {
-          return new Upload(
-              staged,
-              writer,
-              new OdpsArrowBuffers.ExportPlan(
-                  template.getSchema(), writer.getAllocator(), type.getFieldNames(), type, Set.of(), ""));
+          return new Upload(staged, writer, OdpsArrowBuffers.ExportPlan.forWholeRow(template, type));
         }
       } catch (RuntimeException failure) {
         if (writer != null) {

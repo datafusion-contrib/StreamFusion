@@ -261,6 +261,15 @@ final class OdpsSinkPlan {
           throw new IllegalArgumentException(
               "MaxCompute UPSERT requires a backing primary-key table");
         }
+        var fields = type.getFieldNames();
+        var bucketKeys = share ? table.getClusterInfo().getClusterCols() : List.<String>of();
+        if (!fields.containsAll(primary)
+            || !fields.containsAll(bucketKeys)
+            || schema.getColumns().stream()
+                .anyMatch(column -> !column.isNullable() && !fields.contains(column.getName()))) {
+          throw new IllegalArgumentException(
+              "MaxCompute Arrow UPSERT requires the warehouse keys and non-null columns");
+        }
         var partitioning =
             dynamic
                 ? new OdpsTunnelPartitions(
@@ -270,7 +279,7 @@ final class OdpsSinkPlan {
             sharing != Sharing.LOCAL
                 ? new Route(
                     schema.getColumns(),
-                    table.getClusterInfo().getClusterCols(),
+                    bucketKeys,
                     partitions,
                     staticPartition,
                     options.get(OdpsOptions.PARTITION_DEFAULT_VALUE),

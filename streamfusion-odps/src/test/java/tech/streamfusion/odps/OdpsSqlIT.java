@@ -1410,6 +1410,75 @@ class OdpsSqlIT {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({"false,1,false", "false,2,false", "true,1,true"})
+  void coordinatedUpsertReplacesOmittedColumns(
+      boolean streaming, int writers, boolean cached, @TempDir Path spill) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_src";
+    String stock = base + "_stock";
+    String arrow = base + "_arrow";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,qty BIGINT)");
+      sql(odps, "INSERT INTO " + source + " VALUES (1,70),(2,80)");
+      var tunnel = new TableTunnel(odps);
+      tunnel.setEndpoint(endpoint);
+      for (String target : List.of(stock, arrow)) {
+        boolean nativeRun = target.equals(arrow);
+        sql(odps, "CREATE TABLE " + target
+            + "(id BIGINT NOT NULL,note STRING,qty BIGINT,tags ARRAY<BIGINT>,PRIMARY KEY(id))"
+            + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+        sql(odps, "INSERT INTO " + target
+            + " VALUES (1,'old',7,ARRAY(19)),(3,'keep',4,ARRAY(31))");
+        TableEnvironment tables;
+        if (streaming) {
+          var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+          runtime.setParallelism(writers);
+          runtime.enableCheckpointing(60_000);
+          var stream = StreamTableEnvironment.create(runtime);
+          if (nativeRun) NativePlanner.install(stream);
+          tables = stream;
+        } else {
+          tables = createSqlTables(false, nativeRun);
+          tables.getConfig().set("parallelism.default", Integer.toString(writers));
+        }
+        tables.executeSql("CREATE TABLE src(id BIGINT NOT NULL,qty BIGINT) WITH ("
+            + options(endpoint, source) + ",'scan.mode'='bounded')");
+        tables.executeSql("CREATE TABLE dst(id BIGINT NOT NULL,qty BIGINT,"
+            + "PRIMARY KEY(id) NOT ENFORCED) WITH (" + options(endpoint, target)
+            + ",'sink.operation'='upsert','sink.parallelism'='" + writers + "'"
+            + (cached ? upsertSpillOptions(spill.resolve(target), 1)
+                + ",'sink.file-cached.writer.num'='1'" : "")
+            + ")");
+        String query = "INSERT INTO dst SELECT id,qty FROM src";
+        assertOdpsOperators(tables, query, nativeRun);
+        tables.executeSql(query).await(45, TimeUnit.SECONDS);
+
+        var actual = new HashMap<Long, Row>();
+        var session = tunnel.createDownloadSession("test_project", target);
+        try (var reader = session.openRecordReader(0, session.getRecordCount())) {
+          flink.connector.odps.com.aliyun.odps.data.Record row;
+          while ((row = reader.read()) != null) {
+            var previous = actual.put(
+                row.getBigint(0), Row.of(row.getString(1), row.getBigint(2), row.get(3)));
+            assertNull(previous);
+          }
+        }
+        assertEquals(Map.of(
+            1L, Row.of(null, 70L, null),
+            2L, Row.of(null, 80L, null),
+            3L, Row.of("keep", 4L, List.of(31L))), actual);
+        if (cached && nativeRun) assertSpillClean(spill.resolve(target));
+      }
+    } finally {
+      for (String table : List.of(arrow, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
   @Test
   void checkpointedArrowUpsertCommitsStaticAndGroupedPartitions() throws Exception {
     checkLocalUpsert(null);

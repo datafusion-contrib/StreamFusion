@@ -232,7 +232,7 @@ public final class OdpsTunnelArrowWriter {
               WriterOptions.newBuilder().withSettings(settings).build());
       odpsArrowWriterMap.put(key, writer);
       try (var template = writer.newElement()) {
-        batch.buffers = OdpsArrowBuffers.ExportPlan.forTunnelAppend(template, rowType);
+        batch.buffers = OdpsArrowBuffers.ExportPlan.forWholeRow(template, rowType);
       }
       odpsArrowWriterBlockNumber.put(key, block);
       return writer;

@@ -172,6 +172,14 @@ Coordinated full-row primary-key upserts use checkpointed Arrow Storage batches 
 streaming partition has one writer. This includes a sink with `'sink.parallelism' = '1'` and
 grouped dynamic partitions. Flink's committer reopens each staged session after the
 checkpoint completes and retries a lost commit response against that session.
+A full-row Arrow upsert requires the warehouse keys and non-null columns in the Flink
+declaration. Omitted nullable non-key columns receive null vectors. Replacing a row
+clears the old values in those columns, as the released coordinated writer does.
+Emulator readback matches the stock writer for omitted string and array columns
+with one and two bounded writers and a file-cached streaming writer.
+The release build passed 13 focused adapter cases and the same 19 pinned
+upstream array, partition and upsert cases in stock and StreamFusion.
+All 16 expected native job graph checks passed.
 In batch SQL, the one-writer sink groups keys within each Arrow batch. With
 `sink.group-partition.enable`, the Arrow partition shuffle gives each partition
 to one writer. A bounded CDC fixture sends interleaved changes through both routes.

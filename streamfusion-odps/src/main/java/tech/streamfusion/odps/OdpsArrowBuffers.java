@@ -180,7 +180,7 @@ final class OdpsArrowBuffers {
           false);
     }
 
-    static ExportPlan forTunnelAppend(
+    static ExportPlan forWholeRow(
         flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot template, RowType type) {
       return new ExportPlan(
           template.getSchema(), template.getVector(0).getAllocator(), type.getFieldNames(), type,

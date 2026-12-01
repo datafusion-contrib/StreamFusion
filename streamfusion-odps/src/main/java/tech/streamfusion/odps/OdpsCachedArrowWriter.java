@@ -329,7 +329,7 @@ final class OdpsCachedArrowWriter {
                   WriterAttemptId.of(0),
                   WriterOptions.newBuilder().withSettings(settings).build());
           try (var template = writer.newElement()) {
-            buffers = OdpsArrowBuffers.ExportPlan.forTunnelAppend(template, type);
+            buffers = OdpsArrowBuffers.ExportPlan.forWholeRow(template, type);
           }
         }
         buffers.writeSlices(input, maxBatchRows, writer);

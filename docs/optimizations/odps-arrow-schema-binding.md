@@ -305,6 +305,13 @@ SDK client initialization accounted for most sampled allocations on the checkpoi
 Partition writers and committers now open the client on their first nonempty batch or commit.
 This avoids client setup on idle subtasks. The short correctness runs provide stack evidence.
 
+A separate JDK 17 recording covered three stock and native upsert comparisons
+with omitted nullable warehouse columns. It sampled 15 allocations on Arrow
+reader stacks and three CPU stacks in the staged Arrow writer. The native job
+graphs had no transpose operators, and the recording sampled no runtime
+transpose. The batch planner still built the fallback conversion schema before
+selecting the connector's Arrow reader.
+
 ## Shared batch upsert profile
 
 A JDK 17 Flight Recorder run covered the static and dynamic partition fixtures with two
