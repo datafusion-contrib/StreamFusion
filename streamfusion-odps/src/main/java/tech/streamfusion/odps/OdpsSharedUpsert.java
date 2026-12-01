@@ -417,7 +417,7 @@ final class OdpsSharedUpsert {
         try {
           id = sessions.get(request.partition);
           if (id == null) {
-            id = createSession(request.partition).getId();
+            id = createSession(request.partition, sessions.size()).getId();
             sessions.put(request.partition, id);
           }
         } catch (Exception failure) {
@@ -429,7 +429,9 @@ final class OdpsSharedUpsert {
       });
     }
 
-    final TableWriteSession createSession(String partition) throws OdpsException {
+    final TableWriteSession createSession(String partition, int partitions)
+        throws OdpsException, IOException {
+      sink.checkPartitionLimit(partitions);
       if (client == null) client = sink.createClient();
       if (sink.hasDynamicPartitions() && createdPartitions.get(partition) == null) {
         if (table == null) table = sink.targetTable();
@@ -586,11 +588,12 @@ final class OdpsSharedUpsert {
       }, executor);
     }
 
-    private TableWriteSession reserve(long epoch, String partition) throws OdpsException {
+    private TableWriteSession reserve(long epoch, String partition)
+        throws OdpsException, IOException {
       var lease = leases.computeIfAbsent(epoch, ignored -> new Lease());
       var session = lease.sessions.get(partition);
       if (session == null) {
-        session = createSession(partition);
+        session = createSession(partition, lease.sessions.size());
         lease.sessions.put(partition, session);
       }
       return session;

@@ -214,3 +214,13 @@ verified every written value. Its recording contained 51 source allocation sampl
 and seven Tunnel writer allocation samples. Two CPU samples reached the writer,
 including one when it bound the Arrow schema. No row/Arrow conversion appeared.
 The emulator delay was part of the fixture.
+
+## Dynamic partition limits
+
+A short JDK 17 recording covered the same dynamic partition limit in stock SQL,
+native single-writer SQL, and native shared batch and streaming SQL. The successful
+grouped and ungrouped cases also exercised session reuse. The recording captured
+six allocation samples on the Arrow fetch stack, 78 on the staged Arrow writer,
+and 35 while opening shared sessions. Neither a transpose nor the limit check
+appeared in these sampled stacks. The limit is checked when a new session opens,
+using the number of active sessions already tracked by the writer or coordinator.

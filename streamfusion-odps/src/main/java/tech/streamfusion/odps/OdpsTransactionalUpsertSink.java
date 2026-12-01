@@ -49,6 +49,8 @@ public final class OdpsTransactionalUpsertSink
   private final RowType type;
   private final String staticPartition;
   private final OdpsTunnelPartitions dynamicPartitions;
+  private final int dynamicPartitionLimit;
+  private final boolean groupedPartitions;
   public enum Sharing {
     LOCAL,
     BATCH,
@@ -71,6 +73,8 @@ public final class OdpsTransactionalUpsertSink
     this.type = type;
     this.staticPartition = staticPartition;
     this.dynamicPartitions = dynamicPartitions;
+    dynamicPartitionLimit = options.get(OdpsOptions.SINK_DYNAMIC_PARTITION_LIMIT);
+    groupedPartitions = options.get(OdpsOptions.SINK_GROUP_PARTITION);
     this.sharing = sharing;
   }
 
@@ -168,6 +172,12 @@ public final class OdpsTransactionalUpsertSink
     return dynamicPartitions != null;
   }
 
+  void checkPartitionLimit(int partitions) throws IOException {
+    if (hasDynamicPartitions() && !groupedPartitions && partitions >= dynamicPartitionLimit) {
+      throw new IOException("Dynamic partition limit: " + dynamicPartitionLimit);
+    }
+  }
+
   @FunctionalInterface
   interface SessionLookup {
     String get(String partition) throws IOException;
@@ -237,8 +247,11 @@ public final class OdpsTransactionalUpsertSink
         if (count == 0) return;
         var upload = active.get(partition);
         if (upload == null) {
-          if (sharedSession == null && dynamicPartitions != null && !created.contains(partition)) {
-            ensurePartition(partition);
+          if (sharedSession == null) {
+            checkPartitionLimit(active.size());
+            if (dynamicPartitions != null && !created.contains(partition)) {
+              ensurePartition(partition);
+            }
           }
           upload = open(partition);
           active.put(partition, upload);

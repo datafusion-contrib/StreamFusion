@@ -71,6 +71,11 @@ partition the writer requests a session on first use in each epoch. Flink's coor
 RPC can return the shared session ID while the checkpoint holds operator events.
 Subsequent batches reuse the open Arrow stream. The coordinator caches successful
 partition creation to avoid repeating catalog calls for recently used partitions.
+Ungrouped upserts enforce `sink.dynamic-partition.limit` when they open a new dynamic
+partition session. The limit defaults to 100 distinct partitions per bounded batch or
+streaming checkpoint epoch. Grouped writes use the released connector's grouping
+semantics. The emulator tests cover rejection before publication and successful
+reuse at the configured limit.
 
 Each writer seals its Arrow streams and sends commit metadata before forwarding the
 barrier. The committer waits for every writer to move beyond the epoch and then publishes

@@ -43,6 +43,7 @@ import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
+import org.apache.flink.util.ExceptionUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -260,7 +261,8 @@ class OdpsSqlIT {
                   + options(endpoint, target)
                   + ",'sink.coordinator.enable'='true','sink.operation'='upsert',"
                   + (grouped
-                      ? "'sink.group-partition.enable'='true','sink.parallelism'='2'"
+                      ? "'sink.group-partition.enable'='true','sink.parallelism'='2',"
+                          + "'sink.dynamic-partition.limit'='1'"
                       : "'sink.parallelism'='1'")
                   + (spill == null ? "" : upsertSpillOptions(spill, 1))
                   + ")");
@@ -282,6 +284,76 @@ class OdpsSqlIT {
                   .getAsJsonObject().get("hits").getAsInt());
         } finally {
           control(endpoint, fault, "DELETE", null);
+          sql(odps, "DROP TABLE IF EXISTS " + target);
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
+  void coordinatedUpsertRejectsDynamicPartitionsBeyondTheConfiguredLimit() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_input";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,v STRING,ds STRING)");
+      sql(odps, "INSERT INTO " + source + " VALUES (1,'left','a'),(2,'right','b')");
+      for (String mode : List.of("stock", "local", "batch", "streaming")) {
+        String target = base + "_" + mode;
+        try {
+          sql(
+              odps,
+              "CREATE TABLE " + target + "(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id))"
+                  + " PARTITIONED BY(ds STRING)"
+                  + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+          sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='a') PARTITION(ds='b')");
+          boolean shared = mode.equals("batch") || mode.equals("streaming");
+          int writers = shared ? 2 : 1;
+          org.apache.flink.table.api.TableEnvironment tables;
+          if (mode.equals("batch")) {
+            var config = new Configuration();
+            config.setString("table.exec.resource.default-parallelism", "2");
+            tables = NativePlannerTestEnvironment.createBatch(config);
+          } else {
+            var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+            runtime.setParallelism(writers);
+            runtime.setRestartStrategy(RestartStrategies.noRestart());
+            if (shared) runtime.enableCheckpointing(60_000);
+            var streamTables = StreamTableEnvironment.create(runtime);
+            if (!mode.equals("stock")) NativePlanner.install(streamTables);
+            tables = streamTables;
+          }
+          tables.executeSql(
+              "CREATE TABLE src(id BIGINT,v STRING,ds STRING) WITH ("
+                  + options(endpoint, source)
+                  + ",'scan.mode'='bounded')");
+          tables.executeSql(
+              "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
+                  + " PARTITIONED BY(ds) WITH ("
+                  + options(endpoint, target)
+                  + ",'sink.coordinator.enable'='true','sink.operation'='upsert',"
+                  + "'sink.dynamic-partition.limit'='1','sink.parallelism'='" + writers + "')");
+          String insert = "INSERT INTO dst SELECT id,v,ds FROM src";
+          String plan = tables.explainSql(insert);
+          if (mode.equals("batch")) {
+            assertTrue(plan.contains("NativeConnectorSink"), plan);
+          } else if (!mode.equals("stock")) {
+            assertTrue(plan.contains("NativeOdpsSink"), plan);
+            assertEquals(shared, plan.contains("sharedSessions=[true]"), plan);
+          }
+          var failure =
+              assertThrows(Exception.class, () -> tables.executeSql(insert).await(20, TimeUnit.SECONDS));
+          assertTrue(
+              ExceptionUtils.findThrowableWithMessage(failure, "Dynamic partition limit: 1")
+                  .isPresent(),
+              () -> mode + " did not reject the extra partition: "
+                  + ExceptionUtils.stringifyException(failure));
+          assertEquals(List.of(), readKeyValues(odps, endpoint, target, "a"));
+          assertEquals(List.of(), readKeyValues(odps, endpoint, target, "b"));
+        } finally {
           sql(odps, "DROP TABLE IF EXISTS " + target);
         }
       }
@@ -722,7 +794,7 @@ class OdpsSqlIT {
                   + " PARTITIONED BY(ds) WITH ("
                   + options(endpoint, target)
                   + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2'"
-                  + (dynamic ? "" : ",'sink.partition'='ds=a'")
+                  + (dynamic ? ",'sink.dynamic-partition.limit'='2'" : ",'sink.partition'='ds=a'")
                   + (spill == null ? "" : upsertSpillOptions(spill, 1)) + ")");
           String query = "INSERT INTO dst SELECT id,v,ds FROM src";
           String plan = tables.explainSql(query);
