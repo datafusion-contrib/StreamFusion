@@ -23,7 +23,7 @@ import tech.streamfusion.operator.WatermarkExpression;
  * out-of-orderness ({@code rt} or {@code rt - INTERVAL const}, with a day-time or year-month
  * interval) where the rowtime read from the scan is either a physical timestamp column or {@code
  * TO_TIMESTAMP_LTZ(bigintCol, 3)} (a computed rowtime over epoch millis — the common Kafka-table
- * idiom), periodic emit, no alignment. Flink pushes the table's {@code WATERMARK} clause into a
+ * idiom). Flink pushes the table's {@code WATERMARK} clause into a
  * scan whose connector supports watermark push-down (as Kafka does), so no separate assigner node
  * exists in the plan — whichever operator replaces the scan must regenerate the watermarks or the
  * query never fires its event-time timers. {@link #UNSUPPORTED} marks a watermarked scan outside
@@ -68,7 +68,7 @@ final class ScanWatermarkSpec {
     return of(scan, false);
   }
 
-  static ScanWatermarkSpec of(StreamPhysicalTableSourceScan scan, boolean supportsEventBoundaries) {
+  static ScanWatermarkSpec of(StreamPhysicalTableSourceScan scan, boolean supportsAdvancedWatermarks) {
     TableSourceTable table = scan.getTable().unwrap(TableSourceTable.class);
     if (table == null) {
       return null;
@@ -108,8 +108,8 @@ final class ScanWatermarkSpec {
       options.putAll(hint.get().kvOptions);
     }
     boolean emitOnEvent = "on-event".equalsIgnoreCase(options.get("scan.watermark.emit.strategy"));
-    if ((emitOnEvent && !supportsEventBoundaries)
-        || options.containsKey("scan.watermark.alignment.group")) {
+    if (!supportsAdvancedWatermarks
+        && (emitOnEvent || options.containsKey("scan.watermark.alignment.group"))) {
       return UNSUPPORTED;
     }
     RexNode term = rowtimeOperand(pushed.getWatermarkExpr());

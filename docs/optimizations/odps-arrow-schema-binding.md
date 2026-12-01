@@ -308,3 +308,20 @@ plan had no row/Arrow conversion operators. A JDK 17 recording captured
 29 allocation samples in the native reader and three in the native writer.
 The slice-building stack appeared in one CPU sample and one class-loading
 allocation sample.
+
+## Watermark alignment
+
+A two-reader SQL profile scanned 12,288 rows, ran two-phase event-time window
+aggregation and checked all 8,192 append results in stock and native Flink.
+The two-hour drift control completed in both engines and the native plan
+carried Arrow batches through the shuffle. JFR captured nine CPU samples
+on the native reader stack and six allocation samples on the native writer
+stack. Alignment-related allocation samples in the combined recording were
+mostly Flink coordinator event serialization at the configured 20 ms update
+interval. A separate source operator test verified that the alignment wait
+preserves buffered Arrow output and its checkpoint position.
+
+With the same skew and a 100 ms drift, the stock probe reached its 45-second
+wait limit and the native probe reached its 24-second wait limit. This is
+consistent with the bounded-subtask alignment stall in
+[FLINK-35157](https://issues.apache.org/jira/browse/FLINK-35157), which affects Flink 1.18.1.

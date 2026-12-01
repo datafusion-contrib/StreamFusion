@@ -54,7 +54,11 @@ batch and slices at advances so Flink sees the watermark before any later row. R
 that do not advance it stay together within the SDK batch. A watermark that advances on every
 row produces one-row Arrow batches. Each emitted slice advances the split's checkpoint offset.
 The late-data test matches stock Flink when the strategy is set in the table options or an SQL
-`OPTIONS` hint. Watermark alignment continues to use stock Flink.
+`OPTIONS` hint. The native reader reuses Flink's configured alignment group, drift and update
+interval. A source operator test holds an already buffered Arrow slice at the alignment ceiling,
+checks the checkpoint offset, and resumes from the same slice. Tight alignment on Flink 1.18.1
+can stall bounded jobs with skewed splits in both stock and native execution. Flink tracks the
+finished-subtask limitation in [FLINK-35157](https://issues.apache.org/jira/browse/FLINK-35157).
 
 ## SQL sink
 

@@ -1,6 +1,7 @@
 package tech.streamfusion.odps;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
 import flink.connector.odps.com.aliyun.odps.table.configuration.CompressionCodec;
@@ -15,6 +16,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.flink.api.common.eventtime.Watermark;
+import org.apache.flink.api.common.eventtime.WatermarkAlignmentParams;
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SourceOutput;
@@ -34,6 +36,21 @@ import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.util.OdpsConf;
 import org.apache.flink.runtime.metrics.groups.InternalSourceReaderMetricGroup;
 import org.apache.flink.runtime.metrics.groups.UnregisteredMetricGroups;
+import org.apache.flink.runtime.operators.testutils.MockEnvironment;
+import org.apache.flink.runtime.source.event.AddSplitEvent;
+import org.apache.flink.runtime.source.event.NoMoreSplitsEvent;
+import org.apache.flink.runtime.source.event.WatermarkAlignmentEvent;
+import org.apache.flink.runtime.util.TestingTaskManagerRuntimeInfo;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.operators.SourceOperator;
+import org.apache.flink.streaming.api.operators.SourceOperatorFactory;
+import org.apache.flink.streaming.api.transformations.SourceTransformation;
+import org.apache.flink.streaming.runtime.io.DataInputStatus;
+import org.apache.flink.streaming.runtime.io.PushingAsyncDataInput;
+import org.apache.flink.streaming.runtime.streamrecord.LatencyMarker;
+import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
+import org.apache.flink.streaming.util.AbstractStreamOperatorTestHarness;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.IntType;
@@ -42,6 +59,7 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.SimpleUserCodeClassLoader;
 import org.apache.flink.util.UserCodeClassLoader;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -52,6 +70,68 @@ import tech.streamfusion.operator.WatermarkExpression;
 @Timeout(90)
 class OdpsArrowSourceCheckpointIT {
   private static final long WATERMARK_DELAY_MILLIS = 2;
+  private static final long SPLIT_BYTES = 256L * 1024 * 1024;
+
+  @Test
+  void alignmentHoldsAndResumesBufferedArrowSlices() throws Exception {
+    String endpoint = OdpsSqlIT.endpoint();
+    var odps = OdpsSqlIT.client(endpoint);
+    String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      OdpsSqlIT.sql(odps, "CREATE TABLE " + table + "(id BIGINT)");
+      OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES (100),(20),(30),(40)");
+      var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+      var identifier = TableIdentifier.of("test_project", "default", table);
+      var strategy = OdpsSplitStrategy.BYTE_SIZE;
+      var split = split(connection, identifier, strategy);
+      var alignment = new WatermarkAlignmentParams(2, "odps-alignment-test", 40);
+      var source = source(connection, identifier, strategy, 4, null, true, alignment);
+      var environment = StreamExecutionEnvironment.getExecutionEnvironment();
+      var transform = (SourceTransformation<ArrowBatch, ?, ?>) source.addTo(environment, "test");
+      var watermark = transform.getWatermarkStrategy();
+      var parameters = watermark.getAlignmentParameters();
+      assertEquals("odps-alignment-test", parameters.getWatermarkGroup());
+      assertEquals(2, parameters.getMaxAllowedWatermarkDrift());
+      assertEquals(40, parameters.getUpdateInterval());
+      var taskConfig = new Configuration()
+          .set(TaskManagerOptions.TASK_OFF_HEAP_MEMORY, MemorySize.ofMebiBytes(128));
+      try (var task = MockEnvironment.builder()
+              .setTaskManagerRuntimeInfo(new TestingTaskManagerRuntimeInfo(taskConfig))
+              .build();
+          var harness = new AbstractStreamOperatorTestHarness<ArrowBatch>(
+              new SourceOperatorFactory<>(source, watermark), task)) {
+        harness.open();
+        var operator = (SourceOperator<ArrowBatch, ?>) harness.getOperator();
+        operator.handleOperatorEvent(new AddSplitEvent<>(List.of(split), source.getSplitSerializer()));
+        operator.handleOperatorEvent(new NoMoreSplitsEvent());
+        operator.handleOperatorEvent(new WatermarkAlignmentEvent(97));
+        var output = new BatchOutput(split.getBucketId());
+        while (output.rows.isEmpty()) {
+          operator.getAvailableFuture().get(10, TimeUnit.SECONDS);
+          operator.emitNext(output);
+        }
+        assertEquals(List.of(100L), output.rows);
+        assertEquals(List.of(98L), output.watermarks);
+        var reader = operator.getSourceReader();
+        reader.isAvailable().get(10, TimeUnit.SECONDS);
+        assertFalse(operator.getAvailableFuture().isDone());
+        assertEquals(DataInputStatus.NOTHING_AVAILABLE, operator.emitNext(output));
+        assertEquals(List.of(100L), output.rows);
+        var pending = reader.snapshotState(1);
+        assertEquals(1, pending.size());
+        assertEquals(1, ((OdpsSourceSplit) pending.get(0)).getRecordsToSkip());
+        operator.handleOperatorEvent(new WatermarkAlignmentEvent(98));
+        while (output.rows.size() < 4) {
+          operator.getAvailableFuture().get(10, TimeUnit.SECONDS);
+          operator.emitNext(output);
+        }
+        assertEquals(List.of(100L, 20L, 30L, 40L), output.rows);
+        assertEquals(List.of(1, 3), output.batchSizes);
+      }
+    } finally {
+      OdpsSqlIT.sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
 
   @ParameterizedTest
   @CsvSource({
@@ -68,22 +148,10 @@ class OdpsArrowSourceCheckpointIT {
       OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES (100),(20),(30),(40)");
       var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
       var identifier = TableIdentifier.of("test_project", "default", table);
-      var type = RowType.of(new LogicalType[] {new BigIntType()}, new String[] {"id"});
-      long bytes = 256L * 1024 * 1024;
-      var session =
-          new TableReadSessionBuilder()
-              .identifier(identifier)
-              .requiredDataColumns(List.of("id"))
-              .withSettings(TableUtils.getEnvironmentSettings(connection))
-              .withSplitOptions(strategy.init(bytes).withCrossPartition(false).build())
-              .buildBatchReadSession();
-      var splits = strategy.getSplits(session.getInputSplitAssigner());
-      assertEquals(1, splits.length);
-      var split = new OdpsSourceSplit("test-split", 0, splits[0], session);
+      var split = split(connection, identifier, strategy);
 
       var original =
-          source(connection, identifier, type, strategy, bytes, onEvent ? 4 : 1, splitRowLimit,
-              onEvent);
+          source(connection, identifier, strategy, onEvent ? 4 : 1, splitRowLimit, onEvent, null);
       var first = new BatchOutput(split.getBucketId());
       OdpsSourceSplit checkpoint;
       try (var reader = start(original, split)) {
@@ -99,8 +167,7 @@ class OdpsArrowSourceCheckpointIT {
 
       int restoredBatchRows = splitRowLimit == null ? 3 : 4;
       var restored =
-          source(connection, identifier, type, strategy, bytes, restoredBatchRows, splitRowLimit,
-              onEvent);
+          source(connection, identifier, strategy, restoredBatchRows, splitRowLimit, onEvent, null);
       var remaining = new BatchOutput(checkpoint.getBucketId());
       try (var reader = start(restored, checkpoint)) {
         while (poll(reader, remaining) != InputStatus.END_OF_INPUT) {
@@ -111,7 +178,9 @@ class OdpsArrowSourceCheckpointIT {
           splitRowLimit == null ? List.of(20L, 30L, 40L) : List.of(20L, 30L),
           remaining.rows);
       if (splitRowLimit != null) {
-        var completed = new OdpsSourceSplit("test-split", 0, splits[0], session, splitRowLimit);
+        var completed = new OdpsSourceSplit(
+            split.splitId(), split.getSplitIndex(), split.getSplit(), split.getBatchReadSession(),
+            splitRowLimit);
         try (var reader = start(restored, completed)) {
           var afterLimit = new BatchOutput(completed.getBucketId());
           while (poll(reader, afterLimit) != InputStatus.END_OF_INPUT) {
@@ -125,16 +194,30 @@ class OdpsArrowSourceCheckpointIT {
     }
   }
 
+  private static OdpsSourceSplit split(
+      OdpsConf connection, TableIdentifier table, OdpsSplitStrategy strategy) throws Exception {
+    var session =
+        new TableReadSessionBuilder()
+            .identifier(table)
+            .requiredDataColumns(List.of("id"))
+            .withSettings(TableUtils.getEnvironmentSettings(connection))
+            .withSplitOptions(strategy.init(SPLIT_BYTES).withCrossPartition(false).build())
+            .buildBatchReadSession();
+    var splits = strategy.getSplits(session.getInputSplitAssigner());
+    assertEquals(1, splits.length);
+    return new OdpsSourceSplit("test-split", 0, splits[0], session);
+  }
+
   private static OdpsArrowSource<?> source(
       OdpsConf connection,
       TableIdentifier table,
-      RowType type,
       OdpsSplitStrategy strategy,
-      long bytes,
       int batchRows,
       Long splitRowLimit,
-      boolean onEvent) {
+      boolean onEvent,
+      WatermarkAlignmentParams alignment) {
     var options = new Configuration().set(OdpsOptions.SPLIT_BATCH_READ_SIZE, batchRows);
+    var type = RowType.of(new LogicalType[] {new BigIntType()}, new String[] {"id"});
     var delegate =
         new BatchOdpsSource(
             connection,
@@ -148,7 +231,7 @@ class OdpsArrowSourceCheckpointIT {
             false,
             strategy,
             CompressionCodec.NO_COMPRESSION,
-            bytes,
+            SPLIT_BYTES,
             null,
             ZoneId.of("UTC"));
     var withMetadata =
@@ -166,7 +249,8 @@ class OdpsArrowSourceCheckpointIT {
         WatermarkExpression.subtractMillis(0, WATERMARK_DELAY_MILLIS),
         0,
         splitRowLimit,
-        onEvent);
+        onEvent,
+        alignment);
   }
 
   private static SourceReader<ArrowBatch, OdpsSourceSplit> start(
@@ -224,8 +308,11 @@ class OdpsArrowSourceCheckpointIT {
     }
   }
 
-  private static final class BatchOutput implements ReaderOutput<ArrowBatch> {
+  private static final class BatchOutput
+      implements ReaderOutput<ArrowBatch>, PushingAsyncDataInput.DataOutput<ArrowBatch> {
     private final List<Long> rows = new ArrayList<>();
+    private final List<Long> watermarks = new ArrayList<>();
+    private final List<Integer> batchSizes = new ArrayList<>();
     private final int bucket;
 
     BatchOutput(int bucket) {
@@ -240,6 +327,7 @@ class OdpsArrowSourceCheckpointIT {
     @Override
     public void collect(ArrowBatch batch, long timestamp) {
       try (var root = batch.root()) {
+        batchSizes.add(root.getRowCount());
         var id = (BigIntVector) root.getVector(0);
         var bucketId = (IntVector) root.getVector(1);
         var bucketTime = new TimestampAccessor(root.getVector(2));
@@ -258,6 +346,22 @@ class OdpsArrowSourceCheckpointIT {
         assertEquals(maxRowTime - WATERMARK_DELAY_MILLIS, batch.sourceWatermarkMillis());
       }
     }
+
+    @Override
+    public void emitRecord(StreamRecord<ArrowBatch> record) {
+      collect(record.getValue(), record.getTimestamp());
+    }
+
+    @Override
+    public void emitWatermark(org.apache.flink.streaming.api.watermark.Watermark watermark) {
+      watermarks.add(watermark.getTimestamp());
+    }
+
+    @Override
+    public void emitWatermarkStatus(WatermarkStatus status) {}
+
+    @Override
+    public void emitLatencyMarker(LatencyMarker marker) {}
 
     @Override
     public void emitWatermark(Watermark watermark) {}

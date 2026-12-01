@@ -18,6 +18,13 @@
   </properties>
   <dependencies>
     <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-streaming-java</artifactId>
+      <version>${flink.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
       <groupId>tech.streamfusion</groupId>
       <artifactId>streamfusion-test-utils${streamfusion.artifact.suffix}</artifactId>
       <version>${project.version}</version>

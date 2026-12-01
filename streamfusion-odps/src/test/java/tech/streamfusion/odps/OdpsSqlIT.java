@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.transformations.SourceTransformation;
 import org.apache.flink.api.common.accumulators.LongCounter;
 import org.apache.flink.api.common.functions.RichMapFunction;
 import org.apache.flink.api.common.restartstrategy.RestartStrategies;
@@ -43,6 +44,8 @@ import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.api.internal.TableEnvironmentImpl;
+import org.apache.flink.table.operations.ModifyOperation;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.ExceptionUtils;
 import org.junit.jupiter.api.Test;
@@ -80,9 +83,12 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
-  @CsvSource({"false,false", "true,false", "true,true"})
-  void eventTimeWindowKeepsArrowFromProjectedSourceThroughSink(boolean onEvent, boolean fromHint)
-      throws Exception {
+  @CsvSource({
+    "false,false,false", "true,false,false", "true,true,false",
+    "false,false,true", "true,true,true"
+  })
+  void eventTimeWindowKeepsArrowFromProjectedSourceThroughSink(
+      boolean onEvent, boolean fromHint, boolean aligned) throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -98,6 +104,10 @@ class OdpsSqlIT {
           + "FROM TABLE(TUMBLE(TABLE " + (fromHint ? "timed" : "src")
           + ",DESCRIPTOR(rt),INTERVAL '1' SECOND)) "
           + "GROUP BY k,window_start,window_end";
+      String alignmentOptions = !aligned ? "" :
+          ",'scan.watermark.alignment.group'='" + base + "'"
+              + ",'scan.watermark.alignment.max-drift'='5 s'"
+              + ",'scan.watermark.alignment.update-interval'='20 ms'";
       var expected = onEvent
           ? List.of(List.of(1L, 100L, 10L, 1L), List.of(1L, 1500L, 40L, 1L),
               List.of(2L, 2200L, 300L, 2L))
@@ -119,12 +129,14 @@ class OdpsSqlIT {
                 + ",'scan.mode'='bounded','splitstrategy'='ROW_OFFSET','splitbatchreadsize'='"
                 + (onEvent ? 6 : 2) + "'"
                 + (onEvent && !fromHint ? ",'scan.watermark.emit.strategy'='on-event'" : "")
+                + (fromHint ? "" : alignmentOptions)
                 + ")");
         if (fromHint) {
           tables.getConfig().set("table.dynamic-table-options.enabled", "true");
           tables.executeSql(
               "CREATE TEMPORARY VIEW timed AS SELECT * FROM src "
-                  + "/*+ OPTIONS('scan.watermark.emit.strategy'='on-event') */");
+                  + "/*+ OPTIONS('scan.watermark.emit.strategy'='on-event'" + alignmentOptions
+                  + ") */");
         }
         tables.executeSql(
             "CREATE TABLE dst(k BIGINT,lo BIGINT,total BIGINT,n BIGINT) WITH ("
@@ -133,6 +145,7 @@ class OdpsSqlIT {
         if (planner != null) {
           String plan = tables.explainSql(query);
           assertArrowPlan(plan, planner.explainSummary());
+          if (aligned) assertAlignment(tables, query, base);
           if (!onEvent) {
             assertTrue(plan.contains("NativeColumnarGlobalWindowAggregate"), plan);
             assertTrue(plan.contains("NativeColumnarExchange"), plan);
@@ -158,6 +171,22 @@ class OdpsSqlIT {
         sql(odps, "DROP TABLE IF EXISTS " + table);
       }
     }
+  }
+
+  private static void assertAlignment(StreamTableEnvironment tables, String query, String group) {
+    var planner = ((TableEnvironmentImpl) tables).getPlanner();
+    var insert = (ModifyOperation) planner.getParser().parse(query).get(0);
+    var source =
+        (SourceTransformation<?, ?, ?>) planner.translate(List.of(insert)).stream()
+            .flatMap(sink -> sink.getTransitivePredecessors().stream())
+            .filter(node -> node.getName().equals("NativeOdpsSource"))
+            .findFirst()
+            .orElseThrow();
+    var alignment = source.getWatermarkStrategy().getAlignmentParameters();
+    assertTrue(alignment.isEnabled());
+    assertEquals(group, alignment.getWatermarkGroup());
+    assertEquals(5_000, alignment.getMaxAllowedWatermarkDrift());
+    assertEquals(20, alignment.getUpdateInterval());
   }
 
   @Test

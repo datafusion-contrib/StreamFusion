@@ -7,8 +7,10 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import org.apache.calcite.rel.RelNode;
-import org.apache.flink.api.dag.Transformation;
+import org.apache.flink.api.common.eventtime.WatermarkAlignmentParams;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.Boundedness;
+import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.odps.source.OdpsSourceBase;
@@ -205,7 +207,14 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
           || (split != OdpsSplitStrategy.BYTE_SIZE && split != OdpsSplitStrategy.ROW_OFFSET)) {
         return null;
       }
-      if (watermark != null) copy.applyWatermark(null);
+      WatermarkAlignmentParams alignment = null;
+      if (watermark != null) {
+        var strategy = (WatermarkStrategy<?>) field(copy, "watermarkStrategy");
+        if (strategy == null) return null;
+        var parameters = strategy.getAlignmentParameters();
+        if (parameters.isEnabled()) alignment = parameters;
+        copy.applyWatermark(null);
+      }
       var connection = (OdpsConf) field(copy, "odpsConf");
       var wireOnly = selectRowCountWitness(copy, connection);
       if (wireOnly == null) return null;
@@ -226,7 +235,8 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
           watermark == null ? null : watermark.expression,
           watermark == null ? 0 : watermark.idleTimeoutMillis,
           limit != null && limit >= 0 ? limit : null,
-          watermark != null && watermark.emitOnEvent);
+          watermark != null && watermark.emitOnEvent,
+          alignment);
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {
       return null;
     }

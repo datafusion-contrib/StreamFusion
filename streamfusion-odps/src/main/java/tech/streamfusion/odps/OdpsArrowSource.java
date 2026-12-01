@@ -9,6 +9,7 @@ import flink.connector.odps.com.aliyun.odps.table.read.split.impl.RowRangeInputS
 import flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.List;
@@ -16,6 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.arrow.vector.IntVector;
+import org.apache.flink.api.common.eventtime.WatermarkAlignmentParams;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
@@ -65,6 +67,7 @@ public final class OdpsArrowSource<CheckpointT>
   private final long idleTimeoutMillis;
   private final Long splitRowLimit;
   private final boolean emitOnEvent;
+  private final WatermarkAlignmentParams alignment;
 
   public OdpsArrowSource(
       OdpsSourceBase<CheckpointT> delegate,
@@ -107,6 +110,23 @@ public final class OdpsArrowSource<CheckpointT>
       long idleTimeoutMillis,
       Long splitRowLimit,
       boolean emitOnEvent) {
+    this(delegate, connection, options, rowType, metadata, wireOnlyFields, rowtimeIndex, watermark,
+        idleTimeoutMillis, splitRowLimit, emitOnEvent, null);
+  }
+
+  public OdpsArrowSource(
+      OdpsSourceBase<CheckpointT> delegate,
+      OdpsConf connection,
+      org.apache.flink.configuration.Configuration options,
+      RowType rowType,
+      List<String> metadata,
+      Set<String> wireOnlyFields,
+      int rowtimeIndex,
+      WatermarkExpression watermark,
+      long idleTimeoutMillis,
+      Long splitRowLimit,
+      boolean emitOnEvent,
+      WatermarkAlignmentParams alignment) {
     this.delegate = delegate;
     this.connection = connection;
     this.options = options;
@@ -118,6 +138,7 @@ public final class OdpsArrowSource<CheckpointT>
     this.idleTimeoutMillis = idleTimeoutMillis;
     this.splitRowLimit = splitRowLimit;
     this.emitOnEvent = emitOnEvent;
+    this.alignment = alignment;
   }
 
   public Long splitRowLimit() {
@@ -125,14 +146,17 @@ public final class OdpsArrowSource<CheckpointT>
   }
 
   public Transformation<ArrowBatch> addTo(StreamExecutionEnvironment environment, String name) {
+    var strategy = watermark == null
+        ? WatermarkStrategy.<ArrowBatch>noWatermarks()
+        : NativeSourceWatermarks.strategy(idleTimeoutMillis, emitOnEvent);
+    if (alignment != null) {
+      strategy = strategy.withWatermarkAlignment(
+          alignment.getWatermarkGroup(),
+          Duration.ofMillis(alignment.getMaxAllowedWatermarkDrift()),
+          Duration.ofMillis(alignment.getUpdateInterval()));
+    }
     return environment
-        .fromSource(
-            this,
-            watermark == null
-                ? WatermarkStrategy.noWatermarks()
-                : NativeSourceWatermarks.strategy(idleTimeoutMillis, emitOnEvent),
-            name,
-            ArrowBatchTypeInformation.INSTANCE)
+        .fromSource(this, strategy, name, ArrowBatchTypeInformation.INSTANCE)
         .getTransformation();
   }
 
