@@ -26,6 +26,12 @@ after emitting one row and restores it with a larger SDK batch size. It verifies
 returns each remaining row exactly once. Row-range splits request only the remaining rows from
 the SDK. Byte-size splits skip the completed prefix in Arrow batches.
 
+Flink's unordered `LIMIT` hint caps each bounded Arrow split. Row-offset splits
+request the capped range from MaxCompute, including after a checkpoint restore.
+Byte-size splits stop consuming the response at the cap and trim the last Arrow
+batch if needed. Flink applies the final limit across splits. Ordered limits
+keep their full scan so the sort sees every candidate.
+
 The published emulator covers bounded snapshot reads, including stock parity for bucket
 metadata, partition pruning and the upstream source options suite. Incremental reads, continuous
 discovery and bucket splits stay on the stock path pending service qualification. The stock

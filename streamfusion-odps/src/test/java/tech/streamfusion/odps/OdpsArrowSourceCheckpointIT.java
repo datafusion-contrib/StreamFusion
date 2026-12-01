@@ -41,17 +41,15 @@ import org.apache.flink.util.SimpleUserCodeClassLoader;
 import org.apache.flink.util.UserCodeClassLoader;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.operator.ArrowBatch;
 
 @Timeout(90)
 class OdpsArrowSourceCheckpointIT {
   @ParameterizedTest
-  @EnumSource(
-      value = OdpsSplitStrategy.class,
-      names = {"ROW_OFFSET", "BYTE_SIZE"})
-  void resumesFromTheSerializedSplitOffsetAcrossSdkBatchSizes(OdpsSplitStrategy strategy)
-      throws Exception {
+  @CsvSource({"ROW_OFFSET,", "BYTE_SIZE,", "ROW_OFFSET,3", "BYTE_SIZE,3"})
+  void resumesFromTheSerializedSplitOffsetAcrossSdkBatchSizes(
+      OdpsSplitStrategy strategy, Long splitRowLimit) throws Exception {
     String endpoint = OdpsSqlIT.endpoint();
     var odps = OdpsSqlIT.client(endpoint);
     String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -73,7 +71,7 @@ class OdpsArrowSourceCheckpointIT {
       assertEquals(1, splits.length);
       var split = new OdpsSourceSplit("test-split", 0, splits[0], session);
 
-      var original = source(connection, identifier, type, strategy, bytes, 1);
+      var original = source(connection, identifier, type, strategy, bytes, 1, splitRowLimit);
       var first = new BatchOutput();
       OdpsSourceSplit checkpoint;
       try (var reader = start(original, split)) {
@@ -87,14 +85,28 @@ class OdpsArrowSourceCheckpointIT {
             serializer.deserialize(serializer.getVersion(), serializer.serialize(pending.get(0)));
       }
 
-      var restored = source(connection, identifier, type, strategy, bytes, 3);
+      int restoredBatchRows = splitRowLimit == null ? 3 : 4;
+      var restored =
+          source(connection, identifier, type, strategy, bytes, restoredBatchRows, splitRowLimit);
       var remaining = new BatchOutput();
       try (var reader = start(restored, checkpoint)) {
         while (poll(reader, remaining) != InputStatus.END_OF_INPUT) {
           // The checkpoint falls in the middle of the first SDK batch in this reader.
         }
       }
-      assertEquals(List.of(20L, 30L, 40L), remaining.rows);
+      assertEquals(
+          splitRowLimit == null ? List.of(20L, 30L, 40L) : List.of(20L, 30L),
+          remaining.rows);
+      if (splitRowLimit != null) {
+        var completed = new OdpsSourceSplit("test-split", 0, splits[0], session, splitRowLimit);
+        try (var reader = start(restored, completed)) {
+          var afterLimit = new BatchOutput();
+          while (poll(reader, afterLimit) != InputStatus.END_OF_INPUT) {
+            // A split restored at the cap must finish without emitting more data.
+          }
+          assertEquals(List.of(), afterLimit.rows);
+        }
+      }
     } finally {
       OdpsSqlIT.sql(odps, "DROP TABLE IF EXISTS " + table);
     }
@@ -106,7 +118,8 @@ class OdpsArrowSourceCheckpointIT {
       RowType type,
       OdpsSplitStrategy strategy,
       long bytes,
-      int batchRows) {
+      int batchRows,
+      Long splitRowLimit) {
     var options = new Configuration().set(OdpsOptions.SPLIT_BATCH_READ_SIZE, batchRows);
     var delegate =
         new BatchOdpsSource(
@@ -125,7 +138,7 @@ class OdpsArrowSourceCheckpointIT {
             null,
             ZoneId.of("UTC"));
     return new OdpsArrowSource<>(
-        delegate, connection, options, type, List.of(), Set.of(), -1, null, 0);
+        delegate, connection, options, type, List.of(), Set.of(), -1, null, 0, splitRowLimit);
   }
 
   private static SourceReader<ArrowBatch, OdpsSourceSplit> start(

@@ -60,6 +60,7 @@ public final class OdpsArrowSource<CheckpointT>
   private final int rowtimeIndex;
   private final WatermarkExpression watermark;
   private final long idleTimeoutMillis;
+  private final Long splitRowLimit;
 
   public OdpsArrowSource(
       OdpsSourceBase<CheckpointT> delegate,
@@ -71,6 +72,21 @@ public final class OdpsArrowSource<CheckpointT>
       int rowtimeIndex,
       WatermarkExpression watermark,
       long idleTimeoutMillis) {
+    this(delegate, connection, options, rowType, metadata, wireOnlyFields, rowtimeIndex, watermark,
+        idleTimeoutMillis, null);
+  }
+
+  public OdpsArrowSource(
+      OdpsSourceBase<CheckpointT> delegate,
+      OdpsConf connection,
+      org.apache.flink.configuration.Configuration options,
+      RowType rowType,
+      List<String> metadata,
+      Set<String> wireOnlyFields,
+      int rowtimeIndex,
+      WatermarkExpression watermark,
+      long idleTimeoutMillis,
+      Long splitRowLimit) {
     this.delegate = delegate;
     this.connection = connection;
     this.options = options;
@@ -80,6 +96,11 @@ public final class OdpsArrowSource<CheckpointT>
     this.rowtimeIndex = rowtimeIndex;
     this.watermark = watermark;
     this.idleTimeoutMillis = idleTimeoutMillis;
+    this.splitRowLimit = splitRowLimit;
+  }
+
+  public Long splitRowLimit() {
+    return splitRowLimit;
   }
 
   public Transformation<ArrowBatch> addTo(StreamExecutionEnvironment environment, String name) {
@@ -215,6 +236,7 @@ public final class OdpsArrowSource<CheckpointT>
         new OdpsArrowBuffers.ImportPlan(layout, incrementalColumns());
     private final WatermarkExpression.Evaluator watermarks =
         watermark == null ? null : watermark.open();
+    private final long maxRows = splitRowLimit == null ? Long.MAX_VALUE : splitRowLimit;
     private OdpsSourceSplit active;
     private OwnedReader reader;
     private long restoreOffset;
@@ -228,26 +250,31 @@ public final class OdpsArrowSource<CheckpointT>
         active = pending.removeFirst();
         restoreOffset = active.getRecordsToSkip();
         fetched = 0;
+        if (splitRowLimit != null && restoreOffset >= maxRows) return finishActive();
         InputSplit input = active.getSplit();
-        if (restoreOffset > 0 && input instanceof InputSplitWithRowRange) {
+        if (input instanceof InputSplitWithRowRange) {
           var range = ((InputSplitWithRowRange) input).getRowRange();
-          long remaining = range.getNumRecord() - restoreOffset;
-          if (remaining < 0) {
+          long count = range.getNumRecord();
+          if (restoreOffset > count) {
             throw new IOException(
                 "MaxCompute checkpoint exceeds its row-range split: " + active.splitId());
           }
-          if (remaining == 0) return finishActive();
-          input =
-              new RowRangeInputSplit(
-                  input.getSessionId(), range.getStartIndex() + restoreOffset, remaining);
-          fetched = restoreOffset;
+          if (restoreOffset > 0 || count > maxRows) {
+            long remaining = Math.min(count, maxRows) - restoreOffset;
+            if (remaining == 0) return finishActive();
+            input =
+                new RowRangeInputSplit(
+                    input.getSessionId(), range.getStartIndex() + restoreOffset, remaining);
+            fetched = restoreOffset;
+          }
         }
         reader = open(active, input);
       }
-      while (reader.delegate.hasNext()) {
+      while (fetched < maxRows && reader.delegate.hasNext()) {
         try (var source = reader.delegate.get()) {
           int count = source.getRowCount();
-          long end = fetched + count;
+          int withinLimit = (int) Math.min(count, maxRows - fetched);
+          long end = fetched + withinLimit;
           if (count == 0 || end <= restoreOffset) {
             fetched = end;
             continue;
@@ -259,9 +286,9 @@ public final class OdpsArrowSource<CheckpointT>
               (incremental ? incrementalBuffers : snapshotBuffers)
                   .borrow(source, NativeAllocator.SHARED, owned::retain, owned::release);
           root = appendMetadata(root, source, active.getBucketId(), incremental);
-          if (skip > 0) {
+          if (skip > 0 || withinLimit < count) {
             try (var complete = root) {
-              root = complete.slice(skip, count - skip);
+              root = complete.slice(skip, withinLimit - skip);
             }
           }
           fetched = end;

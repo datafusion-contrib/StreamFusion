@@ -78,6 +78,58 @@ class OdpsSqlIT {
   }
 
   @Test
+  void pushedUnorderedLimitKeepsTheGlobalLimitAcrossProjectedSplits() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,payload STRING) PARTITIONED BY(ds STRING)");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='a') PARTITION(ds='b')");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='a') VALUES "
+          + "(1,'wide'),(2,'wide'),(3,'wide'),(4,'wide'),(5,'wide'),(6,'wide')");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='b') VALUES "
+          + "(7,'wide'),(8,'wide'),(9,'wide'),(10,'wide'),(11,'wide'),(12,'wide')");
+      String ddl = "CREATE TABLE src(id BIGINT,payload STRING,ds STRING) PARTITIONED BY(ds) WITH ("
+          + options(endpoint, source) + ",'scan.mode'='bounded','splitstrategy'='ROW_OFFSET')";
+      String unordered = "SELECT id FROM src LIMIT 2";
+      String ordered = "SELECT id FROM src ORDER BY id DESC LIMIT 2 OFFSET 1";
+      for (boolean accelerated : List.of(false, true)) {
+        var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+        runtime.setParallelism(2);
+        var stream = StreamTableEnvironment.create(runtime);
+        if (accelerated) NativePlanner.install(stream);
+        stream.executeSql(ddl);
+        if (accelerated) {
+          String plan = stream.explainSql(unordered);
+          assertTrue(plan.contains("NativeOdpsSource"), plan);
+          assertTrue(plan.contains("splitRowLimit=[2]"), plan);
+        }
+        var selected = new java.util.HashSet<Long>();
+        try (var rows = stream.executeSql(unordered).collect()) {
+          while (rows.hasNext()) assertTrue(selected.add((Long) rows.next().getField(0)));
+        }
+        assertEquals(2, selected.size());
+        assertTrue(selected.stream().allMatch(id -> id >= 1 && id <= 12));
+
+        var config = new Configuration();
+        config.setString("table.exec.resource.default-parallelism", "2");
+        var batch = accelerated
+            ? NativePlannerTestEnvironment.createBatch(config)
+            : org.apache.flink.table.api.TableEnvironment.create(
+                org.apache.flink.table.api.EnvironmentSettings.inBatchMode());
+        batch.executeSql(ddl);
+        var result = new ArrayList<Long>();
+        try (var rows = batch.executeSql(ordered).collect()) {
+          while (rows.hasNext()) result.add((Long) rows.next().getField(0));
+        }
+        assertEquals(List.of(11L, 10L), result);
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
   void partitionOnlyProjectionDoesNotFetchUnusedDataColumns() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);

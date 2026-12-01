@@ -242,3 +242,18 @@ Arrow reader, 29 on the bucket router and 59 on the staged writer. No sample
 contained a row/Arrow transpose. The submitted SQL plans had no conversion
 operators. The concurrency recovery fixture separately used a paced Flink
 DataStream input, which is converted at the input edge.
+
+## Bounded row limits
+
+A loopback wire probe ran `SELECT id FROM src LIMIT 64` on 16,384 rows,
+with two row-offset splits and the payload column excluded by projection. The
+released stock Flink connector requested 8,192 rows per split. StreamFusion
+requested 64 per split. The two Storage read response bodies totaled 131,920
+bytes in stock Flink and 1,584 bytes in StreamFusion. Both jobs returned 64
+distinct IDs from the input. The proxy buffered responses for inspection, so
+these figures measure response bodies and carry no throughput claim.
+
+A JDK 17 recording captured 43 allocation samples on the native Arrow reader
+stack and no read-side row iteration. Collecting the final SQL result used
+Flink rows at the output boundary. The checkpoint probe also captured a
+three-row limit restoring after one row, with a two-row SDK request at offset one.

@@ -52,7 +52,9 @@ public final class StreamPhysicalNativeOdpsSource extends AbstractRelNode
 
   @Override
   public RelWriter explainTerms(RelWriter writer) {
-    return NativeRelDigests.withBarrier(super.explainTerms(writer), barrier);
+    var limit = source.splitRowLimit();
+    return NativeRelDigests.withBarrier(super.explainTerms(writer), barrier)
+        .itemIf("splitRowLimit", limit, limit != null);
   }
 
   @Override

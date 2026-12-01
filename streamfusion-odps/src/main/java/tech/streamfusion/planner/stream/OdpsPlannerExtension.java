@@ -210,6 +210,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
       var delegate = ((SourceProvider) provider).createSource();
       if (!(delegate instanceof OdpsSourceBase)
           || delegate.getBoundedness() != Boundedness.BOUNDED) return null;
+      var limit = (Long) field(copy, "limit");
       return new OdpsArrowSource<>(
           (OdpsSourceBase<?>) delegate,
           (OdpsConf) field(copy, "odpsConf"),
@@ -219,7 +220,8 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
           wireOnly,
           watermark == null ? -1 : watermark.rowtimeIndex,
           watermark == null ? null : watermark.expression,
-          watermark == null ? 0 : watermark.idleTimeoutMillis);
+          watermark == null ? 0 : watermark.idleTimeoutMillis,
+          limit != null && limit >= 0 ? limit : null);
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {
       return null;
     }
