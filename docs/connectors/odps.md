@@ -121,8 +121,9 @@ allocate only the vectors or outputs they change.
 ## Emulator verification
 
 With Docker and JDK 17, `python3 bin/odps-suite.py` ports the pinned upstream emulator
-integration test sources by rewriting shaded SDK imports. It runs the same JUnit invocations
-in stock Flink and with StreamFusion and records native MaxCompute nodes in successful jobs.
+integration test sources by rewriting shaded SDK imports. It checks all 214 pinned JUnit
+invocation identities in both stock Flink and StreamFusion and records native MaxCompute
+nodes in successful jobs.
 Upstream upsert tests that inject a Tunnel-specific fault retain the Tunnel sink for the
 duration of that case. Native source acceleration can still run. The separate Storage
 tests exercise the Arrow sink and its fault rules. Each mode uses a separate loopback-only,

@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "streamfusion-odps" / "target"
 UPSTREAM = "59ad14262f7461a1f2e6e9474c872d63d293ca91"
+# The 214 JUnit leaves of UPSTREAM, including parameter names and multiplicity.
+INVOCATION_FINGERPRINT = "13f79aa0481874692526743c44efcdd82a22df8908903ee6eb068f38ac913098"
 EMULATOR = (
     "maxcompute/maxcompute-emulator@"
     "sha256:c4f708449e309cdb6900641b7d90097e6c9b2633a943dac382c27683fc3daf5f"
@@ -105,6 +107,11 @@ def read_invocations(path, classes):
     return counts, failed
 
 
+def invocation_fingerprint(counts):
+    leaves = sorted((suite, case, count) for (suite, case), count in counts.items())
+    return hashlib.sha256(json.dumps(leaves, separators=(",", ":")).encode()).hexdigest()
+
+
 def native_nodes(path):
     result = Counter()
     for report in path.glob("*.json"):
@@ -170,6 +177,14 @@ def run_suite(build_native, classes, modes):
             for failure in failed:
                 print(f"  {failure}", flush=True)
             incomplete |= bool(failed)
+            fingerprint = invocation_fingerprint(counts)
+            if fingerprint != INVOCATION_FINGERPRINT:
+                print(
+                    f"{mode}: MaxCompute invocation identities differ from the pinned "
+                    f"214-case upstream suite (observed {fingerprint}).",
+                    flush=True,
+                )
+                incomplete = True
         if len(results) == 2 and results["stock"] != results["native"]:
             print("Stock and StreamFusion did not run the same MaxCompute invocations.", flush=True)
             incomplete = True
