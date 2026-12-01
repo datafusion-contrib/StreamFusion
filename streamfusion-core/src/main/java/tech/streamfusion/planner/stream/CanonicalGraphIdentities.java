@@ -14,7 +14,7 @@ import tech.streamfusion.operator.ArrowToRowDataOperator;
 import tech.streamfusion.operator.NativeColumnarShareOperator;
 import tech.streamfusion.operator.RowDataToArrowOperator;
 import tech.streamfusion.operator.SplitByKeyGroupOperator;
-import tech.streamfusion.planner.NativePlannerExtension;
+import tech.streamfusion.planner.NativePlannerExtensions;
 
 /** Matches unchanged connector topology around explicit logical-operator bindings. */
 final class CanonicalGraphIdentities {
@@ -113,8 +113,7 @@ final class CanonicalGraphIdentities {
   }
 
   static boolean isExtensionStatelessOperator(Class<?> operator, ClassLoader loader) {
-    return java.util.ServiceLoader.load(NativePlannerExtension.class, loader).stream()
-        .map(java.util.ServiceLoader.Provider::get)
+    return NativePlannerExtensions.load(loader).extensions().stream()
         .anyMatch(extension -> extension.canonicalStatelessOperators().contains(operator));
   }
 

@@ -335,3 +335,21 @@ samples on native reader stacks, 93 on native writer stacks and 10 on
 the bucket router. The submitted graphs placed row conversion only at the
 SQL collection boundary in the six upstream source-option cases. The
 successful jobs writing to ODPS kept their payloads columnar.
+
+## Packaged Flink 1.18.1 profile
+
+A JDK 17 smoke test used packaged loader, core, adapter and released MaxCompute
+JARs with the pinned emulator. A projected bounded read and Storage API append
+wrote all 65,536 expected IDs with stock and accelerated MaxCompute perimeters.
+The installed planner discovered the Arrow adapter automatically and shared the
+vendor SDK class identity. With the vendor JAR absent, ordinary SQL still ran
+using native calc.
+
+The native plan kept the payload in Arrow through the read, calculation and write.
+JFR sampled zero row conversion stacks. The same query with the stock MaxCompute JAR and
+StreamFusion core recorded 138 allocation samples on the row-to-Arrow stack and
+95 on the Arrow-to-row stack. Some samples included both stacks through operator
+chaining. The native recording captured 14 allocation samples under the reader
+and 60 under the writer. Native-method samples under the writer predominantly
+showed SDK socket polling. These recordings include JVM startup and use a debug
+native library.

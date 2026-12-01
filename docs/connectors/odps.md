@@ -7,8 +7,10 @@ MaxCompute publishes a connector for Flink 1.17 and the adapter runs that artifa
 
 Build with `mvn -Pflink-1.18,odps -pl streamfusion-odps -am package -DskipTests`. Install the
 adapter, stock MaxCompute connector and matching StreamFusion loader and core in Flink's
-`lib` directory. The adapter uses core's native library. Enable StreamFusion as usual and
-continue using `'connector' = 'maxcompute'` or the MaxCompute catalog in SQL.
+`lib` directory. The loader discovers the adapter from its JAR manifest and shares the
+shaded SDK classes in the stock connector JAR. The adapter uses core's native library.
+Enable StreamFusion as usual and continue using `'connector' = 'maxcompute'` or the
+MaxCompute catalog in SQL.
 `-Dstreamfusion.odps.enabled=false` selects stock MaxCompute source and sink perimeters.
 
 ## SQL source

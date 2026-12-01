@@ -188,6 +188,15 @@ class NativePlannerExtensionsTest {
       assertThrows(
           ClassNotFoundException.class,
           () -> isolated.loadClass(OptionalDependency.class.getName()));
+      ClassLoader application = NativePlannerExtensionsTest.class.getClassLoader();
+      assertNotSame(
+          NativePlannerExtension.class, isolated.loadClass(NativePlannerExtension.class.getName()));
+      Class<?> registry = isolated.loadClass(NativePlannerExtensions.class.getName());
+      Object discovered = registry.getMethod("load", ClassLoader.class).invoke(null, application);
+      List<?> providers = (List<?>) registry.getMethod("extensions").invoke(discovered);
+      assertEquals(1, providers.size());
+      assertSame(
+          isolated.loadClass(HealthyPlannerExtension.class.getName()), providers.get(0).getClass());
       Class<?> fixture = Class.forName(IsolatedPlannerFixture.class.getName(), true, isolated);
       fixture.getMethod("verify").invoke(null);
     } finally {

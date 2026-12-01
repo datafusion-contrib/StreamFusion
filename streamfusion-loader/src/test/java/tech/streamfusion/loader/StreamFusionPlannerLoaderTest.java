@@ -30,17 +30,17 @@ import org.junit.jupiter.params.provider.ValueSource;
 class StreamFusionPlannerLoaderTest {
   @TempDir Path directory;
 
-  @Test
-  void acceptsARenamedMatchingExtensionAndRejectsAnUnmarkedLegacyExtension() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"streamfusion-json", "streamfusion-odps"})
+  void acceptsARenamedMatchingExtensionAndRejectsAnUnmarkedLegacyExtension(String extension)
+      throws Exception {
     Path renamed = directory.resolve("renamed.jar");
     Manifest manifest = new Manifest();
     manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
     String line = loaderLine();
     manifest
         .getMainAttributes()
-        .putValue(
-            "StreamFusion-Module",
-            "streamfusion-json" + (line.equals("2.2") ? "" : "-flink" + line));
+        .putValue("StreamFusion-Module", extension + (line.equals("2.2") ? "" : "-flink" + line));
     manifest.getMainAttributes().putValue("StreamFusion-Flink-Line", line);
     try (var ignored = new JarOutputStream(Files.newOutputStream(renamed), manifest)) {}
     Path legacy = directory.resolve("01-streamfusion-paimon.jar");
@@ -71,7 +71,8 @@ class StreamFusionPlannerLoaderTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"streamfusion-core", "streamfusion-json", "streamfusion-paimon"})
+  @ValueSource(
+      strings = {"streamfusion-core", "streamfusion-json", "streamfusion-paimon", "streamfusion-odps"})
   void rejectsMixedInstalledPayloadsBeforeCreatingThePlanner(String module) throws Exception {
     // A renamed JAR must retain its identity, including modules loaded by Flink's host classloader.
     Path jar = directory.resolve("renamed.jar");
@@ -109,7 +110,16 @@ class StreamFusionPlannerLoaderTest {
 
     for (String connector :
         List.of(
-            "Kafka", "Fluss", "Parquet", "Orc", "Delta", "Paimon", "Iceberg", "Doris", "Hudi")) {
+            "Kafka",
+            "Fluss",
+            "Parquet",
+            "Orc",
+            "Delta",
+            "Paimon",
+            "Iceberg",
+            "Doris",
+            "Hudi",
+            "Odps")) {
       assertMissing(
           plannerClassLoader, "tech.streamfusion.planner." + connector + "PlannerExtension");
       assertMissing(

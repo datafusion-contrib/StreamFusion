@@ -180,6 +180,12 @@ immutable append and admitted MOR upsert writes reuse the separate Parquet modul
 The MOR writer does not require the separate Rust MOR reader or a Hudi native DSO.
 See [Hudi](connectors/hudi.md).
 
+MaxCompute on Flink 1.18.1 and JDK 17 uses the separately built
+`streamfusion-odps-flink1.18` adapter and the released
+`flink-connector-maxcompute-1.0.0-1.17-shaded.jar`. Install both with the
+matching loader and core in Flink's `lib` directory. The adapter uses core's
+native library. See [MaxCompute](connectors/odps.md).
+
 ## Bare metal
 
 For a local Flink distribution instead:
