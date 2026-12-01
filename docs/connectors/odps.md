@@ -170,6 +170,9 @@ With Docker and JDK 17, `python3 bin/odps-suite.py` ports the pinned upstream em
 integration test sources by rewriting shaded SDK imports. It checks all 214 pinned JUnit
 invocation identities in both stock Flink and StreamFusion and records native MaxCompute
 nodes in successful jobs.
+The MaxCompute merge-gate job runs this full matrix on Flink 1.18.1 and JDK 17.
+It uses the shared test-native libraries and an offline Maven cache primed for
+the MaxCompute and upstream-test profiles.
 Upstream upsert tests that inject a Tunnel-specific fault retain the Tunnel sink for the
 duration of that case. Native source acceleration can still run. The separate Storage
 tests exercise the Arrow sink and its fault rules. Each mode uses a separate loopback-only,

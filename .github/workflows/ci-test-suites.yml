@@ -654,6 +654,29 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  maxcompute-tests:
+    needs: [native-build, maven-dependencies]
+    name: MaxCompute (Flink 1.18, JDK 17)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MAVEN_ARGS: -o
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: ./.github/actions/maven-cache
+        with:
+          jdk: '17'
+      - uses: actions/download-artifact@v5
+        with:
+          name: test-native-${{ github.sha }}
+          path: native/target/debug
+      - name: Run stock and native MaxCompute emulator suites
+        run: python3 bin/odps-suite.py --reuse-native
+
   image-integration:
     needs: maven-dependencies
     name: Image integration (Flink ${{ matrix.line }})

@@ -63,6 +63,8 @@ def recipes(jdk):
              "--projects", "streamfusion-hudi", "--also-make"],
             ["--model-only", "--pom", "dev/flink-suite/hudi-fixtures/pom.xml"],
             ["--profile", "iceberg,iceberg-upstream", "--projects", "streamfusion-iceberg", "--also-make"],
+            ["--profile", "flink-1.18,odps,odps-upstream", "--projects", "streamfusion-odps",
+             "--also-make"],
             *[["--profile", profile, "--projects", "streamfusion-doris", "--also-make"]
               for profile in ("doris,doris-it", "doris,doris-upstream", "doris,doris-it,doris-upstream")],
             ["--profile", "image-it"],
