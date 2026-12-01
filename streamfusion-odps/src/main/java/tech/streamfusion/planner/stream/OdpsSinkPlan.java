@@ -212,6 +212,10 @@ final class OdpsSinkPlan {
           partitions.stream()
               .filter(name -> !staticPartition.containsKey(name))
               .collect(java.util.stream.Collectors.toSet());
+      boolean supportedCoordinatedPartitions = dynamicPartitions.stream().allMatch(
+          name -> type.getTypeAt(type.getFieldNames().indexOf(name)).isAnyOf(
+              LogicalTypeRoot.TINYINT, LogicalTypeRoot.SMALLINT, LogicalTypeRoot.INTEGER,
+              LogicalTypeRoot.BIGINT, LogicalTypeRoot.CHAR, LogicalTypeRoot.VARCHAR));
       String writePartition = OdpsUtils.generatePartition(staticPartition);
       var identifier =
           TableIdentifier.of(
@@ -241,12 +245,7 @@ final class OdpsSinkPlan {
         if (share) {
           sharing = node instanceof BatchPhysicalSink ? Sharing.BATCH : Sharing.STREAMING;
         }
-        if (!checkpointedStorageOptions(options)
-            || dynamicPartitions.stream()
-                .anyMatch(
-                    name ->
-                        !type.getTypeAt(type.getFieldNames().indexOf(name))
-                            .is(LogicalTypeRoot.VARCHAR))) {
+        if (!checkpointedStorageOptions(options) || !supportedCoordinatedPartitions) {
           throw new IllegalArgumentException(
               "Unsupported checkpoint or partition configuration for MaxCompute Arrow upsert");
         }
@@ -290,13 +289,9 @@ final class OdpsSinkPlan {
         if (operation != WriteOperationType.INSERT
             || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
             || !options.get(OdpsOptions.INSERT_ARROW_WRITER_ENABLE)
-            || dynamicPartitions.stream()
-                .anyMatch(
-                    name ->
-                        !type.getTypeAt(type.getFieldNames().indexOf(name))
-                            .is(LogicalTypeRoot.VARCHAR))) {
+            || !supportedCoordinatedPartitions) {
           throw new IllegalArgumentException(
-              "MaxCompute coordinated write requires Tunnel Arrow INSERT with string partitions");
+              "MaxCompute coordinated write requires Tunnel Arrow INSERT with integer or string partitions");
         }
         var tunnel =
             new OdpsWriteOperatorFactoryBuilder(path.getProjectName(), path.getTableName())

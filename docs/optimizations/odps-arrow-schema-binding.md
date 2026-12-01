@@ -194,6 +194,24 @@ A JDK 17 recording across 25 focused checks sampled 100 reader allocations,
 the cached writer. No sample on those writer stacks included the slice method.
 The run included startup, the delayed 10,032-row Tunnel upload and nested types.
 
+## Grouped Tunnel writes with typed partition keys
+
+A Flink 1.18.1 release build on JDK 17 read 8,192 rows, projected away one
+column, added one to the ID, and appended through two Tunnel writers. The
+input alternated between BIGINT keys `-4294967296` and `4294967296` to exercise
+the Rust Arrow gather. The emulator stored the partition names as strings
+and the test supplied BIGINT catalog metadata to the SDK. A separate readback
+verified each row's ID, text value and destination partition.
+
+Two warmup trials and three timed trials per route gave whole-job medians of
+1,555 ms for stock Flink (1,537–1,605 ms), 1,548 ms for native calculation
+with stock MaxCompute operators (1,536–1,558 ms), and 1,543 ms with both
+native MaxCompute operators (1,538–1,547 ms). The ranges overlap. The native
+plan kept Arrow through the partition shuffle. In a separate JFR trial,
+the native path recorded 34 allocation samples on the Arrow reader,
+six on the Tunnel writer and 18 on the shared Rust gather's Java call stack.
+The profile includes job startup and emulator I/O.
+
 ## Partitioned real-time writes
 
 A release-build Flink 1.18.1 SQL pipeline read 8,192 rows from the

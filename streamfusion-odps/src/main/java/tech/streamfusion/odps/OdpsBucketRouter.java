@@ -305,15 +305,9 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
     if (partitionPositions.length == 0) return staticPrefix;
     var partition = new StringBuilder(staticPrefix);
     for (int i = 0; i < partitionPositions.length; i++) {
-      FieldVector vector = columns[i];
-      Object value =
-          vector instanceof BaseVariableWidthVector && !vector.isNull(row)
-              ? asString((BaseVariableWidthVector) vector, row)
-              : vector.getObject(row);
       if (partition.length() > 0) partition.append('/');
       partition.append(dynamicPartitions.get(i)).append('=');
-      String text = value == null ? "" : value.toString();
-      partition.append(text.isEmpty() ? defaultPartition : text);
+      OdpsTunnelPartitions.appendValue(partition, columns[i], row, defaultPartition);
     }
     return partition.toString();
   }

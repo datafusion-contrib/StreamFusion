@@ -3,7 +3,9 @@ package tech.streamfusion.odps;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import flink.connector.odps.com.google.gson.JsonParser;
 import java.io.IOException;
+import java.io.StringReader;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -13,9 +15,13 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.function.IntSupplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamConstants;
+import javax.xml.stream.XMLStreamException;
 
 /** Proxies requests to the pinned emulator and lets a fixture intercept Storage API operations. */
 final class OdpsWireFixture implements AutoCloseable {
@@ -26,6 +32,7 @@ final class OdpsWireFixture implements AutoCloseable {
   private final HttpServer server;
   private final URI emulator;
   private final UnaryOperator<byte[]> catalogBody;
+  private final BiFunction<URI, byte[], byte[]> responseBody;
 
   static OdpsWireFixture reads(
       String emulator, String table, HttpHandler storage, UnaryOperator<byte[]> catalogBody)
@@ -45,8 +52,15 @@ final class OdpsWireFixture implements AutoCloseable {
 
   OdpsWireFixture(String emulator, Interceptor storage, UnaryOperator<byte[]> catalogBody)
       throws IOException {
+    this(emulator, storage, catalogBody, (uri, body) -> body);
+  }
+
+  private OdpsWireFixture(
+      String emulator, Interceptor storage, UnaryOperator<byte[]> catalogBody,
+      BiFunction<URI, byte[], byte[]> responseBody) throws IOException {
     this.emulator = URI.create(emulator);
     this.catalogBody = catalogBody;
+    this.responseBody = responseBody;
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/", exchange -> {
       try {
@@ -88,7 +102,9 @@ final class OdpsWireFixture implements AutoCloseable {
           (name, values) -> {
             if (!TRANSPORT_HEADERS.contains(name)) exchange.getResponseHeaders().put(name, values);
           });
-      byte[] bytes = response.body();
+      byte[] bytes = response.statusCode() == 200
+          ? responseBody.apply(exchange.getRequestURI(), response.body())
+          : response.body();
       exchange.sendResponseHeaders(response.statusCode(), bytes.length == 0 ? -1 : bytes.length);
       exchange.getResponseBody().write(bytes);
     } catch (InterruptedException interrupted) {
@@ -113,5 +129,53 @@ final class OdpsWireFixture implements AutoCloseable {
       return match.replaceFirst("SELECT " + version.getAsInt() + " AS version;")
           .getBytes(StandardCharsets.UTF_8);
     };
+  }
+
+  // Emulator 1.2.0 stores only STRING partitions. Supply typed catalog metadata while
+  // leaving all write sessions, uploads and commits on the actual emulator.
+  static OdpsWireFixture typedPartition(String emulator, String table, String column, String type)
+      throws IOException {
+    return new OdpsWireFixture(emulator, exchange -> false, UnaryOperator.identity(),
+        (uri, body) -> {
+          if (uri.getPath().endsWith("/tables/" + table)) {
+            return replacePartitionType(body, column, type);
+          }
+          return body;
+        });
+  }
+
+  private static byte[] replacePartitionType(byte[] body, String column, String type) {
+    String xml = new String(body, StandardCharsets.UTF_8);
+    int schemaStart = xml.indexOf("<Schema>");
+    int schemaEnd = xml.indexOf("</Schema>");
+    if (!xml.startsWith("<Table>") || schemaStart < 0 || schemaEnd < 0) return body;
+    try {
+      var factory = XMLInputFactory.newFactory();
+      factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+      var reader = factory.createXMLStreamReader(new StringReader(xml));
+      try {
+        while (reader.hasNext()) {
+          if (reader.next() != XMLStreamConstants.START_ELEMENT
+              || !reader.getLocalName().equals("Schema")) continue;
+          var schema = JsonParser.parseString(reader.getElementText()).getAsJsonObject();
+          for (var element : schema.getAsJsonArray("partitionKeys")) {
+            var partition = element.getAsJsonObject();
+            if (partition.get("name").getAsString().equals(column)) {
+              partition.addProperty("type", type);
+              String escaped = schema.toString().replace("&", "&amp;")
+                  .replace("<", "&lt;").replace(">", "&gt;");
+              return (xml.substring(0, schemaStart + "<Schema>".length())
+                      + escaped + xml.substring(schemaEnd))
+                  .getBytes(StandardCharsets.UTF_8);
+            }
+          }
+        }
+      } finally {
+        reader.close();
+      }
+    } catch (XMLStreamException invalid) {
+      throw new IllegalStateException("Invalid emulator table metadata", invalid);
+    }
+    throw new IllegalStateException("Missing emulator partition column " + column);
   }
 }

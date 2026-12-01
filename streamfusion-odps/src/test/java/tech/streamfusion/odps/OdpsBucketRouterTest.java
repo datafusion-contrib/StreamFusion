@@ -123,6 +123,45 @@ class OdpsBucketRouterTest {
     return List.of(ids.get(0), ids.get(1));
   }
 
+  @Test
+  void matchesReleasedBucketRoutingForTypedDynamicPartitions() {
+    var type = RowType.of(
+        new LogicalType[] {new BigIntType(false), new BigIntType(), new VarCharType()},
+        new String[] {"id", "ds", "region"});
+    var columns = List.of(new Column("id", TypeInfoFactory.BIGINT));
+    var keys = List.of("id");
+    var partitions = List.of("ds", "region");
+    var fixed = Map.of("region", "west");
+    String defaults = "0";
+    int buckets = 31;
+    int writers = 7;
+    var released =
+        new PartitionBucketKeyExtractor(columns, keys, partitions, buckets, fixed, defaults, type);
+    var router =
+        new OdpsBucketRouter(type, columns, keys, partitions, fixed, defaults, buckets, writers, false);
+    var assignment = new StaticHashAssignmentSource();
+    Long[] values = {Long.MIN_VALUE, Long.MIN_VALUE, null, 0L, Long.MAX_VALUE, Long.MIN_VALUE};
+    try (var allocator = new RootAllocator();
+        var root = VectorSchemaRoot.of(new BigIntVector("id", allocator),
+            new BigIntVector("ds", allocator), new VarCharVector("region", allocator))) {
+      var ids = (BigIntVector) root.getVector(0);
+      var dates = (BigIntVector) root.getVector(1);
+      root.allocateNew();
+      for (int row = 0; row < values.length; row++) {
+        ids.setSafe(row, row);
+        if (values[row] == null) dates.setNull(row);
+        else dates.setSafe(row, values[row]);
+      }
+      root.setRowCount(values.length);
+      var routing = router.destinations(root);
+      for (int row = 0; row < values.length; row++) {
+        var key = released.getKey(GenericRowData.of(
+            (long) row, values[row], StringData.fromString(fixed.get("region"))));
+        assertEquals(assignment.route(key, writers), routing.targets.get(routing.groups[row]));
+      }
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void matchesReleasedBucketRoutingWithFixedPartitionColumns(boolean partitioned) throws Exception {

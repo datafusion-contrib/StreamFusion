@@ -154,7 +154,7 @@ without an intermediate row shuffle. [Upstream ordering fix](https://github.com/
 
 Coordinated full-row primary-key upserts use checkpointed Arrow Storage batches when a
 streaming partition has one writer. This includes a sink with `'sink.parallelism' = '1'` and
-grouped dynamic string partitions. Flink's committer reopens each staged session after the
+grouped dynamic partitions. Flink's committer reopens each staged session after the
 checkpoint completes and retries a lost commit response against that session.
 
 Batch SQL also supports multiple bucket writers for the same partition. The job coordinator
@@ -166,7 +166,7 @@ Arrow batches it receives. The emulator tests confirm two streams per static or 
 partition, successful recovery of a failed writer attempt, and a lost commit response.
 
 Streaming SQL supports multiple bucket writers for unpartitioned tables, static partitions
-and dynamic string partitions with Flink's exactly-once or at-least-once checkpoint mode.
+and dynamic partitions with Flink's exactly-once or at-least-once checkpoint mode.
 For a known target the coordinator reserves the next session before Flink starts
 the barrier. For a dynamic
 partition the writer requests a session on first use in each epoch. Flink's coordination
@@ -208,11 +208,14 @@ session delay and selects a retained checkpoint containing channel data. It rest
 the checkpoint into a new job and checks the resumed source offset and all rows.
 [Unaligned checkpoints in Flink 1.18](https://nightlies.apache.org/flink/flink-docs-release-1.18/docs/ops/state/checkpointing_under_backpressure/)
 
-Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel writer when
+Unpartitioned, static and dynamic partition INSERT use the Arrow Tunnel writer when
 `'insert.arrow-writer.enable' = 'true'`. Coordinated, standalone and grouped modes retain
 the released connector's session, block and checkpoint lifecycle. Grouped mode sends each
 partition's Arrow batch to its assigned writer in one shuffle. The writer reads the partition
-from the first batch position. The Arrow file-cache path preserves the released coordinator,
+from the first batch position. Coordinated Tunnel append and checkpointed Storage upsert
+read STRING, VARCHAR, CHAR, TINYINT, SMALLINT, INT and BIGINT partition keys directly from
+Arrow vectors. Integers are formatted as signed decimal values. Null keys use the configured
+partition default. The Arrow file-cache path preserves the released coordinator,
 executor, file rolling and retry protocol. Its spill payload is framed Arrow IPC. The grouped
 and ungrouped emulator fixtures each recover after an injected upload error and verify
 their partitions and spill cleanup. A coordinated non-cached SQL fixture sends 10,032
@@ -353,9 +356,17 @@ The loopback fixture forwards stream setup and teardown to this emulator. It ver
 the Arrow requests and returns acknowledgments locally. Persisted partitioned mutations
 through the real-time endpoint still need live qualification.
 
-The emulator also rejects table DDL with TINYINT, SMALLINT, INT, BIGINT, CHAR or
-VARCHAR partition columns. Dynamic Arrow writes to these typed partitions
-through coordinated Tunnel or checkpointed Storage still need service qualification.
+Emulator 1.2.0 rejects DDL with TINYINT, SMALLINT, INT, BIGINT, CHAR or VARCHAR
+partition columns. A catalog fixture supplies typed metadata to the released
+SDK while the emulator handles the actual writes and commits. Stock and native
+SQL readback matched for grouped Tunnel append across all six types and for
+checkpointed Storage upsert with BIGINT. These tests check repeated and
+distinct keys, signed values, and null keys that resolve to the same partition
+as the explicit default value. Typed partition behavior on MaxCompute still
+needs live service validation. This release-build test run passed all 100
+adapter cases and the same 32 pinned upstream partition, writer-mode and
+upsert cases in both stock and native mode. The submitted-job inspection
+verified native routing expectations in 11 of those upstream cases.
 The proposed emulator 1.2.1 release covers ACID version-window reads. Its release
 preparation still lists timestamp windows and physical split planning outside
 that coverage. [Emulator 1.2.1 release preparation](https://github.com/dingxin-tech/maxcompute-emulator/pull/23)

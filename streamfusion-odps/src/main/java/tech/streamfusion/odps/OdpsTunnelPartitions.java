@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import org.apache.arrow.memory.util.ByteFunctionHelpers;
+import org.apache.arrow.vector.BaseIntVector;
 import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -105,7 +106,7 @@ public final class OdpsTunnelPartitions implements Serializable {
   }
 
   private int routeRepeatedKeys(
-      BaseVariableWidthVector[] columns, int[] destinations, HashMap<String, Integer> groups,
+      FieldVector[] columns, int[] destinations, HashMap<String, Integer> groups,
       ArrayList<String> names, int row) {
     var keyRows = new int[REPEATED_KEY_LIMIT];
     int keyCount = 1;
@@ -140,7 +141,7 @@ public final class OdpsTunnelPartitions implements Serializable {
     });
   }
 
-  private static int partitionRunEnd(BaseVariableWidthVector[] columns, int start, int rows) {
+  private static int partitionRunEnd(FieldVector[] columns, int start, int rows) {
     int row = start + 1;
     while (row < rows && samePartition(columns, start, row)) row++;
     return row;
@@ -148,46 +149,65 @@ public final class OdpsTunnelPartitions implements Serializable {
 
   static boolean samePartition(FieldVector[] columns, int left, int right) {
     for (var field : columns) {
-      if (!(field instanceof BaseVariableWidthVector)) return false;
-      var column = (BaseVariableWidthVector) field;
-      // getValueLength returns zero for both null and empty strings, which route to the default.
-      int leftLength = column.getValueLength(left);
-      int rightLength = column.getValueLength(right);
-      if (leftLength != rightLength) return false;
-      if (leftLength != 0) {
-        var data = column.getDataBuffer();
-        int leftStart = column.getStartOffset(left);
-        int rightStart = column.getStartOffset(right);
-        if (ByteFunctionHelpers.equal(
-                data, leftStart, leftStart + leftLength, data, rightStart, rightStart + rightLength)
-            == 0) return false;
+      if (field instanceof BaseVariableWidthVector) {
+        var column = (BaseVariableWidthVector) field;
+        // getValueLength returns zero for both null and empty strings, which route to the default.
+        int length = column.getValueLength(left);
+        if (length != column.getValueLength(right)) return false;
+        if (length != 0) {
+          var data = column.getDataBuffer();
+          int leftStart = column.getStartOffset(left);
+          int rightStart = column.getStartOffset(right);
+          if (ByteFunctionHelpers.equal(
+                  data, leftStart, leftStart + length, data, rightStart, rightStart + length)
+              == 0) return false;
+        }
+      } else if (field instanceof BaseIntVector) {
+        var column = (BaseIntVector) field;
+        boolean missing = column.isNull(left);
+        if (missing != column.isNull(right)
+            || (!missing && column.getValueAsLong(left) != column.getValueAsLong(right))) {
+          return false;
+        }
+      } else {
+        return false;
       }
     }
     return true;
   }
 
-  private BaseVariableWidthVector[] columns(VectorSchemaRoot root) {
-    var columns = new BaseVariableWidthVector[ordinals.length];
+  private FieldVector[] columns(VectorSchemaRoot root) {
+    var columns = new FieldVector[ordinals.length];
     for (int i = 0; i < columns.length; i++) {
-      columns[i] = OdpsArrowBuffers.stringVector(root.getVector(ordinals[i]));
+      var field = root.getVector(ordinals[i]);
+      var bytes = OdpsArrowBuffers.stringVector(field);
+      columns[i] = bytes == null ? field : bytes;
     }
     return columns;
   }
 
-  private String at(BaseVariableWidthVector[] columns, int row) {
+  private String at(FieldVector[] columns, int row) {
     var spec = new StringBuilder(prefix);
     for (int i = 0; i < columns.length; i++) {
       if (i != 0) spec.append(',');
-      var column = columns[i];
-      spec.append(fields.get(i))
-          .append("='")
-          .append(
-              column.isNull(row) || column.getValueLength(row) == 0
-                  ? defaultPartition
-                  : new String(OdpsArrowBuffers.stringBytes(column, row), StandardCharsets.UTF_8))
-          .append('\'');
+      spec.append(fields.get(i)).append("='");
+      appendValue(spec, columns[i], row, defaultPartition);
+      spec.append('\'');
     }
     return spec.toString();
+  }
+
+  static void appendValue(StringBuilder spec, FieldVector column, int row, String defaultValue) {
+    if (column instanceof BaseIntVector) {
+      if (column.isNull(row)) spec.append(defaultValue);
+      else spec.append(((BaseIntVector) column).getValueAsLong(row));
+    } else {
+      var text = (BaseVariableWidthVector) column;
+      spec.append(
+          text.getValueLength(row) == 0
+              ? defaultValue
+              : new String(OdpsArrowBuffers.stringBytes(text, row), StandardCharsets.UTF_8));
+    }
   }
 
   public static final class Router extends FlinkStreamOperator<ArrowBatch>

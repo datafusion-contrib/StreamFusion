@@ -96,6 +96,81 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
+  @CsvSource({
+    "TINYINT,-128,127,0,false",
+    "SMALLINT,-32768,32767,0,false",
+    "INT,-2147483648,2147483647,0,false",
+    "BIGINT,-4294967296,4294967296,0,false",
+    "CHAR(4),left,east,zero,false",
+    "VARCHAR(8),west,east,zero,false",
+    "BIGINT,-4294967296,4294967296,0,true"
+  })
+  void coordinatedArrowWritesTypedPartitions(
+      String type, String first, String second, String fallback, boolean upsert) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String stock = base + "_stock";
+    String accelerated = base + "_arrow";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT NOT NULL,ds " + type + ")");
+      String quote = type.contains("CHAR") ? "'" : "";
+      String a = quote + first + quote;
+      String b = quote + second + quote;
+      String defaultValue = quote + fallback + quote;
+      sql(odps, "INSERT INTO " + source + " VALUES "
+          + "(1," + a + "),(2," + b + "),(3," + a + "),(4,NULL),(5,"
+          + defaultValue + "),(6," + a + ")");
+      for (String target : List.of(stock, accelerated)) {
+        boolean nativeRun = target.equals(accelerated);
+        sql(odps, "CREATE TABLE " + target
+            + (upsert ? "(id BIGINT NOT NULL,PRIMARY KEY(id))" : "(id BIGINT)")
+            + " PARTITIONED BY(ds STRING)"
+            + (upsert ? " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')" : ""));
+        try (var fixture = OdpsWireFixture.typedPartition(endpoint, target, "ds", type)) {
+          var schema = client(fixture.endpoint()).tables().get(target).getSchema();
+          assertEquals(type, schema.getPartitionColumns().get(0).getTypeInfo().getTypeName());
+          var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+          runtime.setParallelism(upsert ? 1 : 2);
+          if (upsert) runtime.enableCheckpointing(500);
+          var tables = StreamTableEnvironment.create(runtime);
+          var planner = nativeRun ? NativePlanner.install(tables) : null;
+          tables.executeSql(
+              "CREATE TABLE src(id BIGINT NOT NULL,ds " + type + ") WITH ("
+                  + options(endpoint, source) + ",'scan.mode'='bounded')");
+          tables.executeSql(
+              "CREATE TABLE dst(id BIGINT NOT NULL,ds " + type
+                  + (upsert ? ",PRIMARY KEY(id) NOT ENFORCED" : "")
+                  + ") PARTITIONED BY(ds) WITH (" + options(fixture.endpoint(), endpoint, target)
+                  + ",'sink.coordinator.enable'='true','sink.partition.default-value'='" + fallback + "',"
+                  + (upsert
+                      ? "'sink.operation'='upsert','sink.parallelism'='1'"
+                      : "'insert.arrow-writer.enable'='true','sink.group-partition.enable'='true'")
+                  + ")");
+          String insert = "INSERT INTO dst SELECT id,ds FROM src";
+          String plan = tables.explainSql(insert);
+          if (nativeRun) {
+            assertArrowPlan(plan, planner.explainSummary());
+            assertTrue(plan.contains(upsert ? "transport=[Checkpointed Storage]"
+                : "transport=[Tunnel]"), plan);
+          } else {
+            assertFalse(plan.contains("NativeOdps"), plan);
+          }
+          tables.executeSql(insert).await(45, TimeUnit.SECONDS);
+          assertEquals(List.of(1L, 3L, 6L), readback(odps, endpoint, target, first));
+          assertEquals(List.of(2L), readback(odps, endpoint, target, second));
+          assertEquals(List.of(4L, 5L), readback(odps, endpoint, target, fallback));
+        }
+      }
+    } finally {
+      for (String table : List.of(accelerated, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({"true,ROW_OFFSET", "false,BYTE_SIZE"})
   void readsProjectedPrimaryKeySnapshots(boolean streaming, String strategy) throws Exception {
     String endpoint = endpoint();
@@ -2259,6 +2334,10 @@ class OdpsSqlIT {
   }
 
   private static String options(String endpoint, String table) {
+    return options(endpoint, endpoint, table);
+  }
+
+  private static String options(String endpoint, String tunnelEndpoint, String table) {
     return "'connector'='maxcompute','table.name'='test_project."
         + table
         + "',"
@@ -2266,7 +2345,7 @@ class OdpsSqlIT {
         + endpoint
         + "',"
         + "'odps.tunnel.end.point'='"
-        + endpoint
+        + tunnelEndpoint
         + "',"
         + "'odps.access.id'='test-ak','odps.access.key'='test-sk'";
   }
