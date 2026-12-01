@@ -40,6 +40,11 @@ public final class StreamPhysicalNativeOdpsSink extends StreamPhysicalNativeSing
   }
 
   @Override
+  public boolean acceptsCollectionRepresentation() {
+    return true;
+  }
+
+  @Override
   public boolean requireWatermark() {
     return false;
   }

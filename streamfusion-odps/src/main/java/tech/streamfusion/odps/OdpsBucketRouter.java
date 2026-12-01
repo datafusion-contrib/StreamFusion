@@ -3,10 +3,12 @@ package tech.streamfusion.odps;
 import flink.connector.odps.com.aliyun.odps.Column;
 import flink.connector.odps.com.aliyun.odps.tunnel.hasher.TypeHasher;
 import flink.connector.odps.com.aliyun.odps.type.TypeInfo;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.DateDayVector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
@@ -40,6 +42,7 @@ import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.compat.FlinkStreamOperator;
@@ -214,14 +217,21 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
     Arrays.fill(groups, -1);
     int[] hashes = new int[keyPositions.length];
     var timestamps = new TimestampAccessor[keyPositions.length];
+    var keyVectors = new FieldVector[keyPositions.length];
+    var partitions = new FieldVector[partitionPositions.length];
     for (int key = 0; key < keyPositions.length; key++) {
       FieldVector vector = root.getVector(keyPositions[key]);
+      keyVectors[key] = scalarVector(vector);
       if (TimestampAccessor.isTimestamp(vector)) timestamps[key] = new TimestampAccessor(vector);
+    }
+    if (!bucketOnly) {
+      for (int i = 0; i < partitionPositions.length; i++) {
+        partitions[i] = scalarVector(root.getVector(partitionPositions[i]));
+      }
     }
     for (int row = 0; row < result.length; row++) {
       for (int key = 0; key < keyPositions.length; key++) {
-        Object value =
-            keyValue(root.getVector(keyPositions[key]), row, logicalTypes[key], timestamps[key]);
+        Object value = keyValue(keyVectors[key], row, logicalTypes[key], timestamps[key]);
         Object converted = converters[key].convert(keyTypes[key], value);
         hashes[key] =
             converted == null ? 0 : TypeHasher.hash(keyTypes[key].getOdpsType(), converted);
@@ -229,7 +239,7 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
       int bucket = TypeHasher.CombineHashVal(hashes) % buckets;
       int target = bucket % writers;
       if (!bucketOnly) {
-        var key = new PartitionBucketKey(partition(root, row), bucket);
+        var key = new PartitionBucketKey(partition(partitions, row), bucket);
         if (statistics != null) statistics.increment(key, 1);
         target = assignment.route(key, writers);
       }
@@ -252,11 +262,15 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
     }
   }
 
-  private String partition(VectorSchemaRoot root, int row) {
+  private String partition(FieldVector[] columns, int row) {
     if (partitionPositions.length == 0) return staticPrefix;
     var partition = new StringBuilder(staticPrefix);
     for (int i = 0; i < partitionPositions.length; i++) {
-      Object value = root.getVector(partitionPositions[i]).getObject(row);
+      FieldVector vector = columns[i];
+      Object value =
+          vector instanceof BaseVariableWidthVector && !vector.isNull(row)
+              ? asString((BaseVariableWidthVector) vector, row)
+              : vector.getObject(row);
       if (partition.length() > 0) partition.append('/');
       partition.append(dynamicPartitions.get(i)).append('=');
       String text = value == null ? "" : value.toString();
@@ -265,10 +279,22 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
     return partition.toString();
   }
 
+  private static FieldVector scalarVector(FieldVector vector) {
+    var string = OdpsArrowBuffers.stringVector(vector);
+    return string != null ? string : vector;
+  }
+
+  private static String asString(BaseVariableWidthVector vector, int row) {
+    return new String(OdpsArrowBuffers.stringBytes(vector, row), StandardCharsets.UTF_8);
+  }
+
   private static Object keyValue(
       FieldVector vector, int row, LogicalType type, TimestampAccessor timestamps) {
     if (vector.isNull(row)) return null;
     if (timestamps != null) return timestamps.getTimestamp(row);
+    if (type.isAnyOf(LogicalTypeRoot.CHAR, LogicalTypeRoot.VARCHAR)) {
+      return asString((BaseVariableWidthVector) vector, row);
+    }
     if (vector instanceof DateDayVector) return ((DateDayVector) vector).get(row);
     if (vector instanceof DecimalVector) {
       var decimal = (DecimalType) type;

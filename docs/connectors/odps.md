@@ -38,7 +38,7 @@ The bucket router reads key vector values using the stock connector's ODPS hash 
 groups Arrow batches by writer. The dynamic shuffle uses the released connector's
 assignment coordinator and updates at checkpoint boundaries. When a batch has one destination,
 the router forwards the original vectors. Flink's upsert materializer, when required, uses native keyed state and
-Arrow exchanges.
+Arrow exchanges. Generated ARRAY, ROW and MAP values use Arrow child buffers at the writer.
 
 Tests verify append-only writes, unpartitioned full-row primary-key inserts, updates and
 deletes, and routing parity with the stock partition/bucket selector. Published emulator 1.2.0 rejects

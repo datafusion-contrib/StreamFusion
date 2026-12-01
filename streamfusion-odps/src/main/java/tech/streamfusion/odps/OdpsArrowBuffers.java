@@ -10,12 +10,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.ForeignAllocation;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.FixedSizeBinaryVector;
 import org.apache.arrow.vector.TinyIntVector;
+import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -28,6 +31,8 @@ import org.apache.flink.table.types.logical.MapType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.flink.types.RowKind;
+import tech.streamfusion.arrow.ByteStringTransport;
+import tech.streamfusion.arrow.MapListRepresentation;
 import tech.streamfusion.arrow.NestedRepresentation;
 import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.arrow.TimestampConversion;
@@ -202,8 +207,8 @@ final class OdpsArrowBuffers {
       flink.connector.odps.org.apache.arrow.vector.FieldVector target,
       String defaultPartition,
       int rows) {
-    if (!(source instanceof VarCharVector)) return false;
-    var values = (VarCharVector) source;
+    var values = stringVector(source);
+    if (values == null) return false;
     boolean needed = false;
     for (int row = 0; row < rows; row++) {
       if (values.isNull(row) || values.getValueLength(row) == 0) {
@@ -217,9 +222,25 @@ final class OdpsArrowBuffers {
     normalized.allocateNew();
     for (int row = 0; row < rows; row++) {
       normalized.setSafe(
-          row, values.isNull(row) || values.getValueLength(row) == 0 ? missing : values.get(row));
+          row,
+          values.isNull(row) || values.getValueLength(row) == 0
+              ? missing
+              : stringBytes(values, row));
     }
     return true;
+  }
+
+  static BaseVariableWidthVector stringVector(FieldVector vector) {
+    FieldVector bytes = ByteStringTransport.bytes(vector);
+    return bytes instanceof VarCharVector || ByteStringTransport.isString(bytes.getField())
+        ? (BaseVariableWidthVector) bytes
+        : null;
+  }
+
+  static byte[] stringBytes(BaseVariableWidthVector values, int row) {
+    return values instanceof VarCharVector
+        ? ((VarCharVector) values).get(row)
+        : ((VarBinaryVector) values).get(row);
   }
 
   private static Schema unshadeSchema(
@@ -332,10 +353,19 @@ final class OdpsArrowBuffers {
       LogicalType logical,
       flink.connector.odps.org.apache.arrow.memory.BufferAllocator allocator)
       throws IOException {
+    if (NestedRepresentation.isElement(source.getField())) {
+      source = ((StructVector) source).getChild("value");
+    }
+    source = ByteStringTransport.bytes(source);
     if (convertLeaf(source, target, wireField, logical)) return;
     var actual = source.getField();
-    if (actual.getDictionary() != null
-        || !actual.getType().equals(wireField.getType()) && !sameTimestampUnit(actual, wireField)) {
+    boolean compatible =
+        actual.getType().equals(wireField.getType())
+            || sameTimestampUnit(actual, wireField)
+            || ByteStringTransport.isString(actual) && wireField.getType() instanceof ArrowType.Utf8
+            || MapListRepresentation.isMapList(actual)
+                && wireField.getType() instanceof ArrowType.Map;
+    if (actual.getDictionary() != null || !compatible) {
       throw new IOException(
           "Incompatible MaxCompute Arrow field " + actual + "; expected " + wireField);
     }
@@ -421,7 +451,8 @@ final class OdpsArrowBuffers {
       flink.connector.odps.org.apache.arrow.vector.FieldVector target,
       Field field,
       LogicalType logical) {
-    if (source instanceof VarCharVector
+    var string = stringVector(source);
+    if (string != null
         && target instanceof flink.connector.odps.org.apache.arrow.vector.VarCharVector) {
       int limit =
           logical instanceof CharType
@@ -430,9 +461,7 @@ final class OdpsArrowBuffers {
                   ? ((VarCharType) logical).getLength()
                   : Integer.MAX_VALUE;
       return clipStrings(
-          (VarCharVector) source,
-          (flink.connector.odps.org.apache.arrow.vector.VarCharVector) target,
-          limit);
+          string, (flink.connector.odps.org.apache.arrow.vector.VarCharVector) target, limit);
     }
     if (source instanceof FixedSizeBinaryVector
         && target instanceof flink.connector.odps.org.apache.arrow.vector.VarBinaryVector) {
@@ -475,7 +504,7 @@ final class OdpsArrowBuffers {
   }
 
   private static boolean clipStrings(
-      VarCharVector values,
+      BaseVariableWidthVector values,
       flink.connector.odps.org.apache.arrow.vector.VarCharVector output,
       int limit) {
     if (limit == Integer.MAX_VALUE) return false;
@@ -483,7 +512,7 @@ final class OdpsArrowBuffers {
     byte[][] clipped = null;
     for (int row = 0; row < count; row++) {
       if (!values.isNull(row) && values.getValueLength(row) > limit) {
-        String text = values.getObject(row).toString();
+        String text = new String(stringBytes(values, row), StandardCharsets.UTF_8);
         if (text.codePointCount(0, text.length()) > limit) {
           if (clipped == null) clipped = new byte[count][];
           clipped[row] =
@@ -495,7 +524,7 @@ final class OdpsArrowBuffers {
     output.allocateNew();
     for (int row = 0; row < count; row++) {
       if (values.isNull(row)) output.setNull(row);
-      else output.setSafe(row, clipped[row] == null ? values.get(row) : clipped[row]);
+      else output.setSafe(row, clipped[row] == null ? stringBytes(values, row) : clipped[row]);
     }
     output.setValueCount(count);
     return true;

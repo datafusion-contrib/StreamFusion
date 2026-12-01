@@ -4,11 +4,12 @@ import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import java.io.IOException;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
-import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
@@ -90,22 +91,25 @@ public final class OdpsTunnelPartitions implements Serializable {
     }
   }
 
-  private VarCharVector[] columns(VectorSchemaRoot root) {
-    var columns = new VarCharVector[ordinals.length];
+  private BaseVariableWidthVector[] columns(VectorSchemaRoot root) {
+    var columns = new BaseVariableWidthVector[ordinals.length];
     for (int i = 0; i < columns.length; i++) {
-      columns[i] = (VarCharVector) root.getVector(ordinals[i]);
+      columns[i] = OdpsArrowBuffers.stringVector(root.getVector(ordinals[i]));
     }
     return columns;
   }
 
-  private String at(VarCharVector[] columns, int row) {
+  private String at(BaseVariableWidthVector[] columns, int row) {
     var spec = new StringBuilder(prefix);
     for (int i = 0; i < columns.length; i++) {
       if (i != 0) spec.append(',');
-      var value = columns[i].getObject(row);
+      var column = columns[i];
       spec.append(fields.get(i))
           .append("='")
-          .append(value == null || value.getLength() == 0 ? defaultPartition : value.toString())
+          .append(
+              column.isNull(row) || column.getValueLength(row) == 0
+                  ? defaultPartition
+                  : new String(OdpsArrowBuffers.stringBytes(column, row), StandardCharsets.UTF_8))
           .append('\'');
     }
     return spec.toString();

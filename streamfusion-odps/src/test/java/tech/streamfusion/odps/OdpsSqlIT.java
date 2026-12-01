@@ -208,6 +208,49 @@ class OdpsSqlIT {
   }
 
   @Test
+  void writesGeneratedArrayStructAndMapVectors() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_input";
+    String target = base + "_output";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT)");
+      sql(odps, "INSERT INTO " + source + " VALUES (2),(5)");
+      sql(
+          odps,
+          "CREATE TABLE "
+              + target
+              + "(a ARRAY<BIGINT>,m MAP<STRING,BIGINT>,r STRUCT<k:BIGINT,label:STRING>)");
+      var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+      runtime.setParallelism(1);
+      var tables = StreamTableEnvironment.create(runtime);
+      var planner = NativePlanner.install(tables);
+      tables.executeSql(
+          "CREATE TABLE src(id BIGINT) WITH ("
+              + options(endpoint, source)
+              + ",'scan.mode'='bounded')");
+      tables.executeSql(
+          "CREATE TABLE dst(a ARRAY<BIGINT>,m MAP<STRING,BIGINT>,"
+              + "r ROW<k BIGINT,label STRING>) WITH ("
+              + options(endpoint, target)
+              + ",'sink.coordinator.enable'='false','scan.mode'='bounded')");
+      String write = "INSERT INTO dst SELECT ARRAY[id,id+1],MAP['x',id],ROW(id,'r') FROM src";
+      assertArrowPlan(tables.explainSql(write), planner.explainSummary());
+      tables.executeSql(write).await(60, TimeUnit.SECONDS);
+      var actual = new ArrayList<String>();
+      try (var rows = tables.executeSql("SELECT a[1],a[2],m['x'],r.k,r.label FROM dst").collect()) {
+        while (rows.hasNext()) actual.add(rows.next().toString());
+      }
+      actual.sort(String::compareTo);
+      assertEquals(List.of("+I[2, 3, 2, 2, r]", "+I[5, 6, 5, 5, r]"), actual);
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
   void dropsNullsBeforeTheNativeWriterWithoutMaterializingRows() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
