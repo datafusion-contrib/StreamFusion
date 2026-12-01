@@ -186,8 +186,7 @@ final class OdpsSharedUpsert {
       TaskOffHeapMemory.initialize(context.getTaskManagerRuntimeInfo().getConfiguration());
       TaskOffHeapMemory.registerMetrics(getMetricGroup());
       writer = sink.new Writer(
-          getMetricGroup().counter("odpsArrowWrittenBatches"),
-          getMetricGroup().counter("odpsArrowWrittenRows"),
+          getMetricGroup(),
           false,
           "flink-writer-" + context.getIndexOfThisSubtask(),
           1L + context.getAttemptNumber(),

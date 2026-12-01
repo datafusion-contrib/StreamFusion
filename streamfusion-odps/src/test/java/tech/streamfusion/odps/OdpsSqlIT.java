@@ -11,6 +11,7 @@ import flink.connector.odps.com.aliyun.odps.task.SQLTask;
 import flink.connector.odps.com.aliyun.odps.tunnel.TableTunnel;
 import flink.connector.odps.com.google.gson.JsonParser;
 import java.io.DataInputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -166,6 +167,16 @@ class OdpsSqlIT {
 
   @Test
   void checkpointedArrowUpsertCommitsStaticAndGroupedPartitions() throws Exception {
+    checkLocalUpsert(null);
+  }
+
+  @Test
+  void fileCachedUpsertCommitsStaticAndGroupedPartitions(@TempDir Path spill) throws Exception {
+    checkLocalUpsert(spill);
+    assertSpillClean(spill);
+  }
+
+  private static void checkLocalUpsert(Path spill) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -208,6 +219,7 @@ class OdpsSqlIT {
                   + (grouped
                       ? "'sink.group-partition.enable'='true','sink.parallelism'='2'"
                       : "'sink.parallelism'='1'")
+                  + (spill == null ? "" : upsertSpillOptions(spill, 1))
                   + ")");
           String query = grouped
               ? "INSERT INTO dst SELECT id,v,ds FROM src"
@@ -215,6 +227,7 @@ class OdpsSqlIT {
           String plan = tables.explainSql(query);
           assertArrowPlan(plan, planner.explainSummary());
           assertTrue(plan.contains("transport=[Checkpointed Storage]"), plan);
+          if (spill != null) assertTrue(plan.contains("fileCached=[true]"), plan);
           tables.executeSql(query).await(60, TimeUnit.SECONDS);
           assertEquals(List.of("1:replace", "3:keep"), readKeyValues(odps, endpoint, target, "a"));
           if (grouped) {
@@ -261,15 +274,21 @@ class OdpsSqlIT {
 
   @Test
   void streamingUpsertRestoresAfterPublishingEarlierCheckpoints() throws Exception {
-    checkStreamingUpsertRecovery(false);
+    checkStreamingUpsertRecovery(false, null);
   }
 
   @Test
   void streamingUpsertRestoresWithLateDynamicPartitions() throws Exception {
-    checkStreamingUpsertRecovery(true);
+    checkStreamingUpsertRecovery(true, null);
   }
 
-  private static void checkStreamingUpsertRecovery(boolean dynamic) throws Exception {
+  @Test
+  void fileCachedUpsertRestoresFailedCheckpoint(@TempDir Path spill) throws Exception {
+    checkStreamingUpsertRecovery(true, spill);
+    assertSpillClean(spill);
+  }
+
+  private static void checkStreamingUpsertRecovery(boolean dynamic, Path spill) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -320,16 +339,21 @@ class OdpsSqlIT {
               + "PRIMARY KEY(id) NOT ENFORCED)"
               + (dynamic ? " PARTITIONED BY(ds)" : "")
               + " WITH (" + options(endpoint, target)
-              + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2')");
+              + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2'"
+              + (spill == null ? "" : upsertSpillOptions(spill, 0)) + ")");
       String query = "INSERT INTO dst SELECT id,v" + (dynamic ? ",ds" : "") + " FROM src";
       String plan = tables.explainSql(query);
       assertTrue(plan.contains("sharedSessions=[true]"), plan);
+      if (spill != null) assertTrue(plan.contains("fileCached=[true]"), plan);
       var result = tables.executeSql(query);
       job = result.getJobClient().orElseThrow();
       long stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+      boolean spilled = false;
       while (faultHits(endpoint, commitFault) < 2 && System.nanoTime() < stop) {
+        if (spill != null && !spilled) spilled = hasSpillFiles(spill);
         Thread.sleep(50);
       }
+      if (spill != null) assertTrue(spilled, "Expected Arrow spill before checkpoint publication");
       assertTrue(faultHits(endpoint, commitFault) >= 2, "Streaming checkpoint commits did not start");
       var published = readKeyValues(odps, endpoint, target, dynamic ? "early" : null);
       assertTrue(!published.isEmpty() && published.size() < rows,
@@ -367,6 +391,17 @@ class OdpsSqlIT {
 
   @Test
   void streamingUpsertRestoresArrowChannelState(@TempDir Path checkpoints) throws Exception {
+    checkUnalignedUpsertRecovery(checkpoints, null);
+  }
+
+  @Test
+  void fileCachedUpsertRestoresArrowChannelState(@TempDir Path checkpoints) throws Exception {
+    var spill = checkpoints.resolve("spill");
+    checkUnalignedUpsertRecovery(checkpoints, spill);
+    assertSpillClean(spill);
+  }
+
+  private void checkUnalignedUpsertRecovery(Path checkpoints, Path spill) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -382,7 +417,7 @@ class OdpsSqlIT {
               + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
               + "\"effect\":{\"type\":\"delay\",\"delay_ms\":900},\"times\":1,\"ttl_seconds\":60}");
       int rows = 640;
-      var result = submitUnalignedUpsert(endpoint, target, checkpoints, null, rows);
+      var result = submitUnalignedUpsert(endpoint, target, checkpoints, null, rows, spill);
       original = result.getJobClient().orElseThrow();
       Path firstCheckpoint = checkpoints.resolve(original.getJobID().toHexString())
           .resolve("chk-1").resolve("_metadata");
@@ -401,7 +436,7 @@ class OdpsSqlIT {
             "Expected the checkpoint to contain in-flight batches");
       }
       assertEquals(1, faultHits(endpoint, delay));
-      var resumed = submitUnalignedUpsert(endpoint, target, checkpoints, firstCheckpoint, rows);
+      var resumed = submitUnalignedUpsert(endpoint, target, checkpoints, firstCheckpoint, rows, spill);
       restored = resumed.getJobClient().orElseThrow();
       resumed.await(45, TimeUnit.SECONDS);
       long sourceRows = (Long) restored.getAccumulators().get(10, TimeUnit.SECONDS)
@@ -436,7 +471,7 @@ class OdpsSqlIT {
   }
 
   private static TableResult submitUnalignedUpsert(
-      String endpoint, String target, Path storage, Path checkpoint, int rows) {
+      String endpoint, String target, Path storage, Path checkpoint, int rows, Path spill) {
     var configuration = new Configuration();
     configuration.set(CheckpointingOptions.MAX_RETAINED_CHECKPOINTS, 4);
     if (checkpoint != null) {
@@ -460,10 +495,13 @@ class OdpsSqlIT {
     tables.executeSql(
         "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
             + " PARTITIONED BY(ds) WITH (" + options(endpoint, target)
-            + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2')");
+            + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2'"
+            + (spill == null ? "" : upsertSpillOptions(spill, 1)
+                + ",'sink.file-cached.rolling.max-size'='128b'") + ")");
     String query = "INSERT INTO dst SELECT id,v,ds FROM src";
     String plan = tables.explainSql(query);
     assertTrue(plan.contains("sharedSessions=[true]"), plan);
+    if (spill != null) assertTrue(plan.contains("fileCached=[true]"), plan);
     assertFalse(plan.contains("ArrowToRowData"), plan);
     return tables.executeSql(query);
   }
@@ -498,6 +536,22 @@ class OdpsSqlIT {
     return (id - 1) % (rows / 2) < rows / 4 ? "early" : "late";
   }
 
+  private static String upsertSpillOptions(Path spill, int retries) {
+    return ",'sink.file-cached.enable'='true','sink.file-cached.tmp.dirs'='"
+        + spill.toString().replace("'", "''")
+        + "','sink.file-cached.write.max-retries'='" + retries + "'";
+  }
+
+  private static boolean hasSpillFiles(Path spill) throws IOException {
+    try (var files = Files.list(spill)) {
+      return files.anyMatch(path -> path.getFileName().toString().endsWith(".arrow"));
+    }
+  }
+
+  private static void assertSpillClean(Path spill) throws IOException {
+    assertFalse(hasSpillFiles(spill), "Expected task-local Arrow files to be deleted");
+  }
+
   private static boolean latePartition(long id) {
     return (id - 1) % 28 >= 14;
   }
@@ -507,8 +561,20 @@ class OdpsSqlIT {
         .getAsJsonObject().get("hits").getAsInt();
   }
 
+  @Test
+  void fileCachedUpsertSharesBatchSessions(@TempDir Path spill) throws Exception {
+    checkSharedUpsert(false, false, false, List.of(false, true), spill);
+    assertSpillClean(spill);
+  }
+
   private static void checkSharedUpsert(
       boolean recover, boolean streaming, boolean unaligned, List<Boolean> partitions)
+      throws Exception {
+    checkSharedUpsert(recover, streaming, unaligned, partitions, null);
+  }
+
+  private static void checkSharedUpsert(
+      boolean recover, boolean streaming, boolean unaligned, List<Boolean> partitions, Path spill)
       throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
@@ -589,7 +655,8 @@ class OdpsSqlIT {
                   + " PARTITIONED BY(ds) WITH ("
                   + options(endpoint, target)
                   + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2'"
-                  + (dynamic ? "" : ",'sink.partition'='ds=a'") + ")");
+                  + (dynamic ? "" : ",'sink.partition'='ds=a'")
+                  + (spill == null ? "" : upsertSpillOptions(spill, 1)) + ")");
           String query = "INSERT INTO dst SELECT id,v,ds FROM src";
           String plan = tables.explainSql(query);
           if (streaming) {
@@ -685,27 +752,39 @@ class OdpsSqlIT {
 
   @Test
   void primaryKeyUpdatesStayColumnarThroughFlinkMaterialization() throws Exception {
-    comparePrimaryKeyChanges("", List.of("1:11", "2:5"), false);
+    comparePrimaryKeyChanges("", List.of("1:11", "2:5"), false, null, null);
   }
 
   @Test
   void primaryKeyDeletesStayColumnarThroughFlinkMaterialization() throws Exception {
-    comparePrimaryKeyChanges(" HAVING SUM(quantity) < 11", List.of("2:5"), false);
+    comparePrimaryKeyChanges(" HAVING SUM(quantity) < 11", List.of("2:5"), false, null, null);
   }
 
   @Test
   void checkpointedUpsertKeepsDeletesInArrow() throws Exception {
-    comparePrimaryKeyChanges(" HAVING SUM(quantity) < 11", List.of("2:5"), true);
+    comparePrimaryKeyChanges(" HAVING SUM(quantity) < 11", List.of("2:5"), true, null, null);
+  }
+
+  @Test
+  void fileCachedUpsertRetriesUploadAndKeepsDeletesInArrow(@TempDir Path spill) throws Exception {
+    for (String fault : List.of(
+        "{\"type\":\"http_error\",\"status\":400,\"code\":\"InvalidData\"}",
+        "{\"type\":\"lost_ack\"}")) {
+      comparePrimaryKeyChanges(" HAVING SUM(quantity) < 11", List.of("2:5"), true, spill, fault);
+      assertSpillClean(spill);
+    }
   }
 
   private static void comparePrimaryKeyChanges(
-      String having, List<String> expected, boolean checkpointed) throws Exception {
+      String having, List<String> expected, boolean checkpointed, Path spill, String uploadFault)
+      throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
     String source = base + "_input";
     String stock = base + "_stock";
     String accelerated = base + "_arrow";
+    String writeFault = "/__test/faults/" + accelerated;
     try {
       sql(odps, "CREATE TABLE " + source + "(id BIGINT,quantity BIGINT)");
       sql(odps, "INSERT INTO " + source + " VALUES (1,7),(2,3),(1,5),(2,2),(1,-1)");
@@ -720,6 +799,13 @@ class OdpsSqlIT {
         var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
         runtime.setParallelism(1);
         if (nativeRun && checkpointed) runtime.enableCheckpointing(150);
+        if (nativeRun && spill != null) {
+          runtime.setRestartStrategy(RestartStrategies.noRestart());
+          control(endpoint, writeFault, "PUT",
+              "{\"match\":{\"plane\":\"storage\",\"object\":\"write\",\"action\":\"write\","
+                  + "\"project\":\"test_project\",\"table\":\"" + accelerated + "\"},"
+                  + "\"effect\":" + uploadFault + ",\"times\":1,\"ttl_seconds\":60}");
+        }
         var tables = StreamTableEnvironment.create(runtime);
         tables
             .getConfig()
@@ -735,18 +821,26 @@ class OdpsSqlIT {
                 + options(endpoint, target)
                 + ",'sink.coordinator.enable'='"
                 + (nativeRun && checkpointed)
-                + "','sink.parallelism'='1','sink.operation'='upsert')");
+                + "','sink.parallelism'='1','sink.operation'='upsert'"
+                + (nativeRun && spill != null
+                    ? upsertSpillOptions(spill, 1)
+                        + ",'sink.file-cached.flush.always'='false','sink.file-cached.rolling.max-size'='128b'"
+                    : "")
+                + ")");
         String insert = "INSERT INTO dst SELECT id,SUM(quantity) FROM src GROUP BY id" + having;
         if (nativeRun) {
           String plan = tables.explainSql(insert);
           assertArrowPlan(plan, planner.explainSummary());
           assertTrue(plan.contains("upsertMaterialize=[true]"), plan);
           if (checkpointed) assertTrue(plan.contains("transport=[Checkpointed Storage]"), plan);
+          if (spill != null) assertTrue(plan.contains("fileCached=[true]"), plan);
         }
         tables.executeSql(insert).await(60, TimeUnit.SECONDS);
         assertEquals(expected, readKeyValues(odps, endpoint, target));
+        if (nativeRun && spill != null) assertEquals(1, faultHits(endpoint, writeFault));
       }
     } finally {
+      if (spill != null) control(endpoint, writeFault, "DELETE", null);
       for (String name : List.of(stock, accelerated, source)) {
         sql(odps, "DROP TABLE IF EXISTS " + name);
       }

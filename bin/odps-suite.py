@@ -29,6 +29,33 @@ def command(arguments):
     subprocess.run(arguments, cwd=ROOT, check=True)
 
 
+def port_source(name, source):
+    source = RELOCATED.sub(r"flink.connector.odps.\g<0>", source.decode())
+    if name != "EmulatorWriteHarness.java":
+        return source.encode()
+    # These cases inject failures at a specific Tunnel endpoint. Keep the released
+    # upsert sink for those requests while leaving source acceleration enabled.
+    before = "        try {\n            StringBuilder values = new StringBuilder();"
+    after = "        } finally {\n            List<Throwable> cleanupFailures = new ArrayList<>();"
+    if source.count(before) != 1 or source.count(after) != 1:
+        raise SystemExit("Unrecognized MaxCompute Tunnel fault fixture")
+    source = source.replace(before, """        boolean tunnelFault = upsert && !writer.equals("modern") && !stage.equals("none");
+        String nativeSink = "streamfusion.operator.odpsSink.enabled";
+        String savedNativeSink = System.getProperty(nativeSink);
+        if (tunnelFault) {
+            System.setProperty(nativeSink, "false");
+            evidence.put("required_sink_transport", "tunnel");
+        }
+""" + before)
+    source = source.replace(after, """        } finally {
+            if (tunnelFault) {
+                if (savedNativeSink == null) System.clearProperty(nativeSink);
+                else System.setProperty(nativeSink, savedNativeSink);
+            }
+            List<Throwable> cleanupFailures = new ArrayList<>();""")
+    return source.encode()
+
+
 def prepare_sources():
     destination = TARGET / "upstream-test-sources" / PACKAGE
     destination.mkdir(parents=True, exist_ok=True)
@@ -43,11 +70,11 @@ def prepare_sources():
                 if not name.endswith(".java"):
                     continue
                 source = archive.extractfile(member).read()
-                relocated = RELOCATED.sub(r"flink.connector.odps.\g<0>", source.decode()).encode()
-                (destination / name).write_bytes(relocated)
+                prepared = port_source(name, source)
+                (destination / name).write_bytes(prepared)
                 sources[name] = {
                     "upstream": hashlib.sha256(source).hexdigest(),
-                    "prepared": hashlib.sha256(relocated).hexdigest(),
+                    "prepared": hashlib.sha256(prepared).hexdigest(),
                 }
     if not sources or set(sources) != {path.name for path in destination.glob("*.java")}:
         raise SystemExit("MaxCompute upstream test sources are incomplete or stale")

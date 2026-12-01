@@ -27,6 +27,7 @@ import org.apache.flink.api.connector.sink2.TwoPhaseCommittingSink;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.util.OdpsConf;
 import org.apache.flink.odps.util.OdpsUtils;
@@ -77,8 +78,7 @@ public final class OdpsTransactionalUpsertSink
   public PrecommittingSinkWriter<ArrowBatch, StagedPartition> createWriter(InitContext context) {
     TaskOffHeapMemory.registerMetrics(context.metricGroup());
     return new Writer(
-        context.metricGroup().counter("odpsArrowWrittenBatches"),
-        context.metricGroup().counter("odpsArrowWrittenRows"),
+        context.metricGroup(),
         context.getNumberOfParallelSubtasks() > 1,
         STREAM,
         VERSION,
@@ -134,6 +134,10 @@ public final class OdpsTransactionalUpsertSink
     return partition.isEmpty() ? builder : builder.withPartition(new PartitionSpec(partition));
   }
 
+  public boolean fileCached() {
+    return options.get(OdpsOptions.SINK_FILE_CACHED_ENABLE);
+  }
+
   public boolean usesSharedBatch() {
     return sharing == Sharing.BATCH;
   }
@@ -178,16 +182,22 @@ public final class OdpsTransactionalUpsertSink
     private final SessionLookup sharedSession;
     private final Counter batches;
     private final Counter rows;
+    private final OdpsUpsertSpill spill;
+    private final int flushRetries;
     private final long bufferLimit = options.get(OdpsOptions.UPSERT_WRITER_MAX_BUFFER_SIZE).getBytes();
     private MaxStorageClient client;
     private Table table;
     private long bufferedBytes;
 
-    Writer(Counter batches, Counter rows, boolean groupedInput, String stream, long version,
+    Writer(MetricGroup metrics, boolean groupedInput, String stream, long version,
         SessionLookup sharedSession) {
       this.groupedInput = groupedInput;
-      this.batches = batches;
-      this.rows = rows;
+      batches = metrics.counter("odpsArrowWrittenBatches");
+      rows = metrics.counter("odpsArrowWrittenRows");
+      spill = fileCached()
+          ? new OdpsUpsertSpill(options, metrics.counter("odpsArrowSpilledBatches"))
+          : null;
+      flushRetries = spill == null ? 0 : options.get(OdpsOptions.SINK_FILE_WRITER_MAX_RETRIES);
       this.stream = stream;
       this.version = version;
       this.sharedSession = sharedSession;
@@ -199,7 +209,11 @@ public final class OdpsTransactionalUpsertSink
     }
 
     void writeBatch(ArrowBatch batch) throws IOException {
-      var root = batch.root();
+      if (spill == null) stageBatch(batch.root());
+      else spill.append(batch.root(), this::stageBatch);
+    }
+
+    private void stageBatch(VectorSchemaRoot root) throws IOException {
       if (dynamicPartitions != null && !groupedInput) {
         dynamicPartitions.group(root, this::writePartition);
         return;
@@ -234,7 +248,7 @@ public final class OdpsTransactionalUpsertSink
           upload.writer.writeBatch(wire);
         }
         bufferedBytes += upload.writer.getCachedSize() - previousBytes;
-        if (bufferedBytes >= bufferLimit) flush(false);
+        if (bufferedBytes >= bufferLimit) flushUploads();
         batches.inc();
         rows.inc(count);
       } catch (RuntimeException failure) {
@@ -296,16 +310,31 @@ public final class OdpsTransactionalUpsertSink
 
     @Override
     public void flush(boolean endOfInput) throws IOException {
-      try {
-        for (var upload : active.values()) upload.writer.flush();
-        bufferedBytes = 0;
-      } catch (RuntimeException failure) {
-        throw new IOException("Flushing staged MaxCompute Arrow batches", failure);
+      if (spill != null) spill.drain(this::stageBatch);
+      flushUploads();
+    }
+
+    private void flushUploads() throws IOException {
+      for (var upload : active.values()) {
+        if (upload.writer.getCachedSize() == 0) continue;
+        for (int attempt = 0; ; attempt++) {
+          try {
+            upload.writer.flush();
+            break;
+          } catch (RuntimeException failure) {
+            // The synchronous SDK flush retains the exact bytes and row offset on failure.
+            if (attempt >= flushRetries) {
+              throw new IOException("Flushing staged MaxCompute Arrow batches", failure);
+            }
+          }
+        }
       }
+      bufferedBytes = 0;
     }
 
     @Override
     public Collection<StagedPartition> prepareCommit() throws IOException {
+      if (spill != null) flush(false);
       var result = new ArrayList<StagedPartition>(active.size());
       try {
         for (var entry : active.entrySet()) {
@@ -326,6 +355,13 @@ public final class OdpsTransactionalUpsertSink
     @Override
     public void close() throws Exception {
       Exception failure = null;
+      if (spill != null) {
+        try {
+          spill.close();
+        } catch (IOException cleanup) {
+          failure = cleanup;
+        }
+      }
       for (var upload : active.values()) {
         try (var staged = sharedSession == null ? upload.session : null;
             var writer = upload.writer) {

@@ -94,6 +94,18 @@ executor, file rolling and retry protocol. Its spill payload is framed Arrow IPC
 and ungrouped emulator fixtures each recover after an injected upload error and verify
 their partitions and spill cleanup.
 
+Checkpointed Storage upserts also support `'sink.file-cached.enable' = 'true'`. Each
+writer streams Arrow IPC into one task-local file at a time in `sink.file-cached.tmp.dirs`.
+It rolls the file at `sink.file-cached.rolling.max-size` and drains remaining data before the
+current checkpoint or bounded input can finish. The writer uploads files in arrival order
+to its Storage streams. Setting `sink.file-cached.flush.always` to false buffers writes in a
+segment of the configured size. A synchronous upload retry reuses the SDK's buffered Arrow bytes and
+stream offset. The completed checkpoint stores the staging manifest. Flink replays input
+from its checkpoint if a task loses its local spill. The adapter deletes those files
+after upload or task teardown. Tests cover grouped partitions, shared batch and streaming
+sessions, rolled files, deletes, upload retries after a lost acknowledgment, and recovery
+from both aligned and unaligned checkpoints.
+
 Top-level NOT NULL ERROR and DROP and Flink 1.18's TRIM_PAD length policy apply to batches
 before routing. TRIM_PAD rewrites affected CHAR, VARCHAR, BINARY and VARBINARY vectors.
 Streaming Tunnel's record packs, explicitly selected record writers, coordinated primary-key
@@ -108,7 +120,10 @@ allocate only the vectors or outputs they change.
 With Docker and JDK 17, `python3 bin/odps-suite.py` ports the pinned upstream emulator
 integration test sources by rewriting shaded SDK imports. It runs the same JUnit invocations
 in stock Flink and with StreamFusion and records native MaxCompute nodes in successful jobs.
-It uses a separate loopback-only, digest-pinned emulator per mode.
+Upstream upsert tests that inject a Tunnel-specific fault retain the Tunnel sink for the
+duration of that case. Native source acceleration can still run. The separate Storage
+tests exercise the Arrow sink and its fault rules. Each mode uses a separate loopback-only,
+digest-pinned emulator.
 
 An isolated run of the pinned suite on an earlier integration build ran all 214 invocations
 across 21 classes in each mode. Stock Flink and StreamFusion both passed 210. Two
@@ -118,9 +133,9 @@ invocations timed out in both modes. The released artifact predates the
 The run recorded 255 native MaxCompute source nodes and 81 native sink nodes in successful
 jobs. The harness retains the original assertions and returns failure for this matrix.
 
-The focused Storage regression passed 29 adapter cases and 28 upstream partition, upsert
-and recovery cases. The SQL job inventory recorded six shared-session jobs with the native
-source, bucket shuffle, writer and committer and no row/Arrow transpose operators.
+The focused Storage regression passed 66 cases, including 33 upstream cases for partitions,
+upserts, recovery and Tunnel faults. A packaged run of five file-cached Storage cases verified
+the final adapter, including restoration of in-flight Arrow after an unaligned checkpoint.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
 Partitioned real-time upsert also requires service validation. See the

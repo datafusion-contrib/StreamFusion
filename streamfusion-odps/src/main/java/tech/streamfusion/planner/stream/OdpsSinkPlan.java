@@ -112,7 +112,9 @@ final class OdpsSinkPlan {
   }
 
   boolean fileCached() {
-    return tunnel != null && tunnel.isFileCached();
+    return (tunnel != null && tunnel.isFileCached())
+        || (writer instanceof OdpsTransactionalUpsertSink
+            && ((OdpsTransactionalUpsertSink) writer).fileCached());
   }
 
   boolean materializes() {
@@ -360,8 +362,10 @@ final class OdpsSinkPlan {
   }
 
   private static boolean checkpointedStorageOptions(Configuration options) {
-    if (options.get(OdpsOptions.SINK_FILE_CACHED_ENABLE)
-        || options.get(OdpsOptions.SINK_STANDALONE_ENABLE)
+    if (options.get(OdpsOptions.SINK_FILE_CACHED_ENABLE) && !supportsUpsertSpill(options)) {
+      return false;
+    }
+    if (options.get(OdpsOptions.SINK_STANDALONE_ENABLE)
         || options.get(OdpsOptions.SINK_ASYNC_COMMIT_ENABLE)
         || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
         || options.getOptional(OdpsOptions.PARTITION_ASSIGNER_CLASS).isPresent()
@@ -382,6 +386,17 @@ final class OdpsSinkPlan {
             OdpsOptions.UPSERT_MAJOR_COMPACT_MIN_COMMITS)
         .stream()
         .allMatch(option -> java.util.Objects.equals(options.get(option), option.defaultValue()));
+  }
+
+  private static boolean supportsUpsertSpill(Configuration options) {
+    long pageBytes = options.get(OdpsOptions.SINK_FILE_MEMORY_SEGMENT_SIZE).getBytes();
+    return pageBytes >= org.apache.flink.runtime.memory.MemoryManager.MIN_PAGE_SIZE
+        && pageBytes <= Integer.MAX_VALUE
+        && (pageBytes & (pageBytes - 1)) == 0
+        && options.get(OdpsOptions.SINK_FILE_CACHE_MEMORY).getBytes() >= pageBytes
+        && options.get(OdpsOptions.SINK_FILE_ROLLING_MAX_SIZE).getBytes() > 0
+        && options.get(OdpsOptions.SINK_THREAD_NUM) > 0
+        && options.get(OdpsOptions.SINK_FILE_WRITER_MAX_RETRIES) >= 0;
   }
 
   Transformation<?> translate(

@@ -168,3 +168,34 @@ A separate recording in a fresh JVM for the unaligned Arrow job found 52 source
 allocation samples, 31 staged Arrow writer samples, 10 Arrow IPC exchange samples,
 and four Flink channel-state samples. No row/Arrow transposes appeared in the
 recording or the submitted job graph.
+
+## File-cached primary-key upsert
+
+The checkpointed Storage writer uses one Arrow IPC stream per active spill file.
+It writes the schema once and streams record batches directly to the file by default.
+When it drains a file, it transfers the Arrow reader's buffers to the existing
+partition writer. The Storage SDK performs its usual wire encoding. A synchronous
+retry preserves that encoded batch buffer and its stream offset.
+
+A release-build comparison used 16,384 rows across four dynamic partitions, two
+Flink subtasks, 700 ms aligned checkpoints and a 32 KiB roll size. Each trial read
+a projected ODPS table, added one to the key, upserted into a fresh target, checked
+4,096 rows in each partition and verified cache cleanup. Three measured trials
+alternated after one warmup per route. The timings include SQL submission and
+service I/O on an Apple M4, JDK 17 and the pinned Linux AMD64 emulator.
+
+| Route | Median | Trial range |
+| --- | ---: | ---: |
+| Stock Flink file cache | 17.037 s | 17.024–17.076 s |
+| Previous StreamFusion with the stock sink | 17.380 s | 16.996–18.089 s |
+| StreamFusion Arrow file cache | 5.865 s | 5.859–5.878 s |
+| StreamFusion Arrow with the file cache disabled | 5.827 s | 5.808–5.868 s |
+
+The two Arrow routes had overlapping timing ranges. The native file-cache median
+was 38 ms above the uncached median for this fixture.
+
+An isolated Flight Recorder run wrote and read 460,032 bytes across 12 Arrow
+spill files. The read and write byte totals matched. The recording contained
+62 source allocation samples, 12 spill allocation samples and eight spill CPU
+samples. The submitted native plan and the recording showed zero row/Arrow
+transposes.
