@@ -354,6 +354,18 @@ mostly Flink coordinator event serialization at the configured 20 ms update
 interval. A separate source operator test verified that the alignment wait
 preserves buffered Arrow output and its checkpoint position.
 
+A per-split pause previously let the fetcher repeatedly allocate and return empty
+results. The fetcher now waits for a Flink wake-up before returning an empty result
+and processing the next control task. Only pause and wake-up control takes the
+monitor. A focused emulator test checks a wake-up both before and during the wait,
+then resumes with the same buffered Arrow slice and advances the offset from one
+to four. Before the change, the same test returned an empty result immediately.
+A 10-second JDK 17 recording across 14 checkpoint and SQL tests captured the
+261 ms monitor wait in the regression. The recording sampled 25 allocations on
+the native reader stack and 68 on the native writer stack, including 61 during
+writer open. The SQL tests also checked that the native plans kept Arrow through
+the window shuffle and into the Storage sink.
+
 With the same skew and a 100 ms drift, the stock probe reached its 45-second
 wait limit and the native probe reached its 24-second wait limit. This is
 consistent with the bounded-subtask alignment stall in

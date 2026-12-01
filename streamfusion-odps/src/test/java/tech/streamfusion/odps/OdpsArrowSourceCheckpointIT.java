@@ -2,6 +2,9 @@ package tech.streamfusion.odps;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
 import flink.connector.odps.com.aliyun.odps.table.configuration.CompressionCodec;
@@ -12,7 +15,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.flink.api.common.eventtime.Watermark;
@@ -23,6 +30,7 @@ import org.apache.flink.api.connector.source.SourceOutput;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.configuration.MemorySize;
 import org.apache.flink.configuration.TaskManagerOptions;
 import org.apache.flink.core.io.InputStatus;
@@ -127,6 +135,66 @@ class OdpsArrowSourceCheckpointIT {
         }
         assertEquals(List.of(100L, 20L, 30L, 40L), output.rows);
         assertEquals(List.of(1, 3), output.batchSizes);
+      }
+    } finally {
+      OdpsSqlIT.sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  @Test
+  void pausedSplitFetchWaitsForWakeUpAndKeepsTheBufferedArrowSlice() throws Exception {
+    String endpoint = OdpsSqlIT.endpoint();
+    var odps = OdpsSqlIT.client(endpoint);
+    String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      OdpsSqlIT.sql(odps, "CREATE TABLE " + table + "(id BIGINT)");
+      OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES (100),(20),(30),(40)");
+      var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+      var identifier = TableIdentifier.of("test_project", "default", table);
+      var strategy = OdpsSplitStrategy.BYTE_SIZE;
+      var split = split(connection, identifier, strategy);
+      var source = source(connection, identifier, strategy, 4, null, true, null);
+      var output = new BatchOutput(split.getBucketId());
+      var offset = new AtomicLong();
+      try (var reader = source.new BatchSplitReader()) {
+        reader.handleSplitsChanges(new SplitsAddition<>(List.of(split)));
+        var first = reader.fetch();
+        assertEquals(split.splitId(), first.nextSplit());
+        first.nextRecordFromSplit().emit(output, offset::set);
+        assertEquals(List.of(100L), output.rows);
+        assertEquals(1, offset.get());
+
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+          reader.wakeUp();
+          reader.pauseOrResumeSplits(List.of(split), List.of());
+          var entered = new CountDownLatch(1);
+          var waiting = executor.submit(() -> {
+            entered.countDown();
+            return reader.fetch();
+          });
+          assertTrue(entered.await(5, TimeUnit.SECONDS));
+          assertThrows(TimeoutException.class, () -> waiting.get(250, TimeUnit.MILLISECONDS));
+          reader.wakeUp();
+          assertNull(waiting.get(5, TimeUnit.SECONDS).nextSplit());
+
+          reader.wakeUp();
+          assertNull(executor.submit(reader::fetch).get(5, TimeUnit.SECONDS).nextSplit());
+          assertEquals(1, offset.get());
+        } finally {
+          reader.wakeUp();
+          executor.shutdownNow();
+          assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+
+        reader.pauseOrResumeSplits(List.of(), List.of(split));
+        var resumed = reader.fetch();
+        assertEquals(split.splitId(), resumed.nextSplit());
+        resumed.nextRecordFromSplit().emit(output, offset::set);
+        assertEquals(List.of(100L, 20L, 30L, 40L), output.rows);
+        assertEquals(List.of(1, 3), output.batchSizes);
+        assertEquals(4, offset.get());
+        assertEquals(Set.of(split.splitId()), reader.fetch().finishedSplits());
       }
     } finally {
       OdpsSqlIT.sql(odps, "DROP TABLE IF EXISTS " + table);

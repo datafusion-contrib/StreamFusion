@@ -266,10 +266,11 @@ public final class OdpsArrowSource<CheckpointT>
     }
   }
 
-  private final class BatchSplitReader
+  final class BatchSplitReader
       implements org.apache.flink.connector.base.source.reader.splitreader.SplitReader<
           NativeSourceRecord, OdpsSourceSplit> {
     private final ArrayDeque<OdpsSourceSplit> pending = new ArrayDeque<>();
+    private final Object pauseLock = new Object();
     private final org.apache.arrow.vector.types.pojo.Schema outputLayout =
         ArrowConversion.toArrowSchema(rowType);
     private final org.apache.arrow.vector.types.pojo.Schema layout =
@@ -287,12 +288,16 @@ public final class OdpsArrowSource<CheckpointT>
     private long restoreOffset;
     private long fetched;
     private boolean paused;
+    private boolean wakeRequested; // guarded by pauseLock
     private NativeSourceWatermarks.EventBatch eventBatch;
     private long splitWatermark = Long.MIN_VALUE;
 
     @Override
     public RecordsWithSplitIds<NativeSourceRecord> fetch() throws IOException {
-      if (paused) return BatchRecords.empty();
+      if (paused) {
+        awaitWakeUp();
+        return BatchRecords.empty();
+      }
       if (eventBatch != null) return nextEventBatch();
       if (active == null) {
         active = pending.removeFirst();
@@ -467,15 +472,40 @@ public final class OdpsArrowSource<CheckpointT>
     public void pauseOrResumeSplits(
         Collection<OdpsSourceSplit> pause, Collection<OdpsSourceSplit> resume) {
       if (active != null) {
-        if (pause.stream().anyMatch(split -> active.splitId().equals(split.splitId())))
+        if (!paused && pause.stream().anyMatch(split -> active.splitId().equals(split.splitId()))) {
+          synchronized (pauseLock) {
+            // An earlier active fetch may have been woken to deliver this pause.
+            wakeRequested = false;
+          }
           paused = true;
-        if (resume.stream().anyMatch(split -> active.splitId().equals(split.splitId())))
+        }
+        if (resume.stream().anyMatch(split -> active.splitId().equals(split.splitId()))) {
           paused = false;
+        }
+      }
+    }
+
+    private void awaitWakeUp() throws IOException {
+      synchronized (pauseLock) {
+        try {
+          while (!wakeRequested) {
+            pauseLock.wait();
+          }
+          wakeRequested = false;
+        } catch (InterruptedException failure) {
+          Thread.currentThread().interrupt();
+          throw new IOException("Interrupted while waiting for a paused MaxCompute split", failure);
+        }
       }
     }
 
     @Override
-    public void wakeUp() {}
+    public void wakeUp() {
+      synchronized (pauseLock) {
+        wakeRequested = true;
+        pauseLock.notify();
+      }
+    }
 
     @Override
     public void close() {
