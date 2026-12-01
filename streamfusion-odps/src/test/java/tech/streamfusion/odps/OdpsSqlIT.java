@@ -96,6 +96,76 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"storage", "coordinated", "grouped", "cached", "standalone"})
+  void batchAppendRemovesOnlyTheSinkPartitionSort(String mode, @TempDir Path spill)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String stock = base + "_stock";
+    String accelerated = base + "_arrow";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,ds STRING)");
+      sql(odps, "INSERT INTO " + source
+          + " VALUES (1,'a'),(2,'b'),(3,NULL),(4,''),(5,'a'),(8,'b'),(9,'a')");
+      for (String target : List.of(stock, accelerated)) {
+        boolean nativeRun = target.equals(accelerated);
+        sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY(ds STRING)");
+        var tables = createSqlTables(false, nativeRun);
+        tables.getConfig().set("table.exec.resource.default-parallelism", "2");
+        tables.executeSql(
+            "CREATE TABLE src(id BIGINT,ds STRING) WITH (" + options(endpoint, source)
+                + ",'scan.mode'='bounded')");
+        tables.executeSql(
+            "CREATE TABLE dst(id BIGINT,ds STRING) PARTITIONED BY(ds) WITH ("
+                + options(endpoint, target)
+                + ",'sink.partition.default-value'='missing','sink.coordinator.enable'='"
+                + !mode.equals("storage") + "','insert.arrow-writer.enable'='true'"
+                + ",'sink.group-partition.enable'='" + mode.equals("grouped") + "'"
+                + ",'sink.standalone.enable'='" + mode.equals("standalone") + "'"
+                + (mode.equals("cached")
+                    ? ",'sink.file-cached.enable'='true','sink.file-cached.writer.num'='1',"
+                        + "'sink.file-cached.tmp.dirs'='" + spill + "'"
+                    : "")
+                + ")");
+        String write = "INSERT INTO dst SELECT id,ds FROM src";
+        String physical = physicalPlan(tables.explainSql(write));
+        assertEquals(!nativeRun, physical.contains("Sort("), physical);
+        assertOdpsOperators(tables, write, nativeRun);
+        tables.executeSql(write).await(45, TimeUnit.SECONDS);
+        assertEquals(List.of(1L, 5L, 9L), readback(odps, endpoint, target, "a"));
+        assertEquals(List.of(2L, 8L), readback(odps, endpoint, target, "b"));
+        assertEquals(List.of(3L, 4L), readback(odps, endpoint, target, "missing"));
+        String ordered = physicalPlan(tables.explainSql(write + " ORDER BY ds"));
+        assertTrue(ordered.contains("Sort("), ordered);
+        if (mode.equals("coordinated")) {
+          String top = write + " ORDER BY ds DESC NULLS LAST,id DESC NULLS LAST LIMIT 2";
+          if (nativeRun) {
+            String topPlan = NativePlanner.explain(tables, top);
+            assertTrue(physicalPlan(topPlan).contains("NativeSort"), topPlan);
+          }
+          assertOdpsOperators(tables, top, nativeRun);
+          tables.executeSql(top).await(45, TimeUnit.SECONDS);
+          assertEquals(List.of(1L, 5L, 9L), readback(odps, endpoint, target, "a"));
+          assertEquals(List.of(2L, 2L, 8L, 8L), readback(odps, endpoint, target, "b"));
+          assertEquals(List.of(3L, 4L), readback(odps, endpoint, target, "missing"));
+        }
+      }
+    } finally {
+      for (String table : List.of(accelerated, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
+  private static String physicalPlan(String explain) {
+    return explain.substring(
+        explain.indexOf("== Optimized Physical Plan =="),
+        explain.indexOf("== Optimized Execution Plan =="));
+  }
+
+  @ParameterizedTest
   @CsvSource({
     "TINYINT,-128,127,0,false",
     "SMALLINT,-32768,32767,0,false",

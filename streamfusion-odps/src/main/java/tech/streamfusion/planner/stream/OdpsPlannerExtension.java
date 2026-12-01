@@ -25,6 +25,7 @@ import org.apache.flink.table.api.TableSchema;
 import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.connector.source.SourceProvider;
+import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.delegation.PlannerBase;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
@@ -94,7 +95,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     try {
       var plan = OdpsSinkPlan.capture(sink);
       if (plan == null) return null;
-      if (!plan.acceptsUnsortedBatchPartitions()) return plan::translate;
+      if (!plan.acceptsUnsortedBatchPartitions(sink)) return plan::translate;
       return new BatchSink() {
         @Override
         public boolean acceptsUnsortedPartitions() {
@@ -144,7 +145,19 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     var type = FlinkTypeFactory$.MODULE$.toLogicalRowType(scan.getRowType());
     var source = source(table, type, null, true);
     if (source == null) return null;
-    return (planner, input, output, rows) -> source.addTo(planner.getExecEnv(), "NativeOdpsSource");
+    return new BatchSource() {
+      @Override
+      public boolean guaranteesUtf8Strings() {
+        // Storage exposes character columns as Arrow UTF-8. The C Data import validates them.
+        return true;
+      }
+
+      @Override
+      public Transformation<ArrowBatch> translate(
+          PlannerBase planner, Transformation<RowData> input, RowType output, int rows) {
+        return source.addTo(planner.getExecEnv(), "NativeOdpsSource");
+      }
+    };
   }
 
   private org.apache.calcite.rel.RelNode streamSource(

@@ -164,10 +164,26 @@ mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
 ## Batch partition grouping
 
 The Storage append writer can send several partitions in a single Arrow batch.
-The shared batch upsert writer already routes batches by partition. For these
-writers, planning removes the partition-key grouping sort even after compute
-lowering has turned it into a blocking native sort. The rule keeps sorts with a
-row limit or offset and leaves partition exchanges in place.
+Tunnel append and shared batch upsert route partitions directly from Arrow
+keys. For these paths, the planner can remove Flink's generated grouping sort
+even if compute lowering has already converted it to a blocking native sort.
+The sink's grouping flag distinguishes this request from ordering specified in
+the query. Explicit ordering, limits, offsets and exchanges remain.
+
+A Flink 1.18.1 release build on JDK 17 read 16,384 rows, projected three of
+four columns, added one to the ID and wrote eight interleaved partitions
+through the coordinated Arrow Tunnel route. Every trial read back and checked
+each ID, string value and destination partition. Two warmups and three timed
+trials per route measured whole-job medians of 2,717 ms for stock Flink
+(2,709–2,734 ms), 2,738 ms for the prior adapter with the stock grouping sort
+between native MaxCompute operators (2,715–2,756 ms), and 2,685 ms for the
+native batch pipeline without the grouping sort (2,670–2,705 ms).
+
+The prior adapter's separate JFR trial sampled 54 allocations and four CPU
+events on transpose stacks and five allocation and five CPU events on sort
+stacks. The new trial sampled four allocations and one CPU event on Arrow
+partition grouping, with no sort or transpose samples. This comparison
+includes local scheduling and emulator I/O.
 
 The pinned emulator's dynamic Storage append case preserved all four rows
 across three partitions, including the default partition for a null key. The

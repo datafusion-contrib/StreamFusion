@@ -34,6 +34,10 @@ the last retained buffer. The split offset advances after a batch is emitted. A 
 serializes the split after emitting one row and restores it with a larger SDK batch size. It
 verifies that the reader returns each remaining row exactly once. A row-range payload
 request starts at the saved offset. Byte-size splits skip the completed prefix in Arrow batches.
+The Storage API supplies character columns as Arrow UTF-8 and the C Data bridge
+validates their bytes on import. The batch planner uses this contract to keep
+eligible expressions and ordered limits in Arrow between MaxCompute operators.
+[MaxCompute Storage API type mappings](https://www.alibabacloud.com/help/en/maxcompute/open-storage-overview-1)
 
 Flink's unordered `LIMIT` hint caps each bounded Arrow split. A row-offset payload
 request uses the capped range, including after a checkpoint restore.
@@ -126,7 +130,13 @@ Use `'sink.coordinator.enable' = 'false'` to select the Storage API. The adapter
 Arrow batches to the released connector's real-time writer. It uses the SDK's buffers, retries,
 flush, and session lifecycle. It generates an Arrow operation column for primary-key writes.
 Batch append sends mixed-partition Arrow batches to that writer for server-side routing.
-The planner removes the partition-key grouping sort and preserves ordered limits.
+The planner drops Flink's generated partition-grouping sort for Storage append,
+Tunnel append and shared batch upsert. These writers group Arrow batches where
+needed. Explicit SQL ordering, ordered limits and partition exchanges are preserved.
+The emulator checks persisted partition results for Storage, coordinated Tunnel,
+grouped Tunnel, cached Tunnel and standalone Tunnel in batch SQL.
+The release-build run passed all 112 adapter cases and the same 26 pinned
+upstream partition and writer-mode cases in stock and native mode.
 The Storage writer applies `insert.arrow-writer.batch-size` to the rows in each
 Arrow write. Tunnel INSERT and cached Tunnel INSERT also use the setting with
 their released writer's flush threshold. A batch within the limit is sent

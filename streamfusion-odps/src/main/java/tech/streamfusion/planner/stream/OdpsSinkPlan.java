@@ -108,9 +108,16 @@ final class OdpsSinkPlan {
         && ((OdpsTransactionalUpsertSink) writer).usesSharedBatch();
   }
 
-  boolean acceptsUnsortedBatchPartitions() {
-    // The Storage append writer sends partition values in each Arrow batch for server routing.
-    return writer instanceof OdpsArrowSink || usesSharedBatch();
+  boolean acceptsUnsortedBatchPartitions(BatchPhysicalSink node) {
+    if (tunnel == null && !(writer instanceof OdpsArrowSink) && !usesSharedBatch()) {
+      return false;
+    }
+    try {
+      // Flink clears this flag when the SQL input already has a collation.
+      return Boolean.TRUE.equals(field((OdpsDynamicTableSink) node.tableSink(), "dynamicGrouping"));
+    } catch (ReflectiveOperationException incompatible) {
+      return false;
+    }
   }
 
   boolean usesSharedSessions() {
