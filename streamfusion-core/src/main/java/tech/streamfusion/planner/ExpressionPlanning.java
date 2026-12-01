@@ -12,7 +12,9 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexProgram;
 import tech.streamfusion.operator.EncodedPredicate;
 import tech.streamfusion.planner.common.Admission;
+import tech.streamfusion.planner.common.CertifiedOp;
 import tech.streamfusion.planner.common.EncodedExpression;
+import tech.streamfusion.planner.common.ExpressionKind;
 
 /** Shared expression admission without exposing the mutable encoder or stream rewrite rules. */
 public final class ExpressionPlanning {
@@ -37,6 +39,22 @@ public final class ExpressionPlanning {
 
   public static boolean usesPairwiseStringComparison(Calc calc) {
     return RexExpression.usesPairwiseStringComparison(calc);
+  }
+
+  public static boolean requiresOriginalStringInputs(int[] kinds, int[] payload, long[] longs) {
+    for (int i = 0; i < kinds.length; i++) {
+      int kind = kinds[i];
+      if (kind == ExpressionKind.STRING_COMPARISON.code()
+          || kind == ExpressionKind.STRING_FUSION.code()
+          || kind == ExpressionKind.REPRESENTED_STRING_CASE.code()
+          || kind == ExpressionKind.REPRESENTED_STRING_EDIT.code()
+          || kind == ExpressionKind.STRING_TRIM.code()
+          || kind == ExpressionKind.CERTIFIED_BUILTIN.code()
+              && longs[payload[i] + 2] != CertifiedOp.HIVE_TRIM_EMPTY) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public static EncodedExpression encodeCalc(Calc calc) {

@@ -752,6 +752,11 @@ on excluded rows and empty batches skip projections. Computed trim sets and
 consumers outside the verified native compositions can invoke generated Flink expressions.
 See the [SQL TRIM release measurements](../benchmarks/scalar-functions.md#runtime-sql-trim).
 
+For Hive 3.1.3's resolved `LENGTH` builtin, `LENGTH(TRIM(s)) = 0` over a direct
+VARCHAR column can scan the original Arrow UTF-8 bytes for spaces. The worker's
+default charset must be UTF-8. Other worker charsets keep Hive's original
+evaluator. See the [module coverage and pipeline comparison](../optimizations/simd-string-kernels.md#sql-module-coverage).
+
 ### ELT {#elt}
 
 The binary-result overload uses a native columnar selector. Dynamic INT indices retain
@@ -1808,6 +1813,9 @@ rules; builtin separator checks do not apply to them.
 ### SUBSTRING {#substring}
 
 SUBSTRING/SUBSTR accepts dynamic TINYINT, SMALLINT, or INT starts and optional lengths. Positive positions are one-based, zero starts at the first character, negative positions count from the end, and a position before the beginning returns empty. Negative length returns NULL; input NULLs propagate.
+Literal positions and lengths stay scalar across each Arrow batch. For nonnegative starts,
+an ASCII prefix through the end of the slice allows byte indexing. Unicode inside that
+prefix uses the code-point path.
 
 ### LEFT {#left}
 
@@ -1820,6 +1828,8 @@ Character input with a dynamic TINYINT, SMALLINT, or INT count. Non-positive cou
 ### LPAD {#lpad}
 
 STRING, dynamic INT-width length, and literal or dynamic STRING padding. NULL, negative length, or empty padding returns NULL; zero length otherwise returns empty. Flink 2.2.1 counts UTF-16 units, including truncation through surrogate pairs.
+Native LPAD and RPAD keep literal arguments scalar and prepare the fill once per batch
+when the target width is at most 64 and the literal padding is one ASCII byte.
 
 Standalone padding projections, qualified comparisons, and replacement expressions run
 in Rust. Comparisons against a literal can check the requested UTF-16 length and

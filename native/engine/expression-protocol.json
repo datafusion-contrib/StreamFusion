@@ -1420,6 +1420,10 @@
       "code": 15
     },
     {
+      "name": "HIVE_TRIM_EMPTY",
+      "code": 16
+    },
+    {
       "name": "LPAD_EQUAL",
       "code": 20
     },

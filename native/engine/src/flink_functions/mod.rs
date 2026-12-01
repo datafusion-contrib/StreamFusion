@@ -65,6 +65,7 @@ pub(crate) mod byte_concat;
 pub(crate) mod byte_concat_ws;
 pub(crate) mod byte_string_text;
 mod cardinality;
+pub(crate) mod case_concat;
 mod charset;
 mod chr;
 pub(crate) mod collection_cast;

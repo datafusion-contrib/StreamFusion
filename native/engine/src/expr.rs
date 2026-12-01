@@ -337,6 +337,27 @@ pub(crate) fn build_expr(
         ExpressionKind::Call => {
             let op = payload[node];
             let count = child_counts[node] as usize;
+            if op == scalar_op::EQUAL && count == 2 {
+                let start = *cursor;
+                if let Some(column) = trim_length_zero_input(
+                    &kinds[start..],
+                    &payload[start..],
+                    &child_counts[start..],
+                    longs,
+                ) {
+                    let field = schema.field(column);
+                    if matches!(field.data_type(), DataType::Binary | DataType::Utf8) {
+                        *cursor += 4;
+                        let input = datafusion::prelude::Expr::Column(
+                            datafusion::common::Column::new_unqualified(field.name()),
+                        );
+                        return crate::flink_functions::byte_string_text::blank_function(
+                            field.data_type().clone(),
+                        )
+                        .call(vec![input]);
+                    }
+                }
+            }
             let mut args = Vec::with_capacity(count);
             for _ in 0..count {
                 args.push(build_expr(
@@ -546,6 +567,7 @@ pub(crate) fn build_expr(
                 udf_data_type(longs[arg + 1])
             };
             let count = child_counts[node] as usize;
+            let first_child = *cursor;
             let mut children = Vec::with_capacity(count);
             for _ in 0..count {
                 children.push(build_expr(
@@ -558,6 +580,16 @@ pub(crate) fn build_expr(
                     strings,
                     cursor,
                 ));
+            }
+            if kind == ExpressionKind::CertifiedBuiltin
+                && longs[arg + 2] == certified_op::HIVE_TRIM_EMPTY
+                && count == 1
+                && ExpressionKind::from_code(kinds[first_child]) == Some(ExpressionKind::InputRef)
+                && schema.field(payload[first_child] as usize).data_type() == &DataType::Utf8
+            {
+                // The worker binding kept the certificate enabled for UTF-8.
+                return crate::flink_functions::byte_string_text::blank_function(DataType::Utf8)
+                    .call(children);
             }
             let mut function = JvmUdf::new(id, return_type, row_result);
             if kind == ExpressionKind::DecimalRoundText {
@@ -781,6 +813,41 @@ pub(crate) fn build_expr(
     }
 }
 
+// Default TRIM removes only ASCII spaces. Comparing its character length with zero
+// can examine the source bytes directly, including Flink's byte-backed strings.
+fn trim_length_zero_input(
+    kinds: &[i64],
+    payload: &[i64],
+    child_counts: &[i64],
+    longs: &[i64],
+) -> Option<usize> {
+    let (length, zero) = match child_counts.get(..4)? {
+        [1, 1, 0, 0] => (0, 3),
+        [0, 1, 1, 0] => (1, 0),
+        _ => return None,
+    };
+    let kind = |index: usize| ExpressionKind::from_code(kinds[index]);
+    if kind(length) == Some(ExpressionKind::Call)
+        && payload[length] == scalar_op::CHAR_LENGTH
+        && kind(length + 1) == Some(ExpressionKind::Call)
+        && payload[length + 1] == scalar_op::TRIM_WHITESPACE
+        && kind(length + 2) == Some(ExpressionKind::InputRef)
+        && matches!(
+            kind(zero),
+            Some(
+                ExpressionKind::LitTiny
+                    | ExpressionKind::LitSmall
+                    | ExpressionKind::LitInt
+                    | ExpressionKind::LitLong
+            )
+        )
+        && longs[payload[zero] as usize] == 0
+    {
+        return Some(payload[length + 2] as usize);
+    }
+    None
+}
+
 fn append_string_caches(
     schema: &SchemaRef,
     children: &mut Vec<datafusion::prelude::Expr>,
@@ -823,6 +890,16 @@ fn build_typed_call(
     args: Vec<datafusion::prelude::Expr>,
 ) -> datafusion::prelude::Expr {
     use datafusion::logical_expr::ExprSchemable;
+    if op == scalar_op::CASE {
+        if let Some(fused) = build_case_concat(schema, &args) {
+            return fused;
+        }
+    }
+    if op == scalar_op::MULTIPLY {
+        if let Some(fused) = build_integer_round_to_multiple(schema, &args) {
+            return fused;
+        }
+    }
     if matches!(
         op,
         scalar_op::ASCII
@@ -879,6 +956,71 @@ fn build_typed_call(
         }
     }
     build_call(op, args)
+}
+
+fn build_integer_round_to_multiple(
+    schema: &SchemaRef,
+    args: &[datafusion::prelude::Expr],
+) -> Option<datafusion::prelude::Expr> {
+    use datafusion::logical_expr::ExprSchemable;
+    use datafusion::prelude::Expr;
+
+    let [Expr::ScalarFunction(divide), multiplier @ Expr::Literal(ScalarValue::Int32(Some(multiple)), _)] =
+        args
+    else {
+        return None;
+    };
+    if *multiple == 0 || divide.name() != "flink_integer_divide" {
+        return None;
+    }
+    let [value, Expr::Literal(ScalarValue::Int32(Some(divisor)), _)] = divide.args.as_slice()
+    else {
+        return None;
+    };
+    if divisor != multiple
+        || value
+            .get_type(&DFSchema::try_from(Arc::clone(schema)).ok()?)
+            .ok()?
+            != DataType::Int32
+    {
+        return None;
+    }
+    Some(
+        crate::flink_functions::integer_divide::round_to_multiple_function()
+            .call(vec![value.clone(), multiplier.clone()]),
+    )
+}
+
+fn build_case_concat(
+    schema: &SchemaRef,
+    args: &[datafusion::prelude::Expr],
+) -> Option<datafusion::prelude::Expr> {
+    use datafusion::logical_expr::ExprSchemable;
+    use datafusion::prelude::Expr;
+
+    let [predicate, plain @ Expr::Column(_), Expr::ScalarFunction(concat)] = args else {
+        return None;
+    };
+    if concat.name() != "flink_concat" || concat.args.is_empty() {
+        return None;
+    }
+    let schema = DFSchema::try_from(Arc::clone(schema)).ok()?;
+    // Only direct UTF-8 references and non-null string constants can be read eagerly.
+    // Other branches may perform casts, raise errors, or have effects when evaluated.
+    if plain.get_type(&schema).ok()? != DataType::Utf8
+        || !concat.args.iter().all(|arg| match arg {
+            Expr::Column(_) => arg.get_type(&schema).is_ok_and(|t| t == DataType::Utf8),
+            Expr::Literal(ScalarValue::Utf8(Some(_)), _) => true,
+            _ => false,
+        })
+    {
+        return None;
+    }
+    let inputs = [predicate.clone(), plain.clone()]
+        .into_iter()
+        .chain(concat.args.iter().cloned())
+        .collect();
+    Some(crate::flink_functions::case_concat::function(concat.args.len()).call(inputs))
 }
 
 pub(crate) fn build_call(
@@ -3032,6 +3174,198 @@ pub(crate) fn infer_expr_type(
 mod certified_builtin_tests {
     use super::*;
     use crate::calc::CalcExpression;
+
+    #[test]
+    fn hive_trim_certificate_lowers_only_enabled_utf8_input() {
+        use arrow::array::BooleanArray;
+
+        for (datatype, certificate, native) in [
+            (DataType::Utf8, certified_op::HIVE_TRIM_EMPTY, true),
+            (DataType::Utf8, 0, false),
+            (DataType::Binary, certified_op::HIVE_TRIM_EMPTY, false),
+        ] {
+            let schema = Arc::new(Schema::new(vec![Field::new("text", datatype, true)]));
+            let expr = try_compile_expr(
+                &schema,
+                &[
+                    ExpressionKind::CertifiedBuiltin as i64,
+                    ExpressionKind::InputRef as i64,
+                ],
+                &[0, 0],
+                &[1, 0],
+                &[i64::from(i32::MAX), 4, certificate],
+                &[],
+                &[],
+                0,
+            )
+            .unwrap();
+            if native {
+                assert!(
+                    expr.to_string().contains("flink_trimmed_is_empty"),
+                    "{expr}"
+                );
+                let spaces = " ".repeat(65);
+                let batch = RecordBatch::try_new(
+                    schema,
+                    vec![Arc::new(StringArray::from(vec![
+                        Some(""),
+                        Some(spaces.as_str()),
+                        None,
+                        Some(" \u{a0} "),
+                    ]))],
+                )
+                .unwrap();
+                assert_eq!(
+                    expr.evaluate(&batch)
+                        .unwrap()
+                        .into_array(batch.num_rows())
+                        .unwrap()
+                        .as_ref(),
+                    &BooleanArray::from(vec![Some(true), Some(true), None, Some(false)])
+                );
+            } else {
+                assert!(expr.to_string().contains("jvm_udf"), "{expr}");
+            }
+        }
+    }
+
+    #[test]
+    fn compiles_case_concat_to_a_single_kernel() {
+        use arrow::array::BooleanArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("predicate", DataType::Boolean, true),
+            Field::new("plain", DataType::Utf8, true),
+            Field::new("prefix", DataType::Utf8, true),
+        ]));
+        let input = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    Some(true),
+                    None,
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("skip"),
+                    Some("字"),
+                    Some("😀"),
+                    Some("skip"),
+                    None,
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("skip"),
+                    None,
+                    Some("主機"),
+                    None,
+                    Some("skip"),
+                    Some("x"),
+                ])),
+            ],
+        )
+        .unwrap()
+        .slice(1, 5);
+        let kinds = [
+            ExpressionKind::Call,
+            ExpressionKind::InputRef,
+            ExpressionKind::InputRef,
+            ExpressionKind::Call,
+            ExpressionKind::InputRef,
+            ExpressionKind::LitString,
+            ExpressionKind::InputRef,
+        ]
+        .map(|kind| kind as i64);
+        let expr = try_compile_expr(
+            &schema,
+            &kinds,
+            &[scalar_op::CASE, 0, 1, scalar_op::CONCAT, 2, 0, 1],
+            &[3, 0, 0, 3, 0, 0, 0],
+            &[],
+            &[],
+            &[Some(",".into())],
+            0,
+        )
+        .unwrap();
+        assert!(expr.to_string().contains("flink_case_concat"), "{expr}");
+        assert_eq!(
+            expr.evaluate(&input)
+                .unwrap()
+                .into_array(input.num_rows())
+                .unwrap()
+                .as_ref(),
+            &StringArray::from(vec![Some("字"), Some("主機,😀"), None, None, None])
+        );
+    }
+
+    #[test]
+    fn default_trim_length_zero_compiles_to_a_blank_predicate() {
+        use arrow::array::{BinaryArray, BooleanArray};
+
+        let spaces = " ".repeat(65);
+        let text = [
+            Some(""),
+            Some(spaces.as_str()),
+            None,
+            Some(" \t "),
+            Some(" 中 "),
+        ];
+        let utf8: ArrayRef = Arc::new(StringArray::from(text.to_vec()));
+        let bytes: ArrayRef = Arc::new(BinaryArray::from_iter(
+            text.map(|value| value.map(str::as_bytes)),
+        ));
+        for array in [utf8, bytes] {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "source",
+                array.data_type().clone(),
+                true,
+            )]));
+            let input = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+            let operands = [
+                (ExpressionKind::Call, scalar_op::CHAR_LENGTH, 1),
+                (ExpressionKind::Call, scalar_op::TRIM_WHITESPACE, 1),
+                (ExpressionKind::InputRef, 0, 0),
+                (ExpressionKind::LitInt, 0, 0),
+            ];
+            for rotate in [0, 3] {
+                let mut operands = operands;
+                operands.rotate_left(rotate);
+                let nodes = [(ExpressionKind::Call, scalar_op::EQUAL, 2)]
+                    .into_iter()
+                    .chain(operands);
+                let (mut kinds, mut payload, mut child_counts) = (vec![], vec![], vec![]);
+                for (kind, value, count) in nodes {
+                    kinds.push(kind as i64);
+                    payload.push(value);
+                    child_counts.push(count);
+                }
+                let expr =
+                    try_compile_expr(&schema, &kinds, &payload, &child_counts, &[0], &[], &[], 0)
+                        .unwrap();
+                assert!(
+                    expr.to_string().contains("flink_trimmed_is_empty"),
+                    "{expr}"
+                );
+                assert_eq!(
+                    expr.evaluate(&input)
+                        .unwrap()
+                        .into_array(input.num_rows())
+                        .unwrap()
+                        .as_ref(),
+                    &BooleanArray::from(vec![
+                        Some(true),
+                        Some(true),
+                        None,
+                        Some(false),
+                        Some(false)
+                    ])
+                );
+            }
+        }
+    }
 
     #[test]
     fn compiled_growing_padding_replacements_do_not_call_the_jvm() {
