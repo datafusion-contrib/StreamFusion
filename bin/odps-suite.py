@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Run the complete pinned MaxCompute SQL emulator suites on Flink 1.18.1."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "streamfusion-odps" / "target"
+UPSTREAM = "59ad14262f7461a1f2e6e9474c872d63d293ca91"
+EMULATOR = (
+    "maxcompute/maxcompute-emulator@"
+    "sha256:c4f708449e309cdb6900641b7d90097e6c9b2633a943dac382c27683fc3daf5f"
+)
+PACKAGE = "org/apache/flink/odps/test/emulator"
+RELOCATED = re.compile(r"(?<![\w.])(?:com\.aliyun\.odps|com\.google\.gson|org\.apache\.arrow)(?=\.)")
+
+
+def command(arguments):
+    subprocess.run(arguments, cwd=ROOT, check=True)
+
+
+def prepare_sources():
+    destination = TARGET / "upstream-test-sources" / PACKAGE
+    destination.mkdir(parents=True, exist_ok=True)
+    sources = {}
+    archive_url = f"https://codeload.github.com/aliyun/maxcompute-connector-for-apache-flink/tar.gz/{UPSTREAM}"
+    with urllib.request.urlopen(archive_url, timeout=30) as response:
+        with tarfile.open(fileobj=response, mode="r|gz") as archive:
+            for member in archive:
+                directory, name = member.name.rsplit("/", 1) if "/" in member.name else ("", member.name)
+                if not member.isfile() or not directory.endswith(f"/src/test/java/{PACKAGE}"):
+                    continue
+                if not name.endswith(".java"):
+                    continue
+                source = archive.extractfile(member).read()
+                relocated = RELOCATED.sub(r"flink.connector.odps.\g<0>", source.decode()).encode()
+                (destination / name).write_bytes(relocated)
+                sources[name] = {
+                    "upstream": hashlib.sha256(source).hexdigest(),
+                    "prepared": hashlib.sha256(relocated).hexdigest(),
+                }
+    if not sources or set(sources) != {path.name for path in destination.glob("*.java")}:
+        raise SystemExit("MaxCompute upstream test sources are incomplete or stale")
+    (TARGET / "upstream-test-manifest.json").write_text(
+        json.dumps({"commit": UPSTREAM, "sources": sources}, indent=2, sort_keys=True) + "\n"
+    )
+    # Match the upstream Maven emulator profile's integration-test class selection.
+    return sorted(name[:-5] for name in sources if name.endswith("ITCase.java"))
+
+
+def read_invocations(path, classes):
+    counts = Counter()
+    failed = []
+    for report in sorted(path.glob("TEST-org.apache.flink.odps.test.emulator.*.xml")):
+        root = ET.parse(report).getroot()
+        class_name = root.attrib["name"].rsplit(".", 1)[-1]
+        if class_name not in classes:
+            raise SystemExit(f"Unexpected MaxCompute suite {class_name}")
+        for case in root.findall("testcase"):
+            name = case.attrib["name"]
+            counts[class_name, name] += 1
+            for outcome in ("skipped", "failure", "error"):
+                if case.find(outcome) is not None:
+                    failed.append(f"{class_name}.{name} ({outcome})")
+                    break
+    missing = set(classes) - {name for name, _ in counts}
+    failed.extend(f"{name} (missing)" for name in sorted(missing))
+    return counts, failed
+
+
+def native_nodes(path):
+    result = Counter()
+    for report in path.glob("*.json"):
+        data = json.loads(report.read_text())
+        for job in data.get("jobs", {}).values():
+            if job.get("status") != "SUCCEEDED":
+                continue
+            for node in job.get("graph", {}).get("nodes", []):
+                for name in ("NativeOdpsSource", "NativeOdpsSink"):
+                    if name in node.get("name", ""):
+                        result[name] += 1
+    return result
+
+
+def run_suite(build_native, classes, modes):
+    base = [
+        "mvn", "-B", "-ntp", "-Pflink-1.18,odps,odps-upstream", "-pl", "streamfusion-odps", "-am",
+        "test", "-Dsurefire.failIfNoSpecifiedTests=false", "-Dsf.testForks=1",
+    ]
+    if not build_native:
+        base.append("-Dnative.build.skip=true")
+    upstream_selection = ",".join(classes)
+    results = {}
+    incomplete = False
+    with tempfile.TemporaryDirectory(prefix="odps-sql-runs-", dir=TARGET) as directory:
+        path = Path(directory)
+        if "native" in modes:
+            agent_dir = path / "agent"
+            command([
+                "mvn", "-B", "-ntp", "-f", "dev/flink-suite/agent/pom.xml", "package", "-DskipTests",
+                "-Dmaven.compiler.source=17", "-Dmaven.compiler.target=17",
+                f"-Dsuite.agent.output={agent_dir}",
+            ])
+            agent = agent_dir / "streamfusion-flink-suite-agent-1.0-SNAPSHOT.jar"
+        for mode in modes:
+            reports = path / mode
+            jvm_arguments = "-Dfile.encoding=UTF-8 -Duser.timezone=UTC"
+            fixture = path / f"{mode}-fixtures"
+            fixture.mkdir()
+            jvm_arguments += f" -Djava.io.tmpdir={fixture}"
+            selection = upstream_selection
+            if mode == "native":
+                selection += ",OdpsSqlIT,OdpsArrowBuffersTest,OdpsBucketRouterTest"
+                jvm_arguments += (
+                    f" -javaagent:{agent} -Dstreamfusion.flink-suite.flink-line=1.18"
+                    f" -Dstreamfusion.flink-suite.native-reports={path / 'native-reports'}"
+                    f" -Dstreamfusion.flink-suite.sql-inventory={path / 'sql-inventory'}"
+                )
+            try:
+                with_emulator(lambda endpoint: command(base + [
+                    f"-Dtest={selection}", f"-Demulator.endpoint={endpoint}",
+                    f"-Dodps.test.reports={reports}", f"-Dsf.extraJvmArgs={jvm_arguments}",
+                ]))
+            except subprocess.CalledProcessError:
+                incomplete = True
+            counts, failed = read_invocations(reports, classes)
+            results[mode] = counts
+            print(f"{mode}: {sum(counts.values())} upstream invocations, {len(failed)} failures or missing classes.", flush=True)
+            for failure in failed:
+                print(f"  {failure}", flush=True)
+            incomplete |= bool(failed)
+        if len(results) == 2 and results["stock"] != results["native"]:
+            print("Stock and StreamFusion did not run the same MaxCompute invocations.", flush=True)
+            incomplete = True
+        if "native" in modes:
+            nodes = native_nodes(path / "sql-inventory")
+            print(f"Native ODPS nodes in successful submitted jobs: {dict(nodes)}.", flush=True)
+            incomplete |= not all(nodes[name] > 0 for name in ("NativeOdpsSource", "NativeOdpsSink"))
+    if incomplete:
+        raise SystemExit("MaxCompute SQL verification did not pass.")
+
+
+def with_emulator(run):
+    container = subprocess.check_output(
+        [
+            "docker", "run", "--rm", "-d", "--platform", "linux/amd64",
+            "-p", "127.0.0.1::8080", EMULATOR, "--listen", "0.0.0.0:8080",
+            "--max-sessions", "4096", "--test-mode", "--test-network",
+        ],
+        text=True,
+    ).strip()
+    try:
+        endpoint = "http://" + subprocess.check_output(
+            ["docker", "port", container, "8080/tcp"], text=True
+        ).strip()
+        for _ in range(60):
+            try:
+                with urllib.request.urlopen(endpoint + "/readyz", timeout=2) as response:
+                    if response.status == 200:
+                        break
+            except OSError:
+                pass
+            time.sleep(1)
+        else:
+            raise SystemExit("MaxCompute emulator did not become ready")
+        return run(endpoint)
+    finally:
+        command(["docker", "stop", container])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--reuse-native", action="store_true")
+    parser.add_argument("--mode", choices=("stock", "native", "both"), default="both")
+    args = parser.parse_args()
+    classes = prepare_sources()
+    print(f"Prepared {len(classes)} upstream MaxCompute integration test classes.", flush=True)
+    if not args.prepare_only:
+        modes = ("stock", "native") if args.mode == "both" else (args.mode,)
+        run_suite(not args.reuse_native, classes, modes)
+
+
+if __name__ == "__main__":
+    main()

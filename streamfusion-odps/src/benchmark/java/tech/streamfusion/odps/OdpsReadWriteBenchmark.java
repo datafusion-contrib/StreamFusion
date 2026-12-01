@@ -1,0 +1,185 @@
+package tech.streamfusion.odps;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import flink.connector.odps.com.aliyun.odps.Odps;
+import flink.connector.odps.com.aliyun.odps.account.AliyunAccount;
+import flink.connector.odps.com.aliyun.odps.task.SQLTask;
+import flink.connector.odps.com.aliyun.odps.tunnel.TableTunnel;
+import java.nio.file.Path;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import jdk.jfr.Recording;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.junit.jupiter.api.Test;
+import tech.streamfusion.planner.NativePlanner;
+
+/** End-to-end planner, projected ODPS read, calculation and ODPS upload against the emulator. */
+class OdpsReadWriteBenchmark {
+  private enum Mode {
+    STOCK,
+    HOST,
+    NATIVE
+  }
+
+  @Test
+  void compareBothRoutes() throws Exception {
+    String endpoint = System.getProperty("emulator.endpoint");
+    int count = Integer.getInteger("odps.benchmark.rows", 32768);
+    int samples = Integer.getInteger("odps.benchmark.samples", 5);
+    Path profileDirectory =
+        System.getProperty("odps.benchmark.profiles") == null
+            ? null
+            : Path.of(System.getProperty("odps.benchmark.profiles"));
+    var odps = new Odps(new AliyunAccount("test-ak", "test-sk"));
+    odps.setEndpoint(endpoint);
+    odps.setTunnelEndpoint(endpoint);
+    odps.setDefaultProject("test_project");
+    odps.setCurrentSchema("default");
+    var tunnel = new TableTunnel(odps);
+    tunnel.setEndpoint(endpoint);
+    String name = "profile_" + UUID.randomUUID().toString().replace("-", "");
+    String src = name + "_src";
+    try {
+      sql(odps, "CREATE TABLE " + src + "(id BIGINT,name STRING,extra BIGINT)");
+      var upload = tunnel.createUploadSession("test_project", src);
+      try (var writer = upload.openRecordWriter(0)) {
+        for (int i = 0; i < count; i++) {
+          var row = upload.newRecord();
+          row.setBigint(0, (long) i);
+          row.setString(1, "row-" + (i % 4119));
+          row.setBigint(2, (long) i + 100);
+          writer.write(row);
+        }
+      }
+      upload.commit(new Long[] {0L});
+      var modes = Mode.values();
+      for (int sample = -2; sample < samples; sample++) {
+        for (int index = 0; index < modes.length; index++) {
+          Mode mode = modes[Math.floorMod(sample + index, modes.length)];
+          trial(endpoint, odps, tunnel, src, count, sample, mode, null);
+        }
+      }
+      if (profileDirectory != null) {
+        for (Mode mode : modes) {
+          trial(
+              endpoint,
+              odps,
+              tunnel,
+              src,
+              count,
+              samples,
+              mode,
+              profileDirectory.resolve(mode.name().toLowerCase(Locale.ROOT) + ".jfr"));
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + src);
+    }
+  }
+
+  private static void trial(
+      String endpoint,
+      Odps odps,
+      TableTunnel tunnel,
+      String source,
+      int rows,
+      int sample,
+      Mode mode,
+      Path recording)
+      throws Exception {
+    String label = mode.name().toLowerCase(Locale.ROOT);
+    String target = source + "_" + label + "_" + (sample + 2);
+    sql(odps, "CREATE TABLE " + target + "(id BIGINT,name STRING)");
+    try {
+      long nanos = run(endpoint, source, target, mode, recording);
+      assertEquals(rows, tunnel.createDownloadSession("test_project", target).getRecordCount());
+      if (recording == null && sample >= 0) {
+        System.out.printf(
+            Locale.ROOT,
+            "ODPS benchmark %s trial=%d rows=%d elapsed_ms=%.3f%n",
+            label,
+            sample + 1,
+            rows,
+            nanos / 1_000_000.0);
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+    }
+  }
+
+  private static long run(String endpoint, String src, String dst, Mode mode, Path profilePath)
+      throws Exception {
+    String property = "streamfusion.odps.enabled";
+    String previous = System.getProperty(property);
+    try {
+      System.setProperty(property, Boolean.toString(mode == Mode.NATIVE));
+      return execute(endpoint, src, dst, mode, profilePath);
+    } finally {
+      if (previous == null) System.clearProperty(property);
+      else System.setProperty(property, previous);
+    }
+  }
+
+  private static long execute(String endpoint, String src, String dst, Mode mode, Path profilePath)
+      throws Exception {
+    var env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setParallelism(1);
+    var table = StreamTableEnvironment.create(env);
+    if (mode != Mode.STOCK) NativePlanner.install(table);
+    table.executeSql(
+        "CREATE TABLE src(id BIGINT,name STRING,extra BIGINT) WITH ("
+            + options(endpoint, src)
+            + ",'scan.mode'='bounded','splitbatchreadsize'='256')");
+    table.executeSql(
+        "CREATE TABLE dst(id BIGINT,name STRING) WITH ("
+            + options(endpoint, dst)
+            + ",'sink.coordinator.enable'='false','insert.arrow-writer.batch-size'='256')");
+    String query = "INSERT INTO dst SELECT id + 1, name FROM src";
+    String plan = table.explainSql(query);
+    if (mode == Mode.NATIVE) {
+      assertTrue(
+          plan.contains("NativeOdpsSource")
+              && plan.contains("NativeOdpsSink")
+              && !plan.contains("ArrowToRowData")
+              && !plan.contains("RowDataToArrow"),
+          plan);
+    } else if (mode == Mode.HOST) {
+      assertTrue(plan.contains("ArrowToRowData") && plan.contains("RowDataToArrow"), plan);
+    }
+    if (profilePath == null) {
+      long start = System.nanoTime();
+      table.executeSql(query).await(60, TimeUnit.SECONDS);
+      return System.nanoTime() - start;
+    }
+    try (var recording = new Recording(jdk.jfr.Configuration.getConfiguration("profile"))) {
+      recording.enable("jdk.ObjectAllocationSample");
+      recording.enable("jdk.ExecutionSample").withPeriod(java.time.Duration.ofMillis(5));
+      recording.start();
+      table.executeSql(query).await(60, TimeUnit.SECONDS);
+      recording.stop();
+      recording.dump(profilePath);
+      return 0;
+    }
+  }
+
+  private static String options(String endpoint, String table) {
+    return "'connector'='maxcompute','table.name'='test_project."
+        + table
+        + "',"
+        + "'odps.project.name'='test_project','odps.end.point'='"
+        + endpoint
+        + "',"
+        + "'odps.tunnel.end.point'='"
+        + endpoint
+        + "',"
+        + "'odps.access.id'='test-ak','odps.access.key'='test-sk'";
+  }
+
+  private static void sql(Odps odps, String statement) throws Exception {
+    SQLTask.run(odps, statement).waitForSuccess();
+  }
+}

@@ -49,6 +49,7 @@ caching, shared build artifacts, independent connector suites with bounded fan-o
 Maven dependency producers and combined coverage verification.
 Those measurements describe CI job counts and elapsed time, not SQL execution throughput.
 
+- [Bind MaxCompute Arrow schemas once](odps-arrow-schema-binding.md): cache wire layouts and column ordinals across SDK reads and writes.
 - [Native LZ4 shuffle decoding](native-lz4-shuffle.md): use the bounds-checked JNI decoder on StreamFusion task input gates while preserving Flink's block format and stock tasks.
 - [Retain final sink candidate replacements](sink-materializer-state.md): emit every change while storing only final same-key replacements per batch.
 - [Copy canonical state directly](canonical-state-installation.md): remove a full temporary payload copy while retaining managed chunk ownership, and clear consumed stock maps once per serialized owner.

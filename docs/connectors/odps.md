@@ -1,0 +1,70 @@
+# Alibaba MaxCompute (ODPS)
+
+**Status:** Experimental, partial. The `streamfusion-odps-flink1.18` adapter targets Flink 1.18.1
+and JDK 17. It uses the shaded Maven Central release
+`com.aliyun.odps:flink-connector-maxcompute:1.0.0-1.17:shaded`, including its Java Storage API.
+MaxCompute publishes a connector for Flink 1.17 and the adapter runs that artifact on 1.18.1.
+
+Build with `mvn -Pflink-1.18,odps -pl streamfusion-odps -am package -DskipTests`. Install the
+adapter, stock MaxCompute connector and matching StreamFusion loader and core in Flink's
+`lib` directory. The adapter uses core's native library. Enable StreamFusion as usual and
+continue using `'connector' = 'maxcompute'` or the MaxCompute catalog in SQL.
+`-Dstreamfusion.odps.enabled=false` selects stock MaxCompute source and sink perimeters.
+
+## SQL source
+
+The adapter reuses the stock table source's partition selection and column projection,
+FLIP-27 split enumeration and serializers. Its reader receives Arrow batches from the SDK.
+The projected column list reaches MaxCompute's read-session API. A focused emulator test
+selects one field from a three-field table and checks both the physical Arrow schema and the
+SQL result. The adapter wraps the SDK's Arrow buffers as retained foreign allocations, passes
+them through the Arrow C Data Interface, and ties SDK reader lifetime to the last retained
+buffer. The split offset advances after a batch is emitted. Recovery can resume in the middle
+of a batch.
+
+The published emulator covers bounded snapshot reads. It explicitly excludes incremental
+reads. Bucket and incremental metadata, continuous discovery, and watermark behavior need
+separate qualification. Lookup joins, unsupported watermark expressions, and unsupported
+physical layouts use the stock connector.
+
+## SQL sink
+
+Use `'sink.coordinator.enable' = 'false'` to select the Storage API. The adapter supplies
+Arrow batches to the released connector's real-time writer. It uses the SDK's buffers, retries,
+flush, and session lifecycle. It generates an Arrow operation column for primary-key writes.
+The bucket router reads key vector values using the stock connector's ODPS hash rules and
+groups Arrow batches by writer. The dynamic shuffle uses the released connector's
+assignment coordinator and updates at checkpoint boundaries. When a batch has one destination,
+the router forwards the original vectors. Flink's upsert materializer, when required, uses native keyed state and
+Arrow exchanges.
+
+Tests verify append-only writes, unpartitioned full-row primary-key inserts, updates and
+deletes, and routing parity with the stock partition/bucket selector. Published emulator 1.2.0 rejects
+partitioned primary-key writes through the real-time Storage API. A test against MaxCompute
+is needed to qualify that combination. The adapter retains the stock Cloud SDK writer lifecycle.
+
+Coordinated and standalone INSERT support unpartitioned, static and dynamic string-partition
+Tunnel writes when `'insert.arrow-writer.enable' = 'true'`. The adapter groups dynamic partitions
+as Arrow batches and feeds those batches into the released Tunnel writer. It retains the
+mode's session, block and checkpoint lifecycle.
+
+Grouped Tunnel, file-cache and Streaming Tunnel writers, partial-column mutations, and
+unsupported Flink length or null policies use stock execution. The real-time writer has
+the same at-least-once delivery as the released real-time path. SDK IPC serialization, compression and transport allocate their output buffers. The
+Arrow handoff retains compatible arrays, while physical conversion and bucket gathering
+allocate only the vectors or outputs they change.
+
+## Emulator verification
+
+With Docker and JDK 17, `python3 bin/odps-suite.py` ports the pinned upstream emulator
+integration test sources by rewriting shaded SDK imports. It runs the same JUnit invocations
+in stock Flink and with StreamFusion and records native MaxCompute nodes in successful jobs.
+It uses a separate loopback-only, digest-pinned emulator per mode.
+
+The complete matrix has coverage gaps. Some upstream cases require the unreleased connector's
+coordinated-writer changes, and its pressure CI uses an emulator build with higher admission
+limits than the published image. The harness reports those failures and preserves the
+original assertions.
+
+The [Arrow schema binding profile](../optimizations/odps-arrow-schema-binding.md) records the
+read and write allocation diagnostic.

@@ -1,0 +1,447 @@
+package tech.streamfusion.odps;
+
+import flink.connector.odps.com.aliyun.odps.table.configuration.ReaderOptions;
+import flink.connector.odps.com.aliyun.odps.table.read.SplitReader;
+import flink.connector.odps.com.aliyun.odps.table.read.TableIncrementalReadSession;
+import flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayDeque;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.api.connector.source.Boundedness;
+import org.apache.flink.api.connector.source.Source;
+import org.apache.flink.api.connector.source.SourceReader;
+import org.apache.flink.api.connector.source.SourceReaderContext;
+import org.apache.flink.api.connector.source.SplitEnumerator;
+import org.apache.flink.api.connector.source.SplitEnumeratorContext;
+import org.apache.flink.api.dag.Transformation;
+import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
+import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
+import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
+import org.apache.flink.connector.base.source.reader.splitreader.SplitsChange;
+import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.odps.sink.table.TableUtils;
+import org.apache.flink.odps.source.OdpsSourceBase;
+import org.apache.flink.odps.source.split.OdpsSourceSplit;
+import org.apache.flink.odps.table.OdpsOptions;
+import org.apache.flink.odps.util.ArrowUtils;
+import org.apache.flink.odps.util.OdpsConf;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.types.logical.RowType;
+import tech.streamfusion.arrow.ArrowConversion;
+import tech.streamfusion.operator.ArrowBatch;
+import tech.streamfusion.operator.ArrowBatchTypeInformation;
+import tech.streamfusion.operator.NativeAllocator;
+import tech.streamfusion.operator.NativeSourceRecord;
+import tech.streamfusion.operator.NativeSourceWatermarks;
+import tech.streamfusion.operator.RowDataArrowConverter;
+import tech.streamfusion.operator.TaskOffHeapMemory;
+import tech.streamfusion.operator.WatermarkExpression;
+
+/** Preserves MaxCompute's split planning and checkpoint format while emitting Arrow batches. */
+public final class OdpsArrowSource<CheckpointT>
+    implements Source<ArrowBatch, OdpsSourceSplit, CheckpointT> {
+  private static final long serialVersionUID = 1L;
+
+  private final OdpsSourceBase<CheckpointT> delegate;
+  private final OdpsConf connection;
+  private final org.apache.flink.configuration.Configuration options;
+  private final RowType rowType;
+  private final List<String> metadata;
+  private final int rowtimeIndex;
+  private final WatermarkExpression watermark;
+  private final long idleTimeoutMillis;
+
+  public OdpsArrowSource(
+      OdpsSourceBase<CheckpointT> delegate,
+      OdpsConf connection,
+      org.apache.flink.configuration.Configuration options,
+      RowType rowType,
+      List<String> metadata,
+      int rowtimeIndex,
+      WatermarkExpression watermark,
+      long idleTimeoutMillis) {
+    this.delegate = delegate;
+    this.connection = connection;
+    this.options = options;
+    this.rowType = rowType;
+    this.metadata = List.copyOf(metadata);
+    this.rowtimeIndex = rowtimeIndex;
+    this.watermark = watermark;
+    this.idleTimeoutMillis = idleTimeoutMillis;
+  }
+
+  public Transformation<ArrowBatch> addTo(StreamExecutionEnvironment environment, String name) {
+    return environment
+        .fromSource(
+            this,
+            watermark == null
+                ? WatermarkStrategy.noWatermarks()
+                : NativeSourceWatermarks.strategy(idleTimeoutMillis),
+            name,
+            ArrowBatchTypeInformation.INSTANCE)
+        .getTransformation();
+  }
+
+  @Override
+  public Boundedness getBoundedness() {
+    return delegate.getBoundedness();
+  }
+
+  @Override
+  public SplitEnumerator<OdpsSourceSplit, CheckpointT> createEnumerator(
+      SplitEnumeratorContext<OdpsSourceSplit> context) throws Exception {
+    return delegate.createEnumerator(context);
+  }
+
+  @Override
+  public SplitEnumerator<OdpsSourceSplit, CheckpointT> restoreEnumerator(
+      SplitEnumeratorContext<OdpsSourceSplit> context, CheckpointT checkpoint) throws Exception {
+    return delegate.restoreEnumerator(context, checkpoint);
+  }
+
+  @Override
+  public SimpleVersionedSerializer<OdpsSourceSplit> getSplitSerializer() {
+    return delegate.getSplitSerializer();
+  }
+
+  @Override
+  public SimpleVersionedSerializer<CheckpointT> getEnumeratorCheckpointSerializer() {
+    return delegate.getEnumeratorCheckpointSerializer();
+  }
+
+  @Override
+  public SourceReader<ArrowBatch, OdpsSourceSplit> createReader(SourceReaderContext context) {
+    TaskOffHeapMemory.initialize(context.getConfiguration());
+    TaskOffHeapMemory.registerMetrics(context.metricGroup());
+    var batches = context.metricGroup().counter("odpsArrowReadBatches");
+    var rows = context.metricGroup().counter("odpsArrowReadRows");
+    if (options.get(OdpsOptions.SCAN_PARTITION_LATEST)) {
+      return new OdpsLatestPartitionReader(context, () -> new Reader(context, batches, rows));
+    }
+    return new Reader(context, batches, rows);
+  }
+
+  private final class Reader
+      extends SingleThreadMultiplexSourceReaderBase<
+          NativeSourceRecord, ArrowBatch, OdpsSourceSplit, Cursor> {
+    Reader(
+        SourceReaderContext context,
+        org.apache.flink.metrics.Counter batches,
+        org.apache.flink.metrics.Counter rows) {
+      super(
+          BatchSplitReader::new,
+          (record, output, state) -> {
+            long count = record.nextOffset() - state.offset;
+            try {
+              record.emit(output, offset -> state.offset = offset);
+              batches.inc();
+              rows.inc(count);
+            } catch (Throwable failure) {
+              record.discardUnclaimed();
+              throw failure;
+            }
+          },
+          context.getConfiguration(),
+          context);
+    }
+
+    @Override
+    public void start() {
+      if (getNumberOfCurrentlyAssignedSplits() == 0) context.sendSplitRequest();
+    }
+
+    @Override
+    protected void onSplitFinished(Map<String, Cursor> finished) {
+      if (getNumberOfCurrentlyAssignedSplits() == 0) context.sendSplitRequest();
+    }
+
+    @Override
+    protected Cursor initializedState(OdpsSourceSplit split) {
+      return new Cursor(split);
+    }
+
+    @Override
+    protected OdpsSourceSplit toSplitType(String splitId, Cursor state) {
+      var split = state.split;
+      return new OdpsSourceSplit(
+          splitId,
+          split.getSplitIndex(),
+          split.getSplit(),
+          split.getBatchReadSession(),
+          state.offset);
+    }
+  }
+
+  private static final class Cursor {
+    final OdpsSourceSplit split;
+    long offset;
+
+    Cursor(OdpsSourceSplit split) {
+      this.split = split;
+      offset = split.getRecordsToSkip();
+    }
+  }
+
+  private final class BatchSplitReader
+      implements org.apache.flink.connector.base.source.reader.splitreader.SplitReader<
+          NativeSourceRecord, OdpsSourceSplit> {
+    private final ArrayDeque<OdpsSourceSplit> pending = new ArrayDeque<>();
+    private final org.apache.arrow.vector.types.pojo.Schema outputLayout =
+        ArrowConversion.toArrowSchema(rowType);
+    private final org.apache.arrow.vector.types.pojo.Schema layout =
+        new org.apache.arrow.vector.types.pojo.Schema(
+            outputLayout.getFields().subList(0, rowType.getFieldCount() - metadata.size()));
+    private final OdpsArrowBuffers.ImportPlan snapshotBuffers =
+        new OdpsArrowBuffers.ImportPlan(layout, Set.of());
+    private final OdpsArrowBuffers.ImportPlan incrementalBuffers =
+        new OdpsArrowBuffers.ImportPlan(
+            layout, Set.of("__meta_op_type", "__meta_timestamp", "__operation"));
+    private final WatermarkExpression.Evaluator watermarks =
+        watermark == null ? null : watermark.open();
+    private OdpsSourceSplit active;
+    private OwnedReader reader;
+    private long restoreOffset;
+    private long fetched;
+    private boolean paused;
+
+    @Override
+    public RecordsWithSplitIds<NativeSourceRecord> fetch() throws IOException {
+      if (paused) return BatchRecords.empty();
+      if (active == null) {
+        active = pending.removeFirst();
+        restoreOffset = active.getRecordsToSkip();
+        fetched = 0;
+        reader = open(active);
+      }
+      while (reader.delegate.hasNext()) {
+        try (var source = reader.delegate.get()) {
+          int count = source.getRowCount();
+          long end = fetched + count;
+          if (count == 0 || end <= restoreOffset) {
+            fetched = end;
+            continue;
+          }
+          int skip = (int) Math.max(0, restoreOffset - fetched);
+          var owned = reader;
+          boolean incremental = active.getBatchReadSession() instanceof TableIncrementalReadSession;
+          var root =
+              (incremental ? incrementalBuffers : snapshotBuffers)
+                  .borrow(source, NativeAllocator.SHARED, owned::retain, owned::release);
+          root = appendMetadata(root, source, active.getBucketId(), incremental);
+          if (skip > 0) {
+            try (var complete = root) {
+              root = complete.slice(skip, count - skip);
+            }
+          }
+          fetched = end;
+          return BatchRecords.batch(
+              active.splitId(), NativeSourceRecord.fromRoot(root, end, rowtimeIndex, watermarks));
+        }
+      }
+      if (restoreOffset > fetched) {
+        throw new IOException(
+            "MaxCompute split ended before its checkpoint offset: " + active.splitId());
+      }
+      String finished = active.splitId();
+      closeActive();
+      return BatchRecords.finished(finished);
+    }
+
+    private org.apache.arrow.vector.VectorSchemaRoot appendMetadata(
+        org.apache.arrow.vector.VectorSchemaRoot data,
+        VectorSchemaRoot wire,
+        int bucket,
+        boolean incremental)
+        throws IOException {
+      if (metadata.isEmpty() && !incremental) return data;
+      var vectors = new java.util.ArrayList<>(data.getFieldVectors());
+      var added = new java.util.ArrayList<org.apache.arrow.vector.FieldVector>();
+      int rows = data.getRowCount();
+      try {
+        for (int i = 0; i < metadata.size(); i++) {
+          String key = metadata.get(i);
+          var field = outputLayout.getFields().get(layout.getFields().size() + i);
+          var vector = field.createVector(NativeAllocator.SHARED);
+          added.add(vector);
+          vector.allocateNew();
+          for (int row = 0; row < rows; row++) {
+            if ("bucket_id".equals(key)) {
+              ((org.apache.arrow.vector.IntVector) vector).setSafe(row, bucket);
+            } else {
+              tech.streamfusion.arrow.TimestampAccessor.set(
+                  vector, row, org.apache.flink.table.data.TimestampData.fromEpochMillis(bucket));
+            }
+          }
+          vector.setValueCount(rows);
+          vectors.add(vector);
+        }
+        if (incremental) {
+          var op = wire.getVector("__meta_op_type");
+          if (op == null) op = wire.getVector("__operation");
+          if (!(op instanceof flink.connector.odps.org.apache.arrow.vector.TinyIntVector)) {
+            throw new IOException("MaxCompute incremental Arrow batch has no operation vector");
+          }
+          var kinds =
+              new org.apache.arrow.vector.TinyIntVector(
+                  RowDataArrowConverter.ROW_KIND_COLUMN, NativeAllocator.SHARED);
+          added.add(kinds);
+          kinds.allocateNew(rows);
+          var operation = (flink.connector.odps.org.apache.arrow.vector.TinyIntVector) op;
+          for (int row = 0; row < rows; row++) {
+            kinds.setSafe(row, ArrowUtils.toFlinkRowKind(operation.get(row)).toByteValue());
+          }
+          kinds.setValueCount(rows);
+          vectors.add(kinds);
+        }
+        var result = new org.apache.arrow.vector.VectorSchemaRoot(vectors);
+        result.setRowCount(rows);
+        return result;
+      } catch (Throwable failure) {
+        added.forEach(org.apache.arrow.vector.FieldVector::close);
+        data.close();
+        throw failure;
+      }
+    }
+
+    private OwnedReader open(OdpsSourceSplit split) throws IOException {
+      var builder =
+          ReaderOptions.newBuilder()
+              .withSettings(TableUtils.getEnvironmentSettings(connection))
+              .withCompressionCodec(options.get(OdpsOptions.COMPRESS_CODEC))
+              .withReuseBatch(false)
+              .withMaxBatchRowCount(options.get(OdpsOptions.SPLIT_BATCH_READ_SIZE));
+      if (options.get(OdpsOptions.SCAN_DISK_SPILL_ENABLED)) {
+        var spill =
+            flink.connector.odps.com.aliyun.odps.table.configuration.DiskSpillBufferOptions
+                .newBuilder()
+                .withMemoryBufferCapacity(options.get(OdpsOptions.SCAN_DISK_SPILL_MEMORY_CAPACITY))
+                .withMaxSpillBytes(options.get(OdpsOptions.SCAN_DISK_SPILL_MAX_BYTES))
+                .build();
+        builder.withDiskSpillBuffer(spill);
+      }
+      return new OwnedReader(
+          split.getBatchReadSession().createArrowReader(split.getSplit(), builder.build()));
+    }
+
+    @Override
+    public void handleSplitsChanges(SplitsChange<OdpsSourceSplit> change) {
+      if (!(change instanceof SplitsAddition)) {
+        throw new UnsupportedOperationException("Unsupported MaxCompute split change: " + change);
+      }
+      pending.addAll(change.splits());
+    }
+
+    @Override
+    public void pauseOrResumeSplits(
+        Collection<OdpsSourceSplit> pause, Collection<OdpsSourceSplit> resume) {
+      if (active != null) {
+        if (pause.stream().anyMatch(split -> active.splitId().equals(split.splitId())))
+          paused = true;
+        if (resume.stream().anyMatch(split -> active.splitId().equals(split.splitId())))
+          paused = false;
+      }
+    }
+
+    @Override
+    public void wakeUp() {}
+
+    @Override
+    public void close() {
+      try {
+        closeActive();
+      } finally {
+        pending.clear();
+        if (watermarks != null) watermarks.close();
+      }
+    }
+
+    private void closeActive() {
+      var closing = reader;
+      reader = null;
+      active = null;
+      paused = false;
+      if (closing != null) closing.release();
+    }
+  }
+
+  private static final class OwnedReader {
+    private final SplitReader<VectorSchemaRoot> delegate;
+    private final AtomicInteger references = new AtomicInteger(1);
+
+    OwnedReader(SplitReader<VectorSchemaRoot> delegate) {
+      this.delegate = delegate;
+    }
+
+    void retain() {
+      references.incrementAndGet();
+    }
+
+    void release() {
+      if (references.decrementAndGet() == 0) {
+        try {
+          delegate.close();
+        } catch (IOException failure) {
+          throw new UncheckedIOException("Closing a MaxCompute Arrow reader", failure);
+        }
+      }
+    }
+  }
+
+  /** Flink recycles a queued batch when it closes a reader before emitting that batch. */
+  private static final class BatchRecords implements RecordsWithSplitIds<NativeSourceRecord> {
+    private final Set<String> finished;
+    private String split;
+    private NativeSourceRecord batch;
+
+    private BatchRecords(String split, NativeSourceRecord batch, Set<String> finished) {
+      this.split = split;
+      this.batch = batch;
+      this.finished = finished;
+    }
+
+    static BatchRecords batch(String split, NativeSourceRecord batch) {
+      return new BatchRecords(split, batch, Set.of());
+    }
+
+    static BatchRecords empty() {
+      return new BatchRecords(null, null, Set.of());
+    }
+
+    static BatchRecords finished(String split) {
+      return new BatchRecords(null, null, Set.of(split));
+    }
+
+    @Override
+    public String nextSplit() {
+      String next = split;
+      split = null;
+      return next;
+    }
+
+    @Override
+    public NativeSourceRecord nextRecordFromSplit() {
+      NativeSourceRecord next = batch;
+      batch = null;
+      return next;
+    }
+
+    @Override
+    public Set<String> finishedSplits() {
+      return finished;
+    }
+
+    @Override
+    public void recycle() {
+      if (batch != null) {
+        batch.discardUnclaimed();
+        batch = null;
+      }
+    }
+  }
+}

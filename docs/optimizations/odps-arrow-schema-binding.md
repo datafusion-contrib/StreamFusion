@@ -1,0 +1,46 @@
+# Bind MaxCompute Arrow schemas outside the batch loop
+
+The MaxCompute SDK and StreamFusion use separate Arrow Java namespaces. The source resolves the
+requested columns to SDK vector ordinals and validates the wire layout on the first batch of each
+distinct schema. The sink resolves output ordinals and its wire layout once per writer session.
+Subsequent batches reuse those bindings and retain the corresponding value, offset and validity
+buffers. A change in wire schema triggers a new bind before the source borrows buffers.
+
+A JDK 17 Flight Recorder diagnostic used a 32,768-row emulator fixture with a projected
+`BIGINT, STRING` calculation and an append-only Storage API sink. Before caching, 18 allocation
+samples and three CPU samples in source fetches passed through Arrow schema JSON. After caching,
+one allocation sample passed through JSON at schema bind and no source fetch CPU samples did.
+The writer profile placed schema work in writer initialization. These sample counts describe
+allocation and CPU stacks in the diagnostic run.
+
+## Release-mode read and write profile
+
+Five timed trials per route used the same 32,768 rows, one Flink subtask, and two warmup
+trials per route. The query projected two of three source columns, added one to the ID and
+wrote an append-only table. Each trial used a fresh target and checked the resulting row
+count. The measurements include SQL submission, the local Flink job, and service I/O. The
+host was an Apple M4 with JDK 17 and a release-mode Rust library. Docker ran the pinned
+Linux AMD64 emulator locally.
+
+| Route | Median | Trial range |
+| --- | ---: | ---: |
+| Stock Flink | 4.005 s | 3.839–4.226 s |
+| StreamFusion calculation with stock ODPS perimeters | 4.042 s | 3.962–4.343 s |
+| StreamFusion with Arrow ODPS perimeters | 3.987 s | 3.920–4.291 s |
+
+The ranges overlap. This fixture did not establish an end-to-end speedup.
+
+Separate Flight Recorder trials recorded 43 allocation samples and two CPU samples on
+StreamFusion's row/Arrow transpose stacks with stock perimeters. The native perimeter run
+recorded no samples on those stacks or the stock Arrow row writer. Native source and sink
+write frames appeared in 11 and 13 allocation samples respectively. Arrow schema JSON
+appeared in none of the three release profiles. The timings excluded these profiling trials.
+
+Run the benchmark locally using a fresh loopback emulator from the connector's
+[verification setup](../connectors/odps.md#emulator-verification).
+
+```sh
+mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
+  -Dtest=OdpsReadWriteBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
+  -Demulator.endpoint=http://127.0.0.1:8080
+```
