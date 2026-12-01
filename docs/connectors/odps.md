@@ -34,6 +34,10 @@ Byte-size splits stop consuming the response at the cap and trim the last Arrow
 batch if needed. Flink applies the final limit across splits. Ordered limits
 keep their full scan so the sort sees every candidate.
 
+The reader fills the `bucket_id` and `bucket_time` Arrow vectors after trimming rows
+for a restored offset or a local limit. Their buffers are sized for the emitted batch
+and the timestamp writer is reused for the whole batch.
+
 The published emulator covers bounded snapshot reads, including stock parity for bucket
 metadata, partition pruning and the upstream source options suite. Incremental reads, continuous
 discovery and bucket splits stay on the stock path pending service qualification. The stock

@@ -271,3 +271,20 @@ for each partition value.
 The submitted native plan had no row/Arrow conversion operators. The JDK 17
 recording sampled mostly sink initialization, and no sample contained a
 row/Arrow conversion operator. The proxy measured response body sizes.
+
+## Bucket metadata buffers
+
+The checkpoint fixture compared the Arrow data buffers for the bucket ID and
+the millisecond child of the bucket timestamp. For a one-row emitted batch,
+their combined capacity dropped from 48,136 bytes to 16 bytes. These figures
+exclude validity and the timestamp's nanosecond child. Row-offset and
+byte-size restore both preserved the metadata and returned the expected row
+IDs, including when the first SDK batch overlapped both the offset and the
+local limit.
+
+A 65,536-row bounded SQL scan and append used the bucket timestamp in a
+filter and wrote the bucket ID. The JDK 17 recording went from 33 to 10
+allocation samples under the metadata fill. The original recording sampled
+per-row timestamp accessor construction. Both runs wrote the expected IDs
+and bucket values. Their plans and recordings showed no row/Arrow transposes.
+These profiles sampled JVM stacks.

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.arrow.vector.IntVector;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
@@ -35,8 +36,10 @@ import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.util.ArrowUtils;
 import org.apache.flink.odps.util.OdpsConf;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.arrow.ArrowConversion;
+import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeAllocator;
@@ -285,12 +288,12 @@ public final class OdpsArrowSource<CheckpointT>
           var root =
               (incremental ? incrementalBuffers : snapshotBuffers)
                   .borrow(source, NativeAllocator.SHARED, owned::retain, owned::release);
-          root = appendMetadata(root, source, active.getBucketId(), incremental);
           if (skip > 0 || withinLimit < count) {
             try (var complete = root) {
               root = complete.slice(skip, withinLimit - skip);
             }
           }
+          root = appendMetadata(root, source, active.getBucketId(), incremental, skip);
           fetched = end;
           return BatchRecords.batch(
               active.splitId(), NativeSourceRecord.fromRoot(root, end, rowtimeIndex, watermarks));
@@ -313,7 +316,8 @@ public final class OdpsArrowSource<CheckpointT>
         org.apache.arrow.vector.VectorSchemaRoot data,
         VectorSchemaRoot wire,
         int bucket,
-        boolean incremental)
+        boolean incremental,
+        int wireOffset)
         throws IOException {
       if (metadata.isEmpty() && !incremental) return data;
       var vectors = new java.util.ArrayList<>(data.getFieldVectors());
@@ -325,14 +329,15 @@ public final class OdpsArrowSource<CheckpointT>
           var field = outputLayout.getFields().get(layout.getFields().size() + i);
           var vector = field.createVector(NativeAllocator.SHARED);
           added.add(vector);
+          vector.setInitialCapacity(rows);
           vector.allocateNew();
-          for (int row = 0; row < rows; row++) {
-            if ("bucket_id".equals(key)) {
-              ((org.apache.arrow.vector.IntVector) vector).setSafe(row, bucket);
-            } else {
-              tech.streamfusion.arrow.TimestampAccessor.set(
-                  vector, row, org.apache.flink.table.data.TimestampData.fromEpochMillis(bucket));
-            }
+          if ("bucket_id".equals(key)) {
+            var buckets = (IntVector) vector;
+            for (int row = 0; row < rows; row++) buckets.set(row, bucket);
+          } else {
+            var timestamps = new TimestampAccessor(vector);
+            var timestamp = TimestampData.fromEpochMillis(bucket);
+            for (int row = 0; row < rows; row++) timestamps.set(row, timestamp);
           }
           vector.setValueCount(rows);
           vectors.add(vector);
@@ -350,7 +355,7 @@ public final class OdpsArrowSource<CheckpointT>
           kinds.allocateNew(rows);
           var operation = (flink.connector.odps.org.apache.arrow.vector.TinyIntVector) op;
           for (int row = 0; row < rows; row++) {
-            kinds.setSafe(row, ArrowUtils.toFlinkRowKind(operation.get(row)).toByteValue());
+            kinds.set(row, ArrowUtils.toFlinkRowKind(operation.get(wireOffset + row)).toByteValue());
           }
           kinds.setValueCount(rows);
           vectors.add(kinds);

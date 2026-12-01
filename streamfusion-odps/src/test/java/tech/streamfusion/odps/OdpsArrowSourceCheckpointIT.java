@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.IntVector;
 import org.apache.flink.api.common.eventtime.Watermark;
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceEvent;
@@ -35,6 +36,8 @@ import org.apache.flink.runtime.metrics.groups.InternalSourceReaderMetricGroup;
 import org.apache.flink.runtime.metrics.groups.UnregisteredMetricGroups;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.LocalZonedTimestampType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.SimpleUserCodeClassLoader;
@@ -42,6 +45,7 @@ import org.apache.flink.util.UserCodeClassLoader;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.operator.ArrowBatch;
 
 @Timeout(90)
@@ -72,7 +76,7 @@ class OdpsArrowSourceCheckpointIT {
       var split = new OdpsSourceSplit("test-split", 0, splits[0], session);
 
       var original = source(connection, identifier, type, strategy, bytes, 1, splitRowLimit);
-      var first = new BatchOutput();
+      var first = new BatchOutput(split.getBucketId());
       OdpsSourceSplit checkpoint;
       try (var reader = start(original, split)) {
         while (first.rows.isEmpty()) poll(reader, first);
@@ -88,7 +92,7 @@ class OdpsArrowSourceCheckpointIT {
       int restoredBatchRows = splitRowLimit == null ? 3 : 4;
       var restored =
           source(connection, identifier, type, strategy, bytes, restoredBatchRows, splitRowLimit);
-      var remaining = new BatchOutput();
+      var remaining = new BatchOutput(checkpoint.getBucketId());
       try (var reader = start(restored, checkpoint)) {
         while (poll(reader, remaining) != InputStatus.END_OF_INPUT) {
           // The checkpoint falls in the middle of the first SDK batch in this reader.
@@ -100,7 +104,7 @@ class OdpsArrowSourceCheckpointIT {
       if (splitRowLimit != null) {
         var completed = new OdpsSourceSplit("test-split", 0, splits[0], session, splitRowLimit);
         try (var reader = start(restored, completed)) {
-          var afterLimit = new BatchOutput();
+          var afterLimit = new BatchOutput(completed.getBucketId());
           while (poll(reader, afterLimit) != InputStatus.END_OF_INPUT) {
             // A split restored at the cap must finish without emitting more data.
           }
@@ -137,8 +141,21 @@ class OdpsArrowSourceCheckpointIT {
             bytes,
             null,
             ZoneId.of("UTC"));
+    var withMetadata =
+        RowType.of(
+            new LogicalType[] {new BigIntType(), new IntType(), new LocalZonedTimestampType(3)},
+            new String[] {"id", "bid", "btime"});
     return new OdpsArrowSource<>(
-        delegate, connection, options, type, List.of(), Set.of(), -1, null, 0, splitRowLimit);
+        delegate,
+        connection,
+        options,
+        withMetadata,
+        List.of("bucket_id", "bucket_time"),
+        Set.of(),
+        -1,
+        null,
+        0,
+        splitRowLimit);
   }
 
   private static SourceReader<ArrowBatch, OdpsSourceSplit> start(
@@ -198,12 +215,26 @@ class OdpsArrowSourceCheckpointIT {
 
   private static final class BatchOutput implements ReaderOutput<ArrowBatch> {
     private final List<Long> rows = new ArrayList<>();
+    private final int bucket;
+
+    BatchOutput(int bucket) {
+      this.bucket = bucket;
+    }
 
     @Override
     public void collect(ArrowBatch batch) {
       try (var root = batch.root()) {
         var id = (BigIntVector) root.getVector(0);
-        for (int index = 0; index < root.getRowCount(); index++) rows.add(id.get(index));
+        var bucketId = (IntVector) root.getVector(1);
+        var bucketTime = new TimestampAccessor(root.getVector(2));
+        assertEquals(root.getRowCount(), bucketId.getValueCount());
+        assertEquals(root.getRowCount(), root.getVector(2).getValueCount());
+        for (int index = 0; index < root.getRowCount(); index++) {
+          rows.add(id.get(index));
+          assertEquals(bucket, bucketId.get(index));
+          assertEquals(bucket, bucketTime.getMillis(index));
+          assertEquals(0, bucketTime.getNanoOfMillisecond(index));
+        }
       }
     }
 
