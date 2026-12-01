@@ -114,6 +114,42 @@ class OdpsSqlIT {
   }
 
   @Test
+  void unqualifiedStorageModesKeepStockPerimeters() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String plain = base + "_plain";
+    String keyed = base + "_keyed";
+    try {
+      sql(odps, "CREATE TABLE " + plain + "(id BIGINT,v STRING)");
+      sql(
+          odps,
+          "CREATE TABLE "
+              + keyed
+              + "(id BIGINT NOT NULL,v STRING, PRIMARY KEY(id)) PARTITIONED BY(ds STRING)"
+              + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      var tables = StreamTableEnvironment.create(StreamExecutionEnvironment.getExecutionEnvironment());
+      NativePlanner.install(tables);
+      tables.executeSql(
+          "CREATE TABLE src(id BIGINT,v STRING) WITH ("
+              + options(endpoint, plain)
+              + ",'scan.mode'='bounded','splitstrategy'='BUCKET')");
+      tables.executeSql(
+          "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
+              + " PARTITIONED BY(ds) WITH ("
+              + options(endpoint, keyed)
+              + ",'sink.coordinator.enable'='false','sink.operation'='upsert')");
+      String scan = tables.explainSql("SELECT id FROM src");
+      assertFalse(scan.contains("NativeOdpsSource"), scan);
+      String write = tables.explainSql("INSERT INTO dst PARTITION(ds='a') VALUES (1,'value')");
+      assertFalse(write.contains("NativeOdpsSink"), write);
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + keyed);
+      sql(odps, "DROP TABLE IF EXISTS " + plain);
+    }
+  }
+
+  @Test
   void primaryKeyUpsertRoutesArrowBatchesAcrossWriterSubtasks() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);

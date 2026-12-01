@@ -222,6 +222,10 @@ final class OdpsSinkPlan {
       }
       var primary = table.getPrimaryKey();
       boolean primaryKeyTable = primary != null && !primary.isEmpty();
+      if (primaryKeyTable && !partitions.isEmpty()) {
+        throw new IllegalArgumentException(
+            "Partitioned MaxCompute primary-key writes have no verified Arrow route");
+      }
       if (operation == WriteOperationType.UPSERT && !primaryKeyTable) {
         throw new IllegalArgumentException(
             "MaxCompute UPSERT requires a backing primary-key table");

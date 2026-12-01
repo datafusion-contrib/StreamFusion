@@ -27,8 +27,8 @@ returns each remaining row exactly once. Row-range splits request only the remai
 the SDK. Byte-size splits skip the completed prefix in Arrow batches.
 
 The published emulator covers bounded snapshot reads, including stock parity for bucket
-metadata, partition pruning and the upstream source options suite. Incremental read and
-continuous-discovery qualification require service capabilities beyond that release. The stock
+metadata, partition pruning and the upstream source options suite. Incremental reads, continuous
+discovery and bucket splits stay on the stock path pending service qualification. The stock
 connector rejects lookup joins. Unsupported watermark expressions and physical layouts use the
 stock connector.
 
@@ -45,8 +45,8 @@ Arrow exchanges. Generated ARRAY, ROW and MAP values use Arrow child buffers at 
 
 Tests verify append-only writes, unpartitioned full-row primary-key inserts, updates and
 deletes, and routing parity with the stock partition/bucket selector. Published emulator 1.2.0 rejects
-partitioned primary-key writes through the real-time Storage API. A test against MaxCompute
-is needed to qualify that combination. The adapter retains the stock Cloud SDK writer lifecycle.
+partitioned primary-key writes through the real-time Storage API. Those writes stay on the
+stock path pending service qualification. The adapter retains the released SDK writer lifecycle.
 
 Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel writer when
 `'insert.arrow-writer.enable' = 'true'`. Coordinated, standalone and grouped modes retain

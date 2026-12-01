@@ -9,8 +9,11 @@ import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.odps.source.OdpsSourceBase;
+import org.apache.flink.odps.source.OdpsSplitStrategy;
+import org.apache.flink.odps.source.OdpsStartupMode;
 import org.apache.flink.odps.table.OdpsDynamicTableSink;
 import org.apache.flink.odps.table.OdpsDynamicTableSource;
+import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.util.OdpsConf;
 import org.apache.flink.table.api.TableSchema;
 import org.apache.flink.table.catalog.Column;
@@ -155,17 +158,20 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
         return null;
       }
       var options = new Configuration((Configuration) field(copy, "flinkConf"));
+      var split = options.getOptional(OdpsOptions.SPLIT_STRATEGY).orElse(OdpsSplitStrategy.BYTE_SIZE);
+      if (options.get(OdpsOptions.SCAN_MODE) == OdpsStartupMode.INCREMENTAL
+          || options.get(OdpsOptions.SCAN_PARTITION_LATEST)
+          || (split != OdpsSplitStrategy.BYTE_SIZE && split != OdpsSplitStrategy.ROW_OFFSET)) {
+        return null;
+      }
       if (watermark != null) copy.applyWatermark(null);
       var wireOnly = selectRowCountWitness(copy);
       if (wireOnly == null) return null;
       var provider = copy.getScanRuntimeProvider(ScanRuntimeProviderContext.INSTANCE);
       if (!(provider instanceof SourceProvider)) return null;
       var delegate = ((SourceProvider) provider).createSource();
-      if (!(delegate instanceof OdpsSourceBase)) return null;
-      if (delegate.getBoundedness() != Boundedness.BOUNDED) {
-        if (!metadata.isEmpty()) return null;
-        watermark = null; // The stock continuous reader does not emit source watermarks.
-      }
+      if (!(delegate instanceof OdpsSourceBase)
+          || delegate.getBoundedness() != Boundedness.BOUNDED) return null;
       return new OdpsArrowSource<>(
           (OdpsSourceBase<?>) delegate,
           (OdpsConf) field(copy, "odpsConf"),
