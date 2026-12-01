@@ -1080,7 +1080,11 @@ impl<W: std::io::Write + Send> ParquetEncoder<W> {
             row_offset + count <= batch.num_rows(),
             "Parquet row range exceeded the Arrow batch"
         );
-        self.write(&batch.slice(row_offset, count));
+        if row_offset == 0 && count == batch.num_rows() {
+            self.write(batch);
+        } else {
+            self.write(&batch.slice(row_offset, count));
+        }
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -1585,6 +1589,7 @@ mod parquet_encoder_tests {
         let mut encoder = ParquetEncoder::new(output.clone(), schema, &[], &[], &[], false);
 
         encoder.write_selected_range(&batch, &[], 1, Some(2));
+        encoder.write_selected_range(&batch, &[], 0, None);
 
         assert!(encoder.estimated_bytes() > 0);
         encoder.finish();
@@ -1603,7 +1608,7 @@ mod parquet_encoder_tests {
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
-        assert_eq!(values.values(), &[20, 30]);
+        assert_eq!(values.values(), &[20, 30, 10, 20, 30, 40]);
     }
 
     #[test]

@@ -195,7 +195,10 @@ TimeZone at planning time, including its pre-1900 behavior; native execution doe
 consult a separate tzdb. A batch reuses formatting scratch space and avoids repeating
 calendar/number formatting for consecutive equal epoch seconds. This removes the scalar JVM callback and its Arrow export/import from the
 formatting path. Integer calendar arithmetic preserves Java's historical calendar cutover
-and overflow range; unsupported formats and zones with recurring future rules keep the Flink evaluator.
+and overflow range. The formatter emits two-digit fields and ordinary four-digit years
+directly. Wider years use decimal conversion. Offset arithmetic uses 64-bit addition
+and widens on overflow. Unsupported formats and zones with recurring future rules use
+the Flink evaluator.
 
 For the same two-million-row queries with both transposes, two warmups and five measured
 runs, switching from the previous JVM bridge to native formatting reduced the default-format
@@ -210,6 +213,10 @@ checks finite-history regional formatting and 107 passthrough columns on Flink 1
 median is 5.48x and 7.48x faster than stock respectively, and about 19.6x faster than the
 previous whole-Calc JVM path. These are prepared columnar operator measurements, not remote
 connector or complete-job throughput.
+
+For the 131,072-row prepared date-partition Calc, direct digit output and narrower
+offset arithmetic lowered the median from 30.43 ms to 19.78 ms. The matching checksums
+and timing boundaries are recorded with the [date-partition Calc benchmark](../benchmarks/native-sync-calc.md#direct-numeric-formatting-follow-up).
 
 ## LOCATE
 

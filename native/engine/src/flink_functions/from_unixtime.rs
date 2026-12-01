@@ -1,12 +1,12 @@
 //! Constant numeric SimpleDateFormat patterns with JDK-provided finite offset histories.
 
+use super::date_format::push2;
 use arrow::array::{ArrayRef, Int64Array, StringBuilder};
 use arrow::datatypes::DataType;
 use datafusion::common::{exec_err, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
-use std::fmt::Write;
 use std::sync::Arc;
 
 pub(crate) fn function(offset_millis: i64, pattern: &str) -> Result<ScalarUDF> {
@@ -128,9 +128,16 @@ impl FromUnixTime {
         } else {
             self.transitions[index - 1].1
         };
-        let local = i128::from(millis) + i128::from(offset);
-        let days = local.div_euclid(86_400_000) as i64;
-        let time = local.rem_euclid(86_400_000) as i64;
+        let (days, time) = match millis.checked_add(offset) {
+            Some(local) => (local.div_euclid(86_400_000), local.rem_euclid(86_400_000)),
+            None => {
+                let local = i128::from(millis) + i128::from(offset);
+                (
+                    local.div_euclid(86_400_000) as i64,
+                    local.rem_euclid(86_400_000) as i64,
+                )
+            }
+        };
         let (year, month, day) = calendar_date(days);
         for token in &self.tokens {
             match token {
@@ -151,7 +158,14 @@ impl FromUnixTime {
                         's' => time / 1000 % 60,
                         _ => unreachable!("compiled numeric field"),
                     };
-                    write!(output, "{value:0width$}").unwrap();
+                    if *width == 2 {
+                        push2(output, value as u32);
+                    } else if value <= 9999 {
+                        push2(output, value as u32 / 100);
+                        push2(output, value as u32 % 100);
+                    } else {
+                        output.push_str(itoa::Buffer::new().format(value));
+                    }
                 }
             }
         }
