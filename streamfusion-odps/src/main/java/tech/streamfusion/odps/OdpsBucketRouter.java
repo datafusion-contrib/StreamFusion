@@ -25,9 +25,11 @@ import org.apache.flink.odps.sink.shuffle.PartitionBucketStatisticsEvent;
 import org.apache.flink.odps.sink.shuffle.RegistryAssignmentSource;
 import org.apache.flink.odps.sink.shuffle.StaticHashAssignmentSource;
 import org.apache.flink.odps.util.RowDataToOdpsConverters;
+import org.apache.flink.runtime.io.network.api.writer.SubtaskStateMapper;
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 import org.apache.flink.runtime.operators.coordination.OperatorEventGateway;
+import org.apache.flink.runtime.plugable.SerializationDelegate;
 import org.apache.flink.runtime.state.StateSnapshotContext;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperatorFactory;
 import org.apache.flink.streaming.api.operators.ChainingStrategy;
@@ -38,6 +40,7 @@ import org.apache.flink.streaming.api.operators.SimpleOperatorFactory;
 import org.apache.flink.streaming.api.operators.StreamOperator;
 import org.apache.flink.streaming.api.operators.StreamOperatorFactory;
 import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
+import org.apache.flink.streaming.runtime.partitioner.StreamPartitioner;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.types.logical.DecimalType;
@@ -350,6 +353,42 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
   }
 
   /** Stock partitionCustom sends the computed destination to the corresponding writer subtask. */
+  /** Routes already partitioned Arrow batches and retains their original channels on restore. */
+  public static final class SharedWriterDestination extends StreamPartitioner<ArrowBatch> {
+    private static final long serialVersionUID = 1L;
+
+    @Override
+    public int selectChannel(SerializationDelegate<StreamRecord<ArrowBatch>> record) {
+      return record.getInstance().getValue().keyGroup();
+    }
+
+    @Override
+    public StreamPartitioner<ArrowBatch> copy() {
+      return new SharedWriterDestination();
+    }
+
+    @Override
+    public SubtaskStateMapper getUpstreamSubtaskStateMapper() {
+      return SubtaskStateMapper.UNSUPPORTED;
+    }
+
+    @Override
+    public SubtaskStateMapper getDownstreamSubtaskStateMapper() {
+      // Reassigning captured destinations after rescaling would change mutation ordering.
+      return SubtaskStateMapper.UNSUPPORTED;
+    }
+
+    @Override
+    public boolean isPointwise() {
+      return false;
+    }
+
+    @Override
+    public String toString() {
+      return "MAXCOMPUTE_BUCKET";
+    }
+  }
+
   public static final class Destination implements Partitioner<Integer> {
     private static final long serialVersionUID = 1L;
 

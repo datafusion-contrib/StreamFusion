@@ -10,7 +10,7 @@ public interface StreamPlanningContext {
 
   String keyedStateUnsupportedReason();
 
-  default boolean usesAlignedExactlyOnceCheckpoints() {
+  default boolean usesExactlyOnceCheckpoints() {
     return false;
   }
 

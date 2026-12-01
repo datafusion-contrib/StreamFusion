@@ -94,12 +94,11 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
     return keyedStateUnsupportedReason;
   }
 
-  boolean usesAlignedExactlyOnceCheckpoints() {
+  boolean usesExactlyOnceCheckpoints() {
     if (executionEnvironment == null) return false;
     var checkpointing = executionEnvironment.getCheckpointConfig();
-    return !checkpointing.isUnalignedCheckpointsEnabled()
-        && checkpointing.getCheckpointingMode()
-            == org.apache.flink.streaming.api.CheckpointingMode.EXACTLY_ONCE;
+    return checkpointing.getCheckpointingMode()
+        == org.apache.flink.streaming.api.CheckpointingMode.EXACTLY_ONCE;
   }
 
   private static final NativePlannerExtensions EXTENSIONS =

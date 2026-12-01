@@ -143,3 +143,28 @@ included a row/Arrow transpose. The native profile recorded 61 source and 22 sta
 Arrow writer allocation samples. No row/Arrow transpose appeared in those stacks.
 The writer parked twice on the session RPC. These are sampled stacks from the
 emulator, where the baseline waits include the legacy SDK's session shutdown.
+
+## Unaligned checkpoint profile
+
+A release-build run used 16,384 rows across four dynamic partitions, two Flink
+subtasks and a 700 ms checkpoint interval. The same projected ODPS query added one
+to each key and upserted into a fresh target. It verified 4,096 rows in each
+partition after every completed job. Three measured trials alternated route order
+after one warmup per route. The timings include SQL submission and service I/O on
+an Apple M4, JDK 17 and the pinned Linux AMD64 emulator.
+
+| Route | Median | Trial range |
+| --- | ---: | ---: |
+| Stock Flink, aligned | 24.614 s | 24.480–24.765 s |
+| StreamFusion Arrow, aligned | 5.849 s | 5.832–5.903 s |
+| StreamFusion Arrow, unaligned | 5.873 s | 5.860–5.890 s |
+
+The released connector aborted the forced-unaligned stock trials at its first
+checkpoint. The previous StreamFusion route, using the native source and that
+connector's sink, also failed its bounded release check. The aligned native and
+unaligned native timing ranges overlap.
+
+A separate recording in a fresh JVM for the unaligned Arrow job found 52 source
+allocation samples, 31 staged Arrow writer samples, 10 Arrow IPC exchange samples,
+and four Flink channel-state samples. No row/Arrow transposes appeared in the
+recording or the submitted job graph.

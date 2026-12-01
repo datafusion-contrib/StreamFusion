@@ -62,7 +62,7 @@ Arrow batches it receives. The emulator tests confirm two streams per static or 
 partition, successful recovery of a failed writer attempt, and a lost commit response.
 
 Streaming SQL supports multiple bucket writers for unpartitioned tables, static partitions
-and dynamic string partitions with aligned exactly-once checkpoints. For a known target
+and dynamic string partitions with exactly-once checkpoints. For a known target
 the coordinator reserves the next session before Flink starts the barrier. For a dynamic
 partition the writer requests a session on first use in each epoch. Flink's coordination
 RPC can return the shared session ID while the checkpoint holds operator events.
@@ -75,6 +75,15 @@ each partition using its shared session. Only checkpoint markers and stream meta
 Flink state. Tests cover delayed session replies, lost commit responses, a skipped
 checkpoint, and writer recovery after earlier checkpoints have published data.
 [Java SDK Storage sessions](https://aliyun.github.io/aliyun-odps-java-sdk/reference/TableWriteSession/)
+
+With unaligned checkpoints, Flink captures in-flight Arrow IPC on the bucket shuffle.
+The single committer still receives an aligned barrier on the manifest exchange, so it
+can publish all the streams for each partition together. Restoring channel state across
+this bucket edge requires the original parallelism on both sides. Use an aligned savepoint
+when changing that parallelism. The emulator fixture verifies that a retained checkpoint
+actually contains channel data, restores it into a new job, and checks the resumed
+source offset and all rows.
+[Unaligned checkpoints in Flink 1.18](https://nightlies.apache.org/flink/flink-docs-release-1.18/docs/ops/state/checkpointing_under_backpressure/)
 
 Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel writer when
 `'insert.arrow-writer.enable' = 'true'`. Coordinated, standalone and grouped modes retain
@@ -109,8 +118,8 @@ invocations timed out in both modes. The released artifact predates the
 The run recorded 255 native MaxCompute source nodes and 81 native sink nodes in successful
 jobs. The harness retains the original assertions and returns failure for this matrix.
 
-The focused Storage regression passed 27 adapter cases and 28 upstream partition, upsert
-and recovery cases. The SQL job inventory recorded five shared-session jobs with the native
+The focused Storage regression passed 29 adapter cases and 28 upstream partition, upsert
+and recovery cases. The SQL job inventory recorded six shared-session jobs with the native
 source, bucket shuffle, writer and committer and no row/Arrow transpose operators.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.

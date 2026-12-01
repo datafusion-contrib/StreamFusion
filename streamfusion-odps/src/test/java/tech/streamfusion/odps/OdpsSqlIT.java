@@ -10,6 +10,7 @@ import flink.connector.odps.com.aliyun.odps.account.AliyunAccount;
 import flink.connector.odps.com.aliyun.odps.task.SQLTask;
 import flink.connector.odps.com.aliyun.odps.tunnel.TableTunnel;
 import flink.connector.odps.com.google.gson.JsonParser;
+import java.io.DataInputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -22,10 +23,18 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.api.common.accumulators.LongCounter;
+import org.apache.flink.api.common.functions.RichMapFunction;
 import org.apache.flink.api.common.restartstrategy.RestartStrategies;
 import org.apache.flink.api.common.time.Time;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.runtime.checkpoint.Checkpoints;
+import org.apache.flink.runtime.jobgraph.SavepointConfigOptions;
+import org.apache.flink.streaming.api.environment.CheckpointConfig;
+import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
@@ -227,22 +236,27 @@ class OdpsSqlIT {
 
   @Test
   void batchUpsertSharesOneCommitAcrossBucketWriters() throws Exception {
-    checkSharedUpsert(false, false, List.of(false, true));
+    checkSharedUpsert(false, false, false, List.of(false, true));
   }
 
   @Test
   void batchUpsertRecoversOneFailedWriterAttempt() throws Exception {
-    checkSharedUpsert(true, false, List.of(false));
+    checkSharedUpsert(true, false, false, List.of(false));
   }
 
   @Test
   void streamingUpsertSharesSessionAcrossStaticPartitionWriters() throws Exception {
-    checkSharedUpsert(false, true, List.of(false));
+    checkSharedUpsert(false, true, false, List.of(false));
   }
 
   @Test
   void streamingUpsertSharesSessionAcrossDynamicPartitionWriters() throws Exception {
-    checkSharedUpsert(false, true, List.of(true));
+    checkSharedUpsert(false, true, false, List.of(true));
+  }
+
+  @Test
+  void streamingUpsertMovesArrowBetweenOdpsAndUnalignedWriters() throws Exception {
+    checkSharedUpsert(false, true, true, List.of(false, true));
   }
 
   @Test
@@ -262,7 +276,7 @@ class OdpsSqlIT {
     String commitFault = "/__test/faults/" + target + "_commit";
     String writeFault = "/__test/faults/" + target + "_write";
     String sessionFault = "/__test/faults/" + target + "_session";
-    org.apache.flink.core.execution.JobClient job = null;
+    JobClient job = null;
     boolean completed = false;
     try {
       sql(
@@ -343,20 +357,145 @@ class OdpsSqlIT {
         assertEquals(late, readKeyValues(odps, endpoint, target, "late"));
       }
     } finally {
-      if (job != null && !completed) {
-        try {
-          if (!job.getJobStatus().get(10, TimeUnit.SECONDS).isGloballyTerminalState()) {
-            job.cancel().get(10, TimeUnit.SECONDS);
-          }
-        } catch (IllegalStateException miniClusterClosed) {
-          // The job client closes its local MiniCluster when the job terminates.
-        }
-      }
+      if (job != null && !completed) cancelRunning(job);
       if (dynamic) control(endpoint, sessionFault, "DELETE", null);
       control(endpoint, commitFault, "DELETE", null);
       control(endpoint, writeFault, "DELETE", null);
       sql(odps, "DROP TABLE IF EXISTS " + target);
     }
+  }
+
+  @Test
+  void streamingUpsertRestoresArrowChannelState(@TempDir Path checkpoints) throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String delay = "/__test/faults/" + target + "_session";
+    JobClient original = null;
+    JobClient restored = null;
+    try {
+      sql(odps, "CREATE TABLE " + target
+          + "(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id)) PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      control(endpoint, delay, "PUT",
+          "{\"match\":{\"plane\":\"storage\",\"object\":\"write\",\"action\":\"create_session\","
+              + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
+              + "\"effect\":{\"type\":\"delay\",\"delay_ms\":900},\"times\":1,\"ttl_seconds\":60}");
+      int rows = 640;
+      var result = submitUnalignedUpsert(endpoint, target, checkpoints, null, rows);
+      original = result.getJobClient().orElseThrow();
+      Path firstCheckpoint = checkpoints.resolve(original.getJobID().toHexString())
+          .resolve("chk-1").resolve("_metadata");
+      long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+      while (!Files.exists(firstCheckpoint) && System.nanoTime() < limit) Thread.sleep(50);
+      assertTrue(Files.isRegularFile(firstCheckpoint), "The first checkpoint did not complete");
+      original.cancel().get(15, TimeUnit.SECONDS);
+      original = null;
+      try (var input = new DataInputStream(Files.newInputStream(firstCheckpoint))) {
+        var metadata = Checkpoints.loadCheckpointMetadata(
+            input, getClass().getClassLoader(), firstCheckpoint.toUri().toString());
+        assertTrue(metadata.getOperatorStates().stream()
+            .flatMap(state -> state.getSubtaskStates().values().stream())
+            .anyMatch(state -> state.getInputChannelState().getStateSize() > 0
+                || state.getResultSubpartitionState().getStateSize() > 0),
+            "Expected the checkpoint to contain in-flight batches");
+      }
+      assertEquals(1, faultHits(endpoint, delay));
+      var resumed = submitUnalignedUpsert(endpoint, target, checkpoints, firstCheckpoint, rows);
+      restored = resumed.getJobClient().orElseThrow();
+      resumed.await(45, TimeUnit.SECONDS);
+      long sourceRows = (Long) restored.getAccumulators().get(10, TimeUnit.SECONDS)
+          .get(CheckpointInput.ROWS_ACCUMULATOR);
+      restored = null;
+      assertTrue(sourceRows > 0 && sourceRows < rows,
+          "Expected the source to resume at its checkpointed offset, but generated " + sourceRows);
+      for (String partition : List.of("early", "late")) {
+        var expected = new ArrayList<String>();
+        for (long id = 1; id <= rows; id++) {
+          if (partition.equals(checkpointPartition(id, rows))) expected.add(id + ":" + checkpointValue(id));
+        }
+        expected.sort(String::compareTo);
+        assertEquals(expected, readKeyValues(odps, endpoint, target, partition));
+      }
+    } finally {
+      if (original != null) cancelRunning(original);
+      if (restored != null) cancelRunning(restored);
+      control(endpoint, delay, "DELETE", null);
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+    }
+  }
+
+  private static void cancelRunning(JobClient job) throws Exception {
+    try {
+      if (!job.getJobStatus().get(10, TimeUnit.SECONDS).isGloballyTerminalState()) {
+        job.cancel().get(10, TimeUnit.SECONDS);
+      }
+    } catch (IllegalStateException miniClusterClosed) {
+      // The job client closes its local MiniCluster when the job terminates.
+    }
+  }
+
+  private static TableResult submitUnalignedUpsert(
+      String endpoint, String target, Path storage, Path checkpoint, int rows) {
+    var configuration = new Configuration();
+    configuration.set(CheckpointingOptions.MAX_RETAINED_CHECKPOINTS, 4);
+    if (checkpoint != null) {
+      configuration.set(SavepointConfigOptions.SAVEPOINT_PATH, checkpoint.toUri().toString());
+    }
+    var runtime = StreamExecutionEnvironment.getExecutionEnvironment(configuration);
+    runtime.setParallelism(2);
+    runtime.enableCheckpointing(200);
+    runtime.getCheckpointConfig().enableUnalignedCheckpoints();
+    runtime.getCheckpointConfig().setMinPauseBetweenCheckpoints(200);
+    runtime.getCheckpointConfig().setCheckpointStorage(storage.toUri());
+    runtime.getCheckpointConfig().enableExternalizedCheckpoints(
+        CheckpointConfig.ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION);
+    var tables = StreamTableEnvironment.create(runtime);
+    NativePlanner.install(tables);
+    var input = runtime.fromSequence(1, rows)
+        .map(new CheckpointInput(rows))
+        .returns(Types.ROW_NAMED(
+            new String[] {"id", "v", "ds"}, Types.LONG, Types.STRING, Types.STRING));
+    tables.createTemporaryView("src", tables.fromDataStream(input));
+    tables.executeSql(
+        "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
+            + " PARTITIONED BY(ds) WITH (" + options(endpoint, target)
+            + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2')");
+    String query = "INSERT INTO dst SELECT id,v,ds FROM src";
+    String plan = tables.explainSql(query);
+    assertTrue(plan.contains("sharedSessions=[true]"), plan);
+    assertFalse(plan.contains("ArrowToRowData"), plan);
+    return tables.executeSql(query);
+  }
+
+  private static final class CheckpointInput extends RichMapFunction<Long, Row> {
+    private static final String ROWS_ACCUMULATOR = "odpsCheckpointInputRows";
+    private final int rows;
+    private transient LongCounter generated;
+
+    CheckpointInput(int rows) {
+      this.rows = rows;
+    }
+
+    @Override
+    public void open(Configuration parameters) {
+      generated = getRuntimeContext().getLongCounter(ROWS_ACCUMULATOR);
+    }
+
+    @Override
+    public Row map(Long id) throws InterruptedException {
+      Thread.sleep(20);
+      generated.add(1);
+      return Row.of(id, checkpointValue(id), checkpointPartition(id, rows));
+    }
+  }
+
+  private static String checkpointValue(long id) {
+    return "arrow".repeat(400) + id;
+  }
+
+  private static String checkpointPartition(long id, int rows) {
+    return (id - 1) % (rows / 2) < rows / 4 ? "early" : "late";
   }
 
   private static boolean latePartition(long id) {
@@ -368,7 +507,8 @@ class OdpsSqlIT {
         .getAsJsonObject().get("hits").getAsInt();
   }
 
-  private static void checkSharedUpsert(boolean recover, boolean streaming, List<Boolean> partitions)
+  private static void checkSharedUpsert(
+      boolean recover, boolean streaming, boolean unaligned, List<Boolean> partitions)
       throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
@@ -433,6 +573,7 @@ class OdpsSqlIT {
             var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
             runtime.setParallelism(2);
             runtime.enableCheckpointing(250);
+            if (unaligned) runtime.getCheckpointConfig().enableUnalignedCheckpoints();
             tables = StreamTableEnvironment.create(runtime);
             NativePlanner.install(tables);
           } else {
@@ -485,9 +626,9 @@ class OdpsSqlIT {
                   .getAsJsonObject().get("hits").getAsInt());
           if (streaming) {
             tables.getConfig().getConfiguration()
-                .setBoolean("execution.checkpointing.unaligned.enabled", true);
-            String unalignedPlan = tables.explainSql(query);
-            assertFalse(unalignedPlan.contains("sharedSessions=[true]"), unalignedPlan);
+                .setString("execution.checkpointing.mode", "AT_LEAST_ONCE");
+            String atLeastOncePlan = tables.explainSql(query);
+            assertFalse(atLeastOncePlan.contains("sharedSessions=[true]"), atLeastOncePlan);
           }
         } finally {
           control(endpoint, fault, "DELETE", null);

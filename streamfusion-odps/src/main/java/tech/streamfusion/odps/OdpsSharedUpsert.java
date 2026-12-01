@@ -55,6 +55,7 @@ import org.apache.flink.streaming.api.operators.collect.CollectCoordinationRespo
 import org.apache.flink.streaming.api.transformations.OneInputTransformation;
 import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.streaming.api.transformations.StreamExchangeMode;
+import org.apache.flink.streaming.runtime.partitioner.BroadcastPartitioner;
 import org.apache.flink.streaming.runtime.partitioner.GlobalPartitioner;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.tasks.mailbox.TaskMailbox;
@@ -78,20 +79,23 @@ final class OdpsSharedUpsert {
             PrimitiveArrayTypeInfo.BYTE_PRIMITIVE_ARRAY_TYPE_INFO,
             parallelism,
             true);
-    // Only manifests cross this edge. In batch execution the blocking exchange collects
-    // the successful writer attempts before any shared session is published.
+    // The streaming exchange has one receiver. A broadcast edge keeps its barriers
+    // aligned even when the upstream Arrow shuffle checkpoints in-flight data. The
+    // committer then sees the full manifests for this checkpoint before taking its snapshot.
     var manifests =
         new PartitionTransformation<byte[]>(
-            writers, new GlobalPartitioner<>(),
+            writers,
+            streaming ? new BroadcastPartitioner<>() : new GlobalPartitioner<>(),
             streaming ? StreamExchangeMode.PIPELINED : StreamExchangeMode.BATCH);
     var commit = streaming
         ? new OdpsStreamingUpsertManifests(sink, parallelism)
         : new CommitSink(sink);
-    return new DataStream<>(input.getExecutionEnvironment(), manifests)
+    var committer = new DataStream<>(input.getExecutionEnvironment(), manifests)
         .sinkTo(commit)
         .name("NativeOdpsSink: Shared Storage")
-        .setParallelism(1)
-        .getTransformation();
+        .setParallelism(1);
+    if (streaming) committer.setMaxParallelism(1);
+    return committer.getTransformation();
   }
 
   private static final class WriterFactory extends AbstractStreamOperatorFactory<byte[]>

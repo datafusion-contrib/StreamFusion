@@ -124,7 +124,7 @@ final class OdpsSinkPlan {
   }
 
   static OdpsSinkPlan capture(
-      Sink node, StreamPhysicalSink materializedSink, boolean alignedExactlyOnce) {
+      Sink node, StreamPhysicalSink materializedSink, boolean exactlyOnce) {
     if (node.tableSink().getClass() != OdpsDynamicTableSink.class) return null;
     RowType type =
         (RowType)
@@ -221,7 +221,7 @@ final class OdpsSinkPlan {
         Sharing sharing = Sharing.LOCAL;
         if (share && !groupPartitions && node instanceof BatchPhysicalSink) {
           sharing = Sharing.BATCH;
-        } else if (share && !groupPartitions && alignedExactlyOnce) {
+        } else if (share && !groupPartitions && exactlyOnce) {
           sharing = Sharing.STREAMING;
         }
         if ((share && sharing == Sharing.LOCAL)
@@ -443,9 +443,14 @@ final class OdpsSinkPlan {
               ArrowBatchTypeInformation.INSTANCE,
               input.getParallelism(),
               false);
-      stream =
-          new DataStream<>(environment, routed)
-              .partitionCustom(new OdpsBucketRouter.Destination(), ArrowBatch::keyGroup);
+      if (usesSharedSessions() && !usesSharedBatch()) {
+        var partition = new PartitionTransformation<>(
+            routed, new OdpsBucketRouter.SharedWriterDestination());
+        stream = new DataStream<>(environment, partition);
+      } else {
+        stream = new DataStream<>(environment, routed)
+            .partitionCustom(new OdpsBucketRouter.Destination(), ArrowBatch::keyGroup);
+      }
     }
     var grouped = groupedUpsert;
     if (tunnel != null && tunnel.isGroupPartition() && tunnel.isDynamicPartition()) {
