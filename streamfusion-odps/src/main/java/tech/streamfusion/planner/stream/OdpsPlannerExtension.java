@@ -10,6 +10,9 @@ import org.apache.flink.odps.source.OdpsSourceBase;
 import org.apache.flink.odps.table.OdpsDynamicTableSink;
 import org.apache.flink.odps.table.OdpsDynamicTableSource;
 import org.apache.flink.odps.util.OdpsConf;
+import org.apache.flink.table.api.TableSchema;
+import org.apache.flink.table.catalog.Column;
+import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.connector.source.SourceProvider;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
@@ -149,6 +152,8 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
       }
       var options = new Configuration((Configuration) field(copy, "flinkConf"));
       if (watermark != null) copy.applyWatermark(null);
+      var wireOnly = selectRowCountWitness(copy);
+      if (wireOnly == null) return null;
       var provider = copy.getScanRuntimeProvider(ScanRuntimeProviderContext.INSTANCE);
       if (!(provider instanceof SourceProvider)) return null;
       var delegate = ((SourceProvider) provider).createSource();
@@ -157,19 +162,62 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
         if (!metadata.isEmpty()) return null;
         watermark = null; // The stock continuous reader does not emit source watermarks.
       }
-      if (type.getFieldCount() == metadata.size()) return null;
       return new OdpsArrowSource<>(
           (OdpsSourceBase<?>) delegate,
           (OdpsConf) field(copy, "odpsConf"),
           options,
           type,
           metadata,
+          wireOnly,
           watermark == null ? -1 : watermark.rowtimeIndex,
           watermark == null ? null : watermark.expression,
           watermark == null ? 0 : watermark.idleTimeoutMillis);
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {
       return null;
     }
+  }
+
+  /** The SDK interprets an empty data-column list as a request for all data columns. */
+  private static Set<String> selectRowCountWitness(OdpsDynamicTableSource source)
+      throws ReflectiveOperationException {
+    @SuppressWarnings("unchecked")
+    var partitions = (List<String>) field(source, "partitionKeys");
+    var selected = (TableSchema) field(source, "tableSchema");
+    for (String name : selected.getFieldNames()) {
+      if (!partitions.contains(name)) return Set.of();
+    }
+    var declared = (ResolvedSchema) field(source, "resolvedSchema");
+    var candidates =
+        declared.getColumns().stream()
+            .filter(column -> column.isPhysical() && !partitions.contains(column.getName()))
+            .collect(java.util.stream.Collectors.toList());
+    if (candidates.isEmpty()) return null;
+    Column witness =
+        candidates.stream()
+            .filter(
+                column ->
+                    column
+                        .getDataType()
+                        .getLogicalType()
+                        .isAnyOf(
+                            LogicalTypeRoot.BOOLEAN,
+                            LogicalTypeRoot.TINYINT,
+                            LogicalTypeRoot.SMALLINT,
+                            LogicalTypeRoot.INTEGER,
+                            LogicalTypeRoot.BIGINT,
+                            LogicalTypeRoot.FLOAT,
+                            LogicalTypeRoot.DOUBLE))
+            .findFirst()
+            .orElse(candidates.get(0));
+    var schema =
+        TableSchema.builder()
+            .fields(selected.getFieldNames(), selected.getFieldDataTypes())
+            .field(witness.getName(), witness.getDataType())
+            .build();
+    Field projected = OdpsDynamicTableSource.class.getDeclaredField("tableSchema");
+    projected.setAccessible(true);
+    projected.set(source, schema);
+    return Set.of(witness.getName());
   }
 
   private static boolean isSource(TableSourceTable table, Class<?> type) {

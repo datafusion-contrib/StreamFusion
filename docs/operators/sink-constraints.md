@@ -2,7 +2,8 @@
 
 **Status: partial.** Doris Arrow sinks support top-level NOT NULL `ERROR`/`DROP` and
 CHAR/VARCHAR/BINARY/VARBINARY length `IGNORE`, `TRIM_PAD` and `ERROR` policies. Other connector
-admission remains unchanged: the shared fast enforcer implements top-level NOT NULL `ERROR`.
+admission is connector-specific. The shared Arrow enforcer implements top-level NOT NULL
+`ERROR` and `DROP`.
 
 ## Admitted boundaries
 
@@ -14,6 +15,10 @@ position are unchanged.
 Connector planning still derives required fields from the physical target schema and verifies
 formats, types, changelog modes and options independently. No row-to-Arrow conversion is inserted
 just to reach this operator.
+
+[MaxCompute](../connectors/odps.md) uses the shared enforcer for ERROR and DROP. DROP checks
+the required validity bitmaps and gathers surviving positions in each Arrow vector. Fully
+valid batches pass through unchanged. Row kinds and routing metadata follow the same mask.
 
 Doris uses the same fast NOT NULL ERROR path when no length checking is needed. Other admitted
 policies call released Flink 2.2's `ConstraintEnforcerExecutor` through the connector-neutral
@@ -55,7 +60,7 @@ are unchanged.
 
 ## Remaining gaps and validation boundary
 
-- Other connector matchers retain their existing NOT NULL `DROP` and type-length fallbacks.
+- Other connector matchers retain their existing NOT NULL `DROP` and type-length policies.
 - Nested enforcement remains unsupported by this adapter; Doris retains stock execution when its nested-enforcer option is enabled.
 - Other sinks do not gain admission merely because a shared enforcer is available.
 

@@ -23,6 +23,7 @@ import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.operators.SimpleOperatorFactory;
 import org.apache.flink.streaming.api.transformations.OneInputTransformation;
 import org.apache.flink.streaming.api.transformations.PartitionTransformation;
+import org.apache.flink.table.api.config.ExecutionConfigOptions;
 import org.apache.flink.table.planner.delegation.PlannerBase;
 import org.apache.flink.table.planner.plan.abilities.sink.PartitioningSpec;
 import org.apache.flink.table.planner.plan.metadata.FlinkRelMetadataQuery;
@@ -30,6 +31,7 @@ import org.apache.flink.table.planner.plan.nodes.calcite.Sink;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeConfig;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 import org.apache.flink.table.planner.plan.utils.UpsertKeyUtil;
+import org.apache.flink.table.planner.utils.ShortcutUtils;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.compat.FlinkCompat;
@@ -53,6 +55,7 @@ final class OdpsSinkPlan {
   private final Integer parallelism;
   private final Route route;
   private final String[] requiredFields;
+  private final boolean dropNulls;
   private final Materializer materializer;
 
   private OdpsSinkPlan(
@@ -63,6 +66,7 @@ final class OdpsSinkPlan {
       Integer parallelism,
       Route route,
       String[] requiredFields,
+      boolean dropNulls,
       Materializer materializer) {
     this.type = type;
     this.acceptsUpdates = acceptsUpdates;
@@ -71,6 +75,7 @@ final class OdpsSinkPlan {
     this.parallelism = parallelism;
     this.route = route;
     this.requiredFields = requiredFields;
+    this.dropNulls = dropNulls;
     this.materializer = materializer;
   }
 
@@ -97,7 +102,11 @@ final class OdpsSinkPlan {
     if (!OdpsPlannerExtension.supportsLayout(type)) {
       throw new IllegalArgumentException("Unsupported MaxCompute sink Arrow layout");
     }
-    String constraint = SinkConstraintGate.fallbackReason(node, true);
+    String constraint = SinkConstraintGate.fallbackReason(node, true, true);
+    boolean dropNulls =
+        ShortcutUtils.unwrapTableConfig(node)
+                .get(ExecutionConfigOptions.TABLE_EXEC_SINK_NOT_NULL_ENFORCER)
+            == ExecutionConfigOptions.NotNullEnforcer.DROP;
     if (constraint != null) throw new IllegalArgumentException(constraint);
     var requiredFields = new String[type.getFieldCount()];
     for (int i = 0; i < type.getFieldCount(); i++) {
@@ -191,6 +200,7 @@ final class OdpsSinkPlan {
             options.get(OdpsOptions.SINK_PARALLELISM),
             null,
             requiredFields,
+            dropNulls,
             null);
       }
       var primary = table.getPrimaryKey();
@@ -236,6 +246,7 @@ final class OdpsSinkPlan {
           options.get(OdpsOptions.SINK_PARALLELISM),
           route,
           requiredFields,
+          dropNulls,
           materializedSink == null ? null : Materializer.capture(materializedSink, type));
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {
       throw new IllegalArgumentException("Incompatible MaxCompute sink API", incompatible);
@@ -260,7 +271,7 @@ final class OdpsSinkPlan {
           new OneInputTransformation<>(
               input,
               "MaxCompute NOT NULL enforcer",
-              SimpleOperatorFactory.of(new NativeConstraintEnforcer(requiredFields)),
+              SimpleOperatorFactory.of(new NativeConstraintEnforcer(requiredFields, dropNulls)),
               ArrowBatchTypeInformation.INSTANCE,
               input.getParallelism(),
               false);

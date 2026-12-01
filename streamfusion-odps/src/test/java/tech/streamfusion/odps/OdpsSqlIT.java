@@ -47,6 +47,65 @@ class OdpsSqlIT {
   }
 
   @Test
+  void partitionOnlyProjectionDoesNotFetchUnusedDataColumns() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source + "(payload STRING,id BIGINT) PARTITIONED BY(ds STRING)");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='a') PARTITION(ds='b')");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='a') VALUES ('ignored',1)");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='b') VALUES ('ignored',2)");
+      var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+      runtime.setParallelism(1);
+      var tables = StreamTableEnvironment.create(runtime);
+      NativePlanner.install(tables);
+      tables.executeSql(
+          "CREATE TABLE src(payload STRING,id BIGINT,ds STRING) PARTITIONED BY(ds) WITH ("
+              + options(endpoint, source)
+              + ",'scan.mode'='bounded')");
+      String query = "SELECT ds FROM src";
+      String plan = tables.explainSql(query);
+      assertTrue(plan.contains("NativeOdpsSource"), plan);
+      var actual = new ArrayList<String>();
+      try (var rows = tables.executeSql(query).collect()) {
+        while (rows.hasNext()) actual.add((String) rows.next().getField(0));
+      }
+      actual.sort(String::compareTo);
+      assertEquals(List.of("a", "b"), actual);
+      var metadata = new ArrayList<List<String>>();
+      for (boolean accelerated : List.of(false, true)) {
+        var env = StreamExecutionEnvironment.getExecutionEnvironment();
+        env.setParallelism(1);
+        var sql = StreamTableEnvironment.create(env);
+        if (accelerated) NativePlanner.install(sql);
+        sql.executeSql(
+            "CREATE TABLE src(payload STRING,id BIGINT,ds STRING,"
+                + "bid INT METADATA FROM 'bucket_id' VIRTUAL,"
+                + "btime TIMESTAMP_LTZ(3) METADATA FROM 'bucket_time' VIRTUAL)"
+                + " PARTITIONED BY(ds) WITH ("
+                + options(endpoint, source)
+                + ",'scan.mode'='bounded')");
+        String metadataQuery = "SELECT bid,btime FROM src";
+        if (accelerated) {
+          String metadataPlan = sql.explainSql(metadataQuery);
+          assertTrue(metadataPlan.contains("NativeOdpsSource"), metadataPlan);
+        }
+        var values = new ArrayList<String>();
+        try (var rows = sql.executeSql(metadataQuery).collect()) {
+          while (rows.hasNext()) values.add(rows.next().toString());
+        }
+        values.sort(String::compareTo);
+        metadata.add(values);
+      }
+      assertEquals(2, metadata.get(0).size());
+      assertEquals(metadata.get(0), metadata.get(1));
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
   void primaryKeyUpsertRoutesArrowBatchesAcrossWriterSubtasks() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
@@ -145,6 +204,40 @@ class OdpsSqlIT {
       for (String name : List.of(stock, accelerated, source)) {
         sql(odps, "DROP TABLE IF EXISTS " + name);
       }
+    }
+  }
+
+  @Test
+  void dropsNullsBeforeTheNativeWriterWithoutMaterializingRows() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_input";
+    String target = base + "_output";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT)");
+      sql(odps, "INSERT INTO " + source + " VALUES (1),(NULL),(2)");
+      sql(odps, "CREATE TABLE " + target + "(id BIGINT)");
+      var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+      runtime.setParallelism(1);
+      var tables = StreamTableEnvironment.create(runtime);
+      tables.getConfig().getConfiguration().setString("table.exec.sink.not-null-enforcer", "DROP");
+      var planner = NativePlanner.install(tables);
+      tables.executeSql(
+          "CREATE TABLE src(id BIGINT) WITH ("
+              + options(endpoint, source)
+              + ",'scan.mode'='bounded')");
+      tables.executeSql(
+          "CREATE TABLE dst(id BIGINT NOT NULL) WITH ("
+              + options(endpoint, target)
+              + ",'sink.coordinator.enable'='false')");
+      String insert = "INSERT INTO dst SELECT id FROM src";
+      assertArrowPlan(tables.explainSql(insert), planner.explainSummary());
+      tables.executeSql(insert).await(60, TimeUnit.SECONDS);
+      assertEquals(List.of(1L, 2L), readback(odps, endpoint, target));
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+      sql(odps, "DROP TABLE IF EXISTS " + source);
     }
   }
 

@@ -1,17 +1,13 @@
 package tech.streamfusion.operator;
 
+import java.util.BitSet;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import tech.streamfusion.compat.FlinkConstraintExceptions;
 import tech.streamfusion.compat.FlinkStreamOperator;
 
-/**
- * Connector-neutral constraints without leaving the columnar pipeline.
- *
- * <p>Currently implements only Flink's top-level NOT NULL ERROR policy. Admission for other
- * constraints remains the planner's responsibility.
- */
+/** Enforces top-level NOT NULL constraints on Arrow batches. */
 public final class NativeConstraintEnforcer extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch> {
   private static final String NOT_NULL_ERROR =
@@ -20,9 +16,15 @@ public final class NativeConstraintEnforcer extends FlinkStreamOperator<ArrowBat
           + "to suppress this exception and drop such records silently.";
 
   private final String[] fieldNames;
+  private final boolean drop;
 
   public NativeConstraintEnforcer(String[] fieldNames) {
+    this(fieldNames, false);
+  }
+
+  public NativeConstraintEnforcer(String[] fieldNames, boolean drop) {
     this.fieldNames = fieldNames.clone();
+    this.drop = drop;
   }
 
   @Override
@@ -35,6 +37,10 @@ public final class NativeConstraintEnforcer extends FlinkStreamOperator<ArrowBat
         hasNulls = true;
         break;
       }
+    }
+    if (hasNulls && drop) {
+      dropNullRows(element);
+      return;
     }
     if (hasNulls) {
       for (int row = 0; row < root.getRowCount(); row++) {
@@ -58,5 +64,48 @@ public final class NativeConstraintEnforcer extends FlinkStreamOperator<ArrowBat
       }
     }
     output.collect(element);
+  }
+
+  private void dropNullRows(StreamRecord<ArrowBatch> element) {
+    ArrowBatch batch = element.getValue();
+    try (var input = batch.root()) {
+      int rows = input.getRowCount();
+      var keep = new BitSet(rows);
+      keep.set(0, rows);
+      for (int column = 0; column < fieldNames.length; column++) {
+        if (fieldNames[column] == null) continue;
+        var values = input.getVector(column);
+        if (values.getNullCount() == 0) continue;
+        for (int row = keep.nextSetBit(0); row >= 0; row = keep.nextSetBit(row + 1)) {
+          if (values.isNull(row)) keep.clear(row);
+        }
+      }
+      if (keep.isEmpty()) return;
+      var outputRoot =
+          VectorSchemaRoot.create(input.getSchema(), input.getVector(0).getAllocator());
+      ArrowBatch selected = null;
+      try {
+        for (int column = 0; column < input.getFieldVectors().size(); column++) {
+          var from = input.getVector(column);
+          var to = outputRoot.getVector(column);
+          to.allocateNew();
+          int target = 0;
+          for (int row = keep.nextSetBit(0); row >= 0; row = keep.nextSetBit(row + 1)) {
+            to.copyFromSafe(row, target++, from);
+          }
+        }
+        outputRoot.setRowCount(keep.cardinality());
+        selected = batch.filtered(outputRoot, keep::get);
+        output.collect(element.copy(selected));
+      } catch (RuntimeException | Error failure) {
+        try {
+          if (selected == null) outputRoot.close();
+          else selected.closeUnclaimed();
+        } catch (RuntimeException | Error cleanup) {
+          failure.addSuppressed(cleanup);
+        }
+        throw failure;
+      }
+    }
   }
 }

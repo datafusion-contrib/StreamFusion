@@ -17,14 +17,16 @@ The adapter reuses the stock table source's partition selection and column proje
 FLIP-27 split enumeration and serializers. Its reader receives Arrow batches from the SDK.
 The projected column list reaches MaxCompute's read-session API. A focused emulator test
 selects one field from a three-field table and checks both the physical Arrow schema and the
-SQL result. The adapter wraps the SDK's Arrow buffers as retained foreign allocations, passes
+SQL result. For a partition-only or metadata-only query, the adapter requests one extra data
+column because the SDK interprets an empty data projection as all columns. It prefers a
+fixed-width scalar and discards the extra vector before the Rust handoff. The adapter wraps the SDK's Arrow buffers as retained foreign allocations, passes
 them through the Arrow C Data Interface, and ties SDK reader lifetime to the last retained
 buffer. The split offset advances after a batch is emitted. Recovery can resume in the middle
 of a batch.
 
-The published emulator covers bounded snapshot reads. It explicitly excludes incremental
-reads. Bucket and incremental metadata, continuous discovery, and watermark behavior need
-separate qualification. Lookup joins, unsupported watermark expressions, and unsupported
+The published emulator covers bounded snapshot reads, including stock parity for bucket
+metadata, partition pruning and the upstream source options suite. Incremental read and
+continuous-discovery qualification require service capabilities beyond that release. Lookup joins, unsupported watermark expressions, and unsupported
 physical layouts use the stock connector.
 
 ## SQL sink
@@ -49,8 +51,9 @@ the released connector's session, block and checkpoint lifecycle. Grouped mode s
 partition's Arrow batch to its assigned writer in one shuffle. The writer reads the partition
 from the first batch position.
 
-File-cache and Streaming Tunnel writers, partial-column mutations, and
-unsupported Flink length or null policies use stock execution. The real-time writer has
+Top-level NOT NULL ERROR and DROP policies apply to batches before routing. File-cache and
+Streaming Tunnel writers, partial-column mutations, and Flink's bounded length enforcement
+use stock execution. The real-time writer has
 the same at-least-once delivery as the released real-time path. SDK IPC serialization, compression and transport allocate their output buffers. The
 Arrow handoff retains compatible arrays, while physical conversion and bucket gathering
 allocate only the vectors or outputs they change.

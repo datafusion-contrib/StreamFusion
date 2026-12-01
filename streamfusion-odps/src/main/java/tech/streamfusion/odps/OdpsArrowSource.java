@@ -53,6 +53,7 @@ public final class OdpsArrowSource<CheckpointT>
   private final org.apache.flink.configuration.Configuration options;
   private final RowType rowType;
   private final List<String> metadata;
+  private final Set<String> wireOnlyFields;
   private final int rowtimeIndex;
   private final WatermarkExpression watermark;
   private final long idleTimeoutMillis;
@@ -63,6 +64,7 @@ public final class OdpsArrowSource<CheckpointT>
       org.apache.flink.configuration.Configuration options,
       RowType rowType,
       List<String> metadata,
+      Set<String> wireOnlyFields,
       int rowtimeIndex,
       WatermarkExpression watermark,
       long idleTimeoutMillis) {
@@ -71,6 +73,7 @@ public final class OdpsArrowSource<CheckpointT>
     this.options = options;
     this.rowType = rowType;
     this.metadata = List.copyOf(metadata);
+    this.wireOnlyFields = Set.copyOf(wireOnlyFields);
     this.rowtimeIndex = rowtimeIndex;
     this.watermark = watermark;
     this.idleTimeoutMillis = idleTimeoutMillis;
@@ -178,6 +181,12 @@ public final class OdpsArrowSource<CheckpointT>
     }
   }
 
+  private Set<String> incrementalColumns() {
+    var columns = new java.util.HashSet<>(wireOnlyFields);
+    columns.addAll(Set.of("__meta_op_type", "__meta_timestamp", "__operation"));
+    return columns;
+  }
+
   private static final class Cursor {
     final OdpsSourceSplit split;
     long offset;
@@ -198,10 +207,9 @@ public final class OdpsArrowSource<CheckpointT>
         new org.apache.arrow.vector.types.pojo.Schema(
             outputLayout.getFields().subList(0, rowType.getFieldCount() - metadata.size()));
     private final OdpsArrowBuffers.ImportPlan snapshotBuffers =
-        new OdpsArrowBuffers.ImportPlan(layout, Set.of());
+        new OdpsArrowBuffers.ImportPlan(layout, wireOnlyFields);
     private final OdpsArrowBuffers.ImportPlan incrementalBuffers =
-        new OdpsArrowBuffers.ImportPlan(
-            layout, Set.of("__meta_op_type", "__meta_timestamp", "__operation"));
+        new OdpsArrowBuffers.ImportPlan(layout, incrementalColumns());
     private final WatermarkExpression.Evaluator watermarks =
         watermark == null ? null : watermark.open();
     private OdpsSourceSplit active;
