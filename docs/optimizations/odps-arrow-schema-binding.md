@@ -458,6 +458,24 @@ row/Arrow conversion operator. The proxy measured response body sizes.
 
 ## Bucket metadata buffers
 
+Metadata-only row-offset scans use the snapshot's exact split count and
+bucket metadata to emit Arrow batches without fetching data. The released
+SDK loopback fixture applies a three-row cap to a five-row split and verifies
+the emitted rows and zero payload requests across a serialized checkpoint restore.
+The emulator SQL fixture compares both metadata columns with stock Flink
+using row-offset and byte-size splits.
+
+A release-build wire probe grouped both bucket metadata columns over 16,384
+rows on Flink 1.18.1 and JDK 17. Across two warmups, five timed trials and one
+JFR trial per route, both routes opened eight read sessions and returned the
+same bucket values and row count. Stock Flink made eight payload requests
+and read 465,080 response bytes per job. The native scan made zero payload
+requests. Whole-job medians were 517 ms for stock Flink (499–522 ms) and
+520 ms for StreamFusion (501–586 ms), including the aggregation and
+collection through the proxy. The batch aggregate used Flink rows. All
+22 allocation samples on the native source's emit stack came from that
+Arrow-to-row boundary and downstream Flink operators.
+
 The checkpoint fixture compared the Arrow data buffers for the bucket ID and
 the millisecond child of the bucket timestamp. For a one-row emitted batch,
 their combined capacity dropped from 48,136 bytes to 16 bytes. These figures

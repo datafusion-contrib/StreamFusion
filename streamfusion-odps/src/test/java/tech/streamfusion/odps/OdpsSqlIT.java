@@ -402,8 +402,9 @@ class OdpsSqlIT {
     }
   }
 
-  @Test
-  void partitionOnlyProjectionDoesNotFetchUnusedDataColumns() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"BYTE_SIZE", "ROW_OFFSET"})
+  void partitionAndMetadataOnlyProjectionsMatchStock(String splitStrategy) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -419,7 +420,7 @@ class OdpsSqlIT {
       tables.executeSql(
           "CREATE TABLE src(payload STRING,id BIGINT,ds STRING) PARTITIONED BY(ds) WITH ("
               + options(endpoint, source)
-              + ",'scan.mode'='bounded')");
+              + ",'scan.mode'='bounded','splitstrategy'='" + splitStrategy + "')");
       String query = "SELECT ds FROM src";
       String plan = tables.explainSql(query);
       assertTrue(plan.contains("NativeOdpsSource"), plan);
@@ -441,7 +442,7 @@ class OdpsSqlIT {
                 + "btime TIMESTAMP_LTZ(3) METADATA FROM 'bucket_time' VIRTUAL)"
                 + " PARTITIONED BY(ds) WITH ("
                 + options(endpoint, source)
-                + ",'scan.mode'='bounded')");
+                + ",'scan.mode'='bounded','splitstrategy'='" + splitStrategy + "')");
         String metadataQuery = "SELECT bid,btime FROM src";
         if (accelerated) {
           String metadataPlan = sql.explainSql(metadataQuery);

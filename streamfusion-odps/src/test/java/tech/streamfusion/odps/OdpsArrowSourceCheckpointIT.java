@@ -111,6 +111,83 @@ class OdpsArrowSourceCheckpointIT {
   private static final long WATERMARK_DELAY_MILLIS = 2;
   private static final long SPLIT_BYTES = 256L * 1024 * 1024;
 
+  @Test
+  void metadataOnlyRowRangesResumeAndFinishWithoutReadingPayload() throws Exception {
+    var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    var endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+    var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+    var table = TableIdentifier.of("test_project", "default", "snapshots");
+    var dataRequests = new AtomicLong();
+    server.createContext("/api/storage/v1/projects/test_project/schemas/default/tables/snapshots",
+        exchange -> {
+          try {
+            String path = exchange.getRequestURI().getPath();
+            if (exchange.getRequestMethod().equals("POST") && path.endsWith("/sessions")) {
+              String response = "{\"SessionId\":\"snapshot-split\",\"SessionStatus\":\"Normal\","
+                  + "\"SessionType\":\"batch_read\",\"RecordCount\":5,\"SplitMode\":\"RowOffset\"}";
+              sendResponse(exchange, "application/json", response.getBytes(StandardCharsets.UTF_8));
+            } else {
+              if (path.endsWith("/data")) dataRequests.incrementAndGet();
+              exchange.sendResponseHeaders(404, -1);
+            }
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+    try {
+      var strategy = OdpsSplitStrategy.ROW_OFFSET;
+      var split = split(connection, table, strategy);
+      var type =
+          RowType.of(
+              new LogicalType[] {new IntType(), new LocalZonedTimestampType(3)},
+              new String[] {"bid", "btime"});
+      var source =
+          new OdpsArrowSource<>(
+              snapshotDelegate(connection, table, strategy, type, 2),
+              connection,
+              new Configuration().set(OdpsOptions.SPLIT_BATCH_READ_SIZE, 2),
+              type,
+              List.of("bucket_id", "bucket_time"),
+              Set.of("id"),
+              -1,
+              null,
+              0,
+              3L);
+      var batches = new ArrayList<Integer>();
+      var output = new BatchOutput(split.getBucketId()) {
+        @Override
+        public void collect(ArrowBatch batch) {
+          try (var root = batch.root()) {
+            batches.add(root.getRowCount());
+            var ids = (IntVector) root.getVector(0);
+            var times = new TimestampAccessor(root.getVector(1));
+            for (int row = 0; row < root.getRowCount(); row++) {
+              assertEquals(split.getBucketId(), ids.get(row));
+              assertEquals(split.getBucketId(), times.getMillis(row));
+            }
+          }
+        }
+      };
+      OdpsSourceSplit restored;
+      try (var reader = start(source, split)) {
+        while (batches.isEmpty()) poll(reader, output);
+        assertEquals(List.of(2), batches);
+        var checkpoint = reader.snapshotState(1L).get(0);
+        assertEquals(2L, checkpoint.getRecordsToSkip());
+        var serializer = source.getSplitSerializer();
+        restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(checkpoint));
+      }
+      try (var reader = start(source, restored)) {
+        while (poll(reader, output) != InputStatus.END_OF_INPUT) {}
+      }
+      assertEquals(List.of(2, 1), batches);
+      assertEquals(0L, dataRequests.get());
+    } finally {
+      server.stop(0);
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"__meta_op_type", "__operation"})
   void incrementalOperationStaysWithProjectedPayloadAfterRestore(String operation)
@@ -675,28 +752,12 @@ class OdpsArrowSourceCheckpointIT {
       WatermarkAlignmentParams alignment) {
     int batchRows = options.get(OdpsOptions.SPLIT_BATCH_READ_SIZE);
     var type = RowType.of(new LogicalType[] {new BigIntType()}, new String[] {"id"});
-    var delegate =
-        new BatchOdpsSource(
-            connection,
-            false,
-            table,
-            List.of(),
-            new OdpsColumn[] {new OdpsColumn("id", TypeInfoFactory.BIGINT)},
-            new OdpsColumn[0],
-            InternalTypeInfo.of(type),
-            batchRows,
-            false,
-            strategy,
-            CompressionCodec.NO_COMPRESSION,
-            SPLIT_BYTES,
-            null,
-            ZoneId.of("UTC"));
     var withMetadata =
         RowType.of(
             new LogicalType[] {new BigIntType(), new IntType(), new LocalZonedTimestampType(3)},
             new String[] {"id", "bid", "btime"});
     return new OdpsArrowSource<>(
-        delegate,
+        snapshotDelegate(connection, table, strategy, type, batchRows),
         connection,
         options,
         withMetadata,
@@ -708,6 +769,26 @@ class OdpsArrowSourceCheckpointIT {
         splitRowLimit,
         onEvent,
         alignment);
+  }
+
+  private static BatchOdpsSource snapshotDelegate(
+      OdpsConf connection, TableIdentifier table, OdpsSplitStrategy strategy, RowType type,
+      int batchRows) {
+    return new BatchOdpsSource(
+        connection,
+        false,
+        table,
+        List.of(),
+        new OdpsColumn[] {new OdpsColumn("id", TypeInfoFactory.BIGINT)},
+        new OdpsColumn[0],
+        InternalTypeInfo.of(type),
+        batchRows,
+        false,
+        strategy,
+        CompressionCodec.NO_COMPRESSION,
+        SPLIT_BYTES,
+        null,
+        ZoneId.of("UTC"));
   }
 
   private static SourceReader<ArrowBatch, OdpsSourceSplit> start(

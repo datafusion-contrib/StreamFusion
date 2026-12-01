@@ -303,10 +303,14 @@ public final class OdpsArrowSource<CheckpointT>
     private final WatermarkExpression.Evaluator watermarks =
         watermark == null ? null : watermark.open();
     private final long maxRows = splitRowLimit == null ? Long.MAX_VALUE : splitRowLimit;
+    private final int sdkBatchRows = options.get(OdpsOptions.SPLIT_BATCH_READ_SIZE);
+    private final int metadataBatchRows =
+        Math.min(sdkBatchRows, OdpsOptions.SPLIT_BATCH_READ_SIZE.defaultValue());
     private OdpsSourceSplit active;
     private OwnedReader reader;
     private long restoreOffset;
     private long fetched;
+    private long metadataEnd = -1;
     private boolean paused;
     private boolean wakeRequested; // guarded by pauseLock
     private NativeSourceWatermarks.EventBatch eventBatch;
@@ -336,6 +340,14 @@ public final class OdpsArrowSource<CheckpointT>
             throw new IOException(
                 "MaxCompute checkpoint exceeds its row-range split: " + active.splitId());
           }
+          if (layout.getFields().isEmpty()
+              && metadataBatchRows > 0
+              && !(active.getBatchReadSession() instanceof TableIncrementalReadSession)) {
+            // The session's row range gives the count and all projected values are split metadata.
+            metadataEnd = Math.min(count, maxRows);
+            fetched = restoreOffset;
+            return fetchMetadata();
+          }
           if (restoreOffset > 0 || count > maxRows) {
             long remaining = Math.min(count, maxRows) - restoreOffset;
             if (remaining == 0) return finishActive();
@@ -347,6 +359,7 @@ public final class OdpsArrowSource<CheckpointT>
         }
         reader = open(active, input);
       }
+      if (metadataEnd >= 0) return fetchMetadata();
       while (fetched < maxRows && reader.delegate.hasNext()) {
         try (var source = reader.delegate.get()) {
           int count = source.getRowCount();
@@ -368,15 +381,7 @@ public final class OdpsArrowSource<CheckpointT>
             }
           }
           root = appendMetadata(root, source, active.getBucketId(), incremental, skip);
-          fetched = end;
-          if (emitOnEvent) {
-            eventBatch = new NativeSourceWatermarks.EventBatch(
-                root, rowtimeIndex, watermarks, end - root.getRowCount(), splitWatermark);
-            return nextEventBatch();
-          }
-          return BatchRecords.batch(
-              active.splitId(), NativeSourceRecord.fromRoot(root, end, rowtimeIndex, watermarks),
-              unclaimed);
+          return emit(root, end);
         }
       }
       if (restoreOffset > fetched) {
@@ -384,6 +389,26 @@ public final class OdpsArrowSource<CheckpointT>
             "MaxCompute split ended before its checkpoint offset: " + active.splitId());
       }
       return finishActive();
+    }
+
+    private RecordsWithSplitIds<NativeSourceRecord> fetchMetadata() throws IOException {
+      if (fetched == metadataEnd) return finishActive();
+      int count = (int) Math.min(metadataBatchRows, metadataEnd - fetched);
+      var data = new org.apache.arrow.vector.VectorSchemaRoot(layout, List.of(), count);
+      var root = appendMetadata(data, null, active.getBucketId(), false, 0);
+      return emit(root, fetched + count);
+    }
+
+    private BatchRecords emit(org.apache.arrow.vector.VectorSchemaRoot root, long end) {
+      fetched = end;
+      if (emitOnEvent) {
+        eventBatch = new NativeSourceWatermarks.EventBatch(
+            root, rowtimeIndex, watermarks, end - root.getRowCount(), splitWatermark);
+        return nextEventBatch();
+      }
+      return BatchRecords.batch(
+          active.splitId(), NativeSourceRecord.fromRoot(root, end, rowtimeIndex, watermarks),
+          unclaimed);
     }
 
     private BatchRecords nextEventBatch() {
@@ -472,7 +497,7 @@ public final class OdpsArrowSource<CheckpointT>
               .withSettings(TableUtils.getEnvironmentSettings(connection))
               .withCompressionCodec(options.get(OdpsOptions.COMPRESS_CODEC))
               .withReuseBatch(false)
-              .withMaxBatchRowCount(options.get(OdpsOptions.SPLIT_BATCH_READ_SIZE));
+              .withMaxBatchRowCount(sdkBatchRows);
       if (options.get(OdpsOptions.SCAN_DISK_SPILL_ENABLED)) {
         var spill =
             flink.connector.odps.com.aliyun.odps.table.configuration.DiskSpillBufferOptions
@@ -546,6 +571,7 @@ public final class OdpsArrowSource<CheckpointT>
       var closing = reader;
       reader = null;
       active = null;
+      metadataEnd = -1;
       paused = false;
       splitWatermark = Long.MIN_VALUE;
       try (var buffered = eventBatch) {
