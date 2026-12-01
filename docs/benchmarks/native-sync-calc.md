@@ -133,6 +133,14 @@ native library, and run the Java driver with `-Dsync.mode=previous -Dsync.discar
 This mode permits the baseline JVM assignment; it does not change the engine's SQL
 or evaluation path. Keep each Flink line's compiled target directory separate.
 
+## Direct numeric formatting follow-up
+
+A release A/B run on the Apple M4 measured the same 131,072-row prepared Calc with
+zero passthrough string columns and a varying timestamp. Direct numeric formatting
+reduced the native median from 30.43 ms to 19.78 ms (35%). The stock Flink, previous
+native, and optimized native runs produced the same checksum. The complete Paimon job
+and individual samples are recorded in the [log-sink follow-up](paimon-log-sink.md#removing-redundant-formatting-and-batch-copies).
+
 ## Correctness evidence
 
 The JDK 11 regression selection passes on both supported Flink lines: competing failures,

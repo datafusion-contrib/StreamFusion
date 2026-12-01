@@ -136,3 +136,52 @@ The checked-in runtime uses the existing redistribution when writer parallelism 
 
 The [structured trial data](results/paimon-log-sink-20261130.csv) include warmups,
 diagnostics, file counts, and physical sizes alongside the unprofiled measurements.
+
+## Removing redundant formatting and batch copies
+
+The follow-up compares the benchmark checkout `7482da583` with three changes inside
+the same execution path. `FROM_UNIXTIME` formats ordinary date digits directly and
+uses 64-bit offset addition on the common path. The Paimon router shares the source
+arrays when it produces a single destination. The Parquet encoder borrows the original
+batch when the requested range covers all its rows. Partition assignment, the Arrow
+handoff, and the Paimon checkpoint and commit path still run in each job.
+
+Each app variant uses two JVMs with one warmup and two timed jobs each. Variant order
+is baseline, optimized, optimized, baseline. The host uses the same Apple M4, JDK,
+six active JVM processors, heap, native release features, and one-second checkpoints
+as above. The tests read every committed record through Paimon and check the graph
+and Parquet writer.
+
+| Active partitions | Rows | Baseline median s (range) | Optimized median s (range) |
+| ---: | ---: | ---: | ---: |
+| 1 | 4,000,000 | 1.788 (1.731–1.926) | 1.662 (1.611–1.693) |
+| 4 | 4,000,000 | 1.872 (1.845–1.946) | 1.806 (1.727–1.837) |
+| 24 | 2,000,000 | 1.968 (1.848–2.130) | 1.972 (1.810–2.194) |
+
+Median elapsed time fell **7.0%** for one active partition and **3.6%** for four.
+The 24-partition samples overlap. These figures cover all three changes together.
+The complete-job results include local storage and periodic and final commits.
+
+The isolated date-partition Calc uses the same Flink-exported program and prepared
+Arrow input for both native binaries. The program contains three `FROM_UNIXTIME`
+calls. Over 131,072 rows, the median dropped from **30.43 ms** (29.20–31.24) to
+**19.78 ms** (19.48–19.95), a **35%** reduction. Each native variant had 14 timed
+trials across two processes. All Calc outputs had the same checksum as the prepared
+stock Flink control, whose median was 77.99 ms across five timed trials.
+
+In separate async-profiler runs with the four-partition fixture, formatter frames
+appeared in 138 of 7,550 baseline task CPU samples and 60 of 7,223 optimized samples.
+An isolated Arrow allocation count used 1,024 rows, the 256-byte content column,
+and the three partition strings. Gathering the full batch requested 21 allocations
+and 291,888 bytes. Reusing the arrays requested one 64-byte allocation for the vector
+of column references. A whole-batch slice requested five allocations and 608 bytes,
+while borrowing the batch requested zero. These counts cover the removed array
+operations. The production router and encoder still carry out their other work.
+
+The 30 focused Flink/Paimon JVM checks and the Rust Parquet range test passed.
+The stateless Rust engine test build hits a RocksDB codec error in an unrelated
+TopN test module on both revisions. All 10 targeted formatter and routing tests
+passed with that test module temporarily excluded from the local build. Timings
+used the production release libraries built from the benchmarked source.
+
+[Follow-up trial data](results/paimon-log-sink-followup.csv)

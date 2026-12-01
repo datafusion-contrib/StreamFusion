@@ -56,6 +56,14 @@ fn route_with_buckets(
         });
         groups[group].2.push(row as u32);
     }
+    if groups.len() == 1 {
+        let (partition, bucket, _) = groups.pop().expect("single route");
+        return vec![RoutedBatch {
+            partition,
+            bucket,
+            batch: batch.clone(),
+        }];
+    }
     groups
         .into_iter()
         .map(|(partition, bucket, rows)| {
@@ -370,6 +378,9 @@ mod tests {
         assert_eq!(routed[0].partition, vec![0u8; 8], "BinaryRow.EMPTY_ROW");
         assert_eq!(routed[0].bucket, 0);
         assert_eq!(routed[0].batch.num_rows(), batch.num_rows());
+        for (input, output) in batch.columns().iter().zip(routed[0].batch.columns()) {
+            assert!(Arc::ptr_eq(input, output));
+        }
     }
 
     #[test]
