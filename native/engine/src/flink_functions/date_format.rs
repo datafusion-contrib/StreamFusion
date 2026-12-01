@@ -85,7 +85,7 @@ fn compile(pattern: &str) -> Result<Vec<Segment>> {
     Ok(segments)
 }
 
-fn push2(output: &mut String, value: u32) {
+pub(super) fn push2(output: &mut String, value: u32) {
     debug_assert!(value < 100);
     output.push((b'0' + (value / 10) as u8) as char);
     output.push((b'0' + (value % 10) as u8) as char);

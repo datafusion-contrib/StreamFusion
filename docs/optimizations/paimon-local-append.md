@@ -4,12 +4,17 @@ Bucket-unaware append tables have no key-to-writer ownership requirement. Releas
 default append topology writes locally when input and writer parallelism match. StreamFusion
 preserves that behavior by feeding partition-grouped Arrow batches directly to the native writer.
 It avoids row/channel reassignment, a custom network edge, and its channel-stripping map.
-The native file encoder and Paimon's checkpoint, commit and compaction lifecycle are unchanged.
+The Parquet encoder borrows a whole input batch directly and slices only partial row ranges.
 
 Changing `sink.parallelism` still uses the row-level round-robin path. Its router inherits the
 input parallelism, while the custom shuffle targets the configured writers. Explicit hash and
 dynamic partition strategies, fixed/dynamic buckets and postpone routing keep their separate
 required exchanges.
+
+The local routing shortcut improved complete-job throughput 1.16× in a four-million-row
+streaming SQL benchmark. The benchmark also covers 24 active partitions and a single writer.
+See the [streaming Paimon log sink benchmark](../benchmarks/paimon-log-sink.md) for the
+profile and matched trials.
 
 ## Structural evidence
 
