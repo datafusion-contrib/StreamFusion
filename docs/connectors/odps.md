@@ -19,12 +19,14 @@ The projected column list reaches MaxCompute's read-session API. A focused emula
 selects one field from a three-field table and checks both the physical Arrow schema and the
 SQL result. For a partition-only or metadata-only query, the adapter requests one extra data
 column because the SDK interprets an empty data projection as all columns. It prefers a
-fixed-width scalar and discards the extra vector before the Rust handoff. The adapter wraps the SDK's Arrow buffers as retained foreign allocations, passes
-them through the Arrow C Data Interface, and ties SDK reader lifetime to the last retained
-buffer. The split offset advances after a batch is emitted. A checkpoint test serializes the split
-after emitting one row and restores it with a larger SDK batch size. It verifies that the reader
-returns each remaining row exactly once. Row-range splits request only the remaining rows from
-the SDK. Byte-size splits skip the completed prefix in Arrow batches.
+fixed-width scalar and discards the extra vector before the Rust handoff. If the Flink SQL
+table omits all data columns, the planner looks up the extra column in
+the MaxCompute table schema. The adapter wraps the SDK's Arrow buffers as retained foreign
+allocations, passes them through the Arrow C Data Interface, and ties SDK reader lifetime to
+the last retained buffer. The split offset advances after a batch is emitted. A checkpoint test
+serializes the split after emitting one row and restores it with a larger SDK batch size. It
+verifies that the reader returns each remaining row exactly once. Row-range splits request only
+the remaining rows from the SDK. Byte-size splits skip the completed prefix in Arrow batches.
 
 Flink's unordered `LIMIT` hint caps each bounded Arrow split. Row-offset splits
 request the capped range from MaxCompute, including after a checkpoint restore.

@@ -257,3 +257,17 @@ A JDK 17 recording captured 43 allocation samples on the native Arrow reader
 stack and no read-side row iteration. Collecting the final SQL result used
 Flink rows at the output boundary. The checkpoint probe also captured a
 three-row limit restoring after one row, with a two-row SDK request at offset one.
+
+## Partition-only SQL declarations
+
+A loopback probe ran a bounded scan and append with 8,192 rows in two
+partitions. The SQL source declared only the partition column `ds`. The
+MaxCompute table also stored a `BIGINT` ID and a 1 KiB string per row.
+The released stock connector sent an empty data projection and received
+8,530,624 bytes of Storage read responses. StreamFusion requested only the ID
+and partition columns and received 108,592 bytes. Both sinks wrote 4,096 rows
+for each partition value.
+
+The submitted native plan had no row/Arrow conversion operators. The JDK 17
+recording sampled mostly sink initialization, and no sample contained a
+row/Arrow conversion operator. The proxy measured response body sizes.

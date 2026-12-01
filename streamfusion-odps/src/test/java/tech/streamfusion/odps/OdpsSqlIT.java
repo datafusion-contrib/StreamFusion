@@ -189,6 +189,42 @@ class OdpsSqlIT {
   }
 
   @Test
+  void partitionOnlySqlDeclarationProjectsOneWarehouseDataColumn() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source + "(payload STRING,id BIGINT) PARTITIONED BY(ds STRING)");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='a') PARTITION(ds='b')");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='a') VALUES ('first',1),('second',2)");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='b') VALUES ('third',3)");
+      String query = "SELECT ds FROM src";
+      for (boolean accelerated : List.of(false, true)) {
+        var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+        runtime.setParallelism(2);
+        var tables = StreamTableEnvironment.create(runtime);
+        if (accelerated) NativePlanner.install(tables);
+        tables.executeSql(
+            "CREATE TABLE src(ds STRING) PARTITIONED BY(ds) WITH ("
+                + options(endpoint, source)
+                + ",'scan.mode'='bounded','splitstrategy'='ROW_OFFSET')");
+        if (accelerated) {
+          String plan = tables.explainSql(query);
+          assertTrue(plan.contains("NativeOdpsSource"), plan);
+        }
+        var actual = new ArrayList<String>();
+        try (var rows = tables.executeSql(query).collect()) {
+          while (rows.hasNext()) actual.add((String) rows.next().getField(0));
+        }
+        actual.sort(String::compareTo);
+        assertEquals(List.of("a", "a", "b"), actual);
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
   void coordinatedArrowPlanningPreservesReleasedSinkValidation() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);

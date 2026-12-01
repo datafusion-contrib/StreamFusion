@@ -1,5 +1,6 @@
 package tech.streamfusion.planner.stream;
 
+import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.List;
@@ -17,6 +18,8 @@ import org.apache.flink.odps.table.OdpsDynamicTableSink;
 import org.apache.flink.odps.table.OdpsDynamicTableSource;
 import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.util.OdpsConf;
+import org.apache.flink.odps.util.OdpsTypeUtil;
+import org.apache.flink.odps.util.OdpsUtils;
 import org.apache.flink.table.api.TableSchema;
 import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.catalog.ResolvedSchema;
@@ -203,7 +206,8 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
         return null;
       }
       if (watermark != null) copy.applyWatermark(null);
-      var wireOnly = selectRowCountWitness(copy);
+      var connection = (OdpsConf) field(copy, "odpsConf");
+      var wireOnly = selectRowCountWitness(copy, connection);
       if (wireOnly == null) return null;
       var provider = copy.getScanRuntimeProvider(ScanRuntimeProviderContext.INSTANCE);
       if (!(provider instanceof SourceProvider)) return null;
@@ -213,7 +217,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
       var limit = (Long) field(copy, "limit");
       return new OdpsArrowSource<>(
           (OdpsSourceBase<?>) delegate,
-          (OdpsConf) field(copy, "odpsConf"),
+          connection,
           options,
           type,
           metadata,
@@ -228,7 +232,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
   }
 
   /** The SDK interprets an empty data-column list as a request for all data columns. */
-  private static Set<String> selectRowCountWitness(OdpsDynamicTableSource source)
+  private static Set<String> selectRowCountWitness(OdpsDynamicTableSource source, OdpsConf connection)
       throws ReflectiveOperationException {
     @SuppressWarnings("unchecked")
     var partitions = (List<String>) field(source, "partitionKeys");
@@ -241,24 +245,14 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
         declared.getColumns().stream()
             .filter(column -> column.isPhysical() && !partitions.contains(column.getName()))
             .collect(java.util.stream.Collectors.toList());
-    if (candidates.isEmpty()) return null;
     Column witness =
-        candidates.stream()
-            .filter(
-                column ->
-                    column
-                        .getDataType()
-                        .getLogicalType()
-                        .isAnyOf(
-                            LogicalTypeRoot.BOOLEAN,
-                            LogicalTypeRoot.TINYINT,
-                            LogicalTypeRoot.SMALLINT,
-                            LogicalTypeRoot.INTEGER,
-                            LogicalTypeRoot.BIGINT,
-                            LogicalTypeRoot.FLOAT,
-                            LogicalTypeRoot.DOUBLE))
-            .findFirst()
-            .orElse(candidates.get(0));
+        candidates.isEmpty()
+            ? warehouseRowCountWitness(connection, (TableIdentifier) field(source, "identifier"))
+            : candidates.stream()
+                .filter(OdpsPlannerExtension::isFixedWidthWitness)
+                .findFirst()
+                .orElse(candidates.get(0));
+    if (witness == null) return null;
     var schema =
         TableSchema.builder()
             .fields(selected.getFieldNames(), selected.getFieldDataTypes())
@@ -268,6 +262,35 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     projected.setAccessible(true);
     projected.set(source, schema);
     return Set.of(witness.getName());
+  }
+
+  private static Column warehouseRowCountWitness(OdpsConf connection, TableIdentifier identifier) {
+    Column first = null;
+    for (var column : OdpsUtils.getTableSchema(connection, identifier).getColumns()) {
+      Column witness;
+      try {
+        witness = Column.physical(column.getName(), OdpsTypeUtil.toFlinkType(column.getTypeInfo()));
+      } catch (IllegalArgumentException | UnsupportedOperationException unsupported) {
+        continue;
+      }
+      if (isFixedWidthWitness(witness)) return witness;
+      if (first == null) first = witness;
+    }
+    return first;
+  }
+
+  private static boolean isFixedWidthWitness(Column column) {
+    return column
+        .getDataType()
+        .getLogicalType()
+        .isAnyOf(
+            LogicalTypeRoot.BOOLEAN,
+            LogicalTypeRoot.TINYINT,
+            LogicalTypeRoot.SMALLINT,
+            LogicalTypeRoot.INTEGER,
+            LogicalTypeRoot.BIGINT,
+            LogicalTypeRoot.FLOAT,
+            LogicalTypeRoot.DOUBLE);
   }
 
   private static boolean isSource(TableSourceTable table, Class<?> type) {
