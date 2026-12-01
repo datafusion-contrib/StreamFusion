@@ -44,14 +44,17 @@ discovery and bucket splits stay on the stock path pending service qualification
 connector rejects lookup joins. Unsupported watermark expressions and physical layouts use the
 stock connector.
 
-Bounded reads with periodic watermark pushdown support computed epoch-millisecond rowtime.
+Bounded reads support periodic and on-event watermark pushdown for verified timestamp expressions.
 The emulator fixture compares stock and native tumbling-window results with two-phase
 aggregation and an ODPS append sink. The native plan keeps Arrow batches through the window
 shuffle. The source checkpoint fixture verifies that a restored offset or local limit excludes
 discarded rows from the watermark candidate.
-`scan.watermark.emit.strategy=on-event` uses the stock source. In a six-row
-probe with out-of-order event times, its watermark closed the first window before
-two late rows arrived.
+With `scan.watermark.emit.strategy=on-event`, the reader evaluates candidates once per SDK
+batch and slices at advances so Flink sees the watermark before any later row. Runs of rows
+that do not advance it stay together within the SDK batch. A watermark that advances on every
+row produces one-row Arrow batches. Each emitted slice advances the split's checkpoint offset.
+The late-data test matches stock Flink when the strategy is set in the table options or an SQL
+`OPTIONS` hint. Watermark alignment continues to use stock Flink.
 
 ## SQL sink
 

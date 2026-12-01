@@ -48,6 +48,8 @@ import org.apache.flink.util.ExceptionUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.NativePlannerTestEnvironment;
 import tech.streamfusion.planner.NativePlanner;
 
@@ -77,8 +79,10 @@ class OdpsSqlIT {
     }
   }
 
-  @Test
-  void eventTimeWindowKeepsArrowFromProjectedSourceThroughSink() throws Exception {
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "true,true"})
+  void eventTimeWindowKeepsArrowFromProjectedSourceThroughSink(boolean onEvent, boolean fromHint)
+      throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -91,15 +95,18 @@ class OdpsSqlIT {
           + "(1,100,10,'x'),(2,2200,300,'x'),(1,500,20,'x'),(1,1500,40,'x'),"
           + "(2,100,100,'x'),(2,2900,NULL,'x')");
       String query = "INSERT INTO dst SELECT k,MIN(epoch_ms),SUM(v),COUNT(*) "
-          + "FROM TABLE(TUMBLE(TABLE src,DESCRIPTOR(rt),INTERVAL '1' SECOND)) "
+          + "FROM TABLE(TUMBLE(TABLE " + (fromHint ? "timed" : "src")
+          + ",DESCRIPTOR(rt),INTERVAL '1' SECOND)) "
           + "GROUP BY k,window_start,window_end";
-      var expected =
-          List.of(List.of(1L, 100L, 30L, 2L), List.of(1L, 1500L, 40L, 1L),
+      var expected = onEvent
+          ? List.of(List.of(1L, 100L, 10L, 1L), List.of(1L, 1500L, 40L, 1L),
+              List.of(2L, 2200L, 300L, 2L))
+          : List.of(List.of(1L, 100L, 30L, 2L), List.of(1L, 1500L, 40L, 1L),
               List.of(2L, 100L, 100L, 1L), List.of(2L, 2200L, 300L, 2L));
       for (String target : List.of(stock, accelerated)) {
         sql(odps, "CREATE TABLE " + target + "(k BIGINT,lo BIGINT,total BIGINT,n BIGINT)");
         var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
-        runtime.setParallelism(2);
+        runtime.setParallelism(onEvent ? 1 : 2);
         var tables = StreamTableEnvironment.create(runtime);
         tables.getConfig().set("table.optimizer.agg-phase-strategy", "TWO_PHASE");
         tables.getConfig().set("table.local-time-zone", "UTC");
@@ -107,9 +114,18 @@ class OdpsSqlIT {
         tables.executeSql(
             "CREATE TABLE src(k BIGINT,epoch_ms BIGINT,v BIGINT,payload STRING,"
                 + "rt AS TO_TIMESTAMP_LTZ(epoch_ms,3),"
-                + "WATERMARK FOR rt AS rt - INTERVAL '10' SECOND) WITH ("
+                + "WATERMARK FOR rt AS rt - INTERVAL '" + (onEvent ? 1 : 10) + "' SECOND) WITH ("
                 + options(endpoint, source)
-                + ",'scan.mode'='bounded','splitstrategy'='ROW_OFFSET','splitbatchreadsize'='2')");
+                + ",'scan.mode'='bounded','splitstrategy'='ROW_OFFSET','splitbatchreadsize'='"
+                + (onEvent ? 6 : 2) + "'"
+                + (onEvent && !fromHint ? ",'scan.watermark.emit.strategy'='on-event'" : "")
+                + ")");
+        if (fromHint) {
+          tables.getConfig().set("table.dynamic-table-options.enabled", "true");
+          tables.executeSql(
+              "CREATE TEMPORARY VIEW timed AS SELECT * FROM src "
+                  + "/*+ OPTIONS('scan.watermark.emit.strategy'='on-event') */");
+        }
         tables.executeSql(
             "CREATE TABLE dst(k BIGINT,lo BIGINT,total BIGINT,n BIGINT) WITH ("
                 + options(endpoint, target)
@@ -117,8 +133,10 @@ class OdpsSqlIT {
         if (planner != null) {
           String plan = tables.explainSql(query);
           assertArrowPlan(plan, planner.explainSummary());
-          assertTrue(plan.contains("NativeColumnarGlobalWindowAggregate"), plan);
-          assertTrue(plan.contains("NativeColumnarExchange"), plan);
+          if (!onEvent) {
+            assertTrue(plan.contains("NativeColumnarGlobalWindowAggregate"), plan);
+            assertTrue(plan.contains("NativeColumnarExchange"), plan);
+          }
         }
         tables.executeSql(query).await(45, TimeUnit.SECONDS);
         var tunnel = new TableTunnel(odps);

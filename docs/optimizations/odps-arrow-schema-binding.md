@@ -298,3 +298,13 @@ The native plan used an Arrow exchange between window phases and contained
 no row/Arrow conversion operators. The JDK 17 recording included 20
 allocation samples on the native read stack, 33 on the native window stacks
 and 15 on the native writer stack. The capture sampled JVM stacks.
+
+## On-event watermark batches
+
+A 32,774-row SQL scan and append raised the event watermark early in the
+scan. The native reader emitted eight Arrow batches. Both engines wrote
+the same 8,195 window results after dropping the same late rows. The native
+plan had no row/Arrow conversion operators. A JDK 17 recording captured
+29 allocation samples in the native reader and three in the native writer.
+The slice-building stack appeared in one CPU sample and one class-loading
+allocation sample.

@@ -1,6 +1,8 @@
 package tech.streamfusion.operator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -26,6 +28,67 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /** Verifies Arrow timestamp conversion, candidate reduction and per-split source watermarks. */
 class NativeSourceWatermarksTest {
+
+  @Test
+  void onEventSlicesOnlyAtWatermarkAdvancesAndKeepsOffsetAndBuffers() {
+    var output = new CapturingOutput();
+    var mux = new WatermarkOutputMultiplexer(output);
+    tech.streamfusion.compat.WatermarkTestOutputs.register(mux, "split");
+    var immediate = mux.getImmediateOutput("split");
+    immediate.emitWatermark(new Watermark(12));
+    var generator = NativeSourceWatermarks.strategy(0, true).createWatermarkGenerator(null);
+    try (var allocator = new RootAllocator();
+        var evaluator = WatermarkExpression.rowtime(0).open()) {
+      var vector = new BigIntVector("epoch", allocator);
+      vector.allocateNew(6);
+      vector.setNull(0);
+      vector.set(1, 11);
+      vector.set(2, 20);
+      vector.set(3, 18);
+      vector.set(4, 9);
+      vector.setNull(5);
+      long address = vector.getDataBufferAddress();
+      var root = new VectorSchemaRoot(List.of(vector.getField()), List.of(vector), 6);
+      root.setRowCount(6);
+      try (var events = new NativeSourceWatermarks.EventBatch(root, 0, evaluator, 10, 12)) {
+        var first = events.next();
+        assertEquals(13, first.nextOffset());
+        assertEquals(20, first.maxRowtimeMillis());
+        try (var part = first.batch().root()) {
+          assertEquals(3, part.getRowCount());
+          assertEquals(address, part.getVector(0).getDataBufferAddress());
+        }
+        generator.onEvent(first.batch(), first.maxRowtimeMillis(), immediate);
+        var second = events.next();
+        assertEquals(16, second.nextOffset());
+        assertEquals(18, second.maxRowtimeMillis());
+        try (var part = second.batch().root()) {
+          assertEquals(3, part.getRowCount());
+          assertEquals(address + 3 * Long.BYTES, part.getVector(0).getDataBufferAddress());
+        }
+        generator.onEvent(second.batch(), second.maxRowtimeMillis(), immediate);
+        generator.onPeriodicEmit(immediate);
+        assertFalse(events.hasNext());
+        assertEquals(20, events.watermark());
+      }
+      assertEquals(List.of(12L, 20L), output.watermarks);
+      assertEquals(0, allocator.getAllocatedMemory());
+
+      var unchanged = nanoRoot(allocator);
+      unchanged.getVector(0).setNull(0);
+      unchanged.setRowCount(1);
+      try (var events = new NativeSourceWatermarks.EventBatch(unchanged, 0, evaluator, 16, 20)) {
+        var record = events.next();
+        assertEquals(17, record.nextOffset());
+        try (var part = record.batch().root()) {
+          assertSame(unchanged, part);
+        }
+        generator.onEvent(record.batch(), record.maxRowtimeMillis(), immediate);
+      }
+      assertEquals(List.of(12L, 20L), output.watermarks);
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
 
   @Test
   void nullableExpressionCandidatesAreIndependentOfEventTimestamps() {

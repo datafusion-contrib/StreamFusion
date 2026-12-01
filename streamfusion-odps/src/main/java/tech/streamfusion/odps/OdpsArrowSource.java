@@ -64,6 +64,7 @@ public final class OdpsArrowSource<CheckpointT>
   private final WatermarkExpression watermark;
   private final long idleTimeoutMillis;
   private final Long splitRowLimit;
+  private final boolean emitOnEvent;
 
   public OdpsArrowSource(
       OdpsSourceBase<CheckpointT> delegate,
@@ -90,6 +91,22 @@ public final class OdpsArrowSource<CheckpointT>
       WatermarkExpression watermark,
       long idleTimeoutMillis,
       Long splitRowLimit) {
+    this(delegate, connection, options, rowType, metadata, wireOnlyFields, rowtimeIndex, watermark,
+        idleTimeoutMillis, splitRowLimit, false);
+  }
+
+  public OdpsArrowSource(
+      OdpsSourceBase<CheckpointT> delegate,
+      OdpsConf connection,
+      org.apache.flink.configuration.Configuration options,
+      RowType rowType,
+      List<String> metadata,
+      Set<String> wireOnlyFields,
+      int rowtimeIndex,
+      WatermarkExpression watermark,
+      long idleTimeoutMillis,
+      Long splitRowLimit,
+      boolean emitOnEvent) {
     this.delegate = delegate;
     this.connection = connection;
     this.options = options;
@@ -100,6 +117,7 @@ public final class OdpsArrowSource<CheckpointT>
     this.watermark = watermark;
     this.idleTimeoutMillis = idleTimeoutMillis;
     this.splitRowLimit = splitRowLimit;
+    this.emitOnEvent = emitOnEvent;
   }
 
   public Long splitRowLimit() {
@@ -112,7 +130,7 @@ public final class OdpsArrowSource<CheckpointT>
             this,
             watermark == null
                 ? WatermarkStrategy.noWatermarks()
-                : NativeSourceWatermarks.strategy(idleTimeoutMillis),
+                : NativeSourceWatermarks.strategy(idleTimeoutMillis, emitOnEvent),
             name,
             ArrowBatchTypeInformation.INSTANCE)
         .getTransformation();
@@ -245,10 +263,13 @@ public final class OdpsArrowSource<CheckpointT>
     private long restoreOffset;
     private long fetched;
     private boolean paused;
+    private NativeSourceWatermarks.EventBatch eventBatch;
+    private long splitWatermark = Long.MIN_VALUE;
 
     @Override
     public RecordsWithSplitIds<NativeSourceRecord> fetch() throws IOException {
       if (paused) return BatchRecords.empty();
+      if (eventBatch != null) return nextEventBatch();
       if (active == null) {
         active = pending.removeFirst();
         restoreOffset = active.getRecordsToSkip();
@@ -295,6 +316,11 @@ public final class OdpsArrowSource<CheckpointT>
           }
           root = appendMetadata(root, source, active.getBucketId(), incremental, skip);
           fetched = end;
+          if (emitOnEvent) {
+            eventBatch = new NativeSourceWatermarks.EventBatch(
+                root, rowtimeIndex, watermarks, end - root.getRowCount(), splitWatermark);
+            return nextEventBatch();
+          }
           return BatchRecords.batch(
               active.splitId(), NativeSourceRecord.fromRoot(root, end, rowtimeIndex, watermarks));
         }
@@ -304,6 +330,22 @@ public final class OdpsArrowSource<CheckpointT>
             "MaxCompute split ended before its checkpoint offset: " + active.splitId());
       }
       return finishActive();
+    }
+
+    private BatchRecords nextEventBatch() {
+      var record = eventBatch.next();
+      if (!eventBatch.hasNext()) {
+        var drained = eventBatch;
+        eventBatch = null;
+        splitWatermark = drained.watermark();
+        try {
+          drained.close();
+        } catch (RuntimeException | Error failure) {
+          record.discardUnclaimed();
+          throw failure;
+        }
+      }
+      return BatchRecords.batch(active.splitId(), record);
     }
 
     private RecordsWithSplitIds<NativeSourceRecord> finishActive() {
@@ -426,7 +468,12 @@ public final class OdpsArrowSource<CheckpointT>
       reader = null;
       active = null;
       paused = false;
-      if (closing != null) closing.release();
+      splitWatermark = Long.MIN_VALUE;
+      try (var buffered = eventBatch) {
+        eventBatch = null;
+      } finally {
+        if (closing != null) closing.release();
+      }
     }
   }
 

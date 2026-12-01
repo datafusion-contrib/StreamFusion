@@ -169,7 +169,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
 
   private org.apache.calcite.rel.RelNode streamSource(
       StreamPhysicalTableSourceScan scan, StreamPlanningContext context) {
-    var watermark = ScanWatermarkSpec.of(scan);
+    var watermark = ScanWatermarkSpec.of(scan, true);
     if (watermark == ScanWatermarkSpec.UNSUPPORTED) {
       context.decline("Unsupported MaxCompute source watermark expression");
       return null;
@@ -225,7 +225,8 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
           watermark == null ? -1 : watermark.rowtimeIndex,
           watermark == null ? null : watermark.expression,
           watermark == null ? 0 : watermark.idleTimeoutMillis,
-          limit != null && limit >= 0 ? limit : null);
+          limit != null && limit >= 0 ? limit : null,
+          watermark != null && watermark.emitOnEvent);
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {
       return null;
     }

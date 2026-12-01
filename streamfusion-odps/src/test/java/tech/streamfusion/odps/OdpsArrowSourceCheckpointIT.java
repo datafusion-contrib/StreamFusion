@@ -54,9 +54,12 @@ class OdpsArrowSourceCheckpointIT {
   private static final long WATERMARK_DELAY_MILLIS = 2;
 
   @ParameterizedTest
-  @CsvSource({"ROW_OFFSET,", "BYTE_SIZE,", "ROW_OFFSET,3", "BYTE_SIZE,3"})
+  @CsvSource({
+    "ROW_OFFSET,,false", "BYTE_SIZE,,false", "ROW_OFFSET,3,false", "BYTE_SIZE,3,false",
+    "ROW_OFFSET,3,true", "BYTE_SIZE,3,true"
+  })
   void resumesFromTheSerializedSplitOffsetAcrossSdkBatchSizes(
-      OdpsSplitStrategy strategy, Long splitRowLimit) throws Exception {
+      OdpsSplitStrategy strategy, Long splitRowLimit, boolean onEvent) throws Exception {
     String endpoint = OdpsSqlIT.endpoint();
     var odps = OdpsSqlIT.client(endpoint);
     String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -78,7 +81,9 @@ class OdpsArrowSourceCheckpointIT {
       assertEquals(1, splits.length);
       var split = new OdpsSourceSplit("test-split", 0, splits[0], session);
 
-      var original = source(connection, identifier, type, strategy, bytes, 1, splitRowLimit);
+      var original =
+          source(connection, identifier, type, strategy, bytes, onEvent ? 4 : 1, splitRowLimit,
+              onEvent);
       var first = new BatchOutput(split.getBucketId());
       OdpsSourceSplit checkpoint;
       try (var reader = start(original, split)) {
@@ -94,7 +99,8 @@ class OdpsArrowSourceCheckpointIT {
 
       int restoredBatchRows = splitRowLimit == null ? 3 : 4;
       var restored =
-          source(connection, identifier, type, strategy, bytes, restoredBatchRows, splitRowLimit);
+          source(connection, identifier, type, strategy, bytes, restoredBatchRows, splitRowLimit,
+              onEvent);
       var remaining = new BatchOutput(checkpoint.getBucketId());
       try (var reader = start(restored, checkpoint)) {
         while (poll(reader, remaining) != InputStatus.END_OF_INPUT) {
@@ -126,7 +132,8 @@ class OdpsArrowSourceCheckpointIT {
       OdpsSplitStrategy strategy,
       long bytes,
       int batchRows,
-      Long splitRowLimit) {
+      Long splitRowLimit,
+      boolean onEvent) {
     var options = new Configuration().set(OdpsOptions.SPLIT_BATCH_READ_SIZE, batchRows);
     var delegate =
         new BatchOdpsSource(
@@ -158,7 +165,8 @@ class OdpsArrowSourceCheckpointIT {
         0,
         WatermarkExpression.subtractMillis(0, WATERMARK_DELAY_MILLIS),
         0,
-        splitRowLimit);
+        splitRowLimit,
+        onEvent);
   }
 
   private static SourceReader<ArrowBatch, OdpsSourceSplit> start(
