@@ -1,7 +1,9 @@
 package tech.streamfusion.odps;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import flink.connector.odps.com.aliyun.odps.Odps;
@@ -126,6 +128,44 @@ class OdpsSqlIT {
       assertEquals(metadata.get(0), metadata.get(1));
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
+  void coordinatedArrowPlanningPreservesReleasedSinkValidation() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + target + "(id BIGINT)");
+      for (boolean nativeRun : List.of(false, true)) {
+        var tables = StreamTableEnvironment.create(StreamExecutionEnvironment.getExecutionEnvironment());
+        if (nativeRun) NativePlanner.install(tables);
+        String coordinated =
+            options(endpoint, target)
+                + ",'sink.coordinator.enable'='true','insert.arrow-writer.enable'='true'";
+        tables.executeSql(
+            "CREATE TABLE grouped_dst(id BIGINT) WITH ("
+                + coordinated
+                + ",'sink.group-partition.enable'='true')");
+        tables.executeSql("CREATE TABLE mismatched_dst(id STRING) WITH (" + coordinated + ")");
+        assertAll(
+            "native planner installed = " + nativeRun,
+            () ->
+                assertThrows(
+                    org.apache.flink.odps.FlinkOdpsException.class,
+                    () -> tables.explainSql("INSERT INTO grouped_dst VALUES (1)")),
+            () -> {
+              var mismatch =
+                  assertThrows(
+                      IllegalArgumentException.class,
+                      () -> tables.explainSql("INSERT INTO mismatched_dst VALUES ('1')"));
+              assertTrue(mismatch.getMessage().contains("Field types mismatch"), mismatch::toString);
+            });
+      }
+      assertEquals(List.of(), readback(odps, endpoint, target));
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
     }
   }
 

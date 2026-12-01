@@ -34,6 +34,9 @@ stock connector.
 
 ## SQL sink
 
+Coordinated writes use the released connector's column type checks during planning.
+Partition grouping requires at least one dynamic partition column.
+
 Use `'sink.coordinator.enable' = 'false'` to select the Storage API. The adapter supplies
 Arrow batches to the released connector's real-time writer. It uses the SDK's buffers, retries,
 flush, and session lifecycle. It generates an Arrow operation column for primary-key writes.

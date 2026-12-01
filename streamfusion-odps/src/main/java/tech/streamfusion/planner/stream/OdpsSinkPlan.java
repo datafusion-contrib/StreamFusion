@@ -4,6 +4,7 @@ import flink.connector.odps.com.aliyun.odps.Column;
 import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
@@ -18,6 +19,7 @@ import org.apache.flink.odps.table.OdpsDynamicTableSink;
 import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.table.OdpsTablePath;
 import org.apache.flink.odps.util.OdpsConf;
+import org.apache.flink.odps.util.OdpsTableUtil;
 import org.apache.flink.odps.util.OdpsUtils;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.operators.SimpleOperatorFactory;
@@ -211,6 +213,16 @@ final class OdpsSinkPlan {
               path.getProjectName(),
               path.getSchemaName() == null ? "default" : path.getSchemaName(),
               path.getTableName());
+      if (coordinated) {
+        if (options.get(OdpsOptions.SINK_GROUP_PARTITION) && dynamicPartitions.isEmpty()) {
+          throw new IllegalArgumentException(
+              "MaxCompute grouped writes require dynamic partitions");
+        }
+        var columns = new ArrayList<>(schema.getColumns());
+        columns.addAll(schema.getPartitionColumns());
+        var warehouseType = (RowType) OdpsTableUtil.toRowDataType(columns).getLogicalType();
+        OdpsTableUtil.checkPartialSchema(type, warehouseType);
+      }
       Integer parallelism = options.get(OdpsOptions.SINK_PARALLELISM);
       Materializer materializer =
           materializedSink == null ? null : Materializer.capture(materializedSink, type);

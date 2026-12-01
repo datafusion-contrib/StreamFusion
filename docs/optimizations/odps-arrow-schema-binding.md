@@ -199,3 +199,12 @@ spill files. The read and write byte totals matched. The recording contained
 62 source allocation samples, 12 spill allocation samples and eight spill CPU
 samples. The submitted native plan and the recording showed zero row/Arrow
 transposes.
+
+## Coordinated writer validation
+
+A short JDK 17 recording covered projected ODPS reads, append writes, and
+checkpointed primary-key writes. It recorded 57 allocation samples on the source
+fetch stack, mostly while opening SDK splits, four on the real-time Storage
+writer stack and 19 on the staged Storage writer stack. It sampled no row/Arrow
+conversion or Arrow schema JSON. The Arrow sink now applies the released
+connector's schema and partition-grouping checks during SQL planning.
