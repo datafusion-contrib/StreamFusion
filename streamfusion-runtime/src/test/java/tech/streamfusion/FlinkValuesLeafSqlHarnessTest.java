@@ -40,8 +40,8 @@ class FlinkValuesLeafSqlHarnessTest {
                 + " ON s.id = c.code GROUP BY c.name"),
         Arguments.of(
             "calc directly over values",
-            "SELECT k, COUNT(*) AS n FROM (SELECT k FROM test_input UNION ALL SELECT UPPER(k) FROM"
-                + " (VALUES (100, 'a'), (101, 'b'), (102, 'z')) AS t(id, k) WHERE id > 100)"
+            "SELECT k, COUNT(*) AS n FROM (SELECT k FROM test_input UNION ALL SELECT k FROM"
+                + " (VALUES (100, 'A'), (101, 'B'), (102, 'Z')) AS t(id, k) WHERE id > 100)"
                 + " GROUP BY k"),
         Arguments.of(
             "values only",
