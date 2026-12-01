@@ -95,7 +95,9 @@ partition's Arrow batch to its assigned writer in one shuffle. The writer reads 
 from the first batch position. The Arrow file-cache path preserves the released coordinator,
 executor, file rolling and retry protocol. Its spill payload is framed Arrow IPC. The grouped
 and ungrouped emulator fixtures each recover after an injected upload error and verify
-their partitions and spill cleanup.
+their partitions and spill cleanup. A coordinated non-cached SQL fixture sends 10,032
+rows in Arrow batches while the emulator delays the Tunnel session reply. It verifies the
+injected delay, every output row and the columnar job plan.
 
 Checkpointed Storage upserts also support `'sink.file-cached.enable' = 'true'`. Each
 writer streams Arrow IPC into one task-local file at a time in `sink.file-cached.tmp.dirs`.

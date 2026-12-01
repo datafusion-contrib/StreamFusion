@@ -208,3 +208,9 @@ fetch stack, mostly while opening SDK splits, four on the real-time Storage
 writer stack and 19 on the staged Storage writer stack. It sampled no row/Arrow
 conversion or Arrow schema JSON. The Arrow sink now applies the released
 connector's schema and partition-grouping checks during SQL planning.
+
+A separate 10,032-row coordinated Tunnel fixture delayed session creation and
+verified every written value. Its recording contained 51 source allocation samples
+and seven Tunnel writer allocation samples. Two CPU samples reached the writer,
+including one when it bound the Arrow schema. No row/Arrow conversion appeared.
+The emulator delay was part of the fixture.

@@ -1031,6 +1031,63 @@ class OdpsSqlIT {
   }
 
   @Test
+  void coordinatedTunnelArrowDrainsAnInputBurstAfterADelayedSessionReply() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_input";
+    String target = base + "_arrow";
+    String fault = "/__test/faults/" + base + "_delayed_session";
+    int count = 10032;
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT)");
+      var tunnel = new TableTunnel(odps);
+      tunnel.setEndpoint(endpoint);
+      var upload = tunnel.createUploadSession("test_project", source);
+      var expected = new ArrayList<Long>(count);
+      try (var writer = upload.openRecordWriter(0)) {
+        var row = upload.newRecord();
+        for (long id = 0; id < count; id++) {
+          row.setBigint(0, id);
+          writer.write(row);
+          expected.add(id);
+        }
+      }
+      upload.commit(new Long[] {0L});
+      sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY(ds STRING)");
+      sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='p0')");
+      control(
+          endpoint,
+          fault,
+          "PUT",
+          "{\"match\":{\"plane\":\"tunnel\",\"object\":\"upload\",\"action\":\"create\","
+              + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
+              + "\"effect\":{\"type\":\"delay\",\"delay_ms\":1000},\"times\":1,\"ttl_seconds\":120}");
+      var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+      runtime.setParallelism(1);
+      var tables = StreamTableEnvironment.create(runtime);
+      var planner = NativePlanner.install(tables);
+      tables.executeSql(
+          "CREATE TABLE src(id BIGINT) WITH ("
+              + options(endpoint, source)
+              + ",'scan.mode'='bounded','splitbatchreadsize'='1024','splitstrategy'='ROW_OFFSET')");
+      tables.executeSql(
+          "CREATE TABLE dst(id BIGINT,ds STRING) PARTITIONED BY(ds) WITH ("
+              + options(endpoint, target)
+              + ",'sink.coordinator.enable'='true','insert.arrow-writer.enable'='true')");
+      String insert = "INSERT INTO dst SELECT id, 'p0' FROM src";
+      assertArrowPlan(tables.explainSql(insert), planner.explainSummary());
+      tables.executeSql(insert).await(45, TimeUnit.SECONDS);
+      assertEquals(1, faultHits(endpoint, fault));
+      assertEquals(expected, readback(odps, endpoint, target, "p0"));
+    } finally {
+      control(endpoint, fault, "DELETE", null);
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
   void tunnelPartitionsKeepBatchesColumnarThroughRoutingAndWrites(@TempDir Path directory)
       throws Exception {
     String endpoint = endpoint();
