@@ -215,10 +215,20 @@ The runner validates the release archive checksum and uses the verified local
 image ID for both modes. This replaces the registry pull for the emulator.
 The suite still resolves Maven dependencies and the pinned upstream test sources normally.
 
-The harness validates the submitted job separately for each of 27 upstream SQL
-invocations covering source options, array round trips, partition writes, and
-the writer-mode matrix. Eligible Arrow round trips must use both ODPS operators
-in the same job with no row conversion between them.
+The harness validates the submitted job separately for 57 upstream SQL
+invocations. These cover projected reads, the codec and writer-mode matrices,
+arrays and type boundaries, partition writes, and primary-key mutations.
+Arrow round trips must use both native ODPS operators in the INSERT job and
+keep Arrow between them. The record-writer round trips must show the native
+scan and stock sink in the INSERT job. The primary-key cases check the streaming
+update and delete job, including the released partial-column writers.
+
+The focused archive-backed run passed the same 66 invocations across eight
+upstream classes in stock Flink and StreamFusion. Native runs recorded 88
+source nodes and 52 sink nodes. All 57 graph checks passed. Two mutation
+controls removed the native scan from a compressed INSERT and the native sink
+from a streaming upsert. The verifier rejected each changed graph while the
+other jobs in that invocation still had native operators.
 
 A repeat of the pinned suite ran all 214 invocations across 21 classes in each mode.
 Stock Flink and StreamFusion both passed 210, with identical invocation identities and

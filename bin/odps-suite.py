@@ -134,12 +134,18 @@ def native_nodes(path):
     return result
 
 
-def verify_upstream_native_jobs(path):
+def verify_upstream_native_jobs(path, invocations):
     source, sink = "NativeOdpsSource", "NativeOdpsSink"
     conversions = ("ArrowToRowData", "RowDataToArrow")
+    columnar_round_trip = ((source, sink), conversions)
+    # Record writer scenarios still need a native read in the INSERT job.
+    # The later SELECT aggregate can also contain a native scan.
+    record_round_trip = ((source, "Odps sink"), (sink,))
     options_case = "readsOnlySelectedPartitionsWithProjectionAndLimit"
     partition_case = "sqlRoutesRowsToTheirDeclaredPartitions"
     round_trip_case = "flinkSqlReadsTransformsAndWritesAllTypes"
+    upsert_suite = "EmulatorUpsertSqlITCase"
+    upsert_case = "sqlUpsertReplacesOrPreservesColumnsAndDeletesKeys"
     expected = {
         ("EmulatorSourceSqlOptionsITCase", f"{options_case}[{route}/streaming={mode}]"): (
             (source,), ("RowDataToArrow",)
@@ -152,17 +158,43 @@ def verify_upstream_native_jobs(path):
             ((sink,), ()),
         ("EmulatorPartitionSqlITCase", f"{partition_case}[modern/dynamic]"):
             ((sink,), ("NativeSort", "Sort[")),
-        ("EmulatorArraySqlITCase", f"{round_trip_case}[arrow]"):
-            ((source, sink), conversions),
-        ("EmulatorArraySqlITCase", f"{round_trip_case}[modern]"):
-            ((source, sink), conversions),
-        ("EmulatorArraySqlITCase", f"{round_trip_case}[cached]"):
-            ((source,), ()),
+        ("EmulatorArraySqlITCase", f"{round_trip_case}[arrow]"): columnar_round_trip,
+        ("EmulatorArraySqlITCase", f"{round_trip_case}[modern]"): columnar_round_trip,
+        ("EmulatorArraySqlITCase", f"{round_trip_case}[cached]"): record_round_trip,
+    })
+    expected.update({
+        ("EmulatorSqlBoundaryITCase", f"{round_trip_case}[{writer}/{split}]"): columnar_round_trip
+        for writer in ("arrow", "modern")
+        for split in ("ROW_OFFSET", "BYTE_SIZE")
+    })
+    read_case = "boundedSourceReadsProjectionAndNull"
+    expected.update({
+        ("EmulatorSourceITCase", f"{read_case}[{layout}/{split}]"): ((source,), ("RowDataToArrow",))
+        for layout in ("bigint", "struct", "binary")
+        for split in ("ROW_OFFSET", "BYTE_SIZE")
+    })
+    expected.update({
+        (upsert_suite, f"{upsert_case}[{mode}/partial=false]"): (
+            (sink,), ("ArrowToRowData",)
+        )
+        for mode in ("record", "cached", "modern")
+    })
+    expected.update({
+        (upsert_suite, f"{upsert_case}[{mode}/partial=true]"): (
+            ("Odps sink",), (sink,)
+        )
+        for mode in ("record", "cached")
+    })
+    # The invocation fingerprint verifies the pinned codec/cache matrix separately.
+    expected.update({
+        (suite, case): record_round_trip
+        for suite, case in invocations
+        if suite == "EmulatorSqlRoundTripITCase"
     })
     arrow_writers = ("arrow", "standalone-arrow", "modern")
     record_writers = ("record", "standalone-record", "cached", "stream-record", "stream-arrow")
     for mode in arrow_writers + record_writers:
-        route = ((source, sink), conversions) if mode in arrow_writers else ((source,), ())
+        route = columnar_round_trip if mode in arrow_writers else record_round_trip
         for parallelism in (1, 2):
             expected["EmulatorWriteModesITCase", f"{round_trip_case}[{mode}/{parallelism}]"] = route
     verified = set()
@@ -180,7 +212,11 @@ def verify_upstream_native_jobs(path):
         for job in data["jobs"].values():
             if job.get("status") != "SUCCEEDED":
                 continue
-            names = [node["name"] for node in job.get("graph", {}).get("nodes", [])]
+            graph = job.get("graph", {})
+            # The streaming upsert processes the mutation and delete after the batch inserts.
+            if case[0] == upsert_suite and graph.get("job_type") != "STREAMING":
+                continue
+            names = [node["name"] for node in graph.get("nodes", [])]
             if (
                 all(any(operator in name for name in names) for operator in required)
                 and not any(operator in name for operator in excluded for name in names)
@@ -188,9 +224,9 @@ def verify_upstream_native_jobs(path):
                 verified.add(case)
                 break
     for suite, invocation in sorted(expected.keys() - verified):
-        print(f"Missing native job evidence for {suite}.{invocation}", flush=True)
+        print(f"Missing expected MaxCompute job graph for {suite}.{invocation}", flush=True)
     print(
-        f"Verified native jobs in {len(verified)}/{len(expected)} targeted upstream invocations.",
+        f"Verified MaxCompute job graphs in {len(verified)}/{len(expected)} targeted upstream invocations.",
         flush=True,
     )
     return verified == expected.keys()
@@ -265,7 +301,7 @@ def run_suite(build_native, classes, modes, image):
             nodes = native_nodes(path / "sql-inventory")
             print(f"Native ODPS nodes in successful submitted jobs: {dict(nodes)}.", flush=True)
             incomplete |= not all(nodes[name] > 0 for name in ("NativeOdpsSource", "NativeOdpsSink"))
-            incomplete |= not verify_upstream_native_jobs(path / "sql-inventory")
+            incomplete |= not verify_upstream_native_jobs(path / "sql-inventory", results["native"])
     if incomplete:
         raise SystemExit("MaxCompute SQL verification did not pass.")
 

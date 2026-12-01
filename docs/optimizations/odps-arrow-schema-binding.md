@@ -45,6 +45,16 @@ mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
   -Demulator.endpoint=http://127.0.0.1:8080
 ```
 
+## Compressed upstream reads
+
+The emulator's upstream SQL matrix exercises uncompressed, ZSTD, and LZ4 frame
+Arrow reads. The graph verifier checks the scan in the INSERT job for all 15
+matrix cases. A 22-second JDK 17 recording during the matrix sampled 38
+allocations and one CPU sample on native reader stacks. A separate 25-second
+recording during the writer-mode cases sampled 66 native reader allocations
+and 12 Tunnel Arrow writer allocations. These recordings include Flink startup
+and the released record writer cases in the upstream matrix.
+
 ## File-cached Tunnel profile
 
 A separate Flight Recorder trial per route used the same query with coordinated file caching.
