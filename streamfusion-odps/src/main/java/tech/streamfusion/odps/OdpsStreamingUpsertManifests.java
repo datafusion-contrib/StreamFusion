@@ -95,11 +95,13 @@ final class OdpsStreamingUpsertManifests
   final class Writer
       implements StatefulSinkWriter<byte[], byte[]>, PrecommittingSinkWriter<byte[], StagedPartition> {
     private final long[] progress = new long[writers];
+    private final long[] terminalEpochs = new long[writers];
     private final TreeMap<Long, Map<String, PartitionStreams>> pending = new TreeMap<>();
     private final SimpleVersionedSerializer<StagedPartition> serializer = getCommittableSerializer();
 
     Writer(long initialEpoch) {
       Arrays.fill(progress, initialEpoch);
+      Arrays.fill(terminalEpochs, Long.MIN_VALUE);
     }
 
     @Override
@@ -124,6 +126,7 @@ final class OdpsStreamingUpsertManifests
               + ": expected " + progress[subtask] + ", received " + epoch);
         }
         for (int i = 0; i < count; i++) add(epoch, readEntry(in, serializer.getVersion()));
+        if (next == Long.MAX_VALUE) terminalEpochs[subtask] = epoch;
         progress[subtask] = next;
       }
     }
@@ -164,10 +167,19 @@ final class OdpsStreamingUpsertManifests
       var bytes = new ByteArrayOutputStream();
       try (var out = new DataOutputStream(bytes)) {
         out.writeInt(progress.length);
-        for (long epoch : progress) out.writeLong(epoch);
+        // At-least-once channels can deliver newer manifests while an older barrier
+        // still waits for another writer. Flink restores at this barrier and replays them.
+        for (int writer = 0; writer < writers; writer++) {
+          long epoch = progress[writer];
+          if (epoch != Long.MAX_VALUE || terminalEpochs[writer] >= checkpointId) {
+            epoch = Math.min(epoch, checkpointId);
+          }
+          out.writeLong(epoch);
+        }
+        var beforeBarrier = pending.headMap(checkpointId, false);
         out.writeInt(serializer.getVersion());
-        out.writeInt(pending.values().stream().mapToInt(Map::size).sum());
-        for (var epoch : pending.entrySet()) {
+        out.writeInt(beforeBarrier.values().stream().mapToInt(Map::size).sum());
+        for (var epoch : beforeBarrier.entrySet()) {
           for (var partition : epoch.getValue().values()) {
             writeEntry(out, partition.staged(epoch.getKey()), serializer);
           }

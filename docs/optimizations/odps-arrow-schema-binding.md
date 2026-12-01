@@ -233,3 +233,12 @@ in stock Flink and StreamFusion, with and without file caching. Both native
 plans had no row/Arrow exchange. The recording captured 60 allocation samples on
 the Arrow reader stack and one CPU sample on the staged writer. It contained no
 row/Arrow transpose samples. This was a stack diagnostic.
+
+## At-least-once shared upserts
+
+A JDK 17 recording used projected MaxCompute SQL input, two bucket writers,
+and 1,024 rows per selected partition. The allocation samples included 39 on the
+Arrow reader, 29 on the bucket router and 59 on the staged writer. No sample
+contained a row/Arrow transpose. The submitted SQL plans had no conversion
+operators. The concurrency recovery fixture separately used a paced Flink
+DataStream input, which is converted at the input edge.

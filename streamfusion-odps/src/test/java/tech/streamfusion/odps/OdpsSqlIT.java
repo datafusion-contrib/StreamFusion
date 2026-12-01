@@ -39,6 +39,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.runtime.checkpoint.Checkpoints;
 import org.apache.flink.runtime.jobgraph.SavepointConfigOptions;
+import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
@@ -447,22 +448,34 @@ class OdpsSqlIT {
   }
 
   @Test
+  void atLeastOnceUpsertSharesStorageSessions() throws Exception {
+    checkSharedUpsert(false, true, false, List.of(false, true), null, CheckpointingMode.AT_LEAST_ONCE);
+    checkSharedUpsert(false, true, false, List.of(true), null, CheckpointingMode.AT_LEAST_ONCE, 2);
+  }
+
+  @Test
+  void atLeastOnceUpsertRestoresWithLateDynamicPartitions() throws Exception {
+    checkStreamingUpsertRecovery(true, null, CheckpointingMode.AT_LEAST_ONCE);
+  }
+
+  @Test
   void streamingUpsertRestoresAfterPublishingEarlierCheckpoints() throws Exception {
-    checkStreamingUpsertRecovery(false, null);
+    checkStreamingUpsertRecovery(false, null, CheckpointingMode.EXACTLY_ONCE);
   }
 
   @Test
   void streamingUpsertRestoresWithLateDynamicPartitions() throws Exception {
-    checkStreamingUpsertRecovery(true, null);
+    checkStreamingUpsertRecovery(true, null, CheckpointingMode.EXACTLY_ONCE);
   }
 
   @Test
   void fileCachedUpsertRestoresFailedCheckpoint(@TempDir Path spill) throws Exception {
-    checkStreamingUpsertRecovery(true, spill);
+    checkStreamingUpsertRecovery(true, spill, CheckpointingMode.EXACTLY_ONCE);
     assertSpillClean(spill);
   }
 
-  private static void checkStreamingUpsertRecovery(boolean dynamic, Path spill) throws Exception {
+  private static void checkStreamingUpsertRecovery(
+      boolean dynamic, Path spill, CheckpointingMode checkpointMode) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -494,7 +507,10 @@ class OdpsSqlIT {
       }
       var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
       runtime.setParallelism(2);
-      runtime.enableCheckpointing(250);
+      runtime.enableCheckpointing(250, checkpointMode);
+      if (checkpointMode == CheckpointingMode.AT_LEAST_ONCE) {
+        runtime.getCheckpointConfig().setMaxConcurrentCheckpoints(2);
+      }
       runtime.setRestartStrategy(RestartStrategies.fixedDelayRestart(1, Time.milliseconds(25)));
       var tables = StreamTableEnvironment.create(runtime);
       NativePlanner.install(tables);
@@ -761,19 +777,34 @@ class OdpsSqlIT {
 
   @Test
   void fileCachedUpsertSharesBatchSessions(@TempDir Path spill) throws Exception {
-    checkSharedUpsert(false, false, false, List.of(false, true), spill);
+    checkSharedUpsert(false, false, false, List.of(false, true), spill, CheckpointingMode.EXACTLY_ONCE);
     assertSpillClean(spill);
   }
 
   private static void checkSharedUpsert(
       boolean recover, boolean streaming, boolean unaligned, List<Boolean> partitions)
       throws Exception {
-    checkSharedUpsert(recover, streaming, unaligned, partitions, null);
+    checkSharedUpsert(recover, streaming, unaligned, partitions, null, CheckpointingMode.EXACTLY_ONCE);
   }
 
   private static void checkSharedUpsert(
-      boolean recover, boolean streaming, boolean unaligned, List<Boolean> partitions, Path spill)
-      throws Exception {
+      boolean recover,
+      boolean streaming,
+      boolean unaligned,
+      List<Boolean> partitions,
+      Path spill,
+      CheckpointingMode checkpointMode) throws Exception {
+    checkSharedUpsert(recover, streaming, unaligned, partitions, spill, checkpointMode, 1);
+  }
+
+  private static void checkSharedUpsert(
+      boolean recover,
+      boolean streaming,
+      boolean unaligned,
+      List<Boolean> partitions,
+      Path spill,
+      CheckpointingMode checkpointMode,
+      int concurrentCheckpoints) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -836,7 +867,8 @@ class OdpsSqlIT {
           if (streaming) {
             var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
             runtime.setParallelism(2);
-            runtime.enableCheckpointing(250);
+            runtime.enableCheckpointing(250, checkpointMode);
+            runtime.getCheckpointConfig().setMaxConcurrentCheckpoints(concurrentCheckpoints);
             if (unaligned) runtime.getCheckpointConfig().enableUnalignedCheckpoints();
             tables = StreamTableEnvironment.create(runtime);
             NativePlanner.install(tables);
@@ -889,12 +921,6 @@ class OdpsSqlIT {
               1,
               JsonParser.parseString(control(endpoint, fault + "_commit", "GET", null))
                   .getAsJsonObject().get("hits").getAsInt());
-          if (streaming) {
-            tables.getConfig().getConfiguration()
-                .setString("execution.checkpointing.mode", "AT_LEAST_ONCE");
-            String atLeastOncePlan = tables.explainSql(query);
-            assertFalse(atLeastOncePlan.contains("sharedSessions=[true]"), atLeastOncePlan);
-          }
         } finally {
           control(endpoint, fault, "DELETE", null);
           control(endpoint, fault + "_commit", "DELETE", null);

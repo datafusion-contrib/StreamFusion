@@ -65,8 +65,9 @@ Arrow batches it receives. The emulator tests confirm two streams per static or 
 partition, successful recovery of a failed writer attempt, and a lost commit response.
 
 Streaming SQL supports multiple bucket writers for unpartitioned tables, static partitions
-and dynamic string partitions with exactly-once checkpoints. For a known target
-the coordinator reserves the next session before Flink starts the barrier. For a dynamic
+and dynamic string partitions with Flink's exactly-once or at-least-once checkpoint mode.
+For a known target the coordinator reserves the next session before Flink starts
+the barrier. For a dynamic
 partition the writer requests a session on first use in each epoch. Flink's coordination
 RPC can return the shared session ID while the checkpoint holds operator events.
 Subsequent batches reuse the open Arrow stream. The coordinator caches successful
@@ -87,8 +88,11 @@ cached and uncached upserts on the Arrow path.
 Each writer seals its Arrow streams and sends commit metadata before forwarding the
 barrier. The committer waits for every writer to move beyond the epoch and then publishes
 each partition using its shared session. Only checkpoint markers and stream metadata enter
-Flink state. Tests cover delayed session replies, lost commit responses, a skipped
-checkpoint, and writer recovery after earlier checkpoints have published data.
+Flink state. In at-least-once mode, the committer can receive a later manifest while
+waiting for another writer's checkpoint barrier. The durable snapshot uses the
+checkpoint's epoch and leaves later manifests to Flink's replay. Tests cover a
+writer ending early, overlapping checkpoints, delayed session replies, lost commit
+responses, and writer recovery after earlier checkpoints have published data.
 [Java SDK Storage sessions](https://aliyun.github.io/aliyun-odps-java-sdk/reference/TableWriteSession/)
 
 With unaligned checkpoints, Flink captures in-flight Arrow IPC on the bucket shuffle.
@@ -160,6 +164,15 @@ now waits for the fault and selects a retained checkpoint with actual channel st
 All 36 adapter tests passed separately at `895720b32`, including cached and uncached
 restores, the planner-validation checks, and the delayed Tunnel Arrow burst. An earlier
 packaged run also passed five file-cached Storage cases.
+
+The shared at-least-once writer passed the 42-case adapter suite. Flink's checkpoint
+log showed checkpoint 2 starting before checkpoint 1 completed and a restart from
+checkpoint 3 after an injected Storage failure. The native job verified every row.
+The released stock coordinator reached the 45-second job wait limit in the
+1,024-row-per-partition comparison at a 250 ms checkpoint interval and again
+with 24 rows per partition at three seconds. A static-only control with two
+concurrent checkpoints reached its 30-second limit in stock Flink. Native
+readback passed in all three probes. Stock parity for these jobs remains unverified.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
 Partitioned real-time upsert also requires service validation. See the

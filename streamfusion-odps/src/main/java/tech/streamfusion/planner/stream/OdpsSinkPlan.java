@@ -124,11 +124,11 @@ final class OdpsSinkPlan {
   }
 
   static OdpsSinkPlan capture(Sink node) {
-    return capture(node, null, false);
+    return capture(node, null);
   }
 
   static OdpsSinkPlan capture(
-      Sink node, StreamPhysicalSink materializedSink, boolean exactlyOnce) {
+      Sink node, StreamPhysicalSink materializedSink) {
     if (node.tableSink().getClass() != OdpsDynamicTableSink.class) return null;
     RowType type =
         (RowType)
@@ -233,13 +233,10 @@ final class OdpsSinkPlan {
         boolean singleWriter = Integer.valueOf(1).equals(parallelism);
         boolean share = !grouped && !singleWriter;
         Sharing sharing = Sharing.LOCAL;
-        if (share && !groupPartitions && node instanceof BatchPhysicalSink) {
-          sharing = Sharing.BATCH;
-        } else if (share && !groupPartitions && exactlyOnce) {
-          sharing = Sharing.STREAMING;
+        if (share) {
+          sharing = node instanceof BatchPhysicalSink ? Sharing.BATCH : Sharing.STREAMING;
         }
-        if ((share && sharing == Sharing.LOCAL)
-            || !checkpointedStorageOptions(options)
+        if (!checkpointedStorageOptions(options)
             || dynamicPartitions.stream()
                 .anyMatch(
                     name ->

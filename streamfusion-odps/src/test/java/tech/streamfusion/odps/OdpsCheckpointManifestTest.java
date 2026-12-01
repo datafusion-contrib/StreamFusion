@@ -58,6 +58,63 @@ class OdpsCheckpointManifestTest {
   }
 
   @Test
+  void finalManifestAfterOneBarrierIsReplayedOnRestore() throws Exception {
+    var sink = sink();
+    var manifestSink = new OdpsStreamingUpsertManifests(sink, 2);
+    var writer = manifestSink.new Writer(0);
+    var serializer = sink.getCommittableSerializer();
+    var stagedAfterBarrier = new StagedPartition("", "superseded", List.of("left"), List.of(1L));
+    writer.write(OdpsStreamingUpsertManifests.manifest(0, 0, 5, List.of(), serializer), null);
+    writer.write(OdpsStreamingUpsertManifests.manifest(
+        0, 5, Long.MAX_VALUE, List.of(stagedAfterBarrier), serializer), null);
+    writer.write(OdpsStreamingUpsertManifests.manifest(1, 0, 5, List.of(), serializer), null);
+    assertTrue(writer.prepareCommit().isEmpty());
+
+    var restored = manifestSink.new Writer(5);
+    restored.restore(writer.snapshotState(5).get(0), 5);
+    var replayedRight = new StagedPartition("", "replayed", List.of("right"), List.of(2L));
+    restored.write(OdpsStreamingUpsertManifests.manifest(
+        1, 5, Long.MAX_VALUE, List.of(replayedRight), serializer), null);
+    assertTrue(restored.prepareCommit().isEmpty(), "The restored writer still needs to replay");
+
+    var replayedLeft = new StagedPartition("", "replayed", List.of("left"), List.of(2L));
+    restored.write(OdpsStreamingUpsertManifests.manifest(
+        0, 5, Long.MAX_VALUE, List.of(replayedLeft), serializer), null);
+    var ready = List.copyOf(restored.prepareCommit());
+    assertEquals(1, ready.size());
+    assertEquals("replayed", ready.get(0).session);
+    assertEquals(List.of("left", "right"), ready.get(0).streams);
+
+    writer.write(OdpsStreamingUpsertManifests.manifest(
+        1, 5, Long.MAX_VALUE, List.of(), serializer), null);
+    assertEquals("superseded", writer.prepareCommit().iterator().next().session);
+  }
+
+  @Test
+  void aNewerManifestOnOneChannelDoesNotAdvanceAnOlderCheckpoint() throws Exception {
+    var sink = sink();
+    var manifestSink = new OdpsStreamingUpsertManifests(sink, 2);
+    var writer = manifestSink.new Writer(0);
+    var serializer = sink.getCommittableSerializer();
+    var later = new StagedPartition("ds=a", "discard-on-restore", List.of("first"), List.of(1L));
+    var earlier = new StagedPartition("ds=a", "retain-on-restore", List.of("second"), List.of(1L));
+    writer.write(OdpsStreamingUpsertManifests.manifest(0, 0, 5, List.of(), serializer), null);
+    writer.write(OdpsStreamingUpsertManifests.manifest(0, 5, 6, List.of(later), serializer), null);
+    writer.write(OdpsStreamingUpsertManifests.manifest(1, 0, 5, List.of(earlier), serializer), null);
+
+    var restored = manifestSink.new Writer(5);
+    restored.restore(writer.snapshotState(5).get(0), 5);
+    assertEquals("retain-on-restore", restored.prepareCommit().iterator().next().session);
+
+    var replay = new StagedPartition("ds=a", "replayed", List.of("first"), List.of(2L));
+    restored.write(OdpsStreamingUpsertManifests.manifest(0, 5, 7, List.of(replay), serializer), null);
+    restored.write(OdpsStreamingUpsertManifests.manifest(1, 5, 7, List.of(), serializer), null);
+    var ready = List.copyOf(restored.prepareCommit());
+    assertEquals(1, ready.size());
+    assertEquals("replayed", ready.get(0).session);
+  }
+
+  @Test
   void restoresMultiplePartitionManifestsInEpochOrder() throws Exception {
     var sink = sink();
     var manifestSink = new OdpsStreamingUpsertManifests(sink, 2);
