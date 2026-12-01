@@ -634,6 +634,16 @@ fn host_parquet_type(field: &Field, shape: SchemaShape) -> parquet::schema::type
             ParquetType::primitive_type_builder(field.name(), PhysicalType::BYTE_ARRAY)
                 .with_logical_type(Some(LogicalType::String))
         }
+        DataType::Binary
+            if field
+                .metadata()
+                .get("streamfusion.logical_string")
+                .is_some_and(|value| value == "1") =>
+        {
+            // Flink stores arbitrary STRING bytes; only Arrow's physical representation is Binary.
+            ParquetType::primitive_type_builder(field.name(), PhysicalType::BYTE_ARRAY)
+                .with_logical_type(Some(LogicalType::String))
+        }
         DataType::Binary => {
             ParquetType::primitive_type_builder(field.name(), PhysicalType::BYTE_ARRAY)
         }
@@ -1349,6 +1359,85 @@ mod parquet_encoder_tests {
             file.extend_from_slice(&chunk[..n]);
         }
         file
+    }
+
+    #[test]
+    fn byte_backed_strings_keep_the_host_logical_schema_and_raw_values() {
+        use arrow::array::{BinaryArray, TimestampNanosecondArray};
+        use parquet::column::reader::ColumnReader;
+        use parquet::file::reader::FileReader;
+        use parquet::file::serialized_reader::SerializedFileReader;
+
+        let values: Vec<Option<&[u8]>> = vec![
+            Some(&[0xff]),
+            None,
+            Some(&[]),
+            Some(&[0xc3]),
+            Some(&[0xc3, 0xa9]),
+            Some(&[0, 0x41]),
+        ];
+        for int96 in [false, true] {
+            let mut fields = vec![
+                Field::new("text", DataType::Binary, true).with_metadata(
+                    [
+                        ("streamfusion.logical_string".into(), "1".into()),
+                        ("PARQUET:field_id".into(), "7".into()),
+                    ]
+                    .into(),
+                ),
+                Field::new("bytes", DataType::Binary, true)
+                    .with_metadata([("PARQUET:field_id".into(), "8".into())].into()),
+            ];
+            let mut columns = vec![
+                Arc::new(BinaryArray::from(values.clone())) as ArrayRef,
+                Arc::new(BinaryArray::from(values.clone())) as ArrayRef,
+            ];
+            if int96 {
+                fields.push(
+                    Field::new(
+                        "ts",
+                        DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None),
+                        true,
+                    )
+                    .with_metadata([(INT96_META_KEY.into(), "true".into())].into()),
+                );
+                columns.push(Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(-1);
+                    values.len()
+                ])));
+            }
+            let schema = Arc::new(Schema::new(fields));
+            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            let bytes = encode(schema, &[], &[("schema.shape", "paimon")], &[batch]);
+            let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
+            let descriptor = reader.metadata().file_metadata().schema_descr();
+            assert_eq!(
+                descriptor.column(0).logical_type(),
+                Some(LogicalType::String)
+            );
+            assert_eq!(descriptor.column(1).logical_type(), None);
+            assert_eq!(descriptor.column(0).self_type().get_basic_info().id(), 7);
+            assert_eq!(descriptor.column(1).self_type().get_basic_info().id(), 8);
+            let group = reader.get_row_group(0).unwrap();
+            for index in 0..2 {
+                let ColumnReader::ByteArrayColumnReader(mut column) =
+                    group.get_column_reader(index).unwrap()
+                else {
+                    panic!("expected BYTE_ARRAY")
+                };
+                let mut definitions = Vec::new();
+                let mut actual = Vec::new();
+                let (records, _, _) = column
+                    .read_records(values.len(), Some(&mut definitions), None, &mut actual)
+                    .unwrap();
+                assert_eq!(records, values.len());
+                assert_eq!(definitions, vec![1, 0, 1, 1, 1, 1]);
+                assert_eq!(
+                    actual.iter().map(|v| v.data()).collect::<Vec<_>>(),
+                    values.iter().flatten().copied().collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]
