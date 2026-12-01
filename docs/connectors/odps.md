@@ -231,6 +231,17 @@ checkpoint and offset probes, and unaligned and at-least-once upsert cases. The
 successful jobs included 21 native MaxCompute source nodes and 25 native sink
 nodes.
 
+The archive-backed native run at `8a3335bea` finished in 22 minutes and 36 seconds.
+It matched all 214 pinned invocation identities across 21 upstream classes.
+It passed 210 upstream cases and all 59 adapter tests. All 24 concurrent-writer,
+12 recovery, and 84 injected write-fault cases passed. Successful jobs contained
+306 native MaxCompute source nodes and 209 native sink nodes. All 27 per-case
+native graph checks passed.
+
+The same four released DataStream mailbox cases failed while waiting for a
+bootstrap acknowledgment. A thread dump during the chained burst showed all
+three writer subtasks sleeping inside the released `InsertFunction.processElement`.
+
 That run also exposed a timing assumption in the adapter's unaligned recovery fixture.
 The first checkpoint could finish before the injected session delay fired. The fixture
 now waits for the fault and selects a retained checkpoint with actual channel state.
@@ -257,6 +268,9 @@ real-time sessions. Both rejected the Arrow upsert at flush with
 The emulator also rejects table DDL with TINYINT, SMALLINT, INT, BIGINT, CHAR or
 VARCHAR partition columns. Dynamic Arrow writes to these typed partitions
 through coordinated Tunnel or checkpointed Storage still need service qualification.
+The proposed emulator 1.2.1 release covers ACID version-window reads. Its release
+preparation still lists timestamp windows and physical split planning outside
+that coverage. [Emulator 1.2.1 release preparation](https://github.com/dingxin-tech/maxcompute-emulator/pull/23)
 
 The [Arrow schema binding profile](../optimizations/odps-arrow-schema-binding.md) records the
 read and write allocation diagnostic.

@@ -386,3 +386,12 @@ chaining. The native recording captured 14 allocation samples under the reader
 and 60 under the writer. Native-method samples under the writer predominantly
 showed SDK socket polling. These recordings include JVM startup and use a debug
 native library.
+
+## Full upstream native run
+
+The archive-backed suite at `8a3335bea` used JFR to record the test JVM for
+20 seconds during the upstream writer-mode matrix. The recording sampled 25
+allocations on the native reader stack, eight on the Storage writer stack, and
+27 on the Tunnel Arrow writer stack. The sample includes local Flink job
+startup and the jobs using the released record writer. All 27 targeted case
+checks passed in the submitted job graphs.
