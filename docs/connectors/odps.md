@@ -107,7 +107,10 @@ per bucket, computed by the released selector. The dynamic shuffle uses the
 released connector's assignment coordinator and updates at checkpoint boundaries.
 It reuses partition names for repeated Arrow values within a batch.
 When a batch has one destination,
-the router forwards the original vectors. Flink's upsert materializer, when required, uses native keyed state and
+the router forwards the original vectors. When every destination occupies one
+consecutive range, the router sends retained Arrow slices. Rows scattered across
+destinations are gathered in Rust, preserving order within each destination.
+Flink's upsert materializer, when required, uses native keyed state and
 Arrow exchanges. Generated ARRAY, ROW and MAP values use Arrow child buffers at the writer.
 
 Tests verify append-only writes, unpartitioned full-row primary-key inserts, updates and

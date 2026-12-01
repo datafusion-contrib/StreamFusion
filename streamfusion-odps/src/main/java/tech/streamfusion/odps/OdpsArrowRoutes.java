@@ -17,6 +17,31 @@ final class OdpsArrowRoutes {
   }
 
   static void split(VectorSchemaRoot root, int[] destinations, Output output) {
+    if (destinations.length == root.getRowCount() && grouped(destinations)) {
+      int start = 0;
+      while (start < destinations.length) {
+        int destination = destinations[start];
+        int end = start + 1;
+        while (end < destinations.length && destinations[end] == destination) end++;
+        output.accept(destination, root.slice(start, end - start));
+        start = end;
+      }
+    } else {
+      gather(root, destinations, output);
+    }
+  }
+
+  private static boolean grouped(int[] destinations) {
+    if (destinations.length == 0) return true;
+    if (destinations[0] < 0) return false;
+    // The routers assign group numbers in order of first occurrence.
+    for (int row = 1; row < destinations.length; row++) {
+      if (destinations[row] < destinations[row - 1]) return false;
+    }
+    return true;
+  }
+
+  static void gather(VectorSchemaRoot root, int[] destinations, Output output) {
     var allocator = NativeAllocator.SHARED;
     long route;
     try (var array = ArrowArray.allocateNew(allocator);

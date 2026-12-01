@@ -108,6 +108,36 @@ and 28 CPU samples on grouping stacks. With the direct comparison it recorded tw
 samples and three CPU samples. Both versions verified the same partition and original vectors
 for every batch. This probe isolated grouping from Flink and service I/O.
 
+## Contiguous destination slices
+
+The Tunnel partition router and primary-key bucket router number destination
+groups in order of first occurrence. When those numbers never decrease, the
+router gives each destination a retained Arrow slice. The slice keeps the value
+buffers alive after the original batch closes. Shifted offsets or validity
+bits can require new buffers. Scattered destinations use the Rust gather and
+keep the same order of rows within each destination.
+
+A JDK 17 release-build profile compared the two routing paths in the same JVM.
+Each trial routed 240 prebuilt batches of 4,096 rows across four destinations,
+with BIGINT IDs and nullable 308-byte UTF-8 values. Seven measured trials
+alternated path order after three warmup rounds. Both paths checked the full
+output outside timing and consumed the same per-destination checksum during
+each trial.
+
+| Routing path | Median | Range |
+| --- | ---: | ---: |
+| Rust Arrow gather | 164.740 ms | 157.641–170.636 ms |
+| Retained Arrow slices | 1.112 ms | 0.967–1.610 ms |
+
+JFR recorded 108 JVM allocation samples on the gather stack and 14 on the
+slice stack. These measurements cover routing and destination-batch teardown.
+
+```sh
+mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
+  -Dtest=OdpsArrowRouteBenchmark -Dodps.benchmark.routing=true \
+  -Dsurefire.failIfNoSpecifiedTests=false
+```
+
 ## Batch partition grouping
 
 The Storage append writer can send several partitions in a single Arrow batch.

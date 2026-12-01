@@ -1,6 +1,7 @@
 package tech.streamfusion.odps;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import flink.connector.odps.com.aliyun.odps.Column;
 import flink.connector.odps.com.aliyun.odps.type.TypeInfoFactory;
@@ -12,6 +13,9 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.ListVector;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.flink.odps.sink.partition.DefaultPartitionValueMapper;
 import org.apache.flink.odps.sink.shuffle.PartitionBucketKeyExtractor;
 import org.apache.flink.odps.sink.shuffle.StaticHashAssignmentSource;
@@ -23,8 +27,70 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.operator.NativeAllocator;
 
 class OdpsBucketRouterTest {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void routedBatchesRemainReadableAfterTheirInputCloses(boolean grouped) {
+    var output = new ArrayList<VectorSchemaRoot>();
+    var targets = new ArrayList<Integer>();
+    try (var allocator = NativeAllocator.SHARED.newChildAllocator("odps-route-test", 0, Long.MAX_VALUE)) {
+      try {
+        var ids = new BigIntVector("id", allocator);
+        var values = ListVector.empty("values", allocator);
+        var child =
+            (BigIntVector) values.addOrGetVector(FieldType.nullable(new ArrowType.Int(64, true)))
+                .getVector();
+        long valuesAddress;
+        try (var input = VectorSchemaRoot.of(ids, values)) {
+          input.allocateNew();
+          for (int row = 0; row < 4; row++) {
+            ids.setSafe(row, row);
+            if (row == 1) {
+              values.setNull(row);
+            } else {
+              int start = values.startNewValue(row);
+              child.setSafe(start, 10L + row);
+              values.endValue(row, 1);
+            }
+          }
+          input.setRowCount(4);
+          valuesAddress = ids.getDataBufferAddress();
+          OdpsArrowRoutes.split(
+              input, grouped ? new int[] {5, 5, 9, 9} : new int[] {5, 9, 5, 9},
+              (destination, slice) -> {
+                targets.add(destination);
+                output.add(slice);
+              });
+        }
+        assertEquals(List.of(5, 9), targets);
+        assertEquals(2, output.get(0).getRowCount());
+        assertEquals(2, output.get(1).getRowCount());
+        if (grouped) {
+          assertEquals(valuesAddress, output.get(0).getVector(0).getDataBufferAddress());
+          assertEquals(
+              valuesAddress + 2 * Long.BYTES, output.get(1).getVector(0).getDataBufferAddress());
+          assertEquals(List.of(2L, 3L), routedValues(output.get(1)));
+          assertEquals(List.of(12L), output.get(1).getVector(1).getObject(0));
+          assertNull(output.get(0).getVector(1).getObject(1));
+        } else {
+          assertEquals(List.of(0L, 2L), routedValues(output.get(0)));
+          assertEquals(List.of(1L, 3L), routedValues(output.get(1)));
+          assertEquals(List.of(12L), output.get(0).getVector(1).getObject(1));
+          assertNull(output.get(1).getVector(1).getObject(0));
+        }
+      } finally {
+        output.forEach(VectorSchemaRoot::close);
+      }
+    }
+  }
+
+  private static List<Long> routedValues(VectorSchemaRoot root) {
+    var ids = (BigIntVector) root.getVector(0);
+    return List.of(ids.get(0), ids.get(1));
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void matchesReleasedBucketRoutingWithFixedPartitionColumns(boolean partitioned) throws Exception {
