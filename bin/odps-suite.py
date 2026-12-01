@@ -23,6 +23,14 @@ EMULATOR = (
     "maxcompute/maxcompute-emulator@"
     "sha256:c4f708449e309cdb6900641b7d90097e6c9b2633a943dac382c27683fc3daf5f"
 )
+# The official v1.2.0 Linux amd64 release archive exports the same image. Docker engines
+# can report the image configuration ID or the manifest ID in the archive's OCI index.
+EMULATOR_ARCHIVE_SHA256 = "a05bc09ac6ac78693c85e5c39f813edf72e6fee08a74b00ee3d27b0b35389629"
+EMULATOR_ARCHIVE_TAG = "maxcompute/maxcompute-emulator:1.2.0"
+EMULATOR_ARCHIVE_IDS = {
+    "sha256:9fc7fd9bdcfb534ec22cd0806db47e7ae83d58cf273f6599b4a9b12fc79fa701",
+    "sha256:ecd1aa5c932641831511506eb10c199f1505d820ac0047ecdb6f2b1b501918d5",
+}
 PACKAGE = "org/apache/flink/odps/test/emulator"
 RELOCATED = re.compile(r"(?<![\w.])(?:com\.aliyun\.odps|com\.google\.gson|org\.apache\.arrow)(?=\.)")
 
@@ -188,7 +196,7 @@ def verify_upstream_native_jobs(path):
     return verified == expected.keys()
 
 
-def run_suite(build_native, classes, modes):
+def run_suite(build_native, classes, modes, image):
     base = [
         "mvn", "-B", "-ntp", "-Pflink-1.18,odps,odps-upstream", "-pl", "streamfusion-odps", "-am",
         "test", "-Dsurefire.failIfNoSpecifiedTests=false", "-Dsf.testForks=1",
@@ -226,11 +234,14 @@ def run_suite(build_native, classes, modes):
                     f" -Dstreamfusion.flink-suite.sql-inventory={path / 'sql-inventory'}"
                 )
             try:
-                with_emulator(lambda endpoint: command(base + [
-                    f"-Dtest={selection}", f"-Demulator.endpoint={endpoint}",
-                    f"-Dodps.test.reports={reports}", f"-Dodps.test.workdir={fixture}",
-                    f"-Dsf.extraJvmArgs={jvm_arguments}",
-                ]))
+                with_emulator(
+                    lambda endpoint: command(base + [
+                        f"-Dtest={selection}", f"-Demulator.endpoint={endpoint}",
+                        f"-Dodps.test.reports={reports}", f"-Dodps.test.workdir={fixture}",
+                        f"-Dsf.extraJvmArgs={jvm_arguments}",
+                    ]),
+                    image,
+                )
             except subprocess.CalledProcessError:
                 incomplete = True
             counts, failed = read_invocations(reports, classes)
@@ -259,11 +270,38 @@ def run_suite(build_native, classes, modes):
         raise SystemExit("MaxCompute SQL verification did not pass.")
 
 
-def with_emulator(run):
+def archive_image_id():
+    result = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", EMULATOR_ARCHIVE_TAG],
+        capture_output=True, text=True, check=False,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def load_emulator_archive(path):
+    with path.open("rb") as archive:
+        checksum = hashlib.sha256()
+        for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+            checksum.update(chunk)
+        if checksum.hexdigest() != EMULATOR_ARCHIVE_SHA256:
+            raise SystemExit(f"{path} does not match the pinned MaxCompute emulator release archive")
+        image = archive_image_id()
+        if image is None:
+            archive.seek(0)
+            subprocess.run(["docker", "image", "load"], stdin=archive, check=True)
+            image = archive_image_id()
+        if image not in EMULATOR_ARCHIVE_IDS:
+            raise SystemExit(f"{EMULATOR_ARCHIVE_TAG} does not resolve to the pinned release image")
+    print(f"Verified MaxCompute emulator release archive. Using {image}.", flush=True)
+    return image
+
+
+def with_emulator(run, image=EMULATOR):
     container = subprocess.check_output(
         [
             "docker", "run", "--rm", "-d", "--platform", "linux/amd64",
-            "-p", "127.0.0.1::8080", EMULATOR, "--listen", "0.0.0.0:8080",
+            "--pull", "missing" if image == EMULATOR else "never",
+            "-p", "127.0.0.1::8080", image, "--listen", "0.0.0.0:8080",
             "--max-sessions", "4096", "--test-mode", "--test-network",
         ],
         text=True,
@@ -292,12 +330,19 @@ def main():
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--reuse-native", action="store_true")
     parser.add_argument("--mode", choices=("stock", "native", "both"), default="both")
+    parser.add_argument(
+        "--emulator-archive", type=Path, metavar="PATH",
+        help="use the official pinned MaxCompute emulator release archive on disk",
+    )
     args = parser.parse_args()
+    image = EMULATOR
+    if args.emulator_archive and not args.prepare_only:
+        image = load_emulator_archive(args.emulator_archive)
     classes = prepare_sources()
     print(f"Prepared {len(classes)} upstream MaxCompute integration test classes.", flush=True)
     if not args.prepare_only:
         modes = ("stock", "native") if args.mode == "both" else (args.mode,)
-        run_suite(not args.reuse_native, classes, modes)
+        run_suite(not args.reuse_native, classes, modes, image)
 
 
 if __name__ == "__main__":

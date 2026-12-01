@@ -188,6 +188,19 @@ duration of that case. Native source acceleration can still run. The separate St
 tests exercise the Arrow sink and its fault rules. Each mode uses a separate loopback-only,
 digest-pinned emulator.
 
+If Docker cannot reach the registry, download the official Linux amd64 archive.
+[Pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0)
+
+Run the same suite with the archive path.
+
+```sh
+python3 bin/odps-suite.py --emulator-archive /path/to/maxcompute-emulator-1.2.0-linux-amd64.tar.gz
+```
+
+The runner validates the release archive checksum and uses the verified local
+image ID for both modes. This replaces the registry pull for the emulator.
+The suite still resolves Maven dependencies and the pinned upstream test sources normally.
+
 The harness validates the submitted job separately for each of 27 upstream SQL
 invocations covering source options, array round trips, partition writes, and
 the writer-mode matrix. Eligible Arrow round trips must use both ODPS operators
@@ -231,7 +244,10 @@ concurrent checkpoints reached its 30-second limit in stock Flink. Native
 readback passed in all three probes. Stock parity for these jobs remains unverified.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
-Partitioned real-time upsert also requires service validation. See the
+Partitioned real-time upsert also requires service validation. A direct probe
+with the released Java SDK opened both table-wide and explicitly partition-scoped
+real-time sessions. Both rejected the Arrow upsert at flush with
+`overwrite/upsert requires static partitions`. See the
 [pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0).
 
 The emulator also rejects table DDL with TINYINT, SMALLINT, INT, BIGINT, CHAR or
