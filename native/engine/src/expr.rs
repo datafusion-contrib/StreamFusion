@@ -3187,7 +3187,10 @@ mod certified_builtin_tests {
             let schema = Arc::new(Schema::new(vec![Field::new("text", datatype, true)]));
             let expr = try_compile_expr(
                 &schema,
-                &[ExpressionKind::CertifiedBuiltin as i64, ExpressionKind::InputRef as i64],
+                &[
+                    ExpressionKind::CertifiedBuiltin as i64,
+                    ExpressionKind::InputRef as i64,
+                ],
                 &[0, 0],
                 &[1, 0],
                 &[i64::from(i32::MAX), 4, certificate],
@@ -3197,7 +3200,10 @@ mod certified_builtin_tests {
             )
             .unwrap();
             if native {
-                assert!(expr.to_string().contains("flink_trimmed_is_empty"), "{expr}");
+                assert!(
+                    expr.to_string().contains("flink_trimmed_is_empty"),
+                    "{expr}"
+                );
                 let spaces = " ".repeat(65);
                 let batch = RecordBatch::try_new(
                     schema,
@@ -3300,7 +3306,13 @@ mod certified_builtin_tests {
         use arrow::array::{BinaryArray, BooleanArray};
 
         let spaces = " ".repeat(65);
-        let text = [Some(""), Some(spaces.as_str()), None, Some(" \t "), Some(" 中 ")];
+        let text = [
+            Some(""),
+            Some(spaces.as_str()),
+            None,
+            Some(" \t "),
+            Some(" 中 "),
+        ];
         let utf8: ArrayRef = Arc::new(StringArray::from(text.to_vec()));
         let bytes: ArrayRef = Arc::new(BinaryArray::from_iter(
             text.map(|value| value.map(str::as_bytes)),
@@ -3333,14 +3345,23 @@ mod certified_builtin_tests {
                 let expr =
                     try_compile_expr(&schema, &kinds, &payload, &child_counts, &[0], &[], &[], 0)
                         .unwrap();
-                assert!(expr.to_string().contains("flink_trimmed_is_empty"), "{expr}");
+                assert!(
+                    expr.to_string().contains("flink_trimmed_is_empty"),
+                    "{expr}"
+                );
                 assert_eq!(
                     expr.evaluate(&input)
                         .unwrap()
                         .into_array(input.num_rows())
                         .unwrap()
                         .as_ref(),
-                    &BooleanArray::from(vec![Some(true), Some(true), None, Some(false), Some(false)])
+                    &BooleanArray::from(vec![
+                        Some(true),
+                        Some(true),
+                        None,
+                        Some(false),
+                        Some(false)
+                    ])
                 );
             }
         }

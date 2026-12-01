@@ -55,7 +55,12 @@ pub(crate) fn blank_function(input: DataType) -> ScalarUDF {
         },
         _ => unreachable!("space-only check expects a character string"),
     };
-    super::udf("flink_trimmed_is_empty", vec![input], DataType::Boolean, check)
+    super::udf(
+        "flink_trimmed_is_empty",
+        vec![input],
+        DataType::Boolean,
+        check,
+    )
 }
 
 fn all_spaces(bytes: &[u8]) -> bool {
