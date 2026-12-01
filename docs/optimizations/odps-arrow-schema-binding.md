@@ -90,3 +90,12 @@ for the absence of conversion operators.
 SDK client initialization accounted for most sampled allocations on the checkpointed path.
 Partition writers and committers now open the client on their first nonempty batch or commit.
 This avoids client setup on idle subtasks. The short correctness runs provide stack evidence.
+
+## Shared batch upsert profile
+
+A JDK 17 Flight Recorder run covered the static and dynamic partition fixtures with two
+bucket writers, a blocking commit-manifest exchange and a lost commit response. The
+sink and coordinator stacks contained 17 allocation and two CPU samples. Nine allocation
+samples included the SDK Arrow writer. The runtime recorded no row/Arrow transpose stacks.
+The planner still resolved the stock scan's metadata while explaining the native source.
+This short correctness workload provides stack evidence.

@@ -47,6 +47,7 @@ public final class OdpsTransactionalUpsertSink
   private final RowType type;
   private final String staticPartition;
   private final OdpsTunnelPartitions dynamicPartitions;
+  private final boolean sharedBatch;
 
   public OdpsTransactionalUpsertSink(
       OdpsConf connection,
@@ -54,19 +55,27 @@ public final class OdpsTransactionalUpsertSink
       TableIdentifier identifier,
       RowType type,
       String staticPartition,
-      OdpsTunnelPartitions dynamicPartitions) {
+      OdpsTunnelPartitions dynamicPartitions,
+      boolean sharedBatch) {
     this.connection = connection;
     this.options = options;
     this.identifier = identifier;
     this.type = type;
     this.staticPartition = staticPartition;
     this.dynamicPartitions = dynamicPartitions;
+    this.sharedBatch = sharedBatch;
   }
 
   @Override
   public PrecommittingSinkWriter<ArrowBatch, StagedPartition> createWriter(InitContext context) {
     TaskOffHeapMemory.registerMetrics(context.metricGroup());
-    return new Writer(context);
+    return new Writer(
+        context.metricGroup().counter("odpsArrowWrittenBatches"),
+        context.metricGroup().counter("odpsArrowWrittenRows"),
+        context.getNumberOfParallelSubtasks() > 1,
+        STREAM,
+        VERSION,
+        null);
   }
 
   @Override
@@ -86,7 +95,7 @@ public final class OdpsTransactionalUpsertSink
               // A failed call retains the session so it can be reopened to retry the commit.
               var staged = session(client, partition.partition)
                   .withSessionId(partition.session).build();
-              staged.commit(List.of(STREAM), List.of(VERSION));
+              staged.commit(partition.streams, partition.versions);
               break;
             } catch (RuntimeException failure) {
               // Preserve commit order for this partition even when a server response is lost.
@@ -106,16 +115,46 @@ public final class OdpsTransactionalUpsertSink
     };
   }
 
-  private TableWriteSessionBuilder session(
+  TableWriteSessionBuilder session(
       MaxStorageClient client, String partition) {
     var builder = client.createTableWriteSessionBuilder(identifier).withWriteMode(WriteMode.BATCH);
     return partition.isEmpty() ? builder : builder.withPartition(new PartitionSpec(partition));
   }
 
-  private final class Writer implements PrecommittingSinkWriter<ArrowBatch, StagedPartition> {
+  public boolean usesSharedBatch() {
+    return sharedBatch;
+  }
+
+  public org.apache.flink.api.dag.Transformation<?> attachSharedBatch(
+      org.apache.flink.streaming.api.datastream.DataStream<ArrowBatch> input, int parallelism) {
+    return OdpsSharedBatchUpsert.attach(this, input, parallelism);
+  }
+
+  MaxStorageClient createClient() {
+    return OdpsUtils.getMaxStorageClient(connection, options);
+  }
+
+  Table targetTable() {
+    return OdpsUtils.getOdps(connection)
+        .tables().get(identifier.getProject(), identifier.getSchema(), identifier.getTable());
+  }
+
+  boolean hasDynamicPartitions() {
+    return dynamicPartitions != null;
+  }
+
+  @FunctionalInterface
+  interface SessionLookup {
+    String get(String partition) throws IOException;
+  }
+
+  final class Writer implements PrecommittingSinkWriter<ArrowBatch, StagedPartition> {
     private final LinkedHashMap<String, Upload> active = new LinkedHashMap<>();
     private final Set<String> created = new HashSet<>();
     private final boolean groupedInput;
+    private final String stream;
+    private final long version;
+    private final SessionLookup sharedSession;
     private final Counter batches;
     private final Counter rows;
     private final long bufferLimit = options.get(OdpsOptions.UPSERT_WRITER_MAX_BUFFER_SIZE).getBytes();
@@ -123,14 +162,22 @@ public final class OdpsTransactionalUpsertSink
     private Table table;
     private long bufferedBytes;
 
-    Writer(InitContext context) {
-      groupedInput = context.getNumberOfParallelSubtasks() > 1;
-      batches = context.metricGroup().counter("odpsArrowWrittenBatches");
-      rows = context.metricGroup().counter("odpsArrowWrittenRows");
+    Writer(Counter batches, Counter rows, boolean groupedInput, String stream, long version,
+        SessionLookup sharedSession) {
+      this.groupedInput = groupedInput;
+      this.batches = batches;
+      this.rows = rows;
+      this.stream = stream;
+      this.version = version;
+      this.sharedSession = sharedSession;
     }
 
     @Override
     public void write(ArrowBatch batch, Context context) throws IOException {
+      writeBatch(batch);
+    }
+
+    void writeBatch(ArrowBatch batch) throws IOException {
       var root = batch.root();
       if (dynamicPartitions != null && !groupedInput) {
         dynamicPartitions.group(root, this::writePartition);
@@ -155,7 +202,9 @@ public final class OdpsTransactionalUpsertSink
         if (count == 0) return;
         var upload = active.get(partition);
         if (upload == null) {
-          if (dynamicPartitions != null && !created.contains(partition)) ensurePartition(partition);
+          if (sharedSession == null && dynamicPartitions != null && !created.contains(partition)) {
+            ensurePartition(partition);
+          }
           upload = open(partition);
           active.put(partition, upload);
         }
@@ -175,8 +224,7 @@ public final class OdpsTransactionalUpsertSink
     private void ensurePartition(String partition) throws IOException {
       try {
         if (table == null) {
-          table = OdpsUtils.getOdps(connection)
-              .tables().get(identifier.getProject(), identifier.getSchema(), identifier.getTable());
+          table = targetTable();
         }
         table.createPartition(new PartitionSpec(partition), true);
         created.add(partition);
@@ -185,14 +233,16 @@ public final class OdpsTransactionalUpsertSink
       }
     }
 
-    private Upload open(String partition) {
-      if (client == null) client = OdpsUtils.getMaxStorageClient(connection, options);
-      var staged = session(client, partition).build();
+    private Upload open(String partition) throws IOException {
+      if (client == null) client = createClient();
+      var builder = session(client, partition);
+      if (sharedSession != null) builder.withSessionId(sharedSession.get(partition));
+      var staged = builder.build();
       TableArrowWriter writer = null;
       try {
         writer =
             (TableArrowWriter)
-                staged.createWriterBuilder(STREAM, VERSION)
+                staged.createWriterBuilder(stream, version)
                     .withExactlyOnceMode(true)
                     .withBufferSize(bufferLimit)
                     .withAutoFlushEnabled(false)
@@ -212,10 +262,12 @@ public final class OdpsTransactionalUpsertSink
             failure.addSuppressed(cleanup);
           }
         }
-        try {
-          staged.close();
-        } catch (RuntimeException cleanup) {
-          failure.addSuppressed(cleanup);
+        if (sharedSession == null) {
+          try {
+            staged.close();
+          } catch (RuntimeException cleanup) {
+            failure.addSuppressed(cleanup);
+          }
         }
         throw failure;
       }
@@ -238,7 +290,8 @@ public final class OdpsTransactionalUpsertSink
         for (var entry : active.entrySet()) {
           var upload = entry.getValue();
           upload.writer.close();
-          result.add(new StagedPartition(entry.getKey(), upload.session.getId()));
+          result.add(new StagedPartition(
+              entry.getKey(), upload.session.getId(), List.of(stream), List.of(version)));
         }
       } catch (RuntimeException failure) {
         throw new IOException("Closing staged MaxCompute Arrow streams", failure);
@@ -253,8 +306,9 @@ public final class OdpsTransactionalUpsertSink
     public void close() throws Exception {
       Exception failure = null;
       for (var upload : active.values()) {
-        try (var staged = upload.session; var writer = upload.writer) {
-          // Close the Arrow stream before aborting the uncheckpointed session.
+        try (var staged = sharedSession == null ? upload.session : null;
+            var writer = upload.writer) {
+          // Abort local sessions on teardown. Shared sessions belong to the batch coordinator.
         } catch (Exception cleanup) {
           failure = ExceptionUtils.firstOrSuppressed(cleanup, failure);
         }
@@ -287,10 +341,14 @@ public final class OdpsTransactionalUpsertSink
   static final class StagedPartition {
     final String partition;
     final String session;
+    final List<String> streams;
+    final List<Long> versions;
 
-    StagedPartition(String partition, String session) {
+    StagedPartition(String partition, String session, List<String> streams, List<Long> versions) {
       this.partition = partition;
       this.session = session;
+      this.streams = List.copyOf(streams);
+      this.versions = List.copyOf(versions);
     }
   }
 
@@ -299,7 +357,7 @@ public final class OdpsTransactionalUpsertSink
     return new SimpleVersionedSerializer<StagedPartition>() {
       @Override
       public int getVersion() {
-        return 1;
+        return 2;
       }
 
       @Override
@@ -308,15 +366,37 @@ public final class OdpsTransactionalUpsertSink
         try (var out = new DataOutputStream(bytes)) {
           out.writeUTF(value.partition);
           out.writeUTF(value.session);
+          out.writeInt(value.streams.size());
+          for (int i = 0; i < value.streams.size(); i++) {
+            out.writeUTF(value.streams.get(i));
+            out.writeLong(value.versions.get(i));
+          }
         }
         return bytes.toByteArray();
       }
 
       @Override
       public StagedPartition deserialize(int version, byte[] bytes) throws IOException {
-        if (version != 1) throw new IOException("Unsupported MaxCompute commit version " + version);
+        if (version != 1 && version != 2) {
+          throw new IOException("Unsupported MaxCompute commit version " + version);
+        }
         try (var input = new DataInputStream(new ByteArrayInputStream(bytes))) {
-          return new StagedPartition(input.readUTF(), input.readUTF());
+          String partition = input.readUTF();
+          String session = input.readUTF();
+          if (version == 1) {
+            return new StagedPartition(partition, session, List.of(STREAM), List.of(VERSION));
+          }
+          int size = input.readInt();
+          if (size < 1 || size > input.available() / 10) {
+            throw new IOException("Invalid MaxCompute commit stream count " + size);
+          }
+          var streams = new ArrayList<String>(size);
+          var versions = new ArrayList<Long>(size);
+          for (int i = 0; i < size; i++) {
+            streams.add(input.readUTF());
+            versions.add(input.readLong());
+          }
+          return new StagedPartition(partition, session, streams, versions);
         }
       }
     };

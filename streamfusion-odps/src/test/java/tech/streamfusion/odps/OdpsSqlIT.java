@@ -22,10 +22,12 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import tech.streamfusion.NativePlannerTestEnvironment;
 import tech.streamfusion.planner.NativePlanner;
 
 @Timeout(120)
@@ -211,6 +213,126 @@ class OdpsSqlIT {
                   .getAsJsonObject().get("hits").getAsInt());
         } finally {
           control(endpoint, fault, "DELETE", null);
+          sql(odps, "DROP TABLE IF EXISTS " + target);
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
+  void batchUpsertSharesOneCommitAcrossBucketWriters() throws Exception {
+    checkSharedBatchUpsert(false);
+  }
+
+  @Test
+  void batchUpsertRecoversOneFailedWriterAttempt() throws Exception {
+    checkSharedBatchUpsert(true);
+  }
+
+  private static void checkSharedBatchUpsert(boolean recover) throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,v STRING) PARTITIONED BY(ds STRING)");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='a') PARTITION(ds='b')");
+      var inputA = new ArrayList<String>();
+      var inputB = new ArrayList<String>();
+      var expected = new ArrayList<String>();
+      for (int i = 1; i <= 24; i++) {
+        inputA.add("(" + i + ",'a')");
+        inputB.add("(" + i + ",'b')");
+        expected.add(i + ":a");
+      }
+      expected.sort(String::compareTo);
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='a') VALUES " + String.join(",", inputA));
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='b') VALUES " + String.join(",", inputB));
+      for (boolean dynamic : recover ? List.of(false) : List.of(false, true)) {
+        String target = base + (dynamic ? "_dynamic" : "_static");
+        String fault = "/__test/faults/" + target;
+        try {
+          sql(
+              odps,
+              "CREATE TABLE " + target + "(id BIGINT NOT NULL,v STRING, PRIMARY KEY(id))"
+                  + " PARTITIONED BY(ds STRING)"
+                  + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+          sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='a')");
+          sql(odps, "INSERT INTO " + target + " PARTITION(ds='a') VALUES (1,'old')");
+          control(
+              endpoint,
+              fault,
+              "PUT",
+              "{\"match\":{\"plane\":\"storage\",\"object\":\"write\",\"action\":\"create_stream\","
+                  + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
+                  + "\"effect\":{\"type\":\"delay\",\"delay_ms\":1},\"times\":16,\"ttl_seconds\":60}");
+          control(
+              endpoint,
+              fault + "_commit",
+              "PUT",
+              "{\"match\":{\"plane\":\"storage\",\"object\":\"write\",\"action\":\"commit\","
+                  + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
+                  + "\"effect\":{\"type\":\"lost_ack\"},\"times\":1,\"ttl_seconds\":60}");
+          var options = new Configuration();
+          if (recover) {
+            control(
+                endpoint,
+                fault + "_write",
+                "PUT",
+                "{\"match\":{\"plane\":\"storage\",\"object\":\"write\",\"action\":\"write\","
+                    + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
+                    + "\"effect\":{\"type\":\"http_error\",\"status\":400,"
+                    + "\"code\":\"InvalidData\"},\"times\":1,\"ttl_seconds\":60}");
+            options.setString("restart-strategy.type", "fixed-delay");
+            options.setString("restart-strategy.fixed-delay.attempts", "1");
+            options.setString("restart-strategy.fixed-delay.delay", "1 ms");
+          }
+          options.setString("table.exec.resource.default-parallelism", "2");
+          var tables = NativePlannerTestEnvironment.createBatch(options);
+          tables.executeSql(
+              "CREATE TABLE src(id BIGINT,v STRING,ds STRING) PARTITIONED BY(ds) WITH ("
+                  + options(endpoint, source)
+                  + ",'scan.mode'='bounded','splitbatchreadsize'='8'"
+                  + (dynamic ? "" : ",'scan.partition'='ds=a'") + ")");
+          tables.executeSql(
+              "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
+                  + " PARTITIONED BY(ds) WITH ("
+                  + options(endpoint, target)
+                  + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2'"
+                  + (dynamic ? "" : ",'sink.partition'='ds=a'") + ")");
+          String query = "INSERT INTO dst SELECT id,v,ds FROM src";
+          String plan = tables.explainSql(query);
+          assertTrue(plan.contains("NativeConnectorSink"), plan);
+          assertFalse(plan.contains("RowDataToArrow"), plan);
+          assertFalse(plan.contains("ArrowToRowData"), plan);
+          tables.executeSql(query).await(45, TimeUnit.SECONDS);
+          assertEquals(expected, readKeyValues(odps, endpoint, target, "a"));
+          if (dynamic) {
+            var expectedB = new ArrayList<String>();
+            for (String value : expected) expectedB.add(value.replace(":a", ":b"));
+            assertEquals(expectedB, readKeyValues(odps, endpoint, target, "b"));
+          }
+          int openedWriters = JsonParser.parseString(control(endpoint, fault, "GET", null))
+              .getAsJsonObject().get("hits").getAsInt();
+          if (recover) {
+            assertTrue(openedWriters >= 3, "The failed writer did not reopen a stream");
+            assertEquals(
+                1,
+                JsonParser.parseString(control(endpoint, fault + "_write", "GET", null))
+                    .getAsJsonObject().get("hits").getAsInt());
+          } else {
+            assertEquals(dynamic ? 4 : 2, openedWriters);
+          }
+          assertEquals(
+              1,
+              JsonParser.parseString(control(endpoint, fault + "_commit", "GET", null))
+                  .getAsJsonObject().get("hits").getAsInt());
+        } finally {
+          control(endpoint, fault, "DELETE", null);
+          control(endpoint, fault + "_commit", "DELETE", null);
+          if (recover) control(endpoint, fault + "_write", "DELETE", null);
           sql(odps, "DROP TABLE IF EXISTS " + target);
         }
       }

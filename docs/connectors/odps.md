@@ -48,16 +48,19 @@ deletes, and routing parity with the stock partition/bucket selector. Published 
 partitioned primary-key writes through the real-time Storage API. Those writes stay on the
 stock path pending service qualification. The adapter retains the released SDK writer lifecycle.
 
-Coordinated full-row primary-key upserts use checkpointed Arrow Storage batches when each
-partition has one writer. This includes a sink with `'sink.parallelism' = '1'` and grouped
-dynamic string partitions. The latter are shuffled as Arrow batches. Active sessions stage
-updates and deletes per partition. Flink's committer reopens each staged session after the
-checkpoint completes or at bounded end of input without checkpointing. It can repeat the commit
-after a lost response. The emulator tests cover static and grouped dynamic partitions, full-row
-deletes, and lost commit responses. In a separate Java SDK probe, two clients staged Arrow
-streams in the same partition session. Both streams became visible in one commit, and a new
-client replayed that commit with identical results. Flink currently uses one writer per partition
-for this route. [Java SDK Storage sessions](https://aliyun.github.io/aliyun-odps-java-sdk/reference/TableWriteSession/)
+Coordinated full-row primary-key upserts use checkpointed Arrow Storage batches when a
+streaming partition has one writer. This includes a sink with `'sink.parallelism' = '1'` and
+grouped dynamic string partitions. Flink's committer reopens each staged session after the
+checkpoint completes and retries a lost commit response against that session.
+
+Batch SQL also supports multiple bucket writers for the same partition. The job coordinator
+allocates one Storage session per partition and the writers upload their own Arrow streams
+into it. Only stream IDs and attempt versions cross the final blocking exchange. The committer
+publishes the selected streams together at bounded end of input. The native bucket router
+replaces the stock partition-grouping sort, and the writer groups partition keys within the
+Arrow batches it receives. The emulator tests confirm two streams per static or dynamic
+partition, successful recovery of a failed writer attempt, and a lost commit response.
+[Java SDK Storage sessions](https://aliyun.github.io/aliyun-odps-java-sdk/reference/TableWriteSession/)
 
 Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel writer when
 `'insert.arrow-writer.enable' = 'true'`. Coordinated, standalone and grouped modes retain
@@ -93,9 +96,10 @@ The run recorded 255 native MaxCompute source nodes and 81 native sink nodes in 
 jobs. The harness retains the original assertions and returns failure for this matrix.
 
 
-A focused follow-up on the checkpointed Storage route passed 18 adapter tests and 16 upstream
-partition and upsert cases. The SQL job inventory recorded three successful checkpointed
-Storage jobs with a native source, writer and committer and no row/Arrow transpose operators.
+The focused Storage regression passed 20 adapter tests, 16 upstream partition and upsert
+cases, and 10 core batch sort tests. The SQL job inventory recorded three successful
+shared-session batch jobs with a native source, writer and committer and no row/Arrow
+transpose operators.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
 Partitioned real-time upsert also requires service validation. See the

@@ -29,6 +29,7 @@ import org.apache.flink.table.planner.plan.abilities.sink.PartitioningSpec;
 import org.apache.flink.table.planner.plan.metadata.FlinkRelMetadataQuery;
 import org.apache.flink.table.planner.plan.nodes.calcite.Sink;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeConfig;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 import org.apache.flink.table.planner.plan.utils.UpsertKeyUtil;
 import org.apache.flink.table.planner.utils.ShortcutUtils;
@@ -97,6 +98,11 @@ final class OdpsSinkPlan {
 
   boolean usesCheckpointedStorage() {
     return writer instanceof OdpsTransactionalUpsertSink;
+  }
+
+  boolean usesSharedBatch() {
+    return writer instanceof OdpsTransactionalUpsertSink
+        && ((OdpsTransactionalUpsertSink) writer).usesSharedBatch();
   }
 
   boolean fileCached() {
@@ -202,7 +208,9 @@ final class OdpsSinkPlan {
       if (coordinated && operation == WriteOperationType.UPSERT) {
         boolean dynamic = !dynamicPartitions.isEmpty();
         boolean grouped = dynamic && options.get(OdpsOptions.SINK_GROUP_PARTITION);
-        if ((!grouped && !Integer.valueOf(1).equals(parallelism))
+        boolean singleWriter = Integer.valueOf(1).equals(parallelism);
+        boolean sharedBatch = node instanceof BatchPhysicalSink && !grouped && !singleWriter;
+        if ((!grouped && !singleWriter && !sharedBatch)
             || !checkpointedStorageOptions(options)
             || dynamicPartitions.stream()
                 .anyMatch(
@@ -222,14 +230,26 @@ final class OdpsSinkPlan {
                 ? new OdpsTunnelPartitions(
                     type, partitions, writePartition, options.get(OdpsOptions.PARTITION_DEFAULT_VALUE))
                 : null;
+        Route sharedRoute =
+            sharedBatch && !options.get(OdpsOptions.SINK_GROUP_PARTITION)
+                ? new Route(
+                    schema.getColumns(),
+                    table.getClusterInfo().getClusterCols(),
+                    partitions,
+                    staticPartition,
+                    options.get(OdpsOptions.PARTITION_DEFAULT_VALUE),
+                    (int) table.getClusterInfo().getBucketNum(),
+                    true,
+                    false)
+                : null;
         return new OdpsSinkPlan(
             type,
             true,
             new OdpsTransactionalUpsertSink(
-                connection, options, identifier, type, writePartition, partitioning),
+                connection, options, identifier, type, writePartition, partitioning, sharedBatch),
             null,
             parallelism,
-            null,
+            sharedRoute,
             grouped ? partitioning : null,
             requiredFields,
             dropNulls,
@@ -454,7 +474,9 @@ final class OdpsSinkPlan {
       return result;
     }
     var result =
-        stream.sinkTo(writer).name("NativeOdpsSink").setParallelism(writers).getTransformation();
+        usesSharedBatch()
+            ? ((OdpsTransactionalUpsertSink) writer).attachSharedBatch(stream, writers)
+            : stream.sinkTo(writer).name("NativeOdpsSink").setParallelism(writers).getTransformation();
     result.setDescription(description);
     return result;
   }

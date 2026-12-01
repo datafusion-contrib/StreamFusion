@@ -5,6 +5,8 @@ import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
+import org.apache.calcite.rel.RelNode;
+import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
@@ -18,9 +20,12 @@ import org.apache.flink.odps.util.OdpsConf;
 import org.apache.flink.table.api.TableSchema;
 import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.catalog.ResolvedSchema;
+import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.connector.source.SourceProvider;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
+import org.apache.flink.table.planner.delegation.PlannerBase;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSort;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalTableSourceScan;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalTableSourceScan;
@@ -30,6 +35,7 @@ import org.apache.flink.table.runtime.connector.source.ScanRuntimeProviderContex
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.odps.OdpsArrowSource;
+import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.planner.NativePlannerExtension;
 import tech.streamfusion.planner.common.StreamPlanningContext;
@@ -85,10 +91,42 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     if (!sinkEnabled()) return null;
     try {
       var plan = OdpsSinkPlan.capture(sink);
-      return plan == null ? null : plan::translate;
+      if (plan == null) return null;
+      if (!plan.usesSharedBatch()) return plan::translate;
+      return new BatchSink() {
+        @Override
+        public RelNode input(RelNode original) {
+          return removePartitionSort(sink, original);
+        }
+
+        @Override
+        public Transformation<?> translate(
+            PlannerBase planner, Transformation<ArrowBatch> input, String description) {
+          return plan.translate(planner, input, description);
+        }
+      };
     } catch (IllegalArgumentException incompatible) {
       return null;
     }
+  }
+
+  private static RelNode removePartitionSort(BatchPhysicalSink sink, RelNode input) {
+    if (!(input instanceof BatchPhysicalSort)
+        || !(sink.contextResolvedTable().getResolvedTable() instanceof ResolvedCatalogTable)) {
+      return input;
+    }
+    var sort = (BatchPhysicalSort) input;
+    if (sort.offset != null || sort.fetch != null) return input;
+    var table = (ResolvedCatalogTable) sink.contextResolvedTable().getResolvedTable();
+    var partitionKeys = table.getPartitionKeys();
+    var fields = sort.getRowType().getFieldNames();
+    // Flink adds a sort to group rows for the stock sink. The shared writer routes Arrow
+    // batches itself. Ordering across partitions cannot affect the result of an upsert.
+    if (sort.getCollation().getFieldCollations().stream()
+        .allMatch(field -> partitionKeys.contains(fields.get(field.getFieldIndex())))) {
+      return sort.getInput();
+    }
+    return input;
   }
 
   private org.apache.calcite.rel.RelNode streamSink(

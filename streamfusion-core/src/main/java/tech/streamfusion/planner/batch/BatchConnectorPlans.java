@@ -69,14 +69,15 @@ final class BatchConnectorPlans {
         target = provider.prepareBatchSink((BatchPhysicalSink) target, config);
         var sink = provider.planBatchSink((BatchPhysicalSink) target, config);
         if (sink != null) {
-          target = new BatchPhysicalNativeConnectorSink(node, node.getInput(0), sink);
+          target =
+              new BatchPhysicalNativeConnectorSink(target, sink.input(target.getInput(0)), sink);
           break;
         }
       }
     }
     var inputs = new ArrayList<RelNode>();
     boolean changed = target != node;
-    for (var input : node.getInputs()) {
+    for (var input : target.getInputs()) {
       var lowered = lower(input);
       if (node instanceof BatchPhysicalRowDataToArrow && lowered instanceof ColumnarOutput) {
         rewritten.put(node, lowered);
