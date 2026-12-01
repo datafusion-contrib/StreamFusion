@@ -20,6 +20,9 @@ For INT, `(value / d) * d` with the same nonzero literal `d` uses one kernel. Th
 portable path subtracts the signed remainder. On AVX2 x86-64 the batch kernel can
 multiply its packed quotients before storing the result. This keeps Flink's truncation
 toward zero, NULLs, and wrapping behavior at signed integer limits.
+The matcher also crosses the encoder's INT-to-INT result casts after verifying both
+types. Actual narrowing conversions, unequal constants and zero divisors retain
+their original steps; see [integer bucket expressions](../optimizations/scalar-function-kernels.md#integer-bucket-expressions).
 
 Integer `/`, `MOD`, and `%` inside `AND` or `OR` stay native when the divisor is a nonzero
 integer literal and their operands contain no fallible division. Other divisor shapes fall back

@@ -635,6 +635,14 @@ fn minute_casts_and_arithmetic(c: &mut Criterion) {
             vec![],
             vec![],
         );
+        let planner_bucket = CalcProgram::new(
+            vec![18, 6, 18, 6, 0, 7, 7],
+            vec![2, 2, 2, 3, 2, 0, 0],
+            vec![1, 2, 1, 2, 0, 0, 0],
+            vec![15],
+            vec![],
+            vec![],
+        );
         group.throughput(Throughput::Elements(rows as u64));
         for (name, mut operator, expected) in [
             (
@@ -670,6 +678,13 @@ fn minute_casts_and_arithmetic(c: &mut Criterion) {
             (
                 "divide_multiply_literal",
                 bucket,
+                Arc::new(Int32Array::from_iter(
+                    integers.iter().map(|v| v.map(|v| v / 15 * 15)),
+                )),
+            ),
+            (
+                "divide_multiply_planner",
+                planner_bucket,
                 Arc::new(Int32Array::from_iter(
                     integers.iter().map(|v| v.map(|v| v / 15 * 15)),
                 )),

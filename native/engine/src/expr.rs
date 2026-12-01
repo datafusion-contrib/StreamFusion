@@ -965,9 +965,24 @@ fn build_integer_round_to_multiple(
     use datafusion::logical_expr::ExprSchemable;
     use datafusion::prelude::Expr;
 
-    let [Expr::ScalarFunction(divide), multiplier @ Expr::Literal(ScalarValue::Int32(Some(multiple)), _)] =
-        args
-    else {
+    let [quotient, multiplier @ Expr::Literal(ScalarValue::Int32(Some(multiple)), _)] = args else {
+        return None;
+    };
+    let schema = DFSchema::try_from(Arc::clone(schema)).ok()?;
+    let mut quotient = quotient;
+    while let Expr::ScalarFunction(function) = quotient {
+        let Some(cast) = function.func.inner().downcast_ref::<NarrowingCast>() else {
+            break;
+        };
+        let [input] = function.args.as_slice() else {
+            return None;
+        };
+        if cast.target != DataType::Int32 || input.get_type(&schema).ok()? != DataType::Int32 {
+            return None;
+        }
+        quotient = input;
+    }
+    let Expr::ScalarFunction(divide) = quotient else {
         return None;
     };
     if *multiple == 0 || divide.name() != "flink_integer_divide" {
@@ -977,12 +992,7 @@ fn build_integer_round_to_multiple(
     else {
         return None;
     };
-    if divisor != multiple
-        || value
-            .get_type(&DFSchema::try_from(Arc::clone(schema)).ok()?)
-            .ok()?
-            != DataType::Int32
-    {
+    if divisor != multiple || value.get_type(&schema).ok()? != DataType::Int32 {
         return None;
     }
     Some(
@@ -3168,6 +3178,200 @@ pub(crate) fn infer_expr_type(
         root,
     )?
     .data_type(&indexed_schema(schema))
+}
+
+#[cfg(test)]
+mod integer_rounding_tests {
+    use super::*;
+    use arrow::array::{Int32Array, Int64Array};
+
+    fn rounding(
+        schema: &SchemaRef,
+        cast_target: i64,
+        casts: usize,
+        divisor: i64,
+        multiple: i64,
+    ) -> Arc<dyn PhysicalExpr> {
+        let mut nodes = vec![
+            (ExpressionKind::CastNarrow, CastTarget::Integer as i64, 1),
+            (ExpressionKind::Call, scalar_op::MULTIPLY, 2),
+        ];
+        nodes.extend(std::iter::repeat_n(
+            (ExpressionKind::CastNarrow, cast_target, 1),
+            casts,
+        ));
+        nodes.extend([
+            (ExpressionKind::Call, scalar_op::DIVIDE, 2),
+            (ExpressionKind::InputRef, 0, 0),
+            (ExpressionKind::LitInt, 0, 0),
+            (ExpressionKind::LitInt, 1, 0),
+        ]);
+        let kinds = nodes
+            .iter()
+            .map(|(kind, _, _)| *kind as i64)
+            .collect::<Vec<_>>();
+        let payload = nodes.iter().map(|(_, value, _)| *value).collect::<Vec<_>>();
+        let children = nodes.iter().map(|(_, _, count)| *count).collect::<Vec<_>>();
+        try_compile_expr(
+            schema,
+            &kinds,
+            &payload,
+            &children,
+            &[divisor, multiple],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn planner_int_result_wrappers_reach_the_rounding_kernel() {
+        let input = Int32Array::from_iter(
+            [
+                None,
+                Some(i32::MIN),
+                Some(i32::MAX),
+                Some(-31),
+                Some(-1),
+                Some(0),
+                Some(31),
+            ]
+            .into_iter()
+            .cycle()
+            .take(68),
+        )
+        .slice(1, 67);
+        let batch =
+            RecordBatch::try_from_iter(vec![("value", Arc::new(input.clone()) as ArrayRef)])
+                .unwrap();
+        for casts in [0, 1, 2] {
+            for divisor in [1, -1, 15, -15, i32::MIN, i32::MAX] {
+                let expr = rounding(
+                    &batch.schema(),
+                    CastTarget::Integer as i64,
+                    casts,
+                    i64::from(divisor),
+                    i64::from(divisor),
+                );
+                assert!(
+                    expr.to_string().contains("flink_integer_round_to_multiple"),
+                    "{expr}"
+                );
+                assert!(!expr.to_string().contains("flink_integer_divide"), "{expr}");
+                let expected = Int32Array::from_iter(input.iter().map(|value| {
+                    value.map(|value| value.wrapping_div(divisor).wrapping_mul(divisor))
+                }));
+                let output = expr
+                    .evaluate(&batch)
+                    .unwrap()
+                    .into_array(batch.num_rows())
+                    .unwrap();
+                assert_eq!(
+                    output.as_ref(),
+                    &expected,
+                    "divisor {divisor}, wrappers {casts}"
+                );
+                let empty = expr
+                    .evaluate(&batch.slice(0, 0))
+                    .unwrap()
+                    .into_array(0)
+                    .unwrap();
+                assert_eq!(empty.data_type(), &DataType::Int32);
+                assert_eq!(empty.len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn genuine_narrowing_and_different_multipliers_keep_their_steps() {
+        let input = Int32Array::from(vec![None, Some(i32::MIN), Some(3000), Some(-3000)]);
+        let batch =
+            RecordBatch::try_from_iter(vec![("value", Arc::new(input.clone()) as ArrayRef)])
+                .unwrap();
+        let expr = rounding(&batch.schema(), CastTarget::Tinyint as i64, 1, 15, 15);
+        assert!(
+            !expr.to_string().contains("flink_integer_round_to_multiple"),
+            "{expr}"
+        );
+        let expected = Int32Array::from_iter(
+            input
+                .iter()
+                .map(|value| value.map(|value| i32::from((value / 15) as i8).wrapping_mul(15))),
+        );
+        assert_eq!(
+            expr.evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+                .as_ref(),
+            &expected
+        );
+
+        let expr = rounding(&batch.schema(), CastTarget::Integer as i64, 1, 15, 5);
+        assert!(
+            !expr.to_string().contains("flink_integer_round_to_multiple"),
+            "{expr}"
+        );
+        let expected = Int32Array::from_iter(
+            input
+                .iter()
+                .map(|value| value.map(|v| (v / 15).wrapping_mul(5))),
+        );
+        assert_eq!(
+            expr.evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+                .as_ref(),
+            &expected
+        );
+
+        let input = Int64Array::from(vec![None, Some(i64::MIN), Some(i64::MAX), Some(45)]);
+        let batch =
+            RecordBatch::try_from_iter(vec![("value", Arc::new(input.clone()) as ArrayRef)])
+                .unwrap();
+        let expr = rounding(&batch.schema(), CastTarget::Integer as i64, 1, 15, 15);
+        assert!(
+            !expr.to_string().contains("flink_integer_round_to_multiple"),
+            "{expr}"
+        );
+        let expected = Int32Array::from_iter(
+            input
+                .iter()
+                .map(|value| value.map(|v| ((v / 15) as i32).wrapping_mul(15))),
+        );
+        assert_eq!(
+            expr.evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+                .as_ref(),
+            &expected
+        );
+    }
+
+    #[test]
+    fn zero_divisor_preserves_errors_and_null_only_batches() {
+        let batch = RecordBatch::try_from_iter(vec![(
+            "value",
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+        )])
+        .unwrap();
+        let expr = rounding(&batch.schema(), CastTarget::Integer as i64, 1, 0, 0);
+        assert!(
+            !expr.to_string().contains("flink_integer_round_to_multiple"),
+            "{expr}"
+        );
+        assert!(expr.evaluate(&batch).is_err());
+        let missing = RecordBatch::try_from_iter(vec![(
+            "value",
+            Arc::new(Int32Array::new_null(3)) as ArrayRef,
+        )])
+        .unwrap();
+        let output = expr.evaluate(&missing).unwrap().into_array(3).unwrap();
+        assert_eq!(output.null_count(), 3);
+    }
 }
 
 #[cfg(test)]
