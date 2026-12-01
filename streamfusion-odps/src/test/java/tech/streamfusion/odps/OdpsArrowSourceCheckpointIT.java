@@ -10,8 +10,12 @@ import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
 import flink.connector.odps.com.aliyun.odps.table.configuration.CompressionCodec;
 import flink.connector.odps.com.aliyun.odps.table.read.TableReadSessionBuilder;
 import flink.connector.odps.com.aliyun.odps.type.TypeInfoFactory;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -20,8 +24,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
+import org.apache.arrow.c.ArrowArray;
+import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.c.CDataDictionaryProvider;
+import org.apache.arrow.c.Data;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.api.common.eventtime.Watermark;
 import org.apache.flink.api.common.eventtime.WatermarkAlignmentParams;
 import org.apache.flink.api.connector.source.ReaderOutput;
@@ -71,8 +82,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.Native;
 import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.operator.ArrowBatch;
+import tech.streamfusion.operator.NativeAllocator;
 import tech.streamfusion.operator.WatermarkExpression;
 
 @Timeout(90)
@@ -262,6 +276,108 @@ class OdpsArrowSourceCheckpointIT {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void projectedDiskSpillKeepsRetainedBatchesReadableAndCleansUp(boolean limit) throws Exception {
+    String endpoint = OdpsSqlIT.endpoint();
+    var odps = OdpsSqlIT.client(endpoint);
+    String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    var namespace = Path.of(System.getProperty("java.io.tmpdir"), "odps-sdk-disk-spill-v1");
+    var before = spillWorkspaces(namespace);
+    try {
+      OdpsSqlIT.sql(odps, "CREATE TABLE " + table + "(id BIGINT,unused STRING)");
+      int count = 64;
+      String values = LongStream.range(0, count)
+          .mapToObj(id -> "(" + id + ",'ignored')")
+          .collect(Collectors.joining(","));
+      OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES " + values);
+      var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+      var identifier = TableIdentifier.of("test_project", "default", table);
+      var strategy = OdpsSplitStrategy.BYTE_SIZE;
+      var split = split(connection, identifier, strategy);
+      var options = new Configuration()
+          .set(OdpsOptions.SPLIT_BATCH_READ_SIZE, 4)
+          .set(OdpsOptions.SCAN_DISK_SPILL_ENABLED, true)
+          .set(OdpsOptions.SCAN_DISK_SPILL_MEMORY_CAPACITY, 0);
+      var source = source(connection, identifier, strategy, options, limit ? 7L : null, false, null);
+      var output = new BatchOutput(split.getBucketId());
+      var offset = new AtomicLong();
+      try (var reader = source.new BatchSplitReader()) {
+        reader.handleSplitsChanges(new SplitsAddition<>(List.of(split)));
+        var records = reader.fetch();
+        assertEquals(split.splitId(), records.nextSplit());
+        var first = records.nextRecordFromSplit();
+        long valuesAddress;
+        VectorSchemaRoot retained;
+        try (var batch = first.batch().root()) {
+          assertEquals(4, first.nextOffset());
+          assertEquals(
+              List.of("id", "bid", "btime"),
+              batch.getSchema().getFields().stream()
+                  .map(field -> field.getName())
+                  .collect(Collectors.toList()));
+          valuesAddress = batch.getVector(0).getDataBuffer().memoryAddress();
+          retained = passThroughRust(batch);
+        }
+        try (retained) {
+          var active = spillWorkspaces(namespace);
+          active.removeAll(before);
+          assertEquals(1, active.size());
+          var workspace = active.iterator().next();
+          try (var files = Files.list(workspace)) {
+            assertTrue(files.anyMatch(file -> file.getFileName().toString().endsWith(".arrow")));
+          }
+          while (true) {
+            var next = reader.fetch();
+            if (next.finishedSplits().contains(split.splitId())) break;
+            assertEquals(split.splitId(), next.nextSplit());
+            next.nextRecordFromSplit().emit(output, offset::set);
+          }
+          int expected = limit ? 7 : count;
+          assertEquals(
+              LongStream.range(4, expected).boxed().collect(Collectors.toList()), output.rows);
+          assertEquals(expected, offset.get());
+          var ids = (BigIntVector) retained.getVector(0);
+          assertEquals(valuesAddress, ids.getDataBuffer().memoryAddress());
+          assertEquals(4, retained.getRowCount());
+          for (int row = 0; row < retained.getRowCount(); row++) {
+            assertEquals(row, ids.get(row));
+          }
+        }
+      }
+      assertEquals(before, spillWorkspaces(namespace));
+    } finally {
+      OdpsSqlIT.sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  private static VectorSchemaRoot passThroughRust(VectorSchemaRoot batch) {
+    var allocator = NativeAllocator.SHARED;
+    try (var dictionaries = new CDataDictionaryProvider();
+        var input = ArrowArray.allocateNew(allocator);
+        var inputSchema = ArrowSchema.allocateNew(allocator);
+        var output = ArrowArray.allocateNew(allocator);
+        var outputSchema = ArrowSchema.allocateNew(allocator)) {
+      try {
+        Data.exportVectorSchemaRoot(allocator, batch, dictionaries, input, inputSchema);
+        Native.echoBatch(
+            input.memoryAddress(), inputSchema.memoryAddress(),
+            output.memoryAddress(), outputSchema.memoryAddress());
+      } finally {
+        if (input.snapshot().release != 0) input.release();
+        if (inputSchema.snapshot().release != 0) inputSchema.release();
+      }
+      return Data.importVectorSchemaRoot(allocator, output, outputSchema, dictionaries);
+    }
+  }
+
+  private static Set<Path> spillWorkspaces(Path namespace) throws IOException {
+    if (!Files.exists(namespace)) return new HashSet<>();
+    try (var directories = Files.list(namespace)) {
+      return directories.filter(Files::isDirectory).collect(Collectors.toSet());
+    }
+  }
+
   private static OdpsSourceSplit split(
       OdpsConf connection, TableIdentifier table, OdpsSplitStrategy strategy) throws Exception {
     var session =
@@ -284,7 +400,21 @@ class OdpsArrowSourceCheckpointIT {
       Long splitRowLimit,
       boolean onEvent,
       WatermarkAlignmentParams alignment) {
-    var options = new Configuration().set(OdpsOptions.SPLIT_BATCH_READ_SIZE, batchRows);
+    return source(
+        connection, table, strategy,
+        new Configuration().set(OdpsOptions.SPLIT_BATCH_READ_SIZE, batchRows),
+        splitRowLimit, onEvent, alignment);
+  }
+
+  private static OdpsArrowSource<?> source(
+      OdpsConf connection,
+      TableIdentifier table,
+      OdpsSplitStrategy strategy,
+      Configuration options,
+      Long splitRowLimit,
+      boolean onEvent,
+      WatermarkAlignmentParams alignment) {
+    int batchRows = options.get(OdpsOptions.SPLIT_BATCH_READ_SIZE);
     var type = RowType.of(new LogicalType[] {new BigIntType()}, new String[] {"id"});
     var delegate =
         new BatchOdpsSource(

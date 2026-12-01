@@ -38,6 +38,13 @@ Byte-size splits stop consuming the response at the cap and trim the last Arrow
 batch if needed. Flink applies the final limit across splits. Ordered limits
 keep their full scan so the sort sees every candidate.
 
+`scan.disk-spill.enabled` keeps projected data in the SDK's Arrow IPC spill files.
+The emulator tests force spill with a memory capacity of zero and verify stock
+and native SQL results. They also hold a value buffer through Rust while the
+split finishes, then check that closing the retained batch removes the spill
+workspace. A byte-size split's background reader can spill rows beyond a
+pushed limit before the consumer reaches the cap.
+
 The reader fills the `bucket_id` and `bucket_time` Arrow vectors after trimming rows
 for a restored offset or a local limit. Their buffers are sized for the emitted batch
 and the timestamp writer is reused for the whole batch.

@@ -55,13 +55,15 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.NativePlannerTestEnvironment;
 import tech.streamfusion.planner.NativePlanner;
 
 @Timeout(120)
 class OdpsSqlIT {
-  @Test
-  void projectedArrowSourceFeedsNativeComputeAndStorageArrowSink() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void projectedArrowSourceFeedsNativeComputeAndStorageArrowSink(boolean spill) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String name = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -73,8 +75,10 @@ class OdpsSqlIT {
       sql(odps, "INSERT INTO " + source + " VALUES ('ignored',1,9),('wide',3,8),('null',NULL,7)");
       sql(odps, "CREATE TABLE " + stock + "(id BIGINT)");
       sql(odps, "CREATE TABLE " + accelerated + "(id BIGINT)");
-      execute(endpoint, source, stock, false, false);
-      execute(endpoint, source, accelerated, true, false);
+      String scanOptions =
+          spill ? ",'scan.disk-spill.enabled'='true','scan.disk-spill.memory-capacity'='0'" : "";
+      execute(endpoint, source, stock, false, false, scanOptions);
+      execute(endpoint, source, accelerated, true, false, scanOptions);
       assertEquals(List.of(2L, 4L), readback(odps, endpoint, stock));
       assertEquals(readback(odps, endpoint, stock), readback(odps, endpoint, accelerated));
     } finally {
@@ -1573,7 +1577,7 @@ class OdpsSqlIT {
       sql(odps, "CREATE TABLE " + source + "(payload STRING,id BIGINT,unused BIGINT)");
       sql(odps, "INSERT INTO " + source + " VALUES ('ignored',1,9),('wide',3,8)");
       sql(odps, "CREATE TABLE " + target + "(id BIGINT)");
-      execute(endpoint, source, target, true, true);
+      execute(endpoint, source, target, true, true, "");
       assertEquals(List.of(2L, 4L), readback(odps, endpoint, target));
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + target);
@@ -1743,13 +1747,14 @@ class OdpsSqlIT {
   }
 
   private static void execute(
-      String endpoint, String source, String target, boolean nativeRun, boolean tunnel)
+      String endpoint, String source, String target, boolean nativeRun, boolean tunnel,
+      String scanOptions)
       throws Exception {
     String setting = "streamfusion.odps.enabled";
     String previous = System.getProperty(setting);
     try {
       System.setProperty(setting, Boolean.toString(nativeRun));
-      executeProjectedAppend(endpoint, source, target, nativeRun, tunnel);
+      executeProjectedAppend(endpoint, source, target, nativeRun, tunnel, scanOptions);
     } finally {
       if (previous == null) System.clearProperty(setting);
       else System.setProperty(setting, previous);
@@ -1757,7 +1762,8 @@ class OdpsSqlIT {
   }
 
   private static void executeProjectedAppend(
-      String endpoint, String source, String target, boolean nativeRun, boolean tunnel)
+      String endpoint, String source, String target, boolean nativeRun, boolean tunnel,
+      String scanOptions)
       throws Exception {
     var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
     runtime.setParallelism(1);
@@ -1766,7 +1772,7 @@ class OdpsSqlIT {
     tables.executeSql(
         "CREATE TABLE src(payload STRING,id BIGINT,unused BIGINT) WITH ("
             + options(endpoint, source)
-            + ",'scan.mode'='bounded')");
+            + ",'scan.mode'='bounded'" + scanOptions + ")");
     tables.executeSql(
         "CREATE TABLE dst(id BIGINT) WITH ("
             + options(endpoint, target)

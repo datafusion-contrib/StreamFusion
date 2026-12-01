@@ -298,6 +298,21 @@ stack and no read-side row iteration. Collecting the final SQL result used
 Flink rows at the output boundary. The checkpoint probe also captured a
 three-row limit restoring after one row, with a two-row SDK request at offset one.
 
+## Source disk spill
+
+Projected SQL reads with the SDK spill memory capacity set to zero produce the
+same append results in stock and native Flink. The native plan keeps Arrow
+through the calculation and into the Storage sink. A split-reader fixture
+keeps the first spilled batch alive through the Rust C Data round trip while
+draining either a 64-row split or a seven-row local limit. Both cases preserve
+the value buffer address, row order, final offset, and spill cleanup.
+
+A six-second JDK 17 diagnostic across 13 focused tests captured four SDK
+Arrow IPC files. The SDK wrote 6,880 bytes and read 4,296 bytes. The limited
+split can leave part of its prefetched spool unread. The recording sampled
+33 allocations on the native reader stack, 24 on the Storage writer stack,
+and two on the Tunnel writer stack.
+
 ## Partition-only SQL declarations
 
 A loopback probe ran a bounded scan and append with 8,192 rows in two
