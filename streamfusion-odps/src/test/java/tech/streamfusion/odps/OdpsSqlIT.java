@@ -78,6 +78,71 @@ class OdpsSqlIT {
   }
 
   @Test
+  void eventTimeWindowKeepsArrowFromProjectedSourceThroughSink() throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String stock = base + "_stock";
+    String accelerated = base + "_native";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(k BIGINT,epoch_ms BIGINT,v BIGINT,payload STRING)");
+      sql(odps, "INSERT INTO " + source + " VALUES "
+          + "(1,100,10,'x'),(2,2200,300,'x'),(1,500,20,'x'),(1,1500,40,'x'),"
+          + "(2,100,100,'x'),(2,2900,NULL,'x')");
+      String query = "INSERT INTO dst SELECT k,MIN(epoch_ms),SUM(v),COUNT(*) "
+          + "FROM TABLE(TUMBLE(TABLE src,DESCRIPTOR(rt),INTERVAL '1' SECOND)) "
+          + "GROUP BY k,window_start,window_end";
+      var expected =
+          List.of(List.of(1L, 100L, 30L, 2L), List.of(1L, 1500L, 40L, 1L),
+              List.of(2L, 100L, 100L, 1L), List.of(2L, 2200L, 300L, 2L));
+      for (String target : List.of(stock, accelerated)) {
+        sql(odps, "CREATE TABLE " + target + "(k BIGINT,lo BIGINT,total BIGINT,n BIGINT)");
+        var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+        runtime.setParallelism(2);
+        var tables = StreamTableEnvironment.create(runtime);
+        tables.getConfig().set("table.optimizer.agg-phase-strategy", "TWO_PHASE");
+        tables.getConfig().set("table.local-time-zone", "UTC");
+        var planner = target.equals(accelerated) ? NativePlanner.install(tables) : null;
+        tables.executeSql(
+            "CREATE TABLE src(k BIGINT,epoch_ms BIGINT,v BIGINT,payload STRING,"
+                + "rt AS TO_TIMESTAMP_LTZ(epoch_ms,3),"
+                + "WATERMARK FOR rt AS rt - INTERVAL '10' SECOND) WITH ("
+                + options(endpoint, source)
+                + ",'scan.mode'='bounded','splitstrategy'='ROW_OFFSET','splitbatchreadsize'='2')");
+        tables.executeSql(
+            "CREATE TABLE dst(k BIGINT,lo BIGINT,total BIGINT,n BIGINT) WITH ("
+                + options(endpoint, target)
+                + ",'sink.coordinator.enable'='false')");
+        if (planner != null) {
+          String plan = tables.explainSql(query);
+          assertArrowPlan(plan, planner.explainSummary());
+          assertTrue(plan.contains("NativeColumnarGlobalWindowAggregate"), plan);
+          assertTrue(plan.contains("NativeColumnarExchange"), plan);
+        }
+        tables.executeSql(query).await(45, TimeUnit.SECONDS);
+        var tunnel = new TableTunnel(odps);
+        tunnel.setEndpoint(endpoint);
+        var session = tunnel.createDownloadSession("test_project", target);
+        var actual = new ArrayList<List<Long>>();
+        try (var reader = session.openRecordReader(0, session.getRecordCount())) {
+          flink.connector.odps.com.aliyun.odps.data.Record row;
+          while ((row = reader.read()) != null) {
+            actual.add(List.of(row.getBigint(0), row.getBigint(1), row.getBigint(2), row.getBigint(3)));
+          }
+        }
+        actual.sort(
+            Comparator.comparing((List<Long> row) -> row.get(0)).thenComparing(row -> row.get(1)));
+        assertEquals(expected, actual);
+      }
+    } finally {
+      for (String table : List.of(accelerated, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
+  @Test
   void pushedUnorderedLimitKeepsTheGlobalLimitAcrossProjectedSplits() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);

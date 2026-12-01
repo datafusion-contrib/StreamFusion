@@ -44,6 +44,15 @@ discovery and bucket splits stay on the stock path pending service qualification
 connector rejects lookup joins. Unsupported watermark expressions and physical layouts use the
 stock connector.
 
+Bounded reads with periodic watermark pushdown support computed epoch-millisecond rowtime.
+The emulator fixture compares stock and native tumbling-window results with two-phase
+aggregation and an ODPS append sink. The native plan keeps Arrow batches through the window
+shuffle. The source checkpoint fixture verifies that a restored offset or local limit excludes
+discarded rows from the watermark candidate.
+`scan.watermark.emit.strategy=on-event` uses the stock source. In a six-row
+probe with out-of-order event times, its watermark closed the first window before
+two late rows arrived.
+
 ## SQL sink
 
 Coordinated writes use the released connector's column type checks during planning.

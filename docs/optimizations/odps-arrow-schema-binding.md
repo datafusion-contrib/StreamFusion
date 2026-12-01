@@ -288,3 +288,13 @@ allocation samples under the metadata fill. The original recording sampled
 per-row timestamp accessor construction. Both runs wrote the expected IDs
 and bucket values. Their plans and recordings showed no row/Arrow transposes.
 These profiles sampled JVM stacks.
+
+## Event-time window read and write
+
+A 12,288-row projected scan used computed epoch-millisecond rowtime and
+periodic watermarks, then ran a two-phase tumbling-window aggregation and
+appended all 8,192 results to MaxCompute. Stock and native output matched.
+The native plan used an Arrow exchange between window phases and contained
+no row/Arrow conversion operators. The JDK 17 recording included 20
+allocation samples on the native read stack, 33 on the native window stacks
+and 15 on the native writer stack. The capture sampled JVM stacks.

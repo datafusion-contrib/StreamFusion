@@ -47,9 +47,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.operator.ArrowBatch;
+import tech.streamfusion.operator.WatermarkExpression;
 
 @Timeout(90)
 class OdpsArrowSourceCheckpointIT {
+  private static final long WATERMARK_DELAY_MILLIS = 2;
+
   @ParameterizedTest
   @CsvSource({"ROW_OFFSET,", "BYTE_SIZE,", "ROW_OFFSET,3", "BYTE_SIZE,3"})
   void resumesFromTheSerializedSplitOffsetAcrossSdkBatchSizes(
@@ -59,7 +62,7 @@ class OdpsArrowSourceCheckpointIT {
     String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
     try {
       OdpsSqlIT.sql(odps, "CREATE TABLE " + table + "(id BIGINT)");
-      OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES (10),(20),(30),(40)");
+      OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES (100),(20),(30),(40)");
       var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
       var identifier = TableIdentifier.of("test_project", "default", table);
       var type = RowType.of(new LogicalType[] {new BigIntType()}, new String[] {"id"});
@@ -80,7 +83,7 @@ class OdpsArrowSourceCheckpointIT {
       OdpsSourceSplit checkpoint;
       try (var reader = start(original, split)) {
         while (first.rows.isEmpty()) poll(reader, first);
-        assertEquals(List.of(10L), first.rows);
+        assertEquals(List.of(100L), first.rows);
         var pending = reader.snapshotState(1);
         assertEquals(1, pending.size());
         assertEquals(1L, pending.get(0).getRecordsToSkip());
@@ -152,8 +155,8 @@ class OdpsArrowSourceCheckpointIT {
         withMetadata,
         List.of("bucket_id", "bucket_time"),
         Set.of(),
-        -1,
-        null,
+        0,
+        WatermarkExpression.subtractMillis(0, WATERMARK_DELAY_MILLIS),
         0,
         splitRowLimit);
   }
@@ -223,24 +226,29 @@ class OdpsArrowSourceCheckpointIT {
 
     @Override
     public void collect(ArrowBatch batch) {
+      throw new AssertionError("Expected an event-time timestamp on every batch");
+    }
+
+    @Override
+    public void collect(ArrowBatch batch, long timestamp) {
       try (var root = batch.root()) {
         var id = (BigIntVector) root.getVector(0);
         var bucketId = (IntVector) root.getVector(1);
         var bucketTime = new TimestampAccessor(root.getVector(2));
         assertEquals(root.getRowCount(), bucketId.getValueCount());
         assertEquals(root.getRowCount(), root.getVector(2).getValueCount());
+        long maxRowTime = Long.MIN_VALUE;
         for (int index = 0; index < root.getRowCount(); index++) {
-          rows.add(id.get(index));
+          long epochMillis = id.get(index);
+          rows.add(epochMillis);
+          maxRowTime = Math.max(maxRowTime, epochMillis);
           assertEquals(bucket, bucketId.get(index));
           assertEquals(bucket, bucketTime.getMillis(index));
           assertEquals(0, bucketTime.getNanoOfMillisecond(index));
         }
+        assertEquals(maxRowTime, timestamp);
+        assertEquals(maxRowTime - WATERMARK_DELAY_MILLIS, batch.sourceWatermarkMillis());
       }
-    }
-
-    @Override
-    public void collect(ArrowBatch batch, long timestamp) {
-      collect(batch);
     }
 
     @Override
