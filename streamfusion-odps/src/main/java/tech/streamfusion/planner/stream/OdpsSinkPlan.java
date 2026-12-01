@@ -37,6 +37,7 @@ import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.compat.FlinkCompat;
 import tech.streamfusion.odps.OdpsArrowSink;
 import tech.streamfusion.odps.OdpsBucketRouter;
+import tech.streamfusion.odps.OdpsTransactionalUpsertSink;
 import tech.streamfusion.odps.OdpsTunnelArrowWriter;
 import tech.streamfusion.odps.OdpsTunnelPartitions;
 import tech.streamfusion.operator.ArrowBatch;
@@ -51,10 +52,11 @@ import tech.streamfusion.planner.FlinkKeyGroupUtils;
 final class OdpsSinkPlan {
   final RowType type;
   final boolean acceptsUpdates;
-  private final OdpsArrowSink writer;
+  private final org.apache.flink.api.connector.sink2.Sink<ArrowBatch> writer;
   private final OdpsWriteOperatorFactoryBuilder tunnel;
   private final Integer parallelism;
   private final Route route;
+  private final OdpsTunnelPartitions groupedUpsert;
   private final String[] requiredFields;
   private final boolean dropNulls;
   private final boolean constrainLength;
@@ -63,10 +65,11 @@ final class OdpsSinkPlan {
   private OdpsSinkPlan(
       RowType type,
       boolean acceptsUpdates,
-      OdpsArrowSink writer,
+      org.apache.flink.api.connector.sink2.Sink<ArrowBatch> writer,
       OdpsWriteOperatorFactoryBuilder tunnel,
       Integer parallelism,
       Route route,
+      OdpsTunnelPartitions groupedUpsert,
       String[] requiredFields,
       boolean dropNulls,
       boolean constrainLength,
@@ -77,6 +80,7 @@ final class OdpsSinkPlan {
     this.tunnel = tunnel;
     this.parallelism = parallelism;
     this.route = route;
+    this.groupedUpsert = groupedUpsert;
     this.requiredFields = requiredFields;
     this.dropNulls = dropNulls;
     this.constrainLength = constrainLength;
@@ -89,6 +93,10 @@ final class OdpsSinkPlan {
 
   boolean usesTunnel() {
     return tunnel != null;
+  }
+
+  boolean usesCheckpointedStorage() {
+    return writer instanceof OdpsTransactionalUpsertSink;
   }
 
   boolean fileCached() {
@@ -183,6 +191,51 @@ final class OdpsSinkPlan {
               .filter(name -> !staticPartition.containsKey(name))
               .collect(java.util.stream.Collectors.toSet());
       String writePartition = OdpsUtils.generatePartition(staticPartition);
+      var identifier =
+          TableIdentifier.of(
+              path.getProjectName(),
+              path.getSchemaName() == null ? "default" : path.getSchemaName(),
+              path.getTableName());
+      Integer parallelism = options.get(OdpsOptions.SINK_PARALLELISM);
+      Materializer materializer =
+          materializedSink == null ? null : Materializer.capture(materializedSink, type);
+      if (coordinated && operation == WriteOperationType.UPSERT) {
+        boolean dynamic = !dynamicPartitions.isEmpty();
+        boolean grouped = dynamic && options.get(OdpsOptions.SINK_GROUP_PARTITION);
+        if ((!grouped && !Integer.valueOf(1).equals(parallelism))
+            || !checkpointedStorageOptions(options)
+            || dynamicPartitions.stream()
+                .anyMatch(
+                    name ->
+                        !type.getTypeAt(type.getFieldNames().indexOf(name))
+                            .is(LogicalTypeRoot.VARCHAR))) {
+          throw new IllegalArgumentException(
+              "Checkpointed MaxCompute Arrow upsert needs one writer per partition");
+        }
+        List<String> primary = table.getPrimaryKey();
+        if (primary == null || primary.isEmpty()) {
+          throw new IllegalArgumentException(
+              "MaxCompute UPSERT requires a backing primary-key table");
+        }
+        var partitioning =
+            dynamic
+                ? new OdpsTunnelPartitions(
+                    type, partitions, writePartition, options.get(OdpsOptions.PARTITION_DEFAULT_VALUE))
+                : null;
+        return new OdpsSinkPlan(
+            type,
+            true,
+            new OdpsTransactionalUpsertSink(
+                connection, options, identifier, type, writePartition, partitioning),
+            null,
+            parallelism,
+            null,
+            grouped ? partitioning : null,
+            requiredFields,
+            dropNulls,
+            constrainLength,
+            materializer);
+      }
       if (coordinated) {
         if (operation != WriteOperationType.INSERT
             || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
@@ -213,7 +266,8 @@ final class OdpsSinkPlan {
             false,
             null,
             tunnel,
-            options.get(OdpsOptions.SINK_PARALLELISM),
+            parallelism,
+            null,
             null,
             requiredFields,
             dropNulls,
@@ -248,11 +302,6 @@ final class OdpsSinkPlan {
                   bucketOnly,
                   dynamicShuffle)
               : null;
-      var identifier =
-          TableIdentifier.of(
-              path.getProjectName(),
-              path.getSchemaName() == null ? "default" : path.getSchemaName(),
-              path.getTableName());
       return new OdpsSinkPlan(
           type,
           operation == WriteOperationType.UPSERT,
@@ -264,15 +313,41 @@ final class OdpsSinkPlan {
               type,
               dynamicPartitions),
           null,
-          options.get(OdpsOptions.SINK_PARALLELISM),
+          parallelism,
           route,
+          null,
           requiredFields,
           dropNulls,
           constrainLength,
-          materializedSink == null ? null : Materializer.capture(materializedSink, type));
+          materializer);
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {
       throw new IllegalArgumentException("Incompatible MaxCompute sink API", incompatible);
     }
+  }
+
+  private static boolean checkpointedStorageOptions(Configuration options) {
+    if (options.get(OdpsOptions.SINK_FILE_CACHED_ENABLE)
+        || options.get(OdpsOptions.SINK_STANDALONE_ENABLE)
+        || options.get(OdpsOptions.SINK_ASYNC_COMMIT_ENABLE)
+        || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
+        || options.getOptional(OdpsOptions.PARTITION_ASSIGNER_CLASS).isPresent()
+        || options.getOptional(OdpsOptions.UPSERT_WRITE_BUCKET_NUM).isPresent()) {
+      return false;
+    }
+    return List.of(
+            OdpsOptions.UPSERT_WRITE_SLOT_NUM,
+            OdpsOptions.UPSERT_WRITER_THREAD_NUM,
+            OdpsOptions.UPSERT_WRITER_CONNECTION_LIMIT,
+            OdpsOptions.UPSERT_WRITER_BUCKET_BUFFER_SIZE,
+            OdpsOptions.UPSERT_WRITER_FLUSH_MAX_RETRIES,
+            OdpsOptions.UPSERT_FLUSH_CONCURRENT,
+            OdpsOptions.UPSERT_COMMIT_THREAD_NUM,
+            OdpsOptions.UPSERT_COMMIT_TIMEOUT,
+            OdpsOptions.UPSERT_NIO_THREAD_NUM,
+            OdpsOptions.UPSERT_MAJOR_COMPACT_ENABLE,
+            OdpsOptions.UPSERT_MAJOR_COMPACT_MIN_COMMITS)
+        .stream()
+        .allMatch(option -> java.util.Objects.equals(options.get(option), option.defaultValue()));
   }
 
   Transformation<?> translate(
@@ -338,26 +413,29 @@ final class OdpsSinkPlan {
           new DataStream<>(environment, routed)
               .partitionCustom(new OdpsBucketRouter.Destination(), ArrowBatch::keyGroup);
     }
+    var grouped = groupedUpsert;
+    if (tunnel != null && tunnel.isGroupPartition() && tunnel.isDynamicPartition()) {
+      grouped =
+          new OdpsTunnelPartitions(
+              type,
+              tunnel.getDataSchema().getPartitionKeys(),
+              tunnel.getPartition(),
+              tunnel.getConf().get(OdpsOptions.PARTITION_DEFAULT_VALUE));
+    }
+    if (grouped != null && (tunnel != null || writers > 1)) {
+      var partitioned =
+          new OneInputTransformation<>(
+              input,
+              "MaxCompute Arrow Partition Router",
+              SimpleOperatorFactory.of(new OdpsTunnelPartitions.Router(grouped, writers)),
+              ArrowBatchTypeInformation.INSTANCE,
+              input.getParallelism(),
+              false);
+      stream =
+          new DataStream<>(environment, partitioned)
+              .partitionCustom(new OdpsBucketRouter.Destination(), ArrowBatch::keyGroup);
+    }
     if (tunnel != null) {
-      if (tunnel.isGroupPartition() && tunnel.isDynamicPartition()) {
-        var partitioning =
-            new OdpsTunnelPartitions(
-                type,
-                tunnel.getDataSchema().getPartitionKeys(),
-                tunnel.getPartition(),
-                tunnel.getConf().get(OdpsOptions.PARTITION_DEFAULT_VALUE));
-        var grouped =
-            new OneInputTransformation<>(
-                input,
-                "MaxCompute Arrow Partition Router",
-                SimpleOperatorFactory.of(new OdpsTunnelPartitions.Router(partitioning, writers)),
-                ArrowBatchTypeInformation.INSTANCE,
-                input.getParallelism(),
-                false);
-        stream =
-            new DataStream<>(environment, grouped)
-                .partitionCustom(new OdpsBucketRouter.Destination(), ArrowBatch::keyGroup);
-      }
       var upload =
           new OneInputTransformation<>(
               stream.getTransformation(),

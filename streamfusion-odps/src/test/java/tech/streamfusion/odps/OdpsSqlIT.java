@@ -150,6 +150,76 @@ class OdpsSqlIT {
   }
 
   @Test
+  void checkpointedArrowUpsertCommitsStaticAndGroupedPartitions() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_input";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,v STRING,ds STRING)");
+      sql(odps, "INSERT INTO " + source + " VALUES (1,'replace','a'),(2,'new','b')");
+      for (boolean grouped : List.of(false, true)) {
+        String target = base + (grouped ? "_grouped" : "_static");
+        String fault = "/__test/faults/" + target;
+        try {
+          sql(
+              odps,
+              "CREATE TABLE " + target + "(id BIGINT NOT NULL,v STRING, PRIMARY KEY(id))"
+                  + " PARTITIONED BY(ds STRING)"
+                  + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+          sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='a')");
+          sql(odps, "INSERT INTO " + target + " PARTITION(ds='a') VALUES (1,'old'),(3,'keep')");
+          control(
+              endpoint,
+              fault,
+              "PUT",
+              "{\"match\":{\"plane\":\"storage\",\"object\":\"write\",\"action\":\"commit\","
+                  + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
+                  + "\"effect\":{\"type\":\"lost_ack\"},\"times\":1,\"ttl_seconds\":60}");
+          var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+          runtime.setParallelism(grouped ? 2 : 1);
+          runtime.enableCheckpointing(150);
+          var tables = StreamTableEnvironment.create(runtime);
+          var planner = NativePlanner.install(tables);
+          tables.executeSql(
+              "CREATE TABLE src(id BIGINT,v STRING,ds STRING) WITH ("
+                  + options(endpoint, source)
+                  + ",'scan.mode'='bounded','splitbatchreadsize'='1')");
+          tables.executeSql(
+              "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
+                  + " PARTITIONED BY(ds) WITH ("
+                  + options(endpoint, target)
+                  + ",'sink.coordinator.enable'='true','sink.operation'='upsert',"
+                  + (grouped
+                      ? "'sink.group-partition.enable'='true','sink.parallelism'='2'"
+                      : "'sink.parallelism'='1'")
+                  + ")");
+          String query = grouped
+              ? "INSERT INTO dst SELECT id,v,ds FROM src"
+              : "INSERT INTO dst PARTITION(ds='a') SELECT id,v FROM src WHERE ds='a'";
+          String plan = tables.explainSql(query);
+          assertArrowPlan(plan, planner.explainSummary());
+          assertTrue(plan.contains("transport=[Checkpointed Storage]"), plan);
+          tables.executeSql(query).await(60, TimeUnit.SECONDS);
+          assertEquals(List.of("1:replace", "3:keep"), readKeyValues(odps, endpoint, target, "a"));
+          if (grouped) {
+            assertEquals(List.of("2:new"), readKeyValues(odps, endpoint, target, "b"));
+          }
+          assertEquals(
+              1,
+              JsonParser.parseString(control(endpoint, fault, "GET", null))
+                  .getAsJsonObject().get("hits").getAsInt());
+        } finally {
+          control(endpoint, fault, "DELETE", null);
+          sql(odps, "DROP TABLE IF EXISTS " + target);
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
   void primaryKeyUpsertRoutesArrowBatchesAcrossWriterSubtasks() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
@@ -192,16 +262,21 @@ class OdpsSqlIT {
 
   @Test
   void primaryKeyUpdatesStayColumnarThroughFlinkMaterialization() throws Exception {
-    comparePrimaryKeyChanges("", List.of("1:11", "2:5"));
+    comparePrimaryKeyChanges("", List.of("1:11", "2:5"), false);
   }
 
   @Test
   void primaryKeyDeletesStayColumnarThroughFlinkMaterialization() throws Exception {
-    comparePrimaryKeyChanges(" HAVING SUM(quantity) < 11", List.of("2:5"));
+    comparePrimaryKeyChanges(" HAVING SUM(quantity) < 11", List.of("2:5"), false);
   }
 
-  private static void comparePrimaryKeyChanges(String having, List<String> expected)
-      throws Exception {
+  @Test
+  void checkpointedUpsertKeepsDeletesInArrow() throws Exception {
+    comparePrimaryKeyChanges(" HAVING SUM(quantity) < 11", List.of("2:5"), true);
+  }
+
+  private static void comparePrimaryKeyChanges(
+      String having, List<String> expected, boolean checkpointed) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -221,6 +296,7 @@ class OdpsSqlIT {
         boolean nativeRun = target.equals(accelerated);
         var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
         runtime.setParallelism(1);
+        if (nativeRun && checkpointed) runtime.enableCheckpointing(150);
         var tables = StreamTableEnvironment.create(runtime);
         tables
             .getConfig()
@@ -234,12 +310,15 @@ class OdpsSqlIT {
         tables.executeSql(
             "CREATE TABLE dst(id BIGINT NOT NULL,total BIGINT,PRIMARY KEY(id) NOT ENFORCED) WITH ("
                 + options(endpoint, target)
-                + ",'sink.coordinator.enable'='false','sink.operation'='upsert')");
+                + ",'sink.coordinator.enable'='"
+                + (nativeRun && checkpointed)
+                + "','sink.parallelism'='1','sink.operation'='upsert')");
         String insert = "INSERT INTO dst SELECT id,SUM(quantity) FROM src GROUP BY id" + having;
         if (nativeRun) {
           String plan = tables.explainSql(insert);
           assertArrowPlan(plan, planner.explainSummary());
           assertTrue(plan.contains("upsertMaterialize=[true]"), plan);
+          if (checkpointed) assertTrue(plan.contains("transport=[Checkpointed Storage]"), plan);
         }
         tables.executeSql(insert).await(60, TimeUnit.SECONDS);
         assertEquals(expected, readKeyValues(odps, endpoint, target));
@@ -565,9 +644,18 @@ class OdpsSqlIT {
 
   private static List<String> readKeyValues(Odps odps, String endpoint, String table)
       throws Exception {
+    return readKeyValues(odps, endpoint, table, null);
+  }
+
+  private static List<String> readKeyValues(
+      Odps odps, String endpoint, String table, String partition) throws Exception {
     var tunnel = new TableTunnel(odps);
     tunnel.setEndpoint(endpoint);
-    var session = tunnel.createDownloadSession("test_project", table);
+    var session =
+        partition == null
+            ? tunnel.createDownloadSession("test_project", table)
+            : tunnel.createDownloadSession(
+                "test_project", table, new PartitionSpec("ds='" + partition + "'"));
     var result = new ArrayList<String>();
     try (var reader = session.openRecordReader(0, session.getRecordCount())) {
       flink.connector.odps.com.aliyun.odps.data.Record row;

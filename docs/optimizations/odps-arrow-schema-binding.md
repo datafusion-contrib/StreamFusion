@@ -78,3 +78,15 @@ partition key after 250 warmup batches. The original router recorded 1,123 alloc
 and 28 CPU samples on grouping stacks. With the direct comparison it recorded two allocation
 samples and three CPU samples. Both versions verified the same partition and original vectors
 for every batch. This probe isolated grouping from Flink and service I/O.
+
+## Checkpointed upsert profile
+
+Two small JDK 17 Flight Recorder runs exercised checkpointed Arrow upserts against the emulator,
+including grouped partitions, a Flink DELETE and a lost commit response. The staged sink stacks
+contained three to six SDK Arrow writer allocation samples and zero samples in the row writer or
+StreamFusion's row/Arrow conversion. Both SQL plans assert the native source and sink and check
+for the absence of conversion operators.
+
+SDK client initialization accounted for most sampled allocations on the checkpointed path.
+Partition writers and committers now open the client on their first nonempty batch or commit.
+This avoids client setup on idle subtasks. The short correctness runs provide stack evidence.

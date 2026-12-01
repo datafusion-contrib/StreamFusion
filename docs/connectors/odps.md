@@ -48,6 +48,17 @@ deletes, and routing parity with the stock partition/bucket selector. Published 
 partitioned primary-key writes through the real-time Storage API. Those writes stay on the
 stock path pending service qualification. The adapter retains the released SDK writer lifecycle.
 
+Coordinated full-row primary-key upserts use checkpointed Arrow Storage batches when each
+partition has one writer. This includes a sink with `'sink.parallelism' = '1'` and grouped
+dynamic string partitions. The latter are shuffled as Arrow batches. Active sessions stage
+updates and deletes per partition. Flink's committer reopens each staged session after the
+checkpoint completes or at bounded end of input without checkpointing. It can repeat the commit
+after a lost response. The emulator tests cover static and grouped dynamic partitions, full-row
+deletes, and lost commit responses. In a separate Java SDK probe, two clients staged Arrow
+streams in the same partition session. Both streams became visible in one commit, and a new
+client replayed that commit with identical results. Flink currently uses one writer per partition
+for this route. [Java SDK Storage sessions](https://aliyun.github.io/aliyun-odps-java-sdk/reference/TableWriteSession/)
+
 Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel writer when
 `'insert.arrow-writer.enable' = 'true'`. Coordinated, standalone and grouped modes retain
 the released connector's session, block and checkpoint lifecycle. Grouped mode sends each
@@ -60,9 +71,10 @@ their partitions and spill cleanup.
 Top-level NOT NULL ERROR and DROP and Flink 1.18's TRIM_PAD length policy apply to batches
 before routing. TRIM_PAD rewrites affected CHAR, VARCHAR, BINARY and VARBINARY vectors.
 Streaming Tunnel's record packs, explicitly selected record writers, coordinated primary-key
-Tunnel upserts, and partial-column mutations use stock execution. The real-time writer has
-the same at-least-once delivery as the released real-time path. SDK IPC serialization, compression and transport allocate their output buffers. The
-Arrow handoff retains compatible arrays, while physical conversion and bucket gathering
+Tunnel upserts outside the checkpointed Storage route, and partial-column mutations use stock
+execution. The real-time writer has the same at-least-once delivery as the released real-time path.
+SDK IPC serialization, compression and transport allocate their output buffers. The Arrow handoff
+retains compatible arrays. Physical conversion and bucket gathering
 allocate only the vectors or outputs they change.
 
 ## Emulator verification
@@ -79,6 +91,11 @@ invocations timed out in both modes. The released artifact predates the
 [coordinated-writer mailbox fix](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/26ee09e).
 The run recorded 255 native MaxCompute source nodes and 81 native sink nodes in successful
 jobs. The harness retains the original assertions and returns failure for this matrix.
+
+
+A focused follow-up on the checkpointed Storage route passed 18 adapter tests and 16 upstream
+partition and upsert cases. The SQL job inventory recorded three successful checkpointed
+Storage jobs with a native source, writer and committer and no row/Arrow transpose operators.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
 Partitioned real-time upsert also requires service validation. See the
