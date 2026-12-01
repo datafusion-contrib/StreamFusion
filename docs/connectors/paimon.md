@@ -91,6 +91,14 @@ and require native Parquet output. See [local append routing](../optimizations/p
 for the job graph and [the complete streaming log-sink benchmark](../benchmarks/paimon-log-sink.md)
 for measured throughput and profiles.
 
+For checkpointed native bucket-unaware append writes on Paimon 2.x, files from writers
+that finish early are assigned to the Flink checkpoint that captures them. The global
+committer publishes the terminal snapshot after a checkpoint covering end-of-input
+completes. This avoids publishing a partial terminal commit that would cause Paimon
+to deduplicate later files under the same identifier. The fix applies to checkpoint
+state produced by the updated sink. A previously published partial snapshot requires
+separate data recovery.
+
 Continuous tails, periodic watermarks and consumer-retention cursors apply to streaming jobs.
 Batch reads retain the other source type, format, option and split-level fallbacks below.
 Batch `INSERT OVERWRITE`, SQL `DELETE`/`UPDATE`, and clustering retain Flink's batch sink and
