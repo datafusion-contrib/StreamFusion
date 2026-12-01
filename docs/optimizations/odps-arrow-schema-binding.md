@@ -469,3 +469,14 @@ allocations on the native reader stack, eight on the Storage writer stack, and
 27 on the Tunnel Arrow writer stack. The sample includes local Flink job
 startup and the jobs using the released record writer. All 27 targeted case
 checks passed in the submitted job graphs.
+
+## Reader, writer and router allocation sample
+
+A 35-second JDK 17 recording during the 70-case adapter run captured 10
+allocation samples on source fetch stacks, 410 on writer stacks and 194 on
+router stacks. The common array-copy allocation sites on writer stacks came from
+the released SDK's HTTP requests, signing and Arrow IPC. Every sampled stack
+with both a row conversion and an ODPS router entered the router from
+`RowDataToArrowOperator.flush` upstream. The sampled connector operations
+received and forwarded Arrow batches. These counts include SDK and Flink
+activity and describe allocation sites.

@@ -7,11 +7,19 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
 import flink.connector.odps.com.aliyun.odps.table.configuration.CompressionCodec;
+import flink.connector.odps.com.aliyun.odps.table.configuration.IncrementalOptions;
 import flink.connector.odps.com.aliyun.odps.table.read.TableReadSessionBuilder;
 import flink.connector.odps.com.aliyun.odps.type.TypeInfoFactory;
+import flink.connector.odps.com.google.gson.JsonParser;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZoneId;
@@ -20,6 +28,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +43,7 @@ import org.apache.arrow.c.CDataDictionaryProvider;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.api.common.eventtime.Watermark;
 import org.apache.flink.api.common.eventtime.WatermarkAlignmentParams;
@@ -54,6 +64,7 @@ import org.apache.flink.odps.source.BatchOdpsSource;
 import org.apache.flink.odps.source.OdpsSplitStrategy;
 import org.apache.flink.odps.source.partition.PartitionEvent;
 import org.apache.flink.odps.source.split.OdpsSourceSplit;
+import org.apache.flink.odps.source.split.OdpsSourceSplitSerializer;
 import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.util.OdpsConf;
 import org.apache.flink.runtime.metrics.groups.InternalSourceReaderMetricGroup;
@@ -79,6 +90,7 @@ import org.apache.flink.table.types.logical.IntType;
 import org.apache.flink.table.types.logical.LocalZonedTimestampType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.types.RowKind;
 import org.apache.flink.util.SimpleUserCodeClassLoader;
 import org.apache.flink.util.UserCodeClassLoader;
 import org.junit.jupiter.api.Test;
@@ -91,12 +103,145 @@ import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.NativeAllocator;
 import tech.streamfusion.operator.NativeSourceRecord;
+import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.operator.WatermarkExpression;
 
 @Timeout(90)
 class OdpsArrowSourceCheckpointIT {
   private static final long WATERMARK_DELAY_MILLIS = 2;
   private static final long SPLIT_BYTES = 256L * 1024 * 1024;
+
+  @ParameterizedTest
+  @ValueSource(strings = {"__meta_op_type", "__operation"})
+  void incrementalOperationStaysWithProjectedPayloadAfterRestore(String operation)
+      throws Exception {
+    var firstResponse = incrementalArrow(operation, 2, 2, 2, 1);
+    var restoredResponse = incrementalArrow(operation, 1, 6);
+    var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    var endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+    var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+    var table = TableIdentifier.of("test_project", "default", "changes");
+    var strategy = OdpsSplitStrategy.BYTE_SIZE;
+    var dataRequests = new ConcurrentLinkedQueue<URI>();
+    var sessionRequest = new AtomicReference<String>();
+    var sessionUri = new AtomicReference<URI>();
+    server.createContext("/api/storage/v1/projects/test_project/schemas/default/tables/changes",
+        exchange -> {
+          try {
+            var uri = exchange.getRequestURI();
+            if (exchange.getRequestMethod().equals("POST") && uri.getPath().endsWith("/sessions")) {
+              sessionUri.set(uri);
+              sessionRequest.set(new String(
+                  exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+              String response = "{\"SessionId\":\"changes-split\",\"SessionStatus\":\"Normal\","
+                  + "\"SessionType\":\"incremental_read\",\"SplitsCount\":1,\"SplitMode\":\"Size\","
+                  + "\"IncrementalReadOptions\":{\"StartVersion\":10,\"EndVersion\":11,\"Mode\":\"cdc\"}}";
+              sendResponse(exchange, "application/json", response.getBytes(StandardCharsets.UTF_8));
+            } else if (exchange.getRequestMethod().equals("GET") && uri.getPath().endsWith("/data")) {
+              dataRequests.add(uri);
+              byte[] response =
+                  uri.getQuery().contains("max_batch_rows=2") ? firstResponse : restoredResponse;
+              sendResponse(exchange, "application/vnd.apache.arrow.stream", response);
+            } else {
+              exchange.sendResponseHeaders(404, -1);
+            }
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+    try {
+      var session = new TableReadSessionBuilder()
+          .identifier(table)
+          .requiredDataColumns(List.of("id"))
+          .withSettings(TableUtils.getEnvironmentSettings(connection))
+          .withSplitOptions(strategy.init(SPLIT_BYTES).withCrossPartition(false).build())
+          .withIncrementalOptions(IncrementalOptions.newBuilder()
+              .startVersion(10L)
+              .endVersion(11L)
+              .withIncrementalMode(IncrementalOptions.IncrementalMode.CDC)
+              .build())
+          .buildIncrementalReadSession();
+      var splits = strategy.getSplits(session.getInputSplitAssigner());
+      assertEquals(1, splits.length);
+      assertTrue(sessionUri.get().getQuery().contains("session_type=incremental_read"));
+      assertEquals("[\"id\"]", JsonParser.parseString(sessionRequest.get())
+          .getAsJsonObject().getAsJsonArray("RequiredDataColumns").toString());
+      var split = new OdpsSourceSplit("test-changes", 0, splits[0], session);
+      var changes = new ArrayList<String>();
+      var output = new BatchOutput(split.getBucketId()) {
+        @Override
+        public void collect(ArrowBatch batch, long timestamp) {
+          try (var root = batch.root(); var throughRust = passThroughRust(root)) {
+            var ids = (BigIntVector) throughRust.getVector(0);
+            var kinds = (TinyIntVector) throughRust.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
+            assertEquals(((BigIntVector) root.getVector(0)).getDataBufferAddress(),
+                ids.getDataBufferAddress());
+            assertEquals(((TinyIntVector) root.getVector(RowDataArrowConverter.ROW_KIND_COLUMN))
+                .getDataBufferAddress(), kinds.getDataBufferAddress());
+            for (int row = 0; row < throughRust.getRowCount(); row++) {
+              changes.add(RowKind.fromByteValue(kinds.get(row)).shortString() + ids.get(row));
+            }
+          }
+        }
+      };
+      OdpsSourceSplit checkpoint;
+      try (var reader = start(source(connection, table, strategy, 2, 6L, false, null), split)) {
+        while (changes.isEmpty()) poll(reader, output);
+        assertEquals(List.of("+I100", "-U101"), changes);
+        checkpoint = reader.snapshotState(1L).get(0);
+        assertEquals(2L, checkpoint.getRecordsToSkip());
+      }
+      var serializer = new OdpsSourceSplitSerializer();
+      var restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(checkpoint));
+      try (var reader = start(source(connection, table, strategy, 6, 6L, false, null), restored)) {
+        while (poll(reader, output) != InputStatus.END_OF_INPUT) {}
+      }
+      assertEquals(List.of("+I100", "-U101", "+U102", "+U103", "-D104", "+I105"), changes);
+      assertEquals(2, dataRequests.size());
+      for (var request : dataRequests) {
+        assertTrue(request.getQuery().contains("session_id=changes-split"), request.toString());
+        assertTrue(request.getQuery().contains("split_index=0"), request.toString());
+        assertFalse(request.getQuery().contains("row_index="), request.toString());
+      }
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  private static byte[] incrementalArrow(String operation, int... sizes) throws IOException {
+    byte[] operations = {2, 16, 8, 32, 4, 2, 4};
+    var bytes = new ByteArrayOutputStream();
+    try (var allocator = new flink.connector.odps.org.apache.arrow.memory.RootAllocator();
+        var root = new flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot(List.of(
+            new flink.connector.odps.org.apache.arrow.vector.BigIntVector("id", allocator),
+            new flink.connector.odps.org.apache.arrow.vector.TinyIntVector(operation, allocator)));
+        var writer = new flink.connector.odps.org.apache.arrow.vector.ipc.ArrowStreamWriter(
+            root, null, bytes)) {
+      var ids = (flink.connector.odps.org.apache.arrow.vector.BigIntVector) root.getVector(0);
+      var kinds = (flink.connector.odps.org.apache.arrow.vector.TinyIntVector) root.getVector(1);
+      writer.start();
+      int offset = 0;
+      for (int size : sizes) {
+        root.allocateNew();
+        for (int row = 0; row < size; row++, offset++) {
+          ids.set(row, 100L + offset);
+          kinds.set(row, operations[offset]);
+        }
+        root.setRowCount(size);
+        writer.writeBatch();
+      }
+      writer.end();
+    }
+    return bytes.toByteArray();
+  }
+
+  private static void sendResponse(HttpExchange exchange, String contentType, byte[] bytes)
+      throws IOException {
+    exchange.getResponseHeaders().set("Content-Type", contentType);
+    exchange.sendResponseHeaders(200, bytes.length);
+    exchange.getResponseBody().write(bytes);
+  }
 
   @Test
   void alignmentHoldsAndResumesBufferedArrowSlices() throws Exception {

@@ -59,6 +59,11 @@ fixture exercises byte-size splits in batch SQL and row-offset splits in streami
 Both native jobs keep Arrow from the source through the append sink.
 Incremental reads, continuous
 discovery and bucket splits stay on the stock path pending service qualification.
+A loopback fixture using the released Java SDK verifies that a projected incremental
+read keeps both supported operation-column layouts aligned with their rows when an
+indexed split resumes with different Arrow batch boundaries and a local row cap.
+The fixture checks the projection in the session request and the payload and change-kind
+buffer addresses after the Rust handoff.
 An emulator snapshot fixture drives the latest-partition reader's epoch events.
 It verifies that switching wakes an idle reader, releases old prefetched batches,
 and resumes the new split from its saved position. The stock
