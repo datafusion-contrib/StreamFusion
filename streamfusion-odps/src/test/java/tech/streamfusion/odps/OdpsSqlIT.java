@@ -450,8 +450,9 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void continuousChangeWindowsResumeAfterTaskFailure(boolean nativeRun) throws Exception {
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void continuousChangeWindowsResumeAfterTaskFailure(boolean nativeRun, boolean fromTimestamp)
+      throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);
     String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -468,11 +469,15 @@ class OdpsSqlIT {
         runtime.setRestartStrategy(RestartStrategies.fixedDelayRestart(1, Time.milliseconds(100)));
         var tables = StreamTableEnvironment.create(runtime);
         if (nativeRun) NativePlanner.install(tables);
+        String timestamp = "2026-01-01 00:00:00.123";
+        String startup = fromTimestamp
+            ? "'scan.mode'='from-timestamp','scan.timestamp'='" + timestamp + "'"
+            : "'scan.mode'='from-snapshot','scan.snapshot-version'='10'";
         tables.executeSql(
             "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
                 + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
                 + options(storage.endpoint(), table)
-                + ",'scan.mode'='from-snapshot','scan.snapshot-version'='10',"
+                + "," + startup + ","
                 + "'scan.incremental.mode'='cdc','continuousDiscoveryInterval'='30 s')");
         var changes = tables.toChangelogStream(
             tables.sqlQuery("SELECT id,quantity+1 FROM src WHERE ds='west'"));
@@ -500,18 +505,29 @@ class OdpsSqlIT {
           assertTrue(probe.failed.get());
           assertEquals(2, storage.dataRequests.stream()
               .filter(uri -> uri.getQuery().contains("session_id=window-12")).count());
-          var starts = new ArrayList<Integer>();
-          for (var session : storage.sessions) {
+          var sessions = List.copyOf(storage.sessions);
+          assertTrue(sessions.size() >= 2);
+          for (var session : sessions) {
             var request = session.request;
             assertEquals("[\"id\",\"quantity\"]",
                 request.getAsJsonArray("RequiredDataColumns").toString());
             var partitions = request.getAsJsonArray("RequiredPartitions");
             assertEquals(1, partitions.size());
             assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
-            starts.add(request.getAsJsonObject("IncrementalReadOptions").get("StartVersion").getAsInt());
           }
-          assertEquals(1, starts.stream().filter(start -> start == 10).count());
-          assertTrue(starts.contains(11));
+          var first = sessions.get(0).request.getAsJsonObject("IncrementalReadOptions");
+          if (fromTimestamp) {
+            assertEquals(timestamp, first.get("StartTimeStamp").getAsString());
+            assertFalse(first.has("StartVersion"), first::toString);
+          } else {
+            assertEquals(10, first.get("StartVersion").getAsInt());
+            assertFalse(first.has("StartTimeStamp"), first::toString);
+          }
+          for (var session : sessions.subList(1, sessions.size())) {
+            var window = session.request.getAsJsonObject("IncrementalReadOptions");
+            assertEquals(11, window.get("StartVersion").getAsInt(), window::toString);
+            assertFalse(window.has("StartTimeStamp"), window::toString);
+          }
         } finally {
           try {
             if (job != null) cancelRunning(job);
@@ -587,8 +603,10 @@ class OdpsSqlIT {
         try (var storage = new OdpsBoundedChangeReadFixture(endpoint, source, mode)) {
           var tables = createSqlTables(false, nativeRun);
           tables.getConfig().set("parallelism.default", "1");
+          String startTimestamp = "2026-01-01 00:00:00.123";
+          String endTimestamp = "2026-01-02 00:00:00.456";
           String window = timestamps
-              ? "'scan.incremental-between-timestamp'='2026-01-01 00:00:00,2026-01-02 00:00:00'"
+              ? "'scan.incremental-between-timestamp'='" + startTimestamp + "," + endTimestamp + "'"
               : "'scan.incremental-between'='10,11'";
           tables.executeSql(
               "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
@@ -624,7 +642,9 @@ class OdpsSqlIT {
             var request = session.getAsJsonObject("IncrementalReadOptions");
             assertTrue(request.get("Mode").getAsString().equalsIgnoreCase(mode), request::toString);
             if (timestamps) {
-              assertTrue(request.has("StartTimeStamp") && request.has("EndTimeStamp"), request::toString);
+              assertEquals(startTimestamp, request.get("StartTimeStamp").getAsString());
+              assertEquals(endTimestamp, request.get("EndTimeStamp").getAsString());
+              assertFalse(request.has("StartVersion") || request.has("EndVersion"), request::toString);
             } else {
               assertEquals(10, request.get("StartVersion").getAsInt());
               assertEquals(11, request.get("EndVersion").getAsInt());

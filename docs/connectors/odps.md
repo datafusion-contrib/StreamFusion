@@ -79,19 +79,21 @@ version discovery, bucket assignment and checkpoint serializers with the Arrow
 reader. Loopback SQL tests cover reading from a snapshot version and starting
 with a full snapshot before following changes. Both verify identical inserts,
 update-before, update-after and deletes and check projection and partition
-pruning across discovery windows. The recovery fixture checkpoints the first
-window, publishes the following window and fails a task when it receives the
-delete. Stock and native Flink restore the checkpoint and deliver the delete
-once. The first window's rows appear once, and the recovered requests
-keep the data projection and partition filter. Live Storage CDC still needs
+pruning across discovery windows. The recovery fixture starts from either a
+version or a timestamp, checkpoints the first window, publishes the next
+window, and fails a task on its delete. Stock and native Flink restore the
+checkpoint and deliver the delete once. The first window's rows appear once.
+After a timestamp start, subsequent requests use the resolved version and
+retain the data projection and partition filter. Live Storage CDC still needs
 qualification.
 Bounded incremental reads accept the connector's version and timestamp windows
 for append and CDC. The Storage request keeps projection and partition pruning.
 An unmodified scan or filter-only batch Calc forwards CDC row kinds. A batch Calc
 that builds new projected rows follows Flink's insert-row convention. The
 uncached Tunnel INSERT writer applies the same insert-only check as the released
-writer before routing batches. The fixed-window Arrow responses are verified
-locally. Live version and timestamp windows still need service qualification.
+writer before routing batches. Local tests verify the fixed-window Arrow
+responses and the exact timestamp bounds in the Storage API request. Live
+version and timestamp windows still need service qualification.
 The opt-in `scan.partition.latest` mode uses the released enumerator's
 partition discovery and version windows with the Arrow reader. Before
 acknowledging a switch, the reader closes the old fetcher and drops unread
@@ -449,9 +451,12 @@ that coverage. [Emulator 1.2.1 release preparation](https://github.com/dingxin-t
 
 `OdpsLiveSqlIT` runs stock and native Flink 1.18.1 against a disposable
 MaxCompute test project. It checks projected append through Storage and Tunnel,
-physical bucket metadata, bounded CDC version windows, continuous version
-discovery, and persisted partitioned real-time upserts. Append and upsert jobs
-also check the submitted graph for native ODPS operators and Arrow continuity.
+physical bucket metadata, bounded CDC windows by version and timestamp,
+continuous startup from both kinds of offsets, and persisted partitioned
+real-time upserts. The timestamp window uses the MaxCompute clock and checks
+that a later committed row only appears in the continuous scan. Append and
+upsert jobs also check the Flink job graph for native ODPS operators and Arrow
+continuity.
 Each invocation creates uniquely named tables with a one-day lifecycle and drops
 them at teardown.
 The CDC checks require a project with the MaxCompute CDC feature enabled.

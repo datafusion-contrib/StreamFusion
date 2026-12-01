@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.aliyun.credentials.api.ICredentials;
 import com.aliyun.credentials.api.ICredentialsProvider;
+import flink.connector.odps.com.aliyun.odps.Instance;
 import flink.connector.odps.com.aliyun.odps.Odps;
 import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import flink.connector.odps.com.aliyun.odps.credentials.Credentials;
@@ -109,24 +110,28 @@ public class OdpsLiveSqlIT {
         assertFalse(rows.hasNext());
       }
 
+      String startTimestamp = service.timestamp();
       service.sql("UPDATE " + service.qualified(table) + " SET quantity=20"
           + " WHERE ds='west' AND id=17");
       service.sql("DELETE FROM " + service.qualified(table) + " WHERE ds='west' AND id=17");
       long end = service.version(table);
       assertTrue(end > start);
-      String scan = "CREATE TABLE changes(" + KEYED_DATA + ",ds STRING,"
+      String endTimestamp = service.timestamp();
+      assertTrue(startTimestamp.compareTo(endTimestamp) < 0);
+      String scan = "(" + KEYED_DATA + ",ds STRING,"
           + "PRIMARY KEY(id) NOT ENFORCED)" + PARTITION_KEYS;
-      bounded.executeSql(scan + service.options(table, "'scan.mode'='incremental',"
-          + "'scan.incremental.mode'='cdc','scan.incremental-between'='" + start + "," + end + "'"));
+      bounded.executeSql("CREATE TABLE changes" + scan + service.options(table,
+          "'scan.mode'='incremental','scan.incremental.mode'='cdc','scan.incremental-between'='"
+              + start + "," + end + "'"));
       String changes = "SELECT id,quantity FROM changes WHERE ds='west'";
       assertSource(bounded, changes, nativeRun);
-      assertEquals(List.of("-U17:10", "+U17:20", "-D17:20"),
-          readChanges(bounded.executeSql(changes), -1));
+      var expected = List.of("-U17:10", "+U17:20", "-D17:20");
+      assertEquals(expected, readChanges(bounded.executeSql(changes), -1));
 
       var continuous = streaming(nativeRun);
-      continuous.executeSql(scan + service.options(table, "'scan.mode'='from-snapshot',"
-          + "'scan.incremental.mode'='cdc','scan.snapshot-version'='" + end + "',"
-          + "'continuousDiscoveryInterval'='30 s'"));
+      continuous.executeSql("CREATE TABLE changes" + scan + service.options(table,
+          "'scan.mode'='from-snapshot','scan.incremental.mode'='cdc','scan.snapshot-version'='"
+              + end + "','continuousDiscoveryInterval'='30 s'"));
       assertSource(continuous, changes, nativeRun);
       var running = continuous.executeSql(changes);
       try {
@@ -134,6 +139,29 @@ public class OdpsLiveSqlIT {
         assertEquals(List.of("+I23:30"), readChanges(running, 1));
       } finally {
         cancelRunning(running);
+      }
+
+      // The insert after the end timestamp must be absent from the bounded scan.
+      bounded.executeSql("CREATE TABLE timed_changes" + scan + service.options(table,
+          "'scan.mode'='incremental','scan.incremental.mode'='cdc',"
+              + "'scan.incremental-between-timestamp'='" + startTimestamp + "," + endTimestamp + "'"));
+      String timedChanges = "SELECT id,quantity FROM timed_changes WHERE ds='west'";
+      assertSource(bounded, timedChanges, nativeRun);
+      assertEquals(expected, readChanges(bounded.executeSql(timedChanges), -1));
+
+      continuous.executeSql("CREATE TABLE timed_changes" + scan + service.options(table,
+          "'scan.mode'='from-timestamp','scan.incremental.mode'='cdc','scan.timestamp'='"
+              + endTimestamp + "','continuousDiscoveryInterval'='30 s'"));
+      assertSource(continuous, timedChanges, nativeRun);
+      var fromTimestamp = continuous.executeSql(timedChanges);
+      try (var rows = fromTimestamp.collect()) {
+        assertTrue(rows.hasNext());
+        assertEquals("+I23:30", changeRecord(rows.next()));
+        service.insert(table, "west", "(29,'unselected',40)");
+        assertTrue(rows.hasNext());
+        assertEquals("+I29:40", changeRecord(rows.next()));
+      } finally {
+        cancelRunning(fromTimestamp);
       }
     }
   }
@@ -207,11 +235,14 @@ public class OdpsLiveSqlIT {
     var captured = new ArrayList<String>();
     try (var rows = result.collect()) {
       while ((limit < 0 || captured.size() < limit) && rows.hasNext()) {
-        Row row = rows.next();
-        captured.add(row.getKind().shortString() + row.getField(0) + ":" + row.getField(1));
+        captured.add(changeRecord(rows.next()));
       }
     }
     return captured;
+  }
+
+  private static String changeRecord(Row row) {
+    return row.getKind().shortString() + row.getField(0) + ":" + row.getField(1);
   }
 
   private static void awaitInsert(TableResult result) throws Exception {
@@ -298,10 +329,21 @@ public class OdpsLiveSqlIT {
           + "," + extra + ")";
     }
 
-    void sql(String statement) throws Exception {
-      SQLTask.run(odps, project, statement, Map.of("odps.namespace.schema", "true",
-          "odps.sql.allow.namespace.schema", "true", "odps.sql.type.system.odps2", "true"), null)
-          .waitForSuccess();
+    Instance sql(String statement) throws Exception {
+      var instance = SQLTask.run(odps, project, statement, Map.of("odps.namespace.schema", "true",
+          "odps.sql.allow.namespace.schema", "true", "odps.sql.type.system.odps2", "true"), null);
+      instance.waitForSuccess();
+      return instance;
+    }
+
+    String timestamp() throws Exception {
+      var rows = SQLTask.getResult(sql(
+          "SELECT TO_CHAR(CURRENT_TIMESTAMP(), 'yyyy-mm-dd hh:mi:ss.ff3')"));
+      assertEquals(1, rows.size());
+      String timestamp = rows.get(0).getString(0);
+      assertNotNull(timestamp, "MaxCompute returned no service timestamp");
+      assertTrue(timestamp.matches("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}"), timestamp);
+      return timestamp;
     }
 
     void addPartitions(String table) throws Exception {

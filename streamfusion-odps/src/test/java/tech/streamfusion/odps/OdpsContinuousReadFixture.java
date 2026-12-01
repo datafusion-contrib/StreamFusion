@@ -93,7 +93,9 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
         boolean snapshot = params.contains("session_type=batch_read");
         String type = snapshot ? "batch_read" : "incremental_read";
         var incremental = request.getAsJsonObject("IncrementalReadOptions");
-        int start = snapshot ? -1 : incremental.get("StartVersion").getAsInt();
+        // A timestamp startup resolves to the first fixture window. Later requests must use versions.
+        int start = snapshot ? -1 : incremental.has("StartTimeStamp") ? 10
+            : incremental.get("StartVersion").getAsInt();
         int version = snapshot ? 11 : start + 1;
         if ((version == 11 && snapshot == startWithSnapshot) || (version == 12 && !snapshot)) {
           sessions.add(new Session(type, request));
