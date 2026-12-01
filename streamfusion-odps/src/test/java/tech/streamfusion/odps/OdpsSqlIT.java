@@ -129,11 +129,9 @@ class OdpsSqlIT {
         boolean nativeRun = target.equals(nativeTarget);
         System.setProperty(setting, Boolean.toString(nativeRun));
         sql(odps, "CREATE TABLE " + target + "(quantity BIGINT)");
-        var tables =
-            TableEnvironment.create(
-                streaming ? EnvironmentSettings.inStreamingMode() : EnvironmentSettings.inBatchMode());
+        var tables = createSqlTables(streaming, nativeRun);
         tables.getConfig().set("parallelism.default", "2");
-        if (nativeRun) NativePlanner.install(tables);
+        if (nativeRun && streaming) NativePlanner.install(tables);
         tables.executeSql(
             "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
                 + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
@@ -180,12 +178,10 @@ class OdpsSqlIT {
         boolean nativeRun = target.equals(accelerated);
         System.setProperty(enabledSetting, Boolean.toString(nativeRun));
         sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY (ds STRING)");
-        var tables =
-            TableEnvironment.create(
-                streaming ? EnvironmentSettings.inStreamingMode() : EnvironmentSettings.inBatchMode());
+        var tables = createSqlTables(streaming, nativeRun);
         tables.getConfig().set("parallelism.default", "2");
         tables.getConfig().set("table.dynamic-table-options.enabled", "true");
-        if (nativeRun) NativePlanner.install(tables);
+        if (nativeRun && streaming) NativePlanner.install(tables);
         tables.executeSql(
             "CREATE CATALOG warehouse WITH ('type'='maxcompute','default-database'='test_project',"
                 + "'odps-conf-dir'='" + conf.toString().replace("'", "''") + "')");
@@ -210,6 +206,15 @@ class OdpsSqlIT {
         sql(odps, "DROP TABLE IF EXISTS " + table);
       }
     }
+  }
+
+  private static TableEnvironment createSqlTables(boolean streaming, boolean nativeRun)
+      throws IOException {
+    if (nativeRun && !streaming) {
+      return NativePlannerTestEnvironment.createBatch(new Configuration());
+    }
+    return TableEnvironment.create(
+        streaming ? EnvironmentSettings.inStreamingMode() : EnvironmentSettings.inBatchMode());
   }
 
   private static void assertOdpsOperators(
