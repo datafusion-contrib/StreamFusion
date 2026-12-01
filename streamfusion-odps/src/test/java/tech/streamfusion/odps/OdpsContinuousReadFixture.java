@@ -34,6 +34,7 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
   private final OdpsWireFixture wire;
   private final AtomicInteger latestVersion = new AtomicInteger(11);
   private final boolean startWithSnapshot;
+  private final boolean advanceOnRead;
   private final byte[] first;
   private final byte[] second;
   final ConcurrentLinkedQueue<Session> sessions = new ConcurrentLinkedQueue<>();
@@ -42,7 +43,19 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
 
   OdpsContinuousReadFixture(String emulator, String table, boolean startWithSnapshot)
       throws IOException {
+    this(emulator, table, startWithSnapshot, true);
+  }
+
+  static OdpsContinuousReadFixture manualDiscovery(String emulator, String table)
+      throws IOException {
+    return new OdpsContinuousReadFixture(emulator, table, false, false);
+  }
+
+  private OdpsContinuousReadFixture(
+      String emulator, String table, boolean startWithSnapshot, boolean advanceOnRead)
+      throws IOException {
     this.startWithSnapshot = startWithSnapshot;
+    this.advanceOnRead = advanceOnRead;
     first = startWithSnapshot
         ? encode(new long[] {10}, new byte[0])
         : encode(new long[] {10, 10, 20}, new byte[] {2, 16, 8});
@@ -58,6 +71,10 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
 
   String endpoint() {
     return wire.endpoint();
+  }
+
+  void publishNextVersion() {
+    latestVersion.set(12);
   }
 
   @Override
@@ -94,7 +111,7 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
           && params.contains("split_index=0")) {
         dataRequests.add(uri);
         if (params.contains("session_id=window-11")) {
-          latestVersion.set(12);
+          if (advanceOnRead) publishNextVersion();
           OdpsWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", first);
           return;
         }

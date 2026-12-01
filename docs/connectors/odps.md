@@ -79,7 +79,12 @@ version discovery, bucket assignment and checkpoint serializers with the Arrow
 reader. Loopback SQL tests cover reading from a snapshot version and starting
 with a full snapshot before following changes. Both verify identical inserts,
 update-before, update-after and deletes and check projection and partition
-pruning across discovery windows. Live Storage CDC still needs qualification.
+pruning across discovery windows. The recovery fixture checkpoints the first
+window, publishes the following window and fails a task when it receives the
+delete. Stock and native Flink restore the checkpoint and deliver the delete
+once. The first window's rows appear once, and the recovered requests
+keep the data projection and partition filter. Live Storage CDC still needs
+qualification.
 Bounded incremental reads accept the connector's version and timestamp windows
 for append and CDC. The Storage request keeps projection and partition pruning.
 An unmodified scan or filter-only batch Calc forwards CDC row kinds. A batch Calc
@@ -405,6 +410,8 @@ concurrent checkpoints reached its 30-second limit in stock Flink. Native
 readback passed in all three probes. Stock parity for these jobs remains unverified.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
+A direct incremental read-session request from the released Java SDK against a
+transactional table returned `UnsupportedOperation` with `unsupported session type`.
 Partitioned real-time upsert also requires service validation. A direct probe
 with the released Java SDK opened both table-wide and explicitly partition-scoped
 real-time sessions. Both rejected the Arrow upsert at flush with

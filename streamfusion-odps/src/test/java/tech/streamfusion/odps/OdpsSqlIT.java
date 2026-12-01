@@ -31,12 +31,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.transformations.SourceTransformation;
 import org.apache.flink.api.common.accumulators.LongCounter;
 import org.apache.flink.api.common.functions.RichMapFunction;
 import org.apache.flink.api.common.restartstrategy.RestartStrategies;
+import org.apache.flink.api.common.state.CheckpointListener;
 import org.apache.flink.api.common.time.Time;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.CheckpointingOptions;
@@ -45,8 +50,12 @@ import org.apache.flink.api.java.typeutils.RowTypeInfo;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.runtime.checkpoint.Checkpoints;
 import org.apache.flink.runtime.jobgraph.SavepointConfigOptions;
+import org.apache.flink.runtime.state.FunctionInitializationContext;
+import org.apache.flink.runtime.state.FunctionSnapshotContext;
 import org.apache.flink.streaming.api.CheckpointingMode;
+import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
+import org.apache.flink.streaming.api.functions.sink.SinkFunction;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
@@ -437,6 +446,127 @@ class OdpsSqlIT {
       }
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void continuousChangeWindowsResumeAfterTaskFailure(boolean nativeRun) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + table
+          + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+          + " PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(odps, "ALTER TABLE " + table + " ADD PARTITION(ds='west') PARTITION(ds='east')");
+      try (var storage = OdpsContinuousReadFixture.manualDiscovery(endpoint, table)) {
+        var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+        runtime.setParallelism(1);
+        runtime.enableCheckpointing(200);
+        runtime.setRestartStrategy(RestartStrategies.fixedDelayRestart(1, Time.milliseconds(100)));
+        var tables = StreamTableEnvironment.create(runtime);
+        if (nativeRun) NativePlanner.install(tables);
+        tables.executeSql(
+            "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                + options(storage.endpoint(), table)
+                + ",'scan.mode'='from-snapshot','scan.snapshot-version'='10',"
+                + "'scan.incremental.mode'='cdc','continuousDiscoveryInterval'='30 s')");
+        var changes = tables.toChangelogStream(
+            tables.sqlQuery("SELECT id,quantity+1 FROM src WHERE ds='west'"));
+        var names = changes.getTransformation().getTransitivePredecessors().stream()
+            .map(org.apache.flink.api.dag.Transformation::getName)
+            .collect(java.util.stream.Collectors.toList());
+        assertEquals(nativeRun, names.contains("NativeOdpsSource"), names.toString());
+        if (nativeRun) {
+          assertFalse(names.stream().anyMatch(name -> name.contains("RowDataToArrow")),
+              names.toString());
+        }
+        var probe = new ContinuousRecoveryProbe();
+        ContinuousRecoverySink.probes.put(table, probe);
+        JobClient job = null;
+        try {
+          changes.addSink(new ContinuousRecoverySink(table)).name("Observe MaxCompute changes");
+          job = runtime.executeAsync("Recover MaxCompute continuous Arrow read");
+          for (String expected : List.of("+I17:11", "-U17:11", "+U17:21")) {
+            assertEquals(expected, probe.rows.poll(20, TimeUnit.SECONDS));
+          }
+          probe.checkpointWithFirstWindow.get(15, TimeUnit.SECONDS);
+          storage.publishNextVersion();
+          assertEquals("-D17:21", probe.rows.poll(50, TimeUnit.SECONDS));
+          assertNull(probe.rows.poll(250, TimeUnit.MILLISECONDS));
+          assertTrue(probe.failed.get());
+          assertEquals(2, storage.dataRequests.stream()
+              .filter(uri -> uri.getQuery().contains("session_id=window-12")).count());
+          var starts = new ArrayList<Integer>();
+          for (var session : storage.sessions) {
+            var request = session.request;
+            assertEquals("[\"id\",\"quantity\"]",
+                request.getAsJsonArray("RequiredDataColumns").toString());
+            var partitions = request.getAsJsonArray("RequiredPartitions");
+            assertEquals(1, partitions.size());
+            assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
+            starts.add(request.getAsJsonObject("IncrementalReadOptions").get("StartVersion").getAsInt());
+          }
+          assertEquals(1, starts.stream().filter(start -> start == 10).count());
+          assertTrue(starts.contains(11));
+        } finally {
+          try {
+            if (job != null) cancelRunning(job);
+          } finally {
+            ContinuousRecoverySink.probes.remove(table);
+          }
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  private static final class ContinuousRecoveryProbe {
+    final LinkedBlockingQueue<String> rows = new LinkedBlockingQueue<>();
+    final CompletableFuture<Long> checkpointWithFirstWindow = new CompletableFuture<>();
+    final AtomicBoolean failed = new AtomicBoolean();
+  }
+
+  private static final class ContinuousRecoverySink
+      implements SinkFunction<Row>, CheckpointedFunction, CheckpointListener {
+    static final Map<String, ContinuousRecoveryProbe> probes = new ConcurrentHashMap<>();
+    private final String id;
+    private int rows;
+    private long firstWindowCheckpoint = -1;
+
+    ContinuousRecoverySink(String id) {
+      this.id = id;
+    }
+
+    @Override
+    public void invoke(Row row, Context context) throws Exception {
+      var probe = probes.get(id);
+      if (row.getKind() == RowKind.DELETE && probe.failed.compareAndSet(false, true)) {
+        throw new IOException("Injected failure while reading the second MaxCompute change window");
+      }
+      rows++;
+      probe.rows.add(changeRecord(row));
+    }
+
+    @Override
+    public void snapshotState(FunctionSnapshotContext context) {
+      if (rows >= 3 && firstWindowCheckpoint < 0) {
+        firstWindowCheckpoint = context.getCheckpointId();
+      }
+    }
+
+    @Override
+    public void initializeState(FunctionInitializationContext context) {}
+
+    @Override
+    public void notifyCheckpointComplete(long checkpointId) {
+      if (firstWindowCheckpoint >= 0 && checkpointId >= firstWindowCheckpoint) {
+        probes.get(id).checkpointWithFirstWindow.complete(checkpointId);
+      }
     }
   }
 

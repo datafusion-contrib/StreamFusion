@@ -626,6 +626,11 @@ cases sampled 35 allocations on the native reader stack and 52 on the native
 writer stack. The tracking deque operates once per batch and the recording
 captured no monitor waits in its handoff operations.
 
+The Flink 1.18.1 continuous recovery test also recorded the projected Arrow
+reader before and after a task failure. JDK 17 Flight Recorder sampled 55
+allocations on the Arrow fetcher stacks and none on row-transpose stacks
+within the fetcher. The fixture uses loopback CDC responses.
+
 ## Partition-only SQL declarations
 
 A loopback probe ran a bounded scan and append with 8,192 rows in two
