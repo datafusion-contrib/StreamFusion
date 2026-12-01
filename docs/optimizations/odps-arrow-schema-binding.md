@@ -108,6 +108,29 @@ and 28 CPU samples on grouping stacks. With the direct comparison it recorded tw
 samples and three CPU samples. Both versions verified the same partition and original vectors
 for every batch. This probe isolated grouping from Flink and service I/O.
 
+For batches that start with a short partition run, the Tunnel router also
+remembers up to eight representative Arrow positions. A repeated key reuses
+its destination ID without decoding a string. The router resolves unfamiliar
+values through the partition spec, which still merges aliased destinations.
+Once the cache is full, eight consecutive misses return the rest of the batch
+to direct partition-spec resolution.
+
+A JDK 17 release diagnostic compared 240 prebuilt batches of 4,096 rows per
+trial, with three warmups and seven measured trials per workload. It checked
+each partition and every routed ID before timing, then consumed the same
+per-destination checksum on each trial. Times cover routing and batch teardown.
+
+| Tunnel partition workload | Previous median (range) | With reused keys (range) |
+| --- | ---: | ---: |
+| Four interleaved UTF-8 destinations | 117.386 ms (115.183–122.482) | 47.641 ms (46.368–51.083) |
+| 64 destinations in consecutive runs | 13.132 ms (13.028–15.184) | 13.440 ms (13.192–17.105) |
+
+JFR recorded 434 allocation samples inside partition-spec construction before
+the change and 29 afterward. The 64-destination control ranges overlap.
+
+Run the diagnostic with `-Dtest=OdpsArrowRouteBenchmark#measureTunnelPartitionKeys`
+and the release benchmark settings below.
+
 ## Contiguous destination slices
 
 The Tunnel partition router and primary-key bucket router number destination

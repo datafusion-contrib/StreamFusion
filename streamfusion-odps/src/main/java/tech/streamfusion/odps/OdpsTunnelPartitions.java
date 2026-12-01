@@ -27,6 +27,8 @@ import tech.streamfusion.operator.NativeSourceRecord;
 /** Groups Tunnel writes by their ODPS partition while retaining Arrow batches. */
 public final class OdpsTunnelPartitions implements Serializable {
   private static final long serialVersionUID = 1L;
+  private static final int REPEATED_KEY_LIMIT = 8;
+  private static final int MAX_CACHE_RUN_ROWS = 8;
 
   private final String prefix;
   private final String defaultPartition;
@@ -72,16 +74,12 @@ public final class OdpsTunnelPartitions implements Serializable {
       var names = new ArrayList<String>();
       names.add(first);
       var destinations = new int[rows];
+      if (row <= MAX_CACHE_RUN_ROWS) {
+        row = routeRepeatedKeys(columns, destinations, groups, names, row);
+      }
       while (row < rows) {
         int end = partitionRunEnd(columns, row, rows);
-        int destination =
-            groups.computeIfAbsent(
-                at(columns, row),
-                key -> {
-                  names.add(key);
-                  return names.size() - 1;
-                });
-        Arrays.fill(destinations, row, end, destination);
+        Arrays.fill(destinations, row, end, destinationOf(groups, names, at(columns, row)));
         row = end;
       }
       if (names.size() == 1) {
@@ -104,6 +102,42 @@ public final class OdpsTunnelPartitions implements Serializable {
     } finally {
       if (!retained) root.close();
     }
+  }
+
+  private int routeRepeatedKeys(
+      BaseVariableWidthVector[] columns, int[] destinations, HashMap<String, Integer> groups,
+      ArrayList<String> names, int row) {
+    var keyRows = new int[REPEATED_KEY_LIMIT];
+    int keyCount = 1;
+    int missesAtCapacity = 0;
+    while (row < destinations.length && missesAtCapacity < keyRows.length) {
+      int end = partitionRunEnd(columns, row, destinations.length);
+      int destination = -1;
+      for (int i = 0; i < keyCount; i++) {
+        int previous = keyRows[i];
+        if (samePartition(columns, previous, row)) {
+          destination = destinations[previous];
+          missesAtCapacity = 0;
+          break;
+        }
+      }
+      if (destination < 0) {
+        destination = destinationOf(groups, names, at(columns, row));
+        if (keyCount < keyRows.length) keyRows[keyCount++] = row;
+        else missesAtCapacity++;
+      }
+      Arrays.fill(destinations, row, end, destination);
+      row = end;
+    }
+    return row;
+  }
+
+  private static int destinationOf(HashMap<String, Integer> groups, ArrayList<String> names, String key) {
+    // The partition spec also merges raw keys that normalize to the same destination.
+    return groups.computeIfAbsent(key, partition -> {
+      names.add(partition);
+      return names.size() - 1;
+    });
   }
 
   private static int partitionRunEnd(BaseVariableWidthVector[] columns, int start, int rows) {

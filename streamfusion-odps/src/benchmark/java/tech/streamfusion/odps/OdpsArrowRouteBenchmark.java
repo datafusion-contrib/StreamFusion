@@ -2,12 +2,21 @@ package tech.streamfusion.odps;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.VarCharType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import tech.streamfusion.operator.NativeAllocator;
@@ -44,6 +53,93 @@ class OdpsArrowRouteBenchmark {
         measure(trial, batch, destinations, gatherFirst);
         measure(trial, batch, destinations, !gatherFirst);
       }
+    }
+  }
+
+  @Test
+  void measureTunnelPartitionKeys() throws IOException {
+    assertEquals("release", Path.of(System.getProperty("java.library.path")).getFileName().toString());
+    var type = RowType.of(
+        new LogicalType[] {new BigIntType(), new VarCharType()}, new String[] {"id", "ds"});
+    var router = new OdpsTunnelPartitions(type, List.of("ds"), "", "missing");
+    try (var allocator = NativeAllocator.SHARED.newChildAllocator(
+            "odps-partition-route-bench", 0, Long.MAX_VALUE);
+        var repeated = partitionInput(allocator, 4, true);
+        var numerous = partitionInput(allocator, 64, false)) {
+      verifyPartitions(router, repeated, 4, true);
+      verifyPartitions(router, numerous, 64, false);
+      for (int trial = -3; trial < 7; trial++) {
+        if (Math.floorMod(trial, 2) == 0) {
+          measurePartitions(router, repeated, 4, trial);
+          measurePartitions(router, numerous, 64, trial);
+        } else {
+          measurePartitions(router, numerous, 64, trial);
+          measurePartitions(router, repeated, 4, trial);
+        }
+      }
+    }
+  }
+
+  private static VectorSchemaRoot partitionInput(
+      BufferAllocator allocator, int keys, boolean interleaved) {
+    var ids = new BigIntVector("id", allocator);
+    var partitions = new VarCharVector("ds", allocator);
+    var root = VectorSchemaRoot.of(ids, partitions);
+    try {
+      byte[][] values = new byte[keys][];
+      for (int key = 0; key < keys; key++) {
+        values[key] = ("k" + key + "-华北").getBytes(StandardCharsets.UTF_8);
+      }
+      root.allocateNew();
+      for (int row = 0; row < ROWS; row++) {
+        ids.setSafe(row, row);
+        partitions.setSafe(row, values[interleaved ? row % keys : row / (ROWS / keys)]);
+      }
+      root.setRowCount(ROWS);
+      return root;
+    } catch (Throwable failure) {
+      root.close();
+      throw failure;
+    }
+  }
+
+  private static void verifyPartitions(
+      OdpsTunnelPartitions router, VectorSchemaRoot input, int keys, boolean interleaved)
+      throws IOException {
+    Map<String, Integer> routes = new HashMap<>();
+    for (int key = 0; key < keys; key++) routes.put("ds='k" + key + "-华北'", key);
+    int[] groups = {0};
+    int rowsPerKey = ROWS / keys;
+    router.group(input.slice(0, ROWS), (name, part) -> {
+      try (part) {
+        int key = routes.get(name);
+        assertEquals(groups[0]++, key);
+        assertEquals(rowsPerKey, part.getRowCount());
+        var ids = (BigIntVector) part.getVector(0);
+        for (int row = 0; row < rowsPerKey; row++) {
+          assertEquals(interleaved ? key + row * keys : key * rowsPerKey + row, ids.get(row));
+        }
+      }
+    });
+    assertEquals(keys, groups[0]);
+  }
+
+  private static void measurePartitions(
+      OdpsTunnelPartitions router, VectorSchemaRoot source, int keys, int trial)
+      throws IOException {
+    long[] checksum = {0};
+    OdpsTunnelPartitions.Output output = (name, part) -> {
+      try (part) {
+        var ids = (BigIntVector) part.getVector(0);
+        checksum[0] += ids.get(0) + ids.get(part.getRowCount() - 1);
+      }
+    };
+    long start = System.nanoTime();
+    for (int i = 0; i < BATCHES; i++) router.group(source.slice(0, ROWS), output);
+    long elapsed = System.nanoTime() - start;
+    assertEquals((ROWS - 1L) * keys * BATCHES, checksum[0]);
+    if (trial >= 0) {
+      System.out.printf(Locale.ROOT, "odps-partitions,%d,%d,%d,%.3f%n", keys, trial, BATCHES, elapsed / 1e6);
     }
   }
 
