@@ -338,6 +338,21 @@ split can leave part of its prefetched spool unread. The recording sampled
 33 allocations on the native reader stack, 24 on the Storage writer stack,
 and two on the Tunnel writer stack.
 
+## Reader shutdown and partition switches
+
+The Flink 1.18.1 reader stops the fetcher on close. The adapter tracks the
+Arrow batches still owned by that reader in one bounded deque. It releases
+those batches at teardown and transfers ownership to Flink as each batch
+is emitted. The spill regressions test both cancellation before the first
+output and cancellation with a retained downstream batch. A latest-partition
+switch regression drives the SDK snapshot reader with epoch events and holds
+the old availability future while the delegate is replaced.
+
+The 10-second JDK 17 diagnostic across 22 focused source, buffer and SQL
+cases sampled 35 allocations on the native reader stack and 52 on the native
+writer stack. The tracking deque operates once per batch and the recording
+captured no monitor waits in its handoff operations.
+
 ## Partition-only SQL declarations
 
 A loopback probe ran a bounded scan and append with 8,192 rows in two

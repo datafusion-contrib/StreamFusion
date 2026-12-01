@@ -42,7 +42,8 @@ final class OdpsLatestPartitionReader implements SourceReader<ArrowBatch, OdpsSo
   private final Set<String> outputSplits = new HashSet<>();
   private SourceReader<ArrowBatch, OdpsSourceSplit> active;
   private ReaderOutput<ArrowBatch> output;
-  private CompletableFuture<Void> registered = new CompletableFuture<>();
+  private CompletableFuture<Void> available = new CompletableFuture<>();
+  private CompletableFuture<Void> observed;
   private long epoch = -1;
 
   OdpsLatestPartitionReader(
@@ -103,7 +104,22 @@ final class OdpsLatestPartitionReader implements SourceReader<ArrowBatch, OdpsSo
 
   @Override
   public CompletableFuture<Void> isAvailable() {
-    return active == null ? registered : active.isAvailable();
+    if (available.isDone()) {
+      available = new CompletableFuture<>();
+      observed = null;
+    }
+    if (active != null) {
+      var next = active.isAvailable();
+      if (observed != next) {
+        observed = next;
+        var waiting = available;
+        next.whenComplete((ignored, failure) -> {
+          if (failure == null) waiting.complete(null);
+          else waiting.completeExceptionally(failure);
+        });
+      }
+    }
+    return available;
   }
 
   @Override
@@ -128,7 +144,8 @@ final class OdpsLatestPartitionReader implements SourceReader<ArrowBatch, OdpsSo
         active = readers.get();
         addCurrent(restored);
         restored.clear();
-        registered.complete(null);
+        // Flink can still be waiting on a future from the retired reader.
+        available.complete(null);
       }
       context.sendSourceEventToCoordinator(new PartitionEvent(PartitionEvent.Kind.READY, epoch));
       if (switchReader) active.start();

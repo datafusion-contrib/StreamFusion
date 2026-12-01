@@ -2,6 +2,7 @@ package tech.streamfusion.odps;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -24,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 import org.apache.arrow.c.ArrowArray;
@@ -50,6 +52,7 @@ import org.apache.flink.odps.schema.OdpsColumn;
 import org.apache.flink.odps.sink.table.TableUtils;
 import org.apache.flink.odps.source.BatchOdpsSource;
 import org.apache.flink.odps.source.OdpsSplitStrategy;
+import org.apache.flink.odps.source.partition.PartitionEvent;
 import org.apache.flink.odps.source.split.OdpsSourceSplit;
 import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.util.OdpsConf;
@@ -87,6 +90,7 @@ import tech.streamfusion.Native;
 import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.NativeAllocator;
+import tech.streamfusion.operator.NativeSourceRecord;
 import tech.streamfusion.operator.WatermarkExpression;
 
 @Timeout(90)
@@ -170,7 +174,8 @@ class OdpsArrowSourceCheckpointIT {
       var source = source(connection, identifier, strategy, 4, null, true, null);
       var output = new BatchOutput(split.getBucketId());
       var offset = new AtomicLong();
-      try (var reader = source.new BatchSplitReader()) {
+      try (var unclaimed = new OdpsArrowSource.UnclaimedBatches();
+          var reader = source.new BatchSplitReader(unclaimed)) {
         reader.handleSplitsChanges(new SplitsAddition<>(List.of(split)));
         var first = reader.fetch();
         assertEquals(split.splitId(), first.nextSplit());
@@ -278,6 +283,117 @@ class OdpsArrowSourceCheckpointIT {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void closingSourceReleasesPrefetchedSpilledArrowBatches(boolean deliverFirst) throws Exception {
+    String endpoint = OdpsSqlIT.endpoint();
+    var odps = OdpsSqlIT.client(endpoint);
+    String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    var directory = Path.of(System.getProperty("java.io.tmpdir"), "odps-sdk-disk-spill-v1");
+    var existing = spillWorkspaces(directory);
+    var delivered = new AtomicReference<ArrowBatch>();
+    try {
+      OdpsSqlIT.sql(odps, "CREATE TABLE " + table + "(id BIGINT)");
+      OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES (100),(20),(30),(40)");
+      var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+      var identifier = TableIdentifier.of("test_project", "default", table);
+      var strategy = OdpsSplitStrategy.BYTE_SIZE;
+      var split = split(connection, identifier, strategy);
+      var source = source(connection, identifier, strategy, spillingSourceOptions(1), null, false, null);
+
+      try (var reader = source.createReader(new ReaderContext())) {
+        reader.start();
+        reader.addSplits(List.of(split));
+        reader.isAvailable().get(10, TimeUnit.SECONDS);
+        assertEquals(existing.size() + 1, spillWorkspaces(directory).size());
+        if (deliverFirst) {
+          var output = new BatchOutput(split.getBucketId()) {
+            @Override
+            public void collect(ArrowBatch batch, long timestamp) {
+              delivered.set(batch);
+            }
+          };
+          reader.pollNext(output);
+          assertNotNull(delivered.get());
+        }
+      }
+      if (deliverFirst) {
+        try (var root = delivered.get().root()) {
+          assertEquals(100L, ((BigIntVector) root.getVector(0)).get(0));
+          assertEquals(existing.size() + 1, spillWorkspaces(directory).size());
+        }
+      }
+      assertEquals(existing, spillWorkspaces(directory));
+    } finally {
+      if (delivered.get() != null) {
+        new NativeSourceRecord(delivered.get(), 0, Long.MIN_VALUE).discardUnclaimed();
+      }
+      OdpsSqlIT.sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  @Test
+  void partitionSwitchWakesIdleReaderAndDiscardsPrefetchedArrow() throws Exception {
+    String endpoint = OdpsSqlIT.endpoint();
+    var odps = OdpsSqlIT.client(endpoint);
+    String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    var directory = Path.of(System.getProperty("java.io.tmpdir"), "odps-sdk-disk-spill-v1");
+    var existing = spillWorkspaces(directory);
+    try {
+      OdpsSqlIT.sql(odps, "CREATE TABLE " + table + "(id BIGINT)");
+      OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES (100),(20),(30),(40)");
+      var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+      var identifier = TableIdentifier.of("test_project", "default", table);
+      var strategy = OdpsSplitStrategy.BYTE_SIZE;
+      var split = split(connection, identifier, strategy);
+      var old = new OdpsSourceSplit(PartitionEvent.prefix(2) + "test", split.getSplitIndex(),
+          split.getSplit(), split.getBatchReadSession());
+      var next = new OdpsSourceSplit(PartitionEvent.prefix(3) + "test", split.getSplitIndex(),
+          split.getSplit(), split.getBatchReadSession(), 1);
+      var options = spillingSourceOptions(1).set(OdpsOptions.SCAN_PARTITION_LATEST, true);
+      var source = source(connection, identifier, strategy, options, null, false, null);
+      var context = new ReaderContext();
+      try (var reader = source.createReader(context)) {
+        reader.start();
+        var registering = reader.isAvailable();
+        assertFalse(registering.isDone());
+        reader.handleSourceEvents(PartitionEvent.switchTo(1));
+        assertTrue(registering.isDone());
+        var waiting = reader.isAvailable();
+        assertFalse(waiting.isDone());
+        reader.handleSourceEvents(PartitionEvent.switchTo(2));
+        assertTrue(waiting.isDone(), "A switch must wake Flink even if the old split reader is idle");
+
+        reader.addSplits(List.of(old));
+        reader.isAvailable().get(10, TimeUnit.SECONDS);
+        assertEquals(existing.size() + 1, spillWorkspaces(directory).size());
+        reader.handleSourceEvents(PartitionEvent.switchTo(3));
+        assertEquals(existing, spillWorkspaces(directory));
+        assertEquals(List.of(1L, 2L, 3L), context.readyEpochs);
+
+        reader.addSplits(List.of(old, next));
+        var output = new BatchOutput(next.getBucketId());
+        while (output.rows.isEmpty()) poll(reader, output);
+        assertEquals(List.of(20L), output.rows);
+        var snapshot = reader.snapshotState(171);
+        assertTrue(snapshot.stream().anyMatch(saved -> saved.splitId().equals(next.splitId())
+            && saved.getRecordsToSkip() == 2));
+        assertTrue(snapshot.stream().anyMatch(saved ->
+            PartitionEvent.isMarker(saved) && PartitionEvent.markerEpoch(saved) == 3));
+      }
+      assertEquals(existing, spillWorkspaces(directory));
+    } finally {
+      OdpsSqlIT.sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  private static Configuration spillingSourceOptions(int batchRows) {
+    return new Configuration()
+        .set(OdpsOptions.SPLIT_BATCH_READ_SIZE, batchRows)
+        .set(OdpsOptions.SCAN_DISK_SPILL_ENABLED, true)
+        .set(OdpsOptions.SCAN_DISK_SPILL_MEMORY_CAPACITY, 0);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void projectedDiskSpillKeepsRetainedBatchesReadableAndCleansUp(boolean limit) throws Exception {
     String endpoint = OdpsSqlIT.endpoint();
     var odps = OdpsSqlIT.client(endpoint);
@@ -295,14 +411,12 @@ class OdpsArrowSourceCheckpointIT {
       var identifier = TableIdentifier.of("test_project", "default", table);
       var strategy = OdpsSplitStrategy.BYTE_SIZE;
       var split = split(connection, identifier, strategy);
-      var options = new Configuration()
-          .set(OdpsOptions.SPLIT_BATCH_READ_SIZE, 4)
-          .set(OdpsOptions.SCAN_DISK_SPILL_ENABLED, true)
-          .set(OdpsOptions.SCAN_DISK_SPILL_MEMORY_CAPACITY, 0);
+      var options = spillingSourceOptions(4);
       var source = source(connection, identifier, strategy, options, limit ? 7L : null, false, null);
       var output = new BatchOutput(split.getBucketId());
       var offset = new AtomicLong();
-      try (var reader = source.new BatchSplitReader()) {
+      try (var unclaimed = new OdpsArrowSource.UnclaimedBatches();
+          var reader = source.new BatchSplitReader(unclaimed)) {
         reader.handleSplitsChanges(new SplitsAddition<>(List.of(split)));
         var records = reader.fetch();
         assertEquals(split.splitId(), records.nextSplit());
@@ -467,6 +581,7 @@ class OdpsArrowSourceCheckpointIT {
   }
 
   private static final class ReaderContext implements SourceReaderContext {
+    private final List<Long> readyEpochs = new ArrayList<>();
     private final Configuration options =
         new Configuration()
             .set(TaskManagerOptions.TASK_OFF_HEAP_MEMORY, MemorySize.ofMebiBytes(128));
@@ -498,7 +613,11 @@ class OdpsArrowSourceCheckpointIT {
     public void sendSplitRequest() {}
 
     @Override
-    public void sendSourceEventToCoordinator(SourceEvent event) {}
+    public void sendSourceEventToCoordinator(SourceEvent event) {
+      if (event instanceof PartitionEvent && ((PartitionEvent) event).kind == PartitionEvent.Kind.READY) {
+        readyEpochs.add(((PartitionEvent) event).epoch);
+      }
+    }
 
     @Override
     public UserCodeClassLoader getUserCodeClassLoader() {
@@ -506,7 +625,7 @@ class OdpsArrowSourceCheckpointIT {
     }
   }
 
-  private static final class BatchOutput
+  private static class BatchOutput
       implements ReaderOutput<ArrowBatch>, PushingAsyncDataInput.DataOutput<ArrowBatch> {
     private final List<Long> rows = new ArrayList<>();
     private final List<Long> watermarks = new ArrayList<>();

@@ -40,6 +40,7 @@ import org.apache.flink.odps.util.OdpsConf;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.util.ExceptionUtils;
 import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.arrow.TimestampAccessor;
 import tech.streamfusion.operator.ArrowBatch;
@@ -202,12 +203,22 @@ public final class OdpsArrowSource<CheckpointT>
   private final class Reader
       extends SingleThreadMultiplexSourceReaderBase<
           NativeSourceRecord, ArrowBatch, OdpsSourceSplit, Cursor> {
+    private final UnclaimedBatches unclaimed;
+
     Reader(
         SourceReaderContext context,
         org.apache.flink.metrics.Counter batches,
         org.apache.flink.metrics.Counter rows) {
+      this(context, batches, rows, new UnclaimedBatches());
+    }
+
+    private Reader(
+        SourceReaderContext context,
+        org.apache.flink.metrics.Counter batches,
+        org.apache.flink.metrics.Counter rows,
+        UnclaimedBatches unclaimed) {
       super(
-          BatchSplitReader::new,
+          () -> new BatchSplitReader(unclaimed),
           (record, output, state) -> {
             long count = record.nextOffset() - state.offset;
             try {
@@ -221,6 +232,14 @@ public final class OdpsArrowSource<CheckpointT>
           },
           context.getConfiguration(),
           context);
+      this.unclaimed = unclaimed;
+    }
+
+    @Override
+    public void close() throws Exception {
+      try (var ignored = unclaimed) {
+        super.close();
+      }
     }
 
     @Override
@@ -270,6 +289,7 @@ public final class OdpsArrowSource<CheckpointT>
       implements org.apache.flink.connector.base.source.reader.splitreader.SplitReader<
           NativeSourceRecord, OdpsSourceSplit> {
     private final ArrayDeque<OdpsSourceSplit> pending = new ArrayDeque<>();
+    private final UnclaimedBatches unclaimed;
     private final Object pauseLock = new Object();
     private final org.apache.arrow.vector.types.pojo.Schema outputLayout =
         ArrowConversion.toArrowSchema(rowType);
@@ -291,6 +311,10 @@ public final class OdpsArrowSource<CheckpointT>
     private boolean wakeRequested; // guarded by pauseLock
     private NativeSourceWatermarks.EventBatch eventBatch;
     private long splitWatermark = Long.MIN_VALUE;
+
+    BatchSplitReader(UnclaimedBatches unclaimed) {
+      this.unclaimed = unclaimed;
+    }
 
     @Override
     public RecordsWithSplitIds<NativeSourceRecord> fetch() throws IOException {
@@ -351,7 +375,8 @@ public final class OdpsArrowSource<CheckpointT>
             return nextEventBatch();
           }
           return BatchRecords.batch(
-              active.splitId(), NativeSourceRecord.fromRoot(root, end, rowtimeIndex, watermarks));
+              active.splitId(), NativeSourceRecord.fromRoot(root, end, rowtimeIndex, watermarks),
+              unclaimed);
         }
       }
       if (restoreOffset > fetched) {
@@ -374,7 +399,7 @@ public final class OdpsArrowSource<CheckpointT>
           throw failure;
         }
       }
-      return BatchRecords.batch(active.splitId(), record);
+      return BatchRecords.batch(active.splitId(), record, unclaimed);
     }
 
     private RecordsWithSplitIds<NativeSourceRecord> finishActive() {
@@ -554,28 +579,69 @@ public final class OdpsArrowSource<CheckpointT>
     }
   }
 
-  /** Flink recycles a queued batch when it closes a reader before emitting that batch. */
+  /** Tracks batches still owned by the fetcher or Flink's queue at reader shutdown. */
+  static final class UnclaimedBatches implements AutoCloseable {
+    private ArrayDeque<NativeSourceRecord> pending = new ArrayDeque<>();
+
+    void add(NativeSourceRecord batch) {
+      synchronized (this) {
+        if (pending != null) {
+          pending.addLast(batch);
+          return;
+        }
+      }
+      batch.discardUnclaimed();
+    }
+
+    synchronized void remove(NativeSourceRecord batch) {
+      if (pending != null) pending.removeFirstOccurrence(batch);
+    }
+
+    @Override
+    public void close() {
+      ArrayDeque<NativeSourceRecord> discarded;
+      synchronized (this) {
+        discarded = pending;
+        pending = null;
+      }
+      if (discarded == null) return;
+      RuntimeException failure = null;
+      for (var batch : discarded) {
+        try {
+          batch.discardUnclaimed();
+        } catch (RuntimeException cleanup) {
+          failure = ExceptionUtils.firstOrSuppressed(cleanup, failure);
+        }
+      }
+      if (failure != null) throw failure;
+    }
+  }
+
   private static final class BatchRecords implements RecordsWithSplitIds<NativeSourceRecord> {
     private final Set<String> finished;
+    private final UnclaimedBatches unclaimed;
     private String split;
     private NativeSourceRecord batch;
 
-    private BatchRecords(String split, NativeSourceRecord batch, Set<String> finished) {
+    private BatchRecords(
+        String split, NativeSourceRecord batch, Set<String> finished, UnclaimedBatches unclaimed) {
       this.split = split;
       this.batch = batch;
       this.finished = finished;
+      this.unclaimed = unclaimed;
     }
 
-    static BatchRecords batch(String split, NativeSourceRecord batch) {
-      return new BatchRecords(split, batch, Set.of());
+    static BatchRecords batch(String split, NativeSourceRecord batch, UnclaimedBatches unclaimed) {
+      unclaimed.add(batch);
+      return new BatchRecords(split, batch, Set.of(), unclaimed);
     }
 
     static BatchRecords empty() {
-      return new BatchRecords(null, null, Set.of());
+      return new BatchRecords(null, null, Set.of(), null);
     }
 
     static BatchRecords finished(String split) {
-      return new BatchRecords(null, null, Set.of(split));
+      return new BatchRecords(null, null, Set.of(split), null);
     }
 
     @Override
@@ -589,6 +655,7 @@ public final class OdpsArrowSource<CheckpointT>
     public NativeSourceRecord nextRecordFromSplit() {
       NativeSourceRecord next = batch;
       batch = null;
+      if (next != null) unclaimed.remove(next);
       return next;
     }
 
@@ -599,10 +666,8 @@ public final class OdpsArrowSource<CheckpointT>
 
     @Override
     public void recycle() {
-      if (batch != null) {
-        batch.discardUnclaimed();
-        batch = null;
-      }
+      var discarded = nextRecordFromSplit();
+      if (discarded != null) discarded.discardUnclaimed();
     }
   }
 }

@@ -44,6 +44,9 @@ and native SQL results. They also hold a value buffer through Rust while the
 split finishes, then check that closing the retained batch removes the spill
 workspace. A byte-size split's background reader can spill rows beyond a
 pushed limit before the consumer reaches the cap.
+Reader teardown releases prefetched batches that Flink has yet to emit. A
+delivered batch remains readable and keeps the SDK buffers alive until its
+consumer releases it.
 
 The reader fills the `bucket_id` and `bucket_time` Arrow vectors after trimming rows
 for a restored offset or a local limit. Their buffers are sized for the emitted batch
@@ -55,7 +58,10 @@ partitioned primary-key tables also match after a committed replacement and dele
 fixture exercises byte-size splits in batch SQL and row-offset splits in streaming SQL.
 Both native jobs keep Arrow from the source through the append sink.
 Incremental reads, continuous
-discovery and bucket splits stay on the stock path pending service qualification. The stock
+discovery and bucket splits stay on the stock path pending service qualification.
+An emulator snapshot fixture drives the latest-partition reader's epoch events.
+It verifies that switching wakes an idle reader, releases old prefetched batches,
+and resumes the new split from its saved position. The stock
 connector rejects lookup joins. Unsupported watermark expressions and physical layouts use the
 stock connector.
 
