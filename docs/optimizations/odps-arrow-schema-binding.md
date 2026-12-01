@@ -109,3 +109,37 @@ allocation samples, and reservation of the next checkpoint session appeared in 8
 No writer or coordinator stack included a row/Arrow transpose. The periodic-input
 fixture maps a Flink sequence to rows before the ODPS sink.
 These counts describe sampled stacks in a correctness run.
+
+## Dynamic partition session profile
+
+A JDK 17 Flight Recorder run covered the static and dynamic checkpoint fixtures,
+including a delayed Storage session reply and a writer restart. The source reader
+appeared in seven allocation samples and one CPU sample. The staged Arrow writer
+appeared in 332 allocation samples and eight CPU samples across both paths. Six
+allocation samples and thirteen thread parks included the writer's session RPC.
+The session RPC only runs when the writer opens a partition stream. Neither the
+native source nor the shared sink stacks included a row/Arrow transpose. The two
+paced recovery inputs use a Flink row source before the Arrow sink. The profile
+includes fault-injection delays and measures sampled stacks during correctness tests.
+
+A separate release-build comparison used 32,768 rows across four dynamic partitions,
+two Flink subtasks, and aligned checkpoints every 700 ms. The query read two data
+columns and one partition column from ODPS, added one to the ID, and upserted into
+a primary-key table. Each trial used a fresh target and checked 8,192 rows in each
+partition. The same job ran with stock Flink, the previous StreamFusion planner
+with the stock ODPS sink, and native Arrow throughout. The trials alternated route
+order after one warmup per route. They include SQL submission and service I/O on an
+Apple M4, JDK 17, and the pinned Linux AMD64 emulator.
+
+| Route | Median | Trial range |
+| --- | ---: | ---: |
+| Stock Flink | 30.285 s | 29.927–30.526 s |
+| Previous StreamFusion planner | 30.242 s | 29.894–31.061 s |
+| Shared Arrow Storage sessions | 11.264 s | 11.236–11.270 s |
+
+The separate profiles recorded 16 Tunnel session-close monitor waits in each
+baseline. In the previous StreamFusion plan, 19 allocation and two CPU samples
+included a row/Arrow transpose. The native profile recorded 61 source and 22 staged
+Arrow writer allocation samples. No row/Arrow transpose appeared in those stacks.
+The writer parked twice on the session RPC. These are sampled stacks from the
+emulator, where the baseline waits include the legacy SDK's session shutdown.

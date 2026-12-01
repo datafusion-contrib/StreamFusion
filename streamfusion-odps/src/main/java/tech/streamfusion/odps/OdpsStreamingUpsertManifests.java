@@ -31,15 +31,22 @@ final class OdpsStreamingUpsertManifests
   static byte[] manifest(
       int subtask, long epoch, long next, Collection<StagedPartition> partitions,
       SimpleVersionedSerializer<StagedPartition> serializer) throws IOException {
-    if (partitions.size() > 1) throw new IOException("Expected one static MaxCompute partition");
     var bytes = new ByteArrayOutputStream();
     try (var out = new DataOutputStream(bytes)) {
       out.writeInt(subtask);
       out.writeLong(epoch);
       out.writeLong(next);
-      if (!partitions.isEmpty()) out.write(serializer.serialize(partitions.iterator().next()));
+      out.writeInt(partitions.size());
+      for (var partition : partitions) writeEntry(out, partition, serializer);
     }
     return bytes.toByteArray();
+  }
+
+  private static void writeEntry(DataOutputStream out, StagedPartition entry,
+      SimpleVersionedSerializer<StagedPartition> serializer) throws IOException {
+    byte[] encoded = serializer.serialize(entry);
+    out.writeInt(encoded.length);
+    out.write(encoded);
   }
 
   @Override
@@ -88,7 +95,7 @@ final class OdpsStreamingUpsertManifests
   final class Writer
       implements StatefulSinkWriter<byte[], byte[]>, PrecommittingSinkWriter<byte[], StagedPartition> {
     private final long[] progress = new long[writers];
-    private final TreeMap<Long, PartitionStreams> pending = new TreeMap<>();
+    private final TreeMap<Long, Map<String, PartitionStreams>> pending = new TreeMap<>();
     private final SimpleVersionedSerializer<StagedPartition> serializer = getCommittableSerializer();
 
     Writer(long initialEpoch) {
@@ -101,12 +108,12 @@ final class OdpsStreamingUpsertManifests
         int subtask = in.readInt();
         long epoch = in.readLong();
         long next = in.readLong();
-        if (subtask < 0 || subtask >= writers || next < epoch) {
+        int count = in.readInt();
+        if (subtask < 0 || subtask >= writers || next < epoch || count < 0) {
           throw new IOException("Invalid MaxCompute writer progress");
         }
         if (next == epoch) {
-          if (in.available() > 0
-              || (progress[subtask] != epoch && progress[subtask] != Long.MAX_VALUE)) {
+          if (count != 0 || (progress[subtask] != epoch && progress[subtask] != Long.MAX_VALUE)) {
             throw new IOException("Invalid MaxCompute writer registration");
           }
           progress[subtask] = epoch;
@@ -116,17 +123,25 @@ final class OdpsStreamingUpsertManifests
           throw new IOException("Unexpected MaxCompute checkpoint epoch for writer " + subtask
               + ": expected " + progress[subtask] + ", received " + epoch);
         }
-        if (in.available() > 0) {
-          add(epoch, serializer.deserialize(serializer.getVersion(), in.readAllBytes()));
-        }
+        for (int i = 0; i < count; i++) add(epoch, readEntry(in, serializer.getVersion()));
         progress[subtask] = next;
       }
     }
 
+    private StagedPartition readEntry(DataInputStream in, int version) throws IOException {
+      int length = in.readInt();
+      if (length <= 0 || length > in.available()) {
+        throw new IOException("Invalid MaxCompute staged manifest length " + length);
+      }
+      return serializer.deserialize(version, in.readNBytes(length));
+    }
+
     private void add(long epoch, StagedPartition entry) throws IOException {
-      var session = pending.computeIfAbsent(epoch, ignored -> new PartitionStreams(entry));
-      if (!session.session.equals(entry.session) || !session.partition.equals(entry.partition)) {
-        throw new IOException("Multiple MaxCompute sessions for epoch " + epoch);
+      var partitions = pending.computeIfAbsent(epoch, ignored -> new TreeMap<>());
+      var session = partitions.computeIfAbsent(entry.partition, ignored -> new PartitionStreams(entry));
+      if (!session.session.equals(entry.session)) {
+        throw new IOException("Multiple MaxCompute sessions for partition " + entry.partition
+            + " in epoch " + epoch);
       }
       for (int i = 0; i < entry.streams.size(); i++) {
         session.streams.merge(entry.streams.get(i), entry.versions.get(i), Math::max);
@@ -138,7 +153,8 @@ final class OdpsStreamingUpsertManifests
       long common = Arrays.stream(progress).min().orElse(Long.MAX_VALUE);
       var ready = pending.headMap(common, false);
       var result = new ArrayList<StagedPartition>(ready.size());
-      ready.forEach((epoch, session) -> result.add(session.staged(epoch)));
+      ready.forEach((epoch, partitions) ->
+          partitions.values().forEach(session -> result.add(session.staged(epoch))));
       ready.clear();
       return result;
     }
@@ -150,11 +166,11 @@ final class OdpsStreamingUpsertManifests
         out.writeInt(progress.length);
         for (long epoch : progress) out.writeLong(epoch);
         out.writeInt(serializer.getVersion());
-        out.writeInt(pending.size());
-        for (var session : pending.entrySet()) {
-          byte[] encoded = serializer.serialize(session.getValue().staged(session.getKey()));
-          out.writeInt(encoded.length);
-          out.write(encoded);
+        out.writeInt(pending.values().stream().mapToInt(Map::size).sum());
+        for (var epoch : pending.entrySet()) {
+          for (var partition : epoch.getValue().values()) {
+            writeEntry(out, partition.staged(epoch.getKey()), serializer);
+          }
         }
       }
       return List.of(bytes.toByteArray());
@@ -178,11 +194,7 @@ final class OdpsStreamingUpsertManifests
           Arrays.fill(progress, Long.MAX_VALUE);
         }
         for (int i = 0; i < count; i++) {
-          int length = in.readInt();
-          if (length <= 0 || length > in.available()) {
-            throw new IOException("Invalid MaxCompute staged manifest length " + length);
-          }
-          var entry = serializer.deserialize(version, in.readNBytes(length));
+          var entry = readEntry(in, version);
           add(entry.epoch, entry);
         }
       }

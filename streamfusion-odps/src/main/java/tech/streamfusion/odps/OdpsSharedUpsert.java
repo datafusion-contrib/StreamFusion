@@ -1,5 +1,6 @@
 package tech.streamfusion.odps;
 
+import flink.connector.odps.com.aliyun.odps.OdpsException;
 import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import flink.connector.odps.com.aliyun.odps.Table;
 import flink.connector.odps.com.aliyun.odps.storage.MaxStorageClient;
@@ -14,19 +15,26 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
-import org.apache.flink.api.common.typeutils.base.LongSerializer;
 import org.apache.flink.api.common.typeinfo.PrimitiveArrayTypeInfo;
+import org.apache.flink.api.common.typeutils.base.LongSerializer;
+import org.apache.flink.api.common.typeutils.base.StringSerializer;
 import org.apache.flink.api.connector.sink2.Committer;
 import org.apache.flink.api.connector.sink2.TwoPhaseCommittingSink;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.runtime.jobgraph.OperatorID;
+import org.apache.flink.runtime.operators.coordination.CoordinationRequest;
+import org.apache.flink.runtime.operators.coordination.CoordinationRequestHandler;
+import org.apache.flink.runtime.operators.coordination.CoordinationResponse;
 import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
 import org.apache.flink.runtime.operators.coordination.OperatorEventGateway;
@@ -43,12 +51,14 @@ import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import org.apache.flink.streaming.api.operators.StreamOperator;
 import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
+import org.apache.flink.streaming.api.operators.collect.CollectCoordinationResponse;
 import org.apache.flink.streaming.api.transformations.OneInputTransformation;
 import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.streaming.api.transformations.StreamExchangeMode;
 import org.apache.flink.streaming.runtime.partitioner.GlobalPartitioner;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.tasks.mailbox.TaskMailbox;
+import org.apache.flink.util.SerializedValue;
 import tech.streamfusion.odps.OdpsTransactionalUpsertSink.StagedPartition;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.TaskOffHeapMemory;
@@ -68,8 +78,8 @@ final class OdpsSharedUpsert {
             PrimitiveArrayTypeInfo.BYTE_PRIMITIVE_ARRAY_TYPE_INFO,
             parallelism,
             true);
-    // Only manifests cross this edge. The blocking exchange makes all successful writer
-    // attempts available before any shared session is published.
+    // Only manifests cross this edge. In batch execution the blocking exchange collects
+    // the successful writer attempts before any shared session is published.
     var manifests =
         new PartitionTransformation<byte[]>(
             writers, new GlobalPartitioner<>(),
@@ -182,6 +192,7 @@ final class OdpsSharedUpsert {
 
     private String session(String partition) throws IOException {
       if (streaming) {
+        if (sink.hasDynamicPartitions()) return requestCheckpointSession(partition);
         while (!leases.containsKey(epoch)) awaitSession();
         return leases.get(epoch);
       }
@@ -190,6 +201,26 @@ final class OdpsSharedUpsert {
         while (!sessions.containsKey(partition)) awaitSession();
       }
       return sessions.get(partition);
+    }
+
+    private String requestCheckpointSession(String partition) throws IOException {
+      var context = getRuntimeContext();
+      var request = new PartitionSessionRequest(
+          partition, epoch, context.getIndexOfThisSubtask(), context.getAttemptNumber());
+      var rpc = getContainingTask().getEnvironment().getOperatorCoordinatorEventGateway();
+      try {
+        // The RPC reply is independent of the checkpoint-gated operator event channel.
+        // The mailbox must not reenter this writer while its first batch is being opened.
+        var response = (CollectCoordinationResponse) rpc.sendRequestToCoordinator(
+            getOperatorID(), new SerializedValue<>(request)).get();
+        return response.getResults(StringSerializer.INSTANCE).get(0);
+      } catch (ExecutionException failure) {
+        throw new IOException(
+            "Opening MaxCompute session for partition " + partition, failure.getCause());
+      } catch (InterruptedException failure) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted awaiting a MaxCompute session", failure);
+      }
     }
 
     private void awaitSession() throws IOException {
@@ -285,6 +316,20 @@ final class OdpsSharedUpsert {
     }
   }
 
+  private static final class PartitionSessionRequest implements CoordinationRequest {
+    private final String partition;
+    private final long epoch;
+    private final int subtask;
+    private final int attempt;
+
+    PartitionSessionRequest(String partition, long epoch, int subtask, int attempt) {
+      this.partition = partition;
+      this.epoch = epoch;
+      this.subtask = subtask;
+      this.attempt = attempt;
+    }
+  }
+
   private static final class CheckpointSession implements OperatorEvent {
     final long epoch;
     final String id;
@@ -333,13 +378,16 @@ final class OdpsSharedUpsert {
   }
 
   private static class SessionCoordinator implements OperatorCoordinator {
+    private static final int PARTITION_CACHE_CAPACITY = 1024;
+
     final OdpsTransactionalUpsertSink sink;
     final Context context;
     final Map<Integer, Map<Integer, SubtaskGateway>> gateways = new HashMap<>();
     // Session and SDK resources are confined to the executor.
     private final Map<String, String> sessions = new HashMap<>();
+    private final Map<String, Boolean> createdPartitions = new LinkedHashMap<>(16, 0.75f, true);
     ExecutorService executor;
-    MaxStorageClient client;
+    private MaxStorageClient client;
     private Table table;
 
     SessionCoordinator(OdpsTransactionalUpsertSink sink, Context context) {
@@ -366,12 +414,7 @@ final class OdpsSharedUpsert {
         try {
           id = sessions.get(request.partition);
           if (id == null) {
-            if (client == null) client = sink.createClient();
-            if (sink.hasDynamicPartitions()) {
-              if (table == null) table = sink.targetTable();
-              table.createPartition(new PartitionSpec(request.partition), true);
-            }
-            id = sink.session(client, request.partition).build().getId();
+            id = createSession(request.partition).getId();
             sessions.put(request.partition, id);
           }
         } catch (Exception failure) {
@@ -381,6 +424,21 @@ final class OdpsSharedUpsert {
         // A writer attempt may have been replaced while ODPS was allocating the session.
         gateway.sendEvent(new SessionAssigned(request.partition, id));
       });
+    }
+
+    final TableWriteSession createSession(String partition) throws OdpsException {
+      if (client == null) client = sink.createClient();
+      if (sink.hasDynamicPartitions() && createdPartitions.get(partition) == null) {
+        if (table == null) table = sink.targetTable();
+        table.createPartition(new PartitionSpec(partition), true);
+        createdPartitions.put(partition, Boolean.TRUE);
+        if (createdPartitions.size() > PARTITION_CACHE_CAPACITY) {
+          var oldest = createdPartitions.keySet().iterator();
+          oldest.next();
+          oldest.remove();
+        }
+      }
+      return sink.session(client, partition).build();
     }
 
     @Override
@@ -424,8 +482,9 @@ final class OdpsSharedUpsert {
     }
   }
 
-  /** Prepares the next session before Flink closes its coordinator event gates. */
-  private static final class StreamingSessions extends SessionCoordinator {
+  /** Shares partition sessions across writers within each checkpoint epoch. */
+  private static final class StreamingSessions extends SessionCoordinator
+      implements CoordinationRequestHandler {
     private static final org.slf4j.Logger LOG =
         org.slf4j.LoggerFactory.getLogger(StreamingSessions.class);
 
@@ -449,15 +508,18 @@ final class OdpsSharedUpsert {
     public void executionAttemptReady(int subtask, int attempt, SubtaskGateway gateway) {
       super.executionAttemptReady(subtask, attempt, gateway);
       resettingSubtasks = false;
+      if (sink.hasDynamicPartitions()) return;
       long first = firstEpoch;
       executor.execute(() -> {
         try {
           // Initialization and restoration need the current epoch before consuming any input.
-          reserve(first);
+          String partition = sink.staticPartition();
+          reserve(first, partition);
           for (var entry : leases.entrySet()) {
-            gateway.sendEvent(new CheckpointSession(entry.getKey(), entry.getValue().session.getId()));
+            var session = entry.getValue().sessions.get(partition);
+            gateway.sendEvent(new CheckpointSession(entry.getKey(), session.getId()));
           }
-        } catch (RuntimeException failure) {
+        } catch (Exception failure) {
           context.failJob(new IOException("Opening initial MaxCompute Storage session", failure));
         }
       });
@@ -465,6 +527,10 @@ final class OdpsSharedUpsert {
 
     @Override
     public void checkpointCoordinator(long checkpoint, CompletableFuture<byte[]> result) {
+      if (sink.hasDynamicPartitions()) {
+        result.complete(new byte[0]);
+        return;
+      }
       var targets = new HashMap<Integer, SubtaskGateway>();
       gateways.forEach((subtask, attempts) ->
           attempts.values().forEach(gateway -> targets.put(subtask, gateway)));
@@ -473,9 +539,9 @@ final class OdpsSharedUpsert {
           var sends = new ArrayList<CompletableFuture<?>>();
           for (var target : targets.entrySet()) {
             if (progress[target.getKey()] != Long.MAX_VALUE) {
-              var lease = reserve(checkpoint);
+              var session = reserve(checkpoint, sink.staticPartition());
               sends.add(target.getValue().sendEvent(new CheckpointSession(
-                  checkpoint, lease.session.getId())));
+                  checkpoint, session.getId())));
             }
           }
           // This completes before the holder gates events and starts propagating the barrier.
@@ -484,17 +550,47 @@ final class OdpsSharedUpsert {
                 if (failure == null) result.complete(new byte[0]);
                 else result.completeExceptionally(failure);
               });
-        } catch (RuntimeException failure) {
+        } catch (Exception failure) {
           result.completeExceptionally(failure);
         }
       });
     }
 
-    private Lease reserve(long epoch) {
-      return leases.computeIfAbsent(epoch, ignored -> {
-        if (client == null) client = sink.createClient();
-        return new Lease(sink.session(client, sink.staticPartition()).build());
-      });
+    @Override
+    public CompletableFuture<CoordinationResponse> handleCoordinationRequest(
+        CoordinationRequest event) {
+      if (!(event instanceof PartitionSessionRequest) || !sink.hasDynamicPartitions()) {
+        return CompletableFuture.failedFuture(new IOException("Unexpected MaxCompute session request"));
+      }
+      var request = (PartitionSessionRequest) event;
+      if (!gateways.getOrDefault(request.subtask, Map.of()).containsKey(request.attempt)) {
+        return CompletableFuture.failedFuture(new IOException("Inactive MaxCompute writer attempt"));
+      }
+      return CompletableFuture.supplyAsync(() -> {
+        try {
+          if (request.epoch < progress[request.subtask]) {
+            throw new IOException("Expired MaxCompute writer epoch " + request.epoch);
+          }
+          var session = reserve(request.epoch, request.partition);
+          var payload = new DataOutputSerializer(64);
+          StringSerializer.INSTANCE.serialize(session.getId(), payload);
+          // The RPC transport decodes responses before switching to the job classloader.
+          return new CollectCoordinationResponse(
+              "maxcompute-write-session", 0, List.of(payload.getCopyOfBuffer()));
+        } catch (OdpsException | IOException failure) {
+          throw new CompletionException(failure);
+        }
+      }, executor);
+    }
+
+    private TableWriteSession reserve(long epoch, String partition) throws OdpsException {
+      var lease = leases.computeIfAbsent(epoch, ignored -> new Lease());
+      var session = lease.sessions.get(partition);
+      if (session == null) {
+        session = createSession(partition);
+        lease.sessions.put(partition, session);
+      }
+      return session;
     }
 
     @Override
@@ -563,20 +659,18 @@ final class OdpsSharedUpsert {
     }
 
     private void abort(Lease lease) {
-      try {
-        lease.session.abort();
-      } catch (RuntimeException failure) {
-        LOG.warn("Could not discard MaxCompute session {}", lease.session.getId(), failure);
+      for (var session : lease.sessions.values()) {
+        try {
+          session.abort();
+        } catch (RuntimeException failure) {
+          LOG.warn("Could not discard MaxCompute session {}", session.getId(), failure);
+        }
       }
     }
 
     private static final class Lease {
-      final TableWriteSession session;
+      final Map<String, TableWriteSession> sessions = new HashMap<>();
       boolean used;
-
-      Lease(TableWriteSession session) {
-        this.session = session;
-      }
     }
   }
 

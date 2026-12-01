@@ -57,6 +57,33 @@ class OdpsCheckpointManifestTest {
     assertEquals("restored", restored.prepareCommit().iterator().next().session);
   }
 
+  @Test
+  void restoresMultiplePartitionManifestsInEpochOrder() throws Exception {
+    var sink = sink();
+    var manifestSink = new OdpsStreamingUpsertManifests(sink, 2);
+    var writer = manifestSink.new Writer(0);
+    var serializer = sink.getCommittableSerializer();
+    var firstA = new StagedPartition("ds=a", "first-a", List.of("left"), List.of(1L));
+    var firstB = new StagedPartition("ds=b", "first-b", List.of("left"), List.of(1L));
+    var secondA = new StagedPartition("ds=a", "second-a", List.of("left"), List.of(2L));
+    var anotherB = new StagedPartition("ds=b", "first-b", List.of("right"), List.of(1L));
+
+    writer.write(OdpsStreamingUpsertManifests.manifest(
+        0, 0, 1, List.of(firstB, firstA), serializer), null);
+    writer.write(OdpsStreamingUpsertManifests.manifest(
+        0, 1, 3, List.of(secondA), serializer), null);
+    writer.write(OdpsStreamingUpsertManifests.manifest(
+        1, 0, 3, List.of(anotherB), serializer), null);
+
+    var restored = manifestSink.new Writer(3);
+    restored.restore(writer.snapshotState(3).get(0), 3);
+    var ready = List.copyOf(restored.prepareCommit());
+    assertEquals(List.of("first-a", "first-b", "second-a"),
+        ready.stream().map(entry -> entry.session).collect(java.util.stream.Collectors.toList()));
+    assertEquals(List.of("left", "right"), ready.get(1).streams);
+    assertEquals(1, ready.get(2).epoch);
+  }
+
   private static OdpsTransactionalUpsertSink sink() {
     return new OdpsTransactionalUpsertSink(
         new OdpsConf("", "", "", "test"),

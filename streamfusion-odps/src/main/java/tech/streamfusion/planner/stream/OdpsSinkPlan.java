@@ -221,7 +221,7 @@ final class OdpsSinkPlan {
         Sharing sharing = Sharing.LOCAL;
         if (share && !groupPartitions && node instanceof BatchPhysicalSink) {
           sharing = Sharing.BATCH;
-        } else if (share && !groupPartitions && !dynamic && alignedExactlyOnce) {
+        } else if (share && !groupPartitions && alignedExactlyOnce) {
           sharing = Sharing.STREAMING;
         }
         if ((share && sharing == Sharing.LOCAL)
@@ -232,7 +232,7 @@ final class OdpsSinkPlan {
                         !type.getTypeAt(type.getFieldNames().indexOf(name))
                             .is(LogicalTypeRoot.VARCHAR))) {
           throw new IllegalArgumentException(
-              "Checkpointed MaxCompute Arrow upsert needs one writer per partition");
+              "Unsupported checkpoint or partition configuration for MaxCompute Arrow upsert");
         }
         List<String> primary = table.getPrimaryKey();
         if (primary == null || primary.isEmpty()) {

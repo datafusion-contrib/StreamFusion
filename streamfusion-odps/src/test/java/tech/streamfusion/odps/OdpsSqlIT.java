@@ -227,32 +227,48 @@ class OdpsSqlIT {
 
   @Test
   void batchUpsertSharesOneCommitAcrossBucketWriters() throws Exception {
-    checkSharedUpsert(false, false);
+    checkSharedUpsert(false, false, List.of(false, true));
   }
 
   @Test
   void batchUpsertRecoversOneFailedWriterAttempt() throws Exception {
-    checkSharedUpsert(true, false);
+    checkSharedUpsert(true, false, List.of(false));
   }
 
   @Test
   void streamingUpsertSharesSessionAcrossStaticPartitionWriters() throws Exception {
-    checkSharedUpsert(false, true);
+    checkSharedUpsert(false, true, List.of(false));
+  }
+
+  @Test
+  void streamingUpsertSharesSessionAcrossDynamicPartitionWriters() throws Exception {
+    checkSharedUpsert(false, true, List.of(true));
   }
 
   @Test
   void streamingUpsertRestoresAfterPublishingEarlierCheckpoints() throws Exception {
+    checkStreamingUpsertRecovery(false);
+  }
+
+  @Test
+  void streamingUpsertRestoresWithLateDynamicPartitions() throws Exception {
+    checkStreamingUpsertRecovery(true);
+  }
+
+  private static void checkStreamingUpsertRecovery(boolean dynamic) throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
     String commitFault = "/__test/faults/" + target + "_commit";
     String writeFault = "/__test/faults/" + target + "_write";
+    String sessionFault = "/__test/faults/" + target + "_session";
     org.apache.flink.core.execution.JobClient job = null;
     boolean completed = false;
     try {
       sql(
           odps,
           "CREATE TABLE " + target + "(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id))"
+              + (dynamic ? " PARTITIONED BY(ds STRING)" : "")
               + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
       String match = "\"plane\":\"storage\",\"object\":\"write\",\"project\":\"test_project\",\"table\":\"" + target + "\"";
       control(
@@ -261,6 +277,14 @@ class OdpsSqlIT {
           "PUT",
           "{\"match\":{" + match + ",\"action\":\"commit\"},"
               + "\"effect\":{\"type\":\"delay\",\"delay_ms\":1},\"times\":100,\"ttl_seconds\":60}");
+      if (dynamic) {
+        control(
+            endpoint,
+            sessionFault,
+            "PUT",
+            "{\"match\":{" + match + ",\"action\":\"create_session\"},"
+                + "\"effect\":{\"type\":\"delay\",\"delay_ms\":550},\"times\":2,\"ttl_seconds\":60}");
+      }
       var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
       runtime.setParallelism(2);
       runtime.enableCheckpointing(250);
@@ -271,15 +295,19 @@ class OdpsSqlIT {
       var input = runtime.fromSequence(1, rows)
           .map(id -> {
             Thread.sleep(170);
-            return Row.of(id, Long.toString(id));
+            return Row.of(id, Long.toString(id), latePartition(id) ? "late" : "early");
           })
-          .returns(Types.ROW_NAMED(new String[] {"id", "v"}, Types.LONG, Types.STRING));
+          .returns(Types.ROW_NAMED(
+              new String[] {"id", "v", "ds"}, Types.LONG, Types.STRING, Types.STRING));
       tables.createTemporaryView("src", tables.fromDataStream(input));
       tables.executeSql(
-          "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id) NOT ENFORCED) WITH ("
-              + options(endpoint, target)
+          "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,"
+              + (dynamic ? "ds STRING," : "")
+              + "PRIMARY KEY(id) NOT ENFORCED)"
+              + (dynamic ? " PARTITIONED BY(ds)" : "")
+              + " WITH (" + options(endpoint, target)
               + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2')");
-      String query = "INSERT INTO dst SELECT id,v FROM src";
+      String query = "INSERT INTO dst SELECT id,v" + (dynamic ? ",ds" : "") + " FROM src";
       String plan = tables.explainSql(query);
       assertTrue(plan.contains("sharedSessions=[true]"), plan);
       var result = tables.executeSql(query);
@@ -289,7 +317,7 @@ class OdpsSqlIT {
         Thread.sleep(50);
       }
       assertTrue(faultHits(endpoint, commitFault) >= 2, "Streaming checkpoint commits did not start");
-      var published = readKeyValues(odps, endpoint, target);
+      var published = readKeyValues(odps, endpoint, target, dynamic ? "early" : null);
       assertTrue(!published.isEmpty() && published.size() < rows,
           "The first checkpoints must publish rows during input");
       control(
@@ -303,9 +331,17 @@ class OdpsSqlIT {
       completed = true;
       assertEquals(1, faultHits(endpoint, writeFault));
       var expected = new ArrayList<String>();
-      for (int i = 1; i <= rows; i++) expected.add(i + ":" + i);
+      var late = new ArrayList<String>();
+      for (int i = 1; i <= rows; i++) {
+        (dynamic && latePartition(i) ? late : expected).add(i + ":" + i);
+      }
       expected.sort(String::compareTo);
-      assertEquals(expected, readKeyValues(odps, endpoint, target));
+      assertEquals(expected, readKeyValues(odps, endpoint, target, dynamic ? "early" : null));
+      if (dynamic) {
+        assertEquals(2, faultHits(endpoint, sessionFault));
+        late.sort(String::compareTo);
+        assertEquals(late, readKeyValues(odps, endpoint, target, "late"));
+      }
     } finally {
       if (job != null && !completed) {
         try {
@@ -316,10 +352,15 @@ class OdpsSqlIT {
           // The job client closes its local MiniCluster when the job terminates.
         }
       }
+      if (dynamic) control(endpoint, sessionFault, "DELETE", null);
       control(endpoint, commitFault, "DELETE", null);
       control(endpoint, writeFault, "DELETE", null);
       sql(odps, "DROP TABLE IF EXISTS " + target);
     }
+  }
+
+  private static boolean latePartition(long id) {
+    return (id - 1) % 28 >= 14;
   }
 
   private static int faultHits(String endpoint, String path) throws Exception {
@@ -327,7 +368,8 @@ class OdpsSqlIT {
         .getAsJsonObject().get("hits").getAsInt();
   }
 
-  private static void checkSharedUpsert(boolean recover, boolean streaming) throws Exception {
+  private static void checkSharedUpsert(boolean recover, boolean streaming, List<Boolean> partitions)
+      throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -346,7 +388,7 @@ class OdpsSqlIT {
       expected.sort(String::compareTo);
       sql(odps, "INSERT INTO " + source + " PARTITION(ds='a') VALUES " + String.join(",", inputA));
       sql(odps, "INSERT INTO " + source + " PARTITION(ds='b') VALUES " + String.join(",", inputB));
-      for (boolean dynamic : recover || streaming ? List.of(false) : List.of(false, true)) {
+      for (boolean dynamic : partitions) {
         String target = base + (dynamic ? "_dynamic" : "_static");
         String fault = "/__test/faults/" + target;
         try {
@@ -433,8 +475,9 @@ class OdpsSqlIT {
                 JsonParser.parseString(control(endpoint, fault + "_write", "GET", null))
                     .getAsJsonObject().get("hits").getAsInt());
           } else {
-            if (streaming) assertTrue(openedWriters >= 2);
-            else assertEquals(dynamic ? 4 : 2, openedWriters);
+            int expectedWriters = dynamic ? 4 : 2;
+            if (streaming) assertTrue(openedWriters >= expectedWriters);
+            else assertEquals(expectedWriters, openedWriters);
           }
           assertEquals(
               1,
