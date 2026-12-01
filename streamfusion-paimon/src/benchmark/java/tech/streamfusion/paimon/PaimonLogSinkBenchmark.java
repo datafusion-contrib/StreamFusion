@@ -203,7 +203,7 @@ class PaimonLogSinkBenchmark {
         }
       }
     }
-    assertEquals(ROWS, seen.cardinality());
+    assertEquals(ROWS, seen.cardinality(), () -> "first missing input ID " + seen.nextClearBit(0));
     long files = 0;
     long fileBytes = 0;
     try (var paths = Files.walk(output)) {

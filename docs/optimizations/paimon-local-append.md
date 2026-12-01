@@ -4,9 +4,7 @@ Bucket-unaware append tables have no key-to-writer ownership requirement. Releas
 default append topology writes locally when input and writer parallelism match. StreamFusion
 preserves that behavior by feeding partition-grouped Arrow batches directly to the native writer.
 It avoids row/channel reassignment, a custom network edge, and its channel-stripping map.
-The bucket router reuses the input's Arrow buffers when all rows route to one destination.
 The Parquet encoder borrows a whole input batch directly and slices only partial row ranges.
-These shortcuts use the existing Arrow handoff and Paimon writer and checkpoint lifecycle.
 
 Changing `sink.parallelism` still uses the row-level round-robin path. Its router inherits the
 input parallelism, while the custom shuffle targets the configured writers. Explicit hash and
