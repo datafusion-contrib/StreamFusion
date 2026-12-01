@@ -194,6 +194,22 @@ A JDK 17 recording across 25 focused checks sampled 100 reader allocations,
 the cached writer. No sample on those writer stacks included the slice method.
 The run included startup, the delayed 10,032-row Tunnel upload and nested types.
 
+## Partitioned real-time writes
+
+A release-build Flink 1.18.1 SQL pipeline read 8,192 rows from the
+emulator and sent them to two Storage writers. The receiver decoded
+the SDK's compressed Arrow IPC and verified every key, value, partition
+and operation. The native submission kept Arrow batches through
+partition and bucket routing and into the writer. The previous mixed
+plan converted the native scan to rows before the stock writer.
+
+After one warmup and three alternating trials per route, whole-job
+medians were 408 ms for stock Flink (404–427 ms), 416 ms for the Arrow
+source with the stock writer (393–428 ms), and 412 ms for the native
+source and sink (408–417 ms). The native JFR trial sampled the Storage
+writer and no row conversion operators. The local receiver acknowledged
+the writes. Persisted mutations and service throughput require live tests.
+
 ## Checkpointed upsert profile
 
 Two small JDK 17 Flight Recorder runs exercised checkpointed Arrow upserts against the emulator,

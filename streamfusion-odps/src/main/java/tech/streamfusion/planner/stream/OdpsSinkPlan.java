@@ -326,9 +326,10 @@ final class OdpsSinkPlan {
       }
       var primary = table.getPrimaryKey();
       boolean primaryKeyTable = primary != null && !primary.isEmpty();
-      if (primaryKeyTable && !partitions.isEmpty()) {
+      if (primaryKeyTable && dynamicPartitions.stream().anyMatch(
+          name -> !type.getTypeAt(type.getFieldNames().indexOf(name)).is(LogicalTypeRoot.VARCHAR))) {
         throw new IllegalArgumentException(
-            "Partitioned MaxCompute primary-key writes have no verified Arrow route");
+            "MaxCompute real-time primary-key writes require string dynamic partitions");
       }
       if (operation == WriteOperationType.UPSERT && !primaryKeyTable) {
         throw new IllegalArgumentException(

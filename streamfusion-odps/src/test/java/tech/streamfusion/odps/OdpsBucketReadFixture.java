@@ -19,14 +19,14 @@ final class OdpsBucketReadFixture implements AutoCloseable {
           + "\"SplitBucketId\":[3,2],\"RecordCount\":4}";
   final ConcurrentLinkedQueue<JsonObject> sessions = new ConcurrentLinkedQueue<>();
   final ConcurrentLinkedQueue<URI> dataRequests = new ConcurrentLinkedQueue<>();
-  private final OdpsReadWireFixture wire;
+  private final OdpsWireFixture wire;
   private final byte[][] batches;
   private final byte[][] singleRowBatches;
 
   OdpsBucketReadFixture(String emulator, String table, String field) throws IOException {
     this.batches = new byte[][] {arrow(field, 2, 10, 20), arrow(field, 2, 30, 40)};
     this.singleRowBatches = new byte[][] {arrow(field, 1, 10, 20), arrow(field, 1, 30, 40)};
-    wire = new OdpsReadWireFixture(emulator, table, this::storage, UnaryOperator.identity());
+    wire = OdpsWireFixture.reads(emulator, table, this::storage, UnaryOperator.identity());
   }
 
   String endpoint() {
@@ -44,7 +44,7 @@ final class OdpsBucketReadFixture implements AutoCloseable {
       if (exchange.getRequestMethod().equals("POST") && uri.getPath().endsWith("/sessions")) {
         String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         sessions.add(JsonParser.parseString(body).getAsJsonObject());
-        OdpsReadWireFixture.respond(
+        OdpsWireFixture.respond(
             exchange, "application/json", SESSION.getBytes(StandardCharsets.UTF_8));
         return;
       }
@@ -54,7 +54,7 @@ final class OdpsBucketReadFixture implements AutoCloseable {
         var response = params.contains("max_batch_rows=1") ? singleRowBatches : batches;
         for (int index = 0; index < response.length; index++) {
           if (params.contains("split_index=" + index)) {
-            OdpsReadWireFixture.respond(
+            OdpsWireFixture.respond(
                 exchange, "application/vnd.apache.arrow.stream", response[index]);
             return;
           }

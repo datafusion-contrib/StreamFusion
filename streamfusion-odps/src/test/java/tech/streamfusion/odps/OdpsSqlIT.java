@@ -25,7 +25,10 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
@@ -37,18 +40,22 @@ import org.apache.flink.api.common.time.Time;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.api.java.typeutils.RowTypeInfo;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.runtime.checkpoint.Checkpoints;
 import org.apache.flink.runtime.jobgraph.SavepointConfigOptions;
 import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 import org.apache.flink.table.operations.ModifyOperation;
 import org.apache.flink.types.Row;
+import org.apache.flink.types.RowKind;
 import org.apache.flink.util.ExceptionUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -866,7 +873,7 @@ class OdpsSqlIT {
   }
 
   @Test
-  void unqualifiedStorageWritersKeepStockPerimeters() throws Exception {
+  void coordinatedStorageWritersKeepTheirReleasedOptions() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -885,11 +892,8 @@ class OdpsSqlIT {
       NativePlanner.install(tables);
       String keyedDdl = "(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
           + " PARTITIONED BY(ds) WITH (" + options(endpoint, keyed) + ",'sink.operation'='upsert'";
-      tables.executeSql("CREATE TABLE dst" + keyedDdl + ",'sink.coordinator.enable'='false')");
       tables.executeSql(
           "CREATE TABLE staged" + keyedDdl + ",'sink.coordinator.enable'='true','sink.parallelism'='1')");
-      String write = tables.explainSql("INSERT INTO dst PARTITION(ds='a') VALUES (1,'value')");
-      assertFalse(write.contains("NativeOdpsSink"), write);
       String staged = "INSERT INTO staged";
       String values = " PARTITION(ds='a') VALUES (1,'value')";
       String arrow = tables.explainSql(staged + values);
@@ -899,6 +903,126 @@ class OdpsSqlIT {
       assertFalse(deadline.contains("NativeOdpsSink"), deadline);
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + keyed);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"static", "dynamic", "dynamic-shuffle"})
+  void partitionedRealtimeArrowWritesMatchOnTheWire(String mode) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    boolean staticPartition = mode.equals("static");
+    var inputs = new ArrayList<>(List.of(
+        Row.ofKind(RowKind.INSERT, 1L, "first", "a"),
+        Row.ofKind(RowKind.INSERT, 2L, "removed", "a"),
+        Row.ofKind(RowKind.UPDATE_BEFORE, 1L, "first", "a"),
+        Row.ofKind(RowKind.UPDATE_AFTER, 1L, "replacement", "a"),
+        Row.ofKind(RowKind.DELETE, 2L, null, "a")));
+    var expected = new HashMap<>(Map.of(
+        "a/1", List.of("U:first", "U:replacement"), "a/2", List.of("U:removed", "D:null")));
+    if (staticPartition) {
+      expected.put("a/1", List.of("U:first", "D:first", "U:replacement"));
+    } else {
+      inputs.add(1, Row.ofKind(RowKind.INSERT, 1L, "other partition", "b"));
+      inputs.add(Row.ofKind(RowKind.INSERT, 3L, "normalized", ""));
+      inputs.add(Row.ofKind(RowKind.UPDATE_AFTER, 1L, null, "b"));
+      inputs.add(Row.ofKind(RowKind.DELETE, 3L, null, ""));
+      expected.put("b/1", List.of("U:other partition", "U:null"));
+      expected.put("fallback/3", List.of("U:normalized", "D:null"));
+    }
+    try {
+      sql(odps, "CREATE TABLE " + target
+          + "(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id)) PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='a') PARTITION(ds='b')"
+          + " PARTITION(ds='fallback')");
+      var stockWriters = new HashMap<String, Integer>();
+      for (boolean nativeRun : List.of(false, true)) {
+        try (var storage = new OdpsRealtimeWriteFixture(endpoint, target)) {
+          var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+          // The published stock normalizer can rebalance input before its PK shuffle.
+          runtime.setParallelism(nativeRun ? 2 : 1);
+          var tables = StreamTableEnvironment.create(runtime);
+          if (nativeRun) NativePlanner.install(tables);
+          var type = new RowTypeInfo(
+              new org.apache.flink.api.common.typeinfo.TypeInformation<?>[] {
+                Types.LONG, Types.STRING, Types.STRING}, new String[] {"id", "v", "ds"});
+          var schema = Schema.newBuilder().column("id", DataTypes.BIGINT().notNull())
+              .column("v", DataTypes.STRING()).column("ds", DataTypes.STRING().notNull());
+          if (staticPartition) schema.primaryKey("id");
+          else schema.primaryKey("id", "ds");
+          tables.createTemporaryView("src", tables.fromChangelogStream(
+              runtime.fromCollection(inputs, type).setParallelism(1), schema.build()));
+          tables.executeSql(
+              "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,"
+                  + "PRIMARY KEY(id,ds) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                  + options(storage.endpoint(), target)
+                  + ",'sink.operation'='upsert','sink.coordinator.enable'='false',"
+                  + "'sink.parallelism'='2','insert.arrow-writer.batch-size'='2',"
+                  + "'sink.partition.default-value'='fallback','sink.dynamic-shuffle.enable'='"
+                  + mode.equals("dynamic-shuffle") + "')");
+          String write = staticPartition
+              ? "INSERT INTO dst PARTITION(ds='a') SELECT id,v FROM src"
+              : "INSERT INTO dst SELECT id,v,ds FROM src";
+          String plan = tables.explainSql(write);
+          assertEquals(nativeRun, plan.contains("NativeOdpsSink"), plan);
+          tables.executeSql(write).await(45, TimeUnit.SECONDS);
+
+          var actual = new HashMap<String, List<String>>();
+          var writers = new HashMap<String, Integer>();
+          for (var mutation : storage.mutations) {
+            actual.computeIfAbsent(mutation.key(), ignored -> new ArrayList<>())
+                .add(mutation.operation + ":" + mutation.value);
+            assertEquals(mutation.writer, writers.computeIfAbsent(
+                mutation.key(), ignored -> mutation.writer), mutation.key());
+          }
+          assertEquals(expected, actual);
+          if (nativeRun) assertEquals(stockWriters, writers);
+          else stockWriters.putAll(writers);
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+    }
+  }
+
+  @Test
+  void partitionedRealtimeSinkKeepsArrowFromABoundedScan() throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String target = base + "_target";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT NOT NULL,v STRING,ds STRING)");
+      sql(odps, "INSERT INTO " + source + " VALUES (1,'west','a'),(1,'east','b'),(2,NULL,'b')");
+      sql(odps, "CREATE TABLE " + target
+          + "(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id)) PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      for (boolean streaming : List.of(false, true)) {
+        try (var storage = new OdpsRealtimeWriteFixture(endpoint, target)) {
+          var tables = createSqlTables(streaming, true);
+          tables.getConfig().set("parallelism.default", "2");
+          if (streaming) NativePlanner.install(tables);
+          tables.executeSql("CREATE TABLE src(id BIGINT NOT NULL,v STRING,ds STRING) WITH ("
+              + options(endpoint, source) + ",'scan.mode'='bounded')");
+          tables.executeSql("CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,"
+              + "PRIMARY KEY(id,ds) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+              + options(storage.endpoint(), target)
+              + ",'sink.coordinator.enable'='false','sink.operation'='upsert','sink.parallelism'='2')");
+          String write = "INSERT INTO dst SELECT id,v,ds FROM src";
+          assertOdpsOperators(tables, write, true);
+          tables.executeSql(write).await(45, TimeUnit.SECONDS);
+          assertEquals(3, storage.mutations.size());
+          assertEquals(Set.of("a/1:U:west", "b/1:U:east", "b/2:U:null"),
+              storage.mutations.stream().map(row -> row.key() + ":" + row.operation + ":" + row.value)
+                  .collect(java.util.stream.Collectors.toSet()));
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+      sql(odps, "DROP TABLE IF EXISTS " + source);
     }
   }
 

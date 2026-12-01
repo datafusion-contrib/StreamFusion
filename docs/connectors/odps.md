@@ -143,10 +143,14 @@ destinations are gathered in Rust, preserving order within each destination.
 Flink's upsert materializer, when required, uses native keyed state and
 Arrow exchanges. Generated ARRAY, ROW and MAP values use Arrow child buffers at the writer.
 
-Tests verify append-only writes, unpartitioned full-row primary-key inserts, updates and
-deletes, and routing parity with the stock partition/bucket selector. Published emulator 1.2.0 rejects
-partitioned primary-key writes through the real-time Storage API. Those writes stay on the
-stock path pending service qualification. The adapter retains the released SDK writer lifecycle.
+Tests verify append-only writes and full-row primary-key mutations. The real-time Arrow
+path supports fixed and string dynamic partitions with the released table-wide Storage
+stream. The batch carries each partition value alongside its operation. Loopback tests
+compare the released writer and the native writer for fixed and dynamic partition routing,
+dynamic shuffle, empty partition defaults, null overwrites, deletes and per-key ordering.
+The stock parity control keeps the partition normalizer at input parallelism. The published
+connector can otherwise reorder mutations before routing. The Arrow route normalizes
+without an intermediate row shuffle. [Upstream ordering fix](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/2bc4179)
 
 Coordinated full-row primary-key upserts use checkpointed Arrow Storage batches when a
 streaming partition has one writer. This includes a sink with `'sink.parallelism' = '1'` and
@@ -345,6 +349,9 @@ stream request and requires a session-level partition for primary-key mutations.
 The released SDK's stream creation request carries the stream ID, version, and
 delivery mode. Its `withPartition` value stays in the Arrow writer. See the
 [pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0).
+The loopback fixture forwards stream setup and teardown to this emulator. It verifies
+the Arrow requests and returns acknowledgments locally. Persisted partitioned mutations
+through the real-time endpoint still need live qualification.
 
 The emulator also rejects table DDL with TINYINT, SMALLINT, INT, BIGINT, CHAR or
 VARCHAR partition columns. Dynamic Arrow writes to these typed partitions

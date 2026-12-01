@@ -17,8 +17,8 @@ import java.util.function.IntSupplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
-/** Proxies catalog requests to the pinned emulator and serves Storage API test responses. */
-final class OdpsReadWireFixture implements AutoCloseable {
+/** Proxies requests to the pinned emulator and lets a fixture intercept Storage API operations. */
+final class OdpsWireFixture implements AutoCloseable {
   private static final Set<String> TRANSPORT_HEADERS =
       Set.of("connection", "content-length", "expect", "host", "transfer-encoding", "upgrade");
   private static final HttpClient HTTP = HttpClient.newHttpClient();
@@ -27,15 +27,34 @@ final class OdpsReadWireFixture implements AutoCloseable {
   private final URI emulator;
   private final UnaryOperator<byte[]> catalogBody;
 
-  OdpsReadWireFixture(
+  static OdpsWireFixture reads(
       String emulator, String table, HttpHandler storage, UnaryOperator<byte[]> catalogBody)
+      throws IOException {
+    String path = "/api/storage/v1/projects/test_project/schemas/default/tables/" + table;
+    return new OdpsWireFixture(emulator, exchange -> {
+      if (!exchange.getRequestURI().getPath().startsWith(path + "/")) return false;
+      storage.handle(exchange);
+      return true;
+    }, catalogBody);
+  }
+
+  @FunctionalInterface
+  interface Interceptor {
+    boolean handle(HttpExchange exchange) throws IOException;
+  }
+
+  OdpsWireFixture(String emulator, Interceptor storage, UnaryOperator<byte[]> catalogBody)
       throws IOException {
     this.emulator = URI.create(emulator);
     this.catalogBody = catalogBody;
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.createContext(
-        "/api/storage/v1/projects/test_project/schemas/default/tables/" + table, storage);
-    server.createContext("/", this::catalog);
+    server.createContext("/", exchange -> {
+      try {
+        if (!storage.handle(exchange)) forward(exchange);
+      } finally {
+        exchange.close();
+      }
+    });
     server.start();
   }
 
@@ -48,7 +67,7 @@ final class OdpsReadWireFixture implements AutoCloseable {
     server.stop(0);
   }
 
-  private void catalog(HttpExchange exchange) throws IOException {
+  private void forward(HttpExchange exchange) throws IOException {
     try {
       byte[] body = catalogBody.apply(exchange.getRequestBody().readAllBytes());
       var request =
@@ -75,8 +94,6 @@ final class OdpsReadWireFixture implements AutoCloseable {
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw new IOException(interrupted);
-    } finally {
-      exchange.close();
     }
   }
 

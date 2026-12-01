@@ -28,7 +28,7 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
     }
   }
 
-  private final OdpsReadWireFixture wire;
+  private final OdpsWireFixture wire;
   private final AtomicInteger latestVersion = new AtomicInteger(11);
   private final boolean startWithSnapshot;
   private final byte[] first;
@@ -46,8 +46,8 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
     second = startWithSnapshot
         ? encode(new long[] {10, 20, 20}, new byte[] {16, 8, 4})
         : encode(new long[] {20}, new byte[] {4});
-    wire = new OdpsReadWireFixture(emulator, table, this::storage,
-        OdpsReadWireFixture.latestVersionQuery(table, () -> {
+    wire = OdpsWireFixture.reads(emulator, table, this::storage,
+        OdpsWireFixture.latestVersionQuery(table, () -> {
           versionQueries.incrementAndGet();
           return latestVersion.get();
         }));
@@ -82,7 +82,7 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
               + "\"SplitBucketId\":[3],\"LatestVersion\":" + version
               + (snapshot ? "" : ",\"IncrementalReadOptions\":{\"StartVersion\":" + start
                   + ",\"EndVersion\":" + version + ",\"Mode\":\"cdc\"}") + "}";
-          OdpsReadWireFixture.respond(
+          OdpsWireFixture.respond(
               exchange, "application/json", json.getBytes(StandardCharsets.UTF_8));
           return;
         }
@@ -92,11 +92,11 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
         dataRequests.add(uri);
         if (params.contains("session_id=window-11")) {
           latestVersion.set(12);
-          OdpsReadWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", first);
+          OdpsWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", first);
           return;
         }
         if (params.contains("session_id=window-12")) {
-          OdpsReadWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", second);
+          OdpsWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", second);
           return;
         }
       }

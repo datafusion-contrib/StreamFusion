@@ -17,7 +17,7 @@ final class OdpsLatestPartitionReadFixture implements AutoCloseable {
   final ConcurrentLinkedQueue<URI> dataRequests = new ConcurrentLinkedQueue<>();
   final AtomicInteger probes = new AtomicInteger();
   private final AtomicInteger latestVersion = new AtomicInteger(11);
-  private final OdpsReadWireFixture wire;
+  private final OdpsWireFixture wire;
   private final byte[] first;
   private final byte[] retired;
   private final byte[] second;
@@ -27,8 +27,8 @@ final class OdpsLatestPartitionReadFixture implements AutoCloseable {
     retired = OdpsContinuousReadFixture.encode(new long[] {99}, new byte[] {2});
     second = OdpsContinuousReadFixture.encode(
         new long[] {100, 100, 200, 200}, new byte[] {2, 16, 8, 4});
-    wire = new OdpsReadWireFixture(emulator, table, this::storage,
-        OdpsReadWireFixture.latestVersionQuery(table, latestVersion::get));
+    wire = OdpsWireFixture.reads(emulator, table, this::storage,
+        OdpsWireFixture.latestVersionQuery(table, latestVersion::get));
   }
 
   String endpoint() {
@@ -73,7 +73,7 @@ final class OdpsLatestPartitionReadFixture implements AutoCloseable {
             + "\"SessionType\":\"incremental_read\",\"SplitsCount\":" + splits
             + ",\"SplitMode\":\"Bucket\",\"SplitBucketId\":" + (splits == 0 ? "[]" : "[0]")
             + ",\"LatestVersion\":" + version + ",\"IncrementalReadOptions\":" + options + "}";
-        OdpsReadWireFixture.respond(
+        OdpsWireFixture.respond(
             exchange, "application/json", response.getBytes(StandardCharsets.UTF_8));
         return;
       }
@@ -81,15 +81,15 @@ final class OdpsLatestPartitionReadFixture implements AutoCloseable {
           && params.contains("split_index=0")) {
         dataRequests.add(uri);
         if (params.contains("session_id=a-11")) {
-          OdpsReadWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", first);
+          OdpsWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", first);
           return;
         }
         if (params.contains("session_id=a-12")) {
-          OdpsReadWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", retired);
+          OdpsWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", retired);
           return;
         }
         if (params.contains("session_id=b-12")) {
-          OdpsReadWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", second);
+          OdpsWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", second);
           return;
         }
       }
