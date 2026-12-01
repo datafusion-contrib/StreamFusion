@@ -339,6 +339,13 @@ The native run at `37767f61a` recorded 278 native MaxCompute source nodes and 17
 sink nodes in successful submitted jobs. The harness retains the original assertions
 and returns failure for this matrix.
 
+The release-build native rerun with default Tunnel Arrow matched all 214 pinned
+invocation identities and passed 210 with zero skips. All 24 concurrent writer,
+12 recovery and 84 injected-fault cases passed. Only the same four released writer
+mailbox cases failed. Successful jobs contained 238 native MaxCompute source nodes
+and 218 sink nodes. The final adapter suite passed all 122 cases, including the
+record-buffer selection and omitted-column checks.
+
 A dedicated vendor Flink 1.18.1 build from the same upstream source passed all
 214 invocations against the pinned emulator, with zero skips and the same
 invocation fingerprint. It also passed 198 offline tests and five packaged-JAR
