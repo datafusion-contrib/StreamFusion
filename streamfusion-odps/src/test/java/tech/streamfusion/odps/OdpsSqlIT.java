@@ -159,6 +159,63 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void projectedBucketSnapshotFeedsAnArrowAppendSink(boolean streaming) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String stock = base + "_stock";
+    String accelerated = base + "_arrow";
+    try {
+      sql(odps, "CREATE TABLE " + source
+          + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+          + " PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='west') PARTITION(ds='east')");
+      try (var storage = new OdpsBucketReadFixture(endpoint, source, "quantity")) {
+        for (String target : List.of(stock, accelerated)) {
+          boolean nativeRun = target.equals(accelerated);
+          sql(odps, "CREATE TABLE " + target + "(val BIGINT)");
+          var tables = createSqlTables(streaming, nativeRun);
+          tables.getConfig().set("parallelism.default", "2");
+          if (nativeRun && streaming) NativePlanner.install(tables);
+          tables.executeSql(
+              "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                  + "bid INT METADATA FROM 'bucket_id' VIRTUAL,PRIMARY KEY(id) NOT ENFORCED)"
+                  + " PARTITIONED BY(ds) WITH (" + options(storage.endpoint(), source)
+                  + ",'scan.mode'='bounded','splitstrategy'='BUCKET')");
+          tables.executeSql(
+              "CREATE TABLE dst(val BIGINT) WITH (" + options(endpoint, target)
+                  + ",'sink.coordinator.enable'='false')");
+          String insert = "INSERT INTO dst SELECT quantity * 10 + bid FROM src WHERE ds='west'";
+          assertOdpsOperators(tables, insert, nativeRun);
+          tables.executeSql(insert).await(45, TimeUnit.SECONDS);
+          assertEquals(List.of(103L, 203L, 302L, 402L), readback(odps, endpoint, target));
+        }
+        assertEquals(2, storage.sessions.size());
+        for (var session : storage.sessions) {
+          assertEquals("[\"quantity\"]", session.getAsJsonArray("RequiredDataColumns").toString());
+          assertEquals("Bucket", session.getAsJsonObject("SplitOptions").get("SplitMode").getAsString());
+          var partitions = session.getAsJsonArray("RequiredPartitions");
+          assertEquals(1, partitions.size());
+          assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
+        }
+        assertEquals(4, storage.dataRequests.size());
+        for (int index : List.of(0, 1)) {
+          assertEquals(2, storage.dataRequests.stream()
+              .filter(uri -> List.of(uri.getQuery().split("&")).contains("split_index=" + index))
+              .count());
+        }
+      }
+    } finally {
+      for (String table : List.of(accelerated, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({"true", "false"})
   void catalogTablesApplySqlOptionsAndKeepProjectionColumnar(boolean streaming, @TempDir Path conf)
       throws Exception {
@@ -537,14 +594,12 @@ class OdpsSqlIT {
   }
 
   @Test
-  void unqualifiedStorageModesKeepStockPerimeters() throws Exception {
+  void unqualifiedStorageWritersKeepStockPerimeters() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
-    String plain = base + "_plain";
     String keyed = base + "_keyed";
     try {
-      sql(odps, "CREATE TABLE " + plain + "(id BIGINT,v STRING)");
       sql(
           odps,
           "CREATE TABLE "
@@ -556,17 +611,11 @@ class OdpsSqlIT {
       var tables = StreamTableEnvironment.create(runtime);
       tables.getConfig().set("table.dynamic-table-options.enabled", "true");
       NativePlanner.install(tables);
-      tables.executeSql(
-          "CREATE TABLE src(id BIGINT,v STRING) WITH ("
-              + options(endpoint, plain)
-              + ",'scan.mode'='bounded','splitstrategy'='BUCKET')");
       String keyedDdl = "(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
           + " PARTITIONED BY(ds) WITH (" + options(endpoint, keyed) + ",'sink.operation'='upsert'";
       tables.executeSql("CREATE TABLE dst" + keyedDdl + ",'sink.coordinator.enable'='false')");
       tables.executeSql(
           "CREATE TABLE staged" + keyedDdl + ",'sink.coordinator.enable'='true','sink.parallelism'='1')");
-      String scan = tables.explainSql("SELECT id FROM src");
-      assertFalse(scan.contains("NativeOdpsSource"), scan);
       String write = tables.explainSql("INSERT INTO dst PARTITION(ds='a') VALUES (1,'value')");
       assertFalse(write.contains("NativeOdpsSink"), write);
       String staged = "INSERT INTO staged";
@@ -578,7 +627,6 @@ class OdpsSqlIT {
       assertFalse(deadline.contains("NativeOdpsSink"), deadline);
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + keyed);
-      sql(odps, "DROP TABLE IF EXISTS " + plain);
     }
   }
 

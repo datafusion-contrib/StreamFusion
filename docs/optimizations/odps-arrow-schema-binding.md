@@ -412,6 +412,26 @@ stack and no read-side row iteration. Collecting the final SQL result used
 Flink rows at the output boundary. The checkpoint probe also captured a
 three-row limit restoring after one row, with a two-row SDK request at offset one.
 
+## Bounded bucket snapshots
+
+A release build on Flink 1.18.1 and JDK 17 read 16,384 projected rows across
+two SDK bucket splits and wrote the calculated values to an emulator append
+table. The read endpoint was a loopback fixture that returned Arrow IPC at the
+split indices requested by the released SDK. Stock and native runs both
+verified every output value and bucket ID. The native job used the Arrow
+source, calculation and append sink without a row conversion.
+
+After two warmups, five alternating trials per route had whole-job medians of
+1,872 ms for stock Flink (1,849–1,932 ms), 1,861 ms for the stock source with
+the native sink (1,845–1,862 ms), and 1,863 ms with both native operators
+(1,845–1,977 ms). The previous route with a stock source and native sink
+had seven allocation samples in the row-to-Arrow operator. The fully native
+plan removed that operator and its JFR trial contained zero conversion
+samples. A native repeat sampled HTTP setup, Arrow schema binding, and the
+SDK's Arrow IPC upload buffer. These measurements describe the local SQL
+pipeline and append emulator. Physical bucket planning and service throughput
+need live qualification.
+
 ## Source disk spill
 
 Projected SQL reads with the SDK spill memory capacity set to zero produce the

@@ -14,7 +14,6 @@ import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.odps.source.OdpsSourceBase;
-import org.apache.flink.odps.source.OdpsSplitStrategy;
 import org.apache.flink.odps.source.OdpsStartupMode;
 import org.apache.flink.odps.table.OdpsDynamicTableSink;
 import org.apache.flink.odps.table.OdpsDynamicTableSource;
@@ -180,10 +179,8 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
         return null;
       }
       var options = new Configuration((Configuration) field(copy, "flinkConf"));
-      var split = options.getOptional(OdpsOptions.SPLIT_STRATEGY).orElse(OdpsSplitStrategy.BYTE_SIZE);
       if (options.get(OdpsOptions.SCAN_MODE) == OdpsStartupMode.INCREMENTAL
-          || options.get(OdpsOptions.SCAN_PARTITION_LATEST)
-          || (split != OdpsSplitStrategy.BYTE_SIZE && split != OdpsSplitStrategy.ROW_OFFSET)) {
+          || options.get(OdpsOptions.SCAN_PARTITION_LATEST)) {
         return null;
       }
       WatermarkAlignmentParams alignment = null;

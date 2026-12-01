@@ -38,7 +38,8 @@ request starts at the saved offset. Byte-size splits skip the completed prefix i
 Flink's unordered `LIMIT` hint caps each bounded Arrow split. A row-offset payload
 request uses the capped range, including after a checkpoint restore.
 Byte-size splits stop consuming the response at the cap and trim the last Arrow
-batch if needed. Flink applies the final limit across splits. Ordered limits
+batch if needed. Indexed bucket splits use the same Arrow batch trim and restore
+by split index. Flink applies the final limit across splits. Ordered limits
 keep their full scan so the sort sees every candidate.
 
 `scan.disk-spill.enabled` keeps projected data in the SDK's Arrow IPC spill files.
@@ -60,8 +61,15 @@ metadata, partition pruning and the upstream source options suite. Projected sna
 partitioned primary-key tables also match after a committed replacement and delete. The
 fixture exercises byte-size splits in batch SQL and row-offset splits in streaming SQL.
 Both native jobs keep Arrow from the source through the append sink.
-Incremental reads, continuous
-discovery and bucket splits stay on the stock path pending service qualification.
+A released-SDK loopback fixture exercises bounded bucket scans in batch and
+streaming SQL. It verifies that the projected data column and pruned partition
+reach the session request, and that the split index and bucket metadata stay
+distinct through the Arrow append sink. A serialized checkpoint fixture
+restores an indexed bucket split with different Arrow batch boundaries and
+keeps both bucket metadata values aligned with the surviving rows.
+Physical bucket planning still needs live MaxCompute qualification.
+Incremental reads and continuous discovery use the stock path pending
+service qualification.
 A loopback fixture using the released Java SDK verifies that a projected incremental
 read keeps both supported operation-column layouts aligned with their rows when an
 indexed split resumes with different Arrow batch boundaries and a local row cap.

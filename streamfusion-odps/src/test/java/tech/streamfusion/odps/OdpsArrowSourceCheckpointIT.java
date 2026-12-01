@@ -503,6 +503,49 @@ class OdpsArrowSourceCheckpointIT {
     }
   }
 
+  @Test
+  void restoresIndexedBucketSplitAndMetadataAcrossSdkBatchSizes() throws Exception {
+    try (var storage = new OdpsBucketReadFixture(OdpsSqlIT.endpoint(), "buckets", "id")) {
+      String endpoint = storage.endpoint();
+      var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+      var table = TableIdentifier.of("test_project", "default", "buckets");
+      var strategy = OdpsSplitStrategy.BUCKET;
+      var session = new TableReadSessionBuilder()
+          .identifier(table)
+          .requiredDataColumns(List.of("id"))
+          .withSettings(TableUtils.getEnvironmentSettings(connection))
+          .withSplitOptions(strategy.init(SPLIT_BYTES).withCrossPartition(false).build())
+          .buildBatchReadSession();
+      var splits = strategy.getSplits(session.getInputSplitAssigner());
+      assertEquals(2, splits.length);
+      var split = new OdpsSourceSplit("bucket-zero", 0, splits[0], session);
+      assertEquals(3, split.getBucketId());
+      var output = new BatchOutput(3);
+      var first = source(connection, table, strategy, 1, null, false, null);
+      OdpsSourceSplit restored;
+      try (var reader = start(first, split)) {
+        while (output.rows.isEmpty()) poll(reader, output);
+        assertEquals(List.of(10L), output.rows);
+        var checkpoint = reader.snapshotState(1L).get(0);
+        assertEquals(1, checkpoint.getRecordsToSkip());
+        var serializer = first.getSplitSerializer();
+        restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(checkpoint));
+      }
+      assertEquals(3, restored.getBucketId());
+      assertEquals(0, restored.getSplitIndex());
+      try (var reader = start(source(connection, table, strategy, 2, null, false, null), restored)) {
+        while (poll(reader, output) != InputStatus.END_OF_INPUT) {}
+      }
+      assertEquals(List.of(10L, 20L), output.rows);
+      assertEquals(List.of(1, 1), output.batchSizes);
+      assertEquals(2, storage.dataRequests.size());
+      for (var request : storage.dataRequests) {
+        assertTrue(request.getQuery().contains("split_index=0"), request::toString);
+        assertFalse(request.getQuery().contains("row_index="), request::toString);
+      }
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void closingSourceReleasesPrefetchedSpilledArrowBatches(boolean deliverFirst) throws Exception {
