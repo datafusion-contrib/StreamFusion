@@ -23,7 +23,8 @@ fixed-width scalar and discards the extra vector before the Rust handoff. The ad
 them through the Arrow C Data Interface, and ties SDK reader lifetime to the last retained
 buffer. The split offset advances after a batch is emitted. A checkpoint test serializes the split
 after emitting one row and restores it with a larger SDK batch size. It verifies that the reader
-slices the first restored batch and returns each remaining row exactly once.
+returns each remaining row exactly once. Row-range splits request only the remaining rows from
+the SDK. Byte-size splits skip the completed prefix in Arrow batches.
 
 The published emulator covers bounded snapshot reads, including stock parity for bucket
 metadata, partition pruning and the upstream source options suite. Incremental read and

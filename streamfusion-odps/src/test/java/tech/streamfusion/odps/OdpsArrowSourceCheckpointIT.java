@@ -39,14 +39,19 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.SimpleUserCodeClassLoader;
 import org.apache.flink.util.UserCodeClassLoader;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import tech.streamfusion.operator.ArrowBatch;
 
 @Timeout(90)
 class OdpsArrowSourceCheckpointIT {
-  @Test
-  void resumesInsideTheFirstSdkBatchFromTheSerializedSplitOffset() throws Exception {
+  @ParameterizedTest
+  @EnumSource(
+      value = OdpsSplitStrategy.class,
+      names = {"ROW_OFFSET", "BYTE_SIZE"})
+  void resumesFromTheSerializedSplitOffsetAcrossSdkBatchSizes(OdpsSplitStrategy strategy)
+      throws Exception {
     String endpoint = OdpsSqlIT.endpoint();
     var odps = OdpsSqlIT.client(endpoint);
     String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -56,7 +61,6 @@ class OdpsArrowSourceCheckpointIT {
       var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
       var identifier = TableIdentifier.of("test_project", "default", table);
       var type = RowType.of(new LogicalType[] {new BigIntType()}, new String[] {"id"});
-      var strategy = OdpsSplitStrategy.BYTE_SIZE;
       long bytes = 256L * 1024 * 1024;
       var session =
           new TableReadSessionBuilder()
@@ -69,7 +73,7 @@ class OdpsArrowSourceCheckpointIT {
       assertEquals(1, splits.length);
       var split = new OdpsSourceSplit("test-split", 0, splits[0], session);
 
-      var original = source(connection, identifier, type, bytes, 1);
+      var original = source(connection, identifier, type, strategy, bytes, 1);
       var first = new BatchOutput();
       OdpsSourceSplit checkpoint;
       try (var reader = start(original, split)) {
@@ -83,7 +87,7 @@ class OdpsArrowSourceCheckpointIT {
             serializer.deserialize(serializer.getVersion(), serializer.serialize(pending.get(0)));
       }
 
-      var restored = source(connection, identifier, type, bytes, 3);
+      var restored = source(connection, identifier, type, strategy, bytes, 3);
       var remaining = new BatchOutput();
       try (var reader = start(restored, checkpoint)) {
         while (poll(reader, remaining) != InputStatus.END_OF_INPUT) {
@@ -97,7 +101,12 @@ class OdpsArrowSourceCheckpointIT {
   }
 
   private static OdpsArrowSource<?> source(
-      OdpsConf connection, TableIdentifier table, RowType type, long bytes, int batchRows) {
+      OdpsConf connection,
+      TableIdentifier table,
+      RowType type,
+      OdpsSplitStrategy strategy,
+      long bytes,
+      int batchRows) {
     var options = new Configuration().set(OdpsOptions.SPLIT_BATCH_READ_SIZE, batchRows);
     var delegate =
         new BatchOdpsSource(
@@ -110,7 +119,7 @@ class OdpsArrowSourceCheckpointIT {
             InternalTypeInfo.of(type),
             batchRows,
             false,
-            OdpsSplitStrategy.BYTE_SIZE,
+            strategy,
             CompressionCodec.NO_COMPRESSION,
             bytes,
             null,

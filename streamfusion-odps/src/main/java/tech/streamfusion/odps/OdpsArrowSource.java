@@ -3,6 +3,9 @@ package tech.streamfusion.odps;
 import flink.connector.odps.com.aliyun.odps.table.configuration.ReaderOptions;
 import flink.connector.odps.com.aliyun.odps.table.read.SplitReader;
 import flink.connector.odps.com.aliyun.odps.table.read.TableIncrementalReadSession;
+import flink.connector.odps.com.aliyun.odps.table.read.split.InputSplit;
+import flink.connector.odps.com.aliyun.odps.table.read.split.InputSplitWithRowRange;
+import flink.connector.odps.com.aliyun.odps.table.read.split.impl.RowRangeInputSplit;
 import flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -225,7 +228,21 @@ public final class OdpsArrowSource<CheckpointT>
         active = pending.removeFirst();
         restoreOffset = active.getRecordsToSkip();
         fetched = 0;
-        reader = open(active);
+        InputSplit input = active.getSplit();
+        if (restoreOffset > 0 && input instanceof InputSplitWithRowRange) {
+          var range = ((InputSplitWithRowRange) input).getRowRange();
+          long remaining = range.getNumRecord() - restoreOffset;
+          if (remaining < 0) {
+            throw new IOException(
+                "MaxCompute checkpoint exceeds its row-range split: " + active.splitId());
+          }
+          if (remaining == 0) return finishActive();
+          input =
+              new RowRangeInputSplit(
+                  input.getSessionId(), range.getStartIndex() + restoreOffset, remaining);
+          fetched = restoreOffset;
+        }
+        reader = open(active, input);
       }
       while (reader.delegate.hasNext()) {
         try (var source = reader.delegate.get()) {
@@ -256,6 +273,10 @@ public final class OdpsArrowSource<CheckpointT>
         throw new IOException(
             "MaxCompute split ended before its checkpoint offset: " + active.splitId());
       }
+      return finishActive();
+    }
+
+    private RecordsWithSplitIds<NativeSourceRecord> finishActive() {
       String finished = active.splitId();
       closeActive();
       return BatchRecords.finished(finished);
@@ -317,7 +338,7 @@ public final class OdpsArrowSource<CheckpointT>
       }
     }
 
-    private OwnedReader open(OdpsSourceSplit split) throws IOException {
+    private OwnedReader open(OdpsSourceSplit split, InputSplit input) throws IOException {
       var builder =
           ReaderOptions.newBuilder()
               .withSettings(TableUtils.getEnvironmentSettings(connection))
@@ -333,8 +354,7 @@ public final class OdpsArrowSource<CheckpointT>
                 .build();
         builder.withDiskSpillBuffer(spill);
       }
-      return new OwnedReader(
-          split.getBatchReadSession().createArrowReader(split.getSplit(), builder.build()));
+      return new OwnedReader(split.getBatchReadSession().createArrowReader(input, builder.build()));
     }
 
     @Override
