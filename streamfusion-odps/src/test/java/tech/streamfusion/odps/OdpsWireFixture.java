@@ -55,7 +55,7 @@ final class OdpsWireFixture implements AutoCloseable {
     this(emulator, storage, catalogBody, (uri, body) -> body);
   }
 
-  private OdpsWireFixture(
+  OdpsWireFixture(
       String emulator, Interceptor storage, UnaryOperator<byte[]> catalogBody,
       BiFunction<URI, byte[], byte[]> responseBody) throws IOException {
     this.emulator = URI.create(emulator);
@@ -136,12 +136,14 @@ final class OdpsWireFixture implements AutoCloseable {
   static OdpsWireFixture typedPartition(String emulator, String table, String column, String type)
       throws IOException {
     return new OdpsWireFixture(emulator, exchange -> false, UnaryOperator.identity(),
-        (uri, body) -> {
-          if (uri.getPath().endsWith("/tables/" + table)) {
-            return replacePartitionType(body, column, type);
-          }
-          return body;
-        });
+        typedPartitionCatalog(table, column, type));
+  }
+
+  static BiFunction<URI, byte[], byte[]> typedPartitionCatalog(
+      String table, String column, String type) {
+    return (uri, body) -> uri.getPath().endsWith("/tables/" + table)
+        ? replacePartitionType(body, column, type)
+        : body;
   }
 
   private static byte[] replacePartitionType(byte[] body, String column, String type) {

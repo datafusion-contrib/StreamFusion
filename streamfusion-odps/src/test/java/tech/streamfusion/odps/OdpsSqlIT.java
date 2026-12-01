@@ -982,6 +982,120 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
+  @CsvSource({
+    "TINYINT,-128,127,false",
+    "SMALLINT,-32768,32767,false",
+    "INT,-2147483648,2147483647,false",
+    "BIGINT,-4294967296,4294967296,false",
+    "BIGINT,-4294967296,4294967296,true"
+  })
+  void realtimeArrowWritesIntegerPartitionKeys(String type, long first, long second, boolean keyed)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String target = base + "_target";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT NOT NULL,v STRING,ds " + type + ")");
+      sql(odps, "INSERT INTO " + source
+          + " VALUES (1,'left'," + first + "),(2,'right'," + second + "),(3,'invalid',NULL)");
+      sql(odps, "CREATE TABLE " + target + "(id BIGINT NOT NULL,v STRING"
+          + (keyed ? ",PRIMARY KEY(id)" : "") + ") PARTITIONED BY(ds STRING)"
+          + (keyed ? " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')" : ""));
+      var stockWriters = new HashMap<String, Integer>();
+      for (boolean nativeRun : List.of(false, true)) {
+        try (var storage = new OdpsRealtimeWriteFixture(endpoint, target, type, keyed)) {
+          var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+          // Keep the stock partition normalizer chained to its single reader.
+          runtime.setParallelism(1);
+          runtime.setRestartStrategy(RestartStrategies.noRestart());
+          var tables = StreamTableEnvironment.create(runtime);
+          var planner = nativeRun ? NativePlanner.install(tables) : null;
+          tables.executeSql("CREATE TABLE src(id BIGINT NOT NULL,v STRING,ds " + type + ") WITH ("
+              + options(endpoint, source) + ",'scan.mode'='bounded')");
+          tables.executeSql("CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds " + type
+              + (keyed ? ",PRIMARY KEY(id) NOT ENFORCED" : "") + ") PARTITIONED BY(ds) WITH ("
+              + options(storage.endpoint(), target)
+              + ",'sink.coordinator.enable'='false','sink.partition.default-value'='0'"
+              + (keyed ? ",'sink.operation'='upsert','sink.parallelism'='2'" : "") + ")");
+          String write = "INSERT INTO dst SELECT id,v,ds FROM src WHERE ds IS NOT NULL";
+          String plan = tables.explainSql(write);
+          if (nativeRun) assertArrowPlan(plan, planner.explainSummary());
+          else assertFalse(plan.contains("NativeOdps"), plan);
+          tables.executeSql(write).await(45, TimeUnit.SECONDS);
+          assertEquals(2, storage.mutations.size());
+          assertEquals(Set.of(first + "/1:left", second + "/2:right"),
+              storage.mutations.stream().map(row -> row.key() + ":" + row.value)
+                  .collect(java.util.stream.Collectors.toSet()));
+          for (var row : storage.mutations) {
+            assertEquals(keyed ? 'U' : '\0', row.operation);
+            if (nativeRun) assertEquals(stockWriters.get(row.key()), row.writer);
+            else stockWriters.put(row.key(), row.writer);
+          }
+          if (type.equals("BIGINT") && !keyed) {
+            storage.mutations.clear();
+            String nullKey = "INSERT INTO dst SELECT id,v,ds FROM src WHERE ds IS NULL";
+            var failure = assertThrows(Exception.class,
+                () -> tables.executeSql(nullKey).await(45, TimeUnit.SECONDS));
+            assertTrue(nativeRun
+                ? ExceptionUtils.findThrowableWithMessage(failure, "string default to integer partition ds")
+                    .isPresent()
+                : ExceptionUtils.findThrowable(failure, ClassCastException.class).isPresent(),
+                failure.toString());
+            assertTrue(storage.mutations.isEmpty(), "A NULL integer partition reached Storage");
+          }
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"CHAR(4)", "VARCHAR(4)"})
+  void realtimeAppendClipsStringPartitionDefaultsToTheDeclaredWidth(String type) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String stock = base + "_stock";
+    String nativeTarget = base + "_arrow";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,ds " + type + ")");
+      sql(odps, "INSERT INTO " + source + " VALUES (1,NULL),(2,''),(3,'defa'),(4,'keep')");
+      for (String target : List.of(stock, nativeTarget)) {
+        boolean nativeRun = target.equals(nativeTarget);
+        sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY(ds STRING)");
+        var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+        runtime.setParallelism(1);
+        var tables = StreamTableEnvironment.create(runtime);
+        var planner = nativeRun ? NativePlanner.install(tables) : null;
+        tables.executeSql("CREATE TABLE src(id BIGINT,ds " + type + ") WITH ("
+            + options(endpoint, source) + ",'scan.mode'='bounded')");
+        tables.executeSql("CREATE TABLE dst(id BIGINT,ds " + type + ") PARTITIONED BY(ds) WITH ("
+            + options(endpoint, target)
+            + ",'sink.coordinator.enable'='false','sink.partition.default-value'='default-long')");
+        String write = "INSERT INTO dst SELECT id,ds FROM src";
+        String plan = tables.explainSql(write);
+        if (nativeRun) assertArrowPlan(plan, planner.explainSummary());
+        else assertFalse(plan.contains("NativeOdps"), plan);
+        tables.executeSql(write).await(45, TimeUnit.SECONDS);
+        assertEquals(List.of(1L, 2L, 3L), readback(odps, endpoint, target, "defa"));
+        assertEquals(List.of(4L), readback(odps, endpoint, target, "keep"));
+        assertEquals(Set.of("defa", "keep"), odps.tables().get(target).getPartitions().stream()
+            .map(partition -> partition.getPartitionSpec().get("ds"))
+            .collect(java.util.stream.Collectors.toSet()));
+      }
+    } finally {
+      for (String table : List.of(nativeTarget, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"static", "dynamic", "dynamic-shuffle"})
   void partitionedRealtimeArrowWritesMatchOnTheWire(String mode) throws Exception {
     String endpoint = endpoint();

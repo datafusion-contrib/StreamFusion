@@ -144,10 +144,16 @@ Flink's upsert materializer, when required, uses native keyed state and
 Arrow exchanges. Generated ARRAY, ROW and MAP values use Arrow child buffers at the writer.
 
 Tests verify append-only writes and full-row primary-key mutations. The real-time Arrow
-path supports fixed and string dynamic partitions with the released table-wide Storage
-stream. The batch carries each partition value alongside its operation. Loopback tests
-compare the released writer and the native writer for fixed and dynamic partition routing,
-dynamic shuffle, empty partition defaults, null overwrites, deletes and per-key ordering.
+path supports fixed partitions and dynamic STRING, CHAR, VARCHAR and signed integer
+partitions with the released table-wide Storage stream. The batch carries each partition
+value alongside its operation on primary-key writes. String defaults for null and empty keys
+respect the SQL column width. The real-time writer rejects null integer keys before sending
+the batch, matching the released writer's failure when its string default reaches an integer
+column. Non-null integer keys retain their Arrow width.
+
+Loopback tests compare the released writer and the native writer for fixed and dynamic
+partition routing, dynamic shuffle, empty partition defaults, null overwrites, deletes and
+per-key ordering.
 The stock parity control keeps the partition normalizer at input parallelism. The published
 connector can otherwise reorder mutations before routing. The Arrow route normalizes
 without an intermediate row shuffle. [Upstream ordering fix](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/2bc4179)
@@ -362,9 +368,14 @@ SDK while the emulator handles the actual writes and commits. Stock and native
 SQL readback matched for grouped Tunnel append across all six types and for
 checkpointed Storage upsert with BIGINT. These tests check repeated and
 distinct keys, signed values, and null keys that resolve to the same partition
-as the explicit default value. Typed partition behavior on MaxCompute still
-needs live service validation. This release-build test run passed all 100
-adapter cases and the same 32 pinned upstream partition, writer-mode and
+as the explicit default value. A real-time Storage loopback fixture verifies
+signed 8-, 16-, 32-, and 64-bit Arrow keys for append, BIGINT primary-key routing,
+and rejection of null BIGINT keys. Real-time append with CHAR and VARCHAR
+defaults also passed persisted readback using STRING-backed partitions. Both
+readback cases detect writes to the wrong partition when default clipping is
+disabled. The release build passed all 107 adapter cases. Typed partition
+behavior on MaxCompute still needs live service validation. The coordinated-write
+release-build test run passed the same 32 pinned upstream partition, writer-mode and
 upsert cases in both stock and native mode. The submitted-job inspection
 verified native routing expectations in 11 of those upstream cases.
 The proposed emulator 1.2.1 release covers ACID version-window reads. Its release

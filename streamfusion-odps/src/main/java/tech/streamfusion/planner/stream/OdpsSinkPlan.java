@@ -212,8 +212,8 @@ final class OdpsSinkPlan {
           partitions.stream()
               .filter(name -> !staticPartition.containsKey(name))
               .collect(java.util.stream.Collectors.toSet());
-      boolean supportedCoordinatedPartitions = dynamicPartitions.stream().allMatch(
-          name -> type.getTypeAt(type.getFieldNames().indexOf(name)).isAnyOf(
+      boolean supportedPartitions = dynamicPartitions.stream().allMatch(
+          name -> type.getTypeAt(type.getFieldIndex(name)).isAnyOf(
               LogicalTypeRoot.TINYINT, LogicalTypeRoot.SMALLINT, LogicalTypeRoot.INTEGER,
               LogicalTypeRoot.BIGINT, LogicalTypeRoot.CHAR, LogicalTypeRoot.VARCHAR));
       String writePartition = OdpsUtils.generatePartition(staticPartition);
@@ -245,7 +245,7 @@ final class OdpsSinkPlan {
         if (share) {
           sharing = node instanceof BatchPhysicalSink ? Sharing.BATCH : Sharing.STREAMING;
         }
-        if (!checkpointedStorageOptions(options) || !supportedCoordinatedPartitions) {
+        if (!checkpointedStorageOptions(options) || !supportedPartitions) {
           throw new IllegalArgumentException(
               "Unsupported checkpoint or partition configuration for MaxCompute Arrow upsert");
         }
@@ -289,7 +289,7 @@ final class OdpsSinkPlan {
         if (operation != WriteOperationType.INSERT
             || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
             || !options.get(OdpsOptions.INSERT_ARROW_WRITER_ENABLE)
-            || !supportedCoordinatedPartitions) {
+            || !supportedPartitions) {
           throw new IllegalArgumentException(
               "MaxCompute coordinated write requires Tunnel Arrow INSERT with integer or string partitions");
         }
@@ -321,10 +321,9 @@ final class OdpsSinkPlan {
       }
       var primary = table.getPrimaryKey();
       boolean primaryKeyTable = primary != null && !primary.isEmpty();
-      if (primaryKeyTable && dynamicPartitions.stream().anyMatch(
-          name -> !type.getTypeAt(type.getFieldNames().indexOf(name)).is(LogicalTypeRoot.VARCHAR))) {
+      if (!supportedPartitions) {
         throw new IllegalArgumentException(
-            "MaxCompute real-time primary-key writes require string dynamic partitions");
+            "MaxCompute real-time writes require integer or string dynamic partitions");
       }
       if (operation == WriteOperationType.UPSERT && !primaryKeyTable) {
         throw new IllegalArgumentException(

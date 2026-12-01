@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.ForeignAllocation;
+import org.apache.arrow.vector.BaseIntVector;
 import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
@@ -217,8 +218,8 @@ final class OdpsArrowBuffers {
           var type = logicalType == null ? null : logicalType.getTypeAt(positions[i]);
           if (!normalize[i]
               || !writeNormalizedPartition(
-                  vector, output, defaultPartition, source.getRowCount())) {
-            exportVector(vector, output, wireFields.get(i), type, allocator);
+                  vector, output, type, defaultPartition, source.getRowCount())) {
+            exportVector(vector, output, wireFields.get(i), type, normalize[i], allocator);
           }
         }
         result.setRowCount(source.getRowCount());
@@ -245,6 +246,7 @@ final class OdpsArrowBuffers {
   private static boolean writeNormalizedPartition(
       FieldVector source,
       flink.connector.odps.org.apache.arrow.vector.FieldVector target,
+      LogicalType type,
       String defaultPartition,
       int rows) {
     var values = stringVector(source);
@@ -258,16 +260,25 @@ final class OdpsArrowBuffers {
     }
     if (!needed) return false;
     var normalized = (flink.connector.odps.org.apache.arrow.vector.VarCharVector) target;
-    byte[] missing = defaultPartition.getBytes(StandardCharsets.UTF_8);
+    int limit = stringLength(type);
+    byte[] missing = clipString(defaultPartition, limit).getBytes(StandardCharsets.UTF_8);
     normalized.allocateNew();
     for (int row = 0; row < rows; row++) {
       normalized.setSafe(
           row,
           values.isNull(row) || values.getValueLength(row) == 0
               ? missing
-              : stringBytes(values, row));
+              : partitionString(values, row, limit));
     }
     return true;
+  }
+
+  private static byte[] partitionString(BaseVariableWidthVector values, int row, int limit) {
+    byte[] bytes = stringBytes(values, row);
+    if (bytes.length <= limit) return bytes;
+    String value = new String(bytes, StandardCharsets.UTF_8);
+    String clipped = clipString(value, limit);
+    return clipped == value ? bytes : clipped.getBytes(StandardCharsets.UTF_8);
   }
 
   static BaseVariableWidthVector stringVector(FieldVector vector) {
@@ -391,6 +402,7 @@ final class OdpsArrowBuffers {
       flink.connector.odps.org.apache.arrow.vector.FieldVector target,
       Field wireField,
       LogicalType logical,
+      boolean dynamicPartition,
       flink.connector.odps.org.apache.arrow.memory.BufferAllocator allocator)
       throws IOException {
     if (NestedRepresentation.isElement(source.getField())) {
@@ -408,6 +420,13 @@ final class OdpsArrowBuffers {
     if (actual.getDictionary() != null || !compatible) {
       throw new IOException(
           "Incompatible MaxCompute Arrow field " + actual + "; expected " + wireField);
+    }
+    int nulls = source.getNullCount();
+    if (dynamicPartition && source instanceof BaseIntVector && nulls != 0) {
+      // The released Storage normalizer substitutes a string, then its integer writer rejects it.
+      throw new IllegalArgumentException(
+          "MaxCompute Storage cannot apply a string default to integer partition "
+              + source.getName());
     }
     var buffers = new ArrayList<flink.connector.odps.org.apache.arrow.memory.ArrowBuf>();
     try {
@@ -438,7 +457,7 @@ final class OdpsArrowBuffers {
       }
       target.loadFieldBuffers(
           new flink.connector.odps.org.apache.arrow.vector.ipc.message.ArrowFieldNode(
-              source.getValueCount(), source.getNullCount()),
+              source.getValueCount(), nulls),
           buffers);
     } finally {
       buffers.forEach(flink.connector.odps.org.apache.arrow.memory.ArrowBuf::close);
@@ -456,6 +475,7 @@ final class OdpsArrowBuffers {
           targets.get(child),
           wireField.getChildren().get(child),
           logicalChild(logical, child),
+          false,
           allocator);
       child++;
     }
@@ -494,14 +514,9 @@ final class OdpsArrowBuffers {
     var string = stringVector(source);
     if (string != null
         && target instanceof flink.connector.odps.org.apache.arrow.vector.VarCharVector) {
-      int limit =
-          logical instanceof CharType
-              ? ((CharType) logical).getLength()
-              : logical instanceof VarCharType
-                  ? ((VarCharType) logical).getLength()
-                  : Integer.MAX_VALUE;
       return clipStrings(
-          string, (flink.connector.odps.org.apache.arrow.vector.VarCharVector) target, limit);
+          string, (flink.connector.odps.org.apache.arrow.vector.VarCharVector) target,
+          stringLength(logical));
     }
     if (source instanceof FixedSizeBinaryVector
         && target instanceof flink.connector.odps.org.apache.arrow.vector.VarBinaryVector) {
@@ -543,6 +558,17 @@ final class OdpsArrowBuffers {
     return writeTimestamps(source, target, field);
   }
 
+  private static int stringLength(LogicalType type) {
+    if (type instanceof CharType) return ((CharType) type).getLength();
+    if (type instanceof VarCharType) return ((VarCharType) type).getLength();
+    return Integer.MAX_VALUE;
+  }
+
+  private static String clipString(String value, int limit) {
+    if (value.length() <= limit || value.codePointCount(0, value.length()) <= limit) return value;
+    return value.substring(0, value.offsetByCodePoints(0, limit));
+  }
+
   private static boolean clipStrings(
       BaseVariableWidthVector values,
       flink.connector.odps.org.apache.arrow.vector.VarCharVector output,
@@ -553,10 +579,10 @@ final class OdpsArrowBuffers {
     for (int row = 0; row < count; row++) {
       if (!values.isNull(row) && values.getValueLength(row) > limit) {
         String text = new String(stringBytes(values, row), StandardCharsets.UTF_8);
-        if (text.codePointCount(0, text.length()) > limit) {
+        String trimmed = clipString(text, limit);
+        if (trimmed != text) {
           if (clipped == null) clipped = new byte[count][];
-          clipped[row] =
-              text.substring(0, text.offsetByCodePoints(0, limit)).getBytes(StandardCharsets.UTF_8);
+          clipped[row] = trimmed.getBytes(StandardCharsets.UTF_8);
         }
       }
     }

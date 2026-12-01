@@ -2,13 +2,16 @@ package tech.streamfusion.odps;
 
 import com.sun.net.httpserver.HttpExchange;
 import flink.connector.odps.com.google.gson.JsonObject;
+import flink.connector.odps.com.google.gson.JsonParser;
 import flink.connector.odps.org.apache.arrow.compression.CommonsCompressionFactory;
 import flink.connector.odps.org.apache.arrow.memory.RootAllocator;
 import flink.connector.odps.org.apache.arrow.vector.BigIntVector;
 import flink.connector.odps.org.apache.arrow.vector.TinyIntVector;
 import flink.connector.odps.org.apache.arrow.vector.VarCharVector;
 import flink.connector.odps.org.apache.arrow.vector.ipc.ArrowStreamReader;
+import flink.connector.odps.org.apache.arrow.vector.types.pojo.ArrowType;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -42,12 +45,50 @@ final class OdpsRealtimeWriteFixture implements AutoCloseable {
 
   private final OdpsWireFixture wire;
   private final String target;
+  private final boolean primaryKey;
+  private final ArrowType partitionType;
   private final Map<String, Long> offsets = new HashMap<>();
   final ConcurrentLinkedQueue<Mutation> mutations = new ConcurrentLinkedQueue<>();
 
   OdpsRealtimeWriteFixture(String emulator, String table) throws IOException {
+    this(emulator, table, "STRING", true);
+  }
+
+  OdpsRealtimeWriteFixture(String emulator, String table, String type, boolean primaryKey)
+      throws IOException {
     target = "projects.test_project.schemas.default.tables." + table;
-    wire = new OdpsWireFixture(emulator, this::write, UnaryOperator.identity());
+    this.primaryKey = primaryKey;
+    int width;
+    int code;
+    switch (type) {
+      case "TINYINT":
+        width = 8;
+        code = 6;
+        break;
+      case "SMALLINT":
+        width = 16;
+        code = 7;
+        break;
+      case "INT":
+        width = 32;
+        code = 8;
+        break;
+      case "BIGINT":
+        width = 64;
+        code = 0;
+        break;
+      case "STRING":
+        partitionType = ArrowType.Utf8.INSTANCE;
+        wire = new OdpsWireFixture(emulator, this::write, UnaryOperator.identity());
+        return;
+      default: throw new IllegalArgumentException("Unexpected fixture partition type " + type);
+    }
+    partitionType = new ArrowType.Int(width, true);
+    var catalog = OdpsWireFixture.typedPartitionCatalog(table, "ds", type);
+    wire = new OdpsWireFixture(emulator, this::write, UnaryOperator.identity(),
+        (uri, body) -> matches(uri, "TableCreateWriteStream")
+            ? typedWriteSchema(body, code)
+            : catalog.apply(uri, body));
   }
 
   String endpoint() {
@@ -61,19 +102,10 @@ final class OdpsRealtimeWriteFixture implements AutoCloseable {
 
   private boolean write(HttpExchange exchange) throws IOException {
     var uri = exchange.getRequestURI();
-    String path = uri.getPath();
-    if ((!path.equals("/api/storage/v2") && !path.equals("/api/storage/v3"))
-        || !exchange.getRequestMethod().equals("POST") || uri.getQuery() == null) {
+    if (!exchange.getRequestMethod().equals("POST") || !matches(uri, "TableWrite")) {
       return false;
     }
-    var query = new HashMap<String, String>();
-    for (var param : uri.getQuery().split("&")) {
-      var parts = param.split("=", 2);
-      if (parts.length == 2) query.put(parts[0], parts[1]);
-    }
-    if (!"TableWrite".equals(query.get("Action")) || !target.equals(query.get("Target"))) {
-      return false;
-    }
+    var query = query(uri);
     try {
       if (!"StreamingRealtime".equals(query.get("WriteMode"))
           || !"default".equals(query.get("SessionId"))) {
@@ -101,7 +133,36 @@ final class OdpsRealtimeWriteFixture implements AutoCloseable {
     return true;
   }
 
-  private static List<Mutation> readMutations(HttpExchange exchange, int writer) throws IOException {
+  private boolean matches(URI uri, String action) {
+    String path = uri.getPath();
+    if ((!path.equals("/api/storage/v2") && !path.equals("/api/storage/v3"))
+        || uri.getQuery() == null) return false;
+    var values = query(uri);
+    return action.equals(values.get("Action")) && target.equals(values.get("Target"));
+  }
+
+  private static Map<String, String> query(URI uri) {
+    var query = new HashMap<String, String>();
+    for (var param : uri.getQuery().split("&")) {
+      var parts = param.split("=", 2);
+      if (parts.length == 2) query.put(parts[0], parts[1]);
+    }
+    return query;
+  }
+
+  private static byte[] typedWriteSchema(byte[] body, int code) {
+    var response = JsonParser.parseString(new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
+    for (var element : response.getAsJsonObject("TableSchema").getAsJsonArray("DataColumns")) {
+      var column = element.getAsJsonObject().getAsJsonObject("columnType");
+      if (column.get("MemberName").getAsString().equals("ds")) {
+        column.addProperty("Type", code);
+        return response.toString().getBytes(StandardCharsets.UTF_8);
+      }
+    }
+    throw new IllegalStateException("Missing Storage partition column");
+  }
+
+  private List<Mutation> readMutations(HttpExchange exchange, int writer) throws IOException {
     String encoding = exchange.getRequestHeaders().getFirst("Content-Encoding");
     if (encoding != null && !encoding.equals("identity")) {
       throw new IOException("Unexpected Storage payload compression: " + encoding);
@@ -113,18 +174,23 @@ final class OdpsRealtimeWriteFixture implements AutoCloseable {
       var root = reader.getVectorSchemaRoot();
       var fields = root.getSchema().getFields().stream().map(field -> field.getName())
           .collect(Collectors.toList());
-      if (!fields.equals(List.of("id", "v", "ds", "__operation"))) {
+      var expectedFields = primaryKey ? List.of("id", "v", "ds", "__operation")
+          : List.of("id", "v", "ds");
+      if (!fields.equals(expectedFields)) {
         throw new IOException("Unexpected table-wide Arrow schema: " + fields);
       }
       var ids = (BigIntVector) root.getVector("id");
       var values = (VarCharVector) root.getVector("v");
-      var partitions = (VarCharVector) root.getVector("ds");
+      var partitions = root.getVector("ds");
+      if (!partitions.getField().getType().equals(partitionType)) {
+        throw new IOException("Unexpected Storage partition type: " + partitions.getField());
+      }
       var operations = (TinyIntVector) root.getVector("__operation");
       while (reader.loadNextBatch()) {
         for (int row = 0; row < root.getRowCount(); row++) {
           String value = values.isNull(row) ? null : values.getObject(row).toString();
           mutations.add(new Mutation(partitions.getObject(row).toString(), ids.get(row),
-              (char) operations.get(row), value, writer));
+              operations == null ? '\0' : (char) operations.get(row), value, writer));
         }
       }
     }

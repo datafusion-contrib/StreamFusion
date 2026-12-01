@@ -214,6 +214,21 @@ The profile includes job startup and emulator I/O.
 
 ## Partitioned real-time writes
 
+A release-build Flink 1.18.1 and JDK 17 SQL job projected 8,192 rows and
+appended to two partitions through the emulator's real-time Storage API.
+The input mixed null, empty and populated partition keys. The configured
+default `default-long` resolved to `defa` under the four-character SQL type.
+A separate readback checked every ID, string value and destination.
+
+After two warmups, three whole-job trials per route gave medians of 1,499 ms
+for stock Flink (1,491–1,509 ms), 1,507 ms for native calculation with stock
+connector operators (1,494–1,523 ms), and 1,487 ms for the native source and
+sink (1,481–1,497 ms). The ranges overlap. A separate JFR trial sampled five
+allocations and one CPU event on transpose stacks with stock perimeters.
+The native trial sampled three reader allocations, 28 writer allocations and
+zero transpose events. JFR sampled no allocation in partition normalization
+in that trial.
+
 A release-build Flink 1.18.1 SQL pipeline read 8,192 rows from the
 emulator and sent them to two Storage writers. The receiver decoded
 the SDK's compressed Arrow IPC and verified every key, value, partition
