@@ -131,7 +131,7 @@ Arrow batches to the released connector's real-time writer. It uses the SDK's bu
 flush, and session lifecycle. It generates an Arrow operation column for primary-key writes.
 Batch append sends mixed-partition Arrow batches to that writer for server-side routing.
 The planner drops Flink's generated partition-grouping sort for Storage append,
-Tunnel append and shared batch upsert. These writers group Arrow batches where
+Tunnel append and full-row batch upsert. These writers group Arrow batches where
 needed. Explicit SQL ordering, ordered limits and partition exchanges are preserved.
 The emulator checks persisted partition results for Storage, coordinated Tunnel,
 grouped Tunnel, cached Tunnel and standalone Tunnel in batch SQL.
@@ -172,6 +172,17 @@ Coordinated full-row primary-key upserts use checkpointed Arrow Storage batches 
 streaming partition has one writer. This includes a sink with `'sink.parallelism' = '1'` and
 grouped dynamic partitions. Flink's committer reopens each staged session after the
 checkpoint completes and retries a lost commit response against that session.
+In batch SQL, the one-writer sink groups keys within each Arrow batch. With
+`sink.group-partition.enable`, the Arrow partition shuffle gives each partition
+to one writer. A bounded CDC fixture sends interleaved changes through both routes.
+Stock and native readback match for grouped uncached writes and one-writer
+writes with or without caching. Native grouped cached writes commit with both
+writers active and with one idle. The released stock grouped cache reached the
+45-second job timeout in both layouts while waiting for end-of-input
+checkpoint acknowledgment. [Upstream cached checkpoint fix](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/2bc4179)
+The release build passed 117 adapter cases and all 16 pinned upstream partition
+and upsert cases in each mode. Submitted graphs verified the native writer in
+the three upstream streaming full-row upsert cases.
 
 Batch SQL also supports multiple bucket writers for the same partition. The job coordinator
 allocates one Storage session per partition and the writers upload their own Arrow streams

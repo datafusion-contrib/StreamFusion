@@ -18,9 +18,13 @@ final class OdpsBoundedChangeReadFixture implements AutoCloseable {
   private final byte[] changes;
 
   OdpsBoundedChangeReadFixture(String emulator, String table, String mode) throws IOException {
-    changes = mode.equals("cdc")
+    this(emulator, table, mode.equals("cdc")
         ? OdpsContinuousReadFixture.encode(new long[] {10, 10, 20, 20}, new byte[] {2, 16, 8, 4})
-        : OdpsContinuousReadFixture.encode(new long[] {10, 20}, new byte[] {2, 2});
+        : OdpsContinuousReadFixture.encode(new long[] {10, 20}, new byte[] {2, 2}));
+  }
+
+  OdpsBoundedChangeReadFixture(String emulator, String table, byte[] changes) throws IOException {
+    this.changes = changes;
     wire = OdpsWireFixture.reads(emulator, table, this::read, UnaryOperator.identity());
   }
 

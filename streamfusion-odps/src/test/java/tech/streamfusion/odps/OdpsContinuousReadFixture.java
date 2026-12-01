@@ -5,13 +5,16 @@ import flink.connector.odps.com.google.gson.JsonObject;
 import flink.connector.odps.com.google.gson.JsonParser;
 import flink.connector.odps.org.apache.arrow.memory.RootAllocator;
 import flink.connector.odps.org.apache.arrow.vector.BigIntVector;
+import flink.connector.odps.org.apache.arrow.vector.FieldVector;
 import flink.connector.odps.org.apache.arrow.vector.TinyIntVector;
+import flink.connector.odps.org.apache.arrow.vector.VarCharVector;
 import flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot;
 import flink.connector.odps.org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -107,19 +110,29 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
   }
 
   static byte[] encode(long[] quantities, byte[] kinds) throws IOException {
+    return encode(quantities, kinds, null);
+  }
+
+  static byte[] encode(long[] quantities, byte[] kinds, String[] partitions) throws IOException {
     var bytes = new ByteArrayOutputStream();
     try (var allocator = new RootAllocator()) {
       var ids = new BigIntVector("id", allocator);
       var values = new BigIntVector("quantity", allocator);
       var operations = kinds.length == 0 ? null : new TinyIntVector("__meta_op_type", allocator);
-      try (var root = new VectorSchemaRoot(operations == null
-              ? List.of(ids, values) : List.of(ids, values, operations));
+      var partition = partitions == null ? null : new VarCharVector("ds", allocator);
+      var vectors = new ArrayList<FieldVector>(List.of(ids, values));
+      if (partition != null) vectors.add(partition);
+      if (operations != null) vectors.add(operations);
+      try (var root = new VectorSchemaRoot(vectors);
           var writer = new ArrowStreamWriter(root, null, bytes)) {
         for (var vector : root.getFieldVectors()) vector.setInitialCapacity(quantities.length);
         root.allocateNew();
         for (int row = 0; row < quantities.length; row++) {
           ids.set(row, 17L);
           values.set(row, quantities[row]);
+          if (partition != null) {
+            partition.setSafe(row, partitions[row].getBytes(StandardCharsets.UTF_8));
+          }
           if (operations != null) operations.set(row, kinds[row]);
         }
         root.setRowCount(quantities.length);

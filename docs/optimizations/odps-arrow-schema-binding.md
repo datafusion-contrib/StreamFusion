@@ -164,7 +164,7 @@ mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
 ## Batch partition grouping
 
 The Storage append writer can send several partitions in a single Arrow batch.
-Tunnel append and shared batch upsert route partitions directly from Arrow
+Tunnel append and full-row batch upsert route partitions directly from Arrow
 keys. For these paths, the planner can remove Flink's generated grouping sort
 even if compute lowering has already converted it to a blocking native sort.
 The sink's grouping flag distinguishes this request from ordering specified in
@@ -196,6 +196,21 @@ samples on native ODPS reader stacks, 43 on the Storage writer, 12 on the
 Tunnel Arrow writer and three on the shared upsert writer. SDK socket polling
 accounted for five of six native-method samples under the Storage writer.
 The recording includes planning, fixture startup, and the stock SQL cases.
+
+### Grouped primary-key upserts
+
+A Flink 1.18.1 release build on JDK 17 read 8,192 interleaved rows, projected
+three of four columns, added one to the quantity and updated eight partitions
+with two writers. Every trial replaced a seeded key in each partition and
+verified every stored key and value. Both native variants kept the partition
+shuffle in Arrow.
+
+After two warmups, three timed jobs per route gave medians of 15,863 ms for
+stock Flink's grouped Tunnel upsert (15,861–15,876 ms), 3,353 ms for the prior
+native Storage writer with the partition sort (3,338–3,397 ms), and 3,301 ms
+for native Storage without the sort (3,293–3,309 ms). The stock recording
+includes end-of-input waits and a 4.95-second park in the Tunnel commit
+coordinator. Both native variants use the same Storage writer.
 
 ## Writer batch row limits
 

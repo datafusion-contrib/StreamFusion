@@ -166,6 +166,71 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
+  @CsvSource({"false,false,false", "true,false,false", "false,true,false",
+      "true,true,false", "true,true,true"})
+  void batchLocalUpsertPreservesPartitionedChangesWithoutGroupingSort(
+      boolean grouped, boolean cached, boolean idleWriter, @TempDir Path spill) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String stock = base + "_stock";
+    String accelerated = base + "_arrow";
+    // Partition d reaches the other writer. Partition c keeps that writer idle.
+    String thirdPartition = idleWriter ? "c" : "d";
+    String schema = "(id BIGINT NOT NULL,quantity BIGINT,PRIMARY KEY(id)) PARTITIONED BY(ds STRING)"
+        + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')";
+    byte[] changes = OdpsContinuousReadFixture.encode(
+        new long[] {1, 15, 5, 22, 9, 15}, new byte[] {16, 2, 8, 2, 8, 4},
+        new String[] {"a", "b", "a", thirdPartition, "a", "b"});
+    try {
+      sql(odps, "CREATE TABLE " + source + schema);
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='a') PARTITION(ds='b') "
+          + "PARTITION(ds='" + thirdPartition + "')");
+      // The released grouped cache can stall at end of input even with both writers populated.
+      for (String target : grouped && cached ? List.of(accelerated) : List.of(stock, accelerated)) {
+        boolean nativeRun = target.equals(accelerated);
+        sql(odps, "CREATE TABLE " + target + schema);
+        sql(odps, "INSERT INTO " + target + " PARTITION(ds='a') VALUES (17,1),(99,10)");
+        sql(odps, "INSERT INTO " + target + " PARTITION(ds='b') VALUES (99,20)");
+        sql(odps, "INSERT INTO " + target + " PARTITION(ds='" + thirdPartition + "') VALUES (99,30)");
+        try (var fixture = new OdpsBoundedChangeReadFixture(endpoint, source, changes)) {
+          var tables = createSqlTables(false, nativeRun);
+          tables.getConfig().set("table.exec.resource.default-parallelism", "2");
+          String tableSchema =
+              "(id BIGINT NOT NULL,quantity BIGINT,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
+                  + " PARTITIONED BY(ds) WITH (";
+          tables.executeSql("CREATE TABLE src" + tableSchema + options(fixture.endpoint(), source)
+              + ",'scan.mode'='incremental','scan.incremental.mode'='cdc',"
+              + "'scan.incremental-between'='10,11')");
+          tables.executeSql("CREATE TABLE dst" + tableSchema + options(endpoint, target)
+              + ",'sink.coordinator.enable'='true','sink.operation'='upsert',"
+              + "'sink.group-partition.enable'='" + grouped + "',"
+              + "'sink.parallelism'='" + (grouped ? 2 : 1) + "'"
+              + (cached ? upsertSpillOptions(spill.resolve(target), 1) : "") + ")");
+          String write = "INSERT INTO dst SELECT id,quantity,ds FROM src";
+          String plan = physicalPlan(tables.explainSql(write));
+          assertEquals(!nativeRun, plan.contains("Sort("), plan);
+          assertOdpsOperators(tables, write, nativeRun);
+          tables.executeSql(write).await(45, TimeUnit.SECONDS);
+          assertEquals(List.of("17:9", "99:10"), readKeyValues(odps, endpoint, target, "a"));
+          assertEquals(List.of("99:20"), readKeyValues(odps, endpoint, target, "b"));
+          assertEquals(List.of("17:22", "99:30"),
+              readKeyValues(odps, endpoint, target, thirdPartition));
+          assertEquals(1, fixture.sessions.size());
+          assertEquals("[\"ds\"]", fixture.sessions.element()
+              .getAsJsonArray("RequiredPartitionColumns").toString());
+          if (cached && nativeRun) assertSpillClean(spill.resolve(target));
+        }
+      }
+    } finally {
+      for (String table : List.of(accelerated, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({
     "TINYINT,-128,127,0,false",
     "SMALLINT,-32768,32767,0,false",

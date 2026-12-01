@@ -109,7 +109,7 @@ final class OdpsSinkPlan {
   }
 
   boolean acceptsUnsortedBatchPartitions(BatchPhysicalSink node) {
-    if (tunnel == null && !(writer instanceof OdpsArrowSink) && !usesSharedBatch()) {
+    if (tunnel == null && !(writer instanceof OdpsArrowSink) && !usesCheckpointedStorage()) {
       return false;
     }
     try {
