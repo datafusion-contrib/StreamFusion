@@ -43,7 +43,11 @@ for a restored offset or a local limit. Their buffers are sized for the emitted 
 and the timestamp writer is reused for the whole batch.
 
 The published emulator covers bounded snapshot reads, including stock parity for bucket
-metadata, partition pruning and the upstream source options suite. Incremental reads, continuous
+metadata, partition pruning and the upstream source options suite. Projected snapshots of
+partitioned primary-key tables also match after a committed replacement and delete. The
+fixture exercises byte-size splits in batch SQL and row-offset splits in streaming SQL.
+Both native jobs keep Arrow from the source through the append sink.
+Incremental reads, continuous
 discovery and bucket splits stay on the stock path pending service qualification. The stock
 connector rejects lookup joins. Unsupported watermark expressions and physical layouts use the
 stock connector.

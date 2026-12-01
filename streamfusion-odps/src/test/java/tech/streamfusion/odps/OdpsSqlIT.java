@@ -85,6 +85,78 @@ class OdpsSqlIT {
   }
 
   @ParameterizedTest
+  @CsvSource({"true,ROW_OFFSET", "false,BYTE_SIZE"})
+  void readsProjectedPrimaryKeySnapshots(boolean streaming, String strategy) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_source";
+    String stock = base + "_stock";
+    String nativeTarget = base + "_native";
+    String setting = "streamfusion.odps.enabled";
+    String previous = System.getProperty(setting);
+    try {
+      sql(
+          odps,
+          "CREATE TABLE " + source
+              + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+              + " PARTITIONED BY(ds STRING)"
+              + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(
+          odps,
+          "INSERT INTO " + source + " PARTITION(ds='west') VALUES "
+              + "(1,'old',2),(2,'keep',20),(3,'removed',30)");
+      sql(odps, "INSERT INTO " + source + " PARTITION(ds='east') VALUES (1,'other partition',100)");
+      var tunnel = new TableTunnel(odps);
+      tunnel.setEndpoint(endpoint);
+      try (var update = tunnel.buildUpsertSession("test_project", source)
+          .setPartitionSpec(new PartitionSpec("ds='west'"))
+          .build()) {
+        try (var stream = update.buildUpsertStream().build()) {
+          var replacement = update.newRecord();
+          replacement.setBigint(0, 1L);
+          replacement.setString(1, "new");
+          replacement.setBigint(2, 10L);
+          stream.upsert(replacement);
+          var deleted = update.newRecord();
+          deleted.setBigint(0, 3L);
+          stream.delete(deleted);
+          stream.flush();
+        }
+        update.commit(false);
+      }
+      for (String target : List.of(stock, nativeTarget)) {
+        boolean nativeRun = target.equals(nativeTarget);
+        System.setProperty(setting, Boolean.toString(nativeRun));
+        sql(odps, "CREATE TABLE " + target + "(quantity BIGINT)");
+        var tables =
+            TableEnvironment.create(
+                streaming ? EnvironmentSettings.inStreamingMode() : EnvironmentSettings.inBatchMode());
+        tables.getConfig().set("parallelism.default", "2");
+        if (nativeRun) NativePlanner.install(tables);
+        tables.executeSql(
+            "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                + options(endpoint, source)
+                + ",'scan.mode'='bounded','splitstrategy'='" + strategy + "')");
+        tables.executeSql(
+            "CREATE TABLE dst(quantity BIGINT) WITH (" + options(endpoint, target)
+                + ",'sink.coordinator.enable'='false')");
+        String insert = "INSERT INTO dst SELECT quantity + 1 FROM src WHERE ds='west'";
+        assertOdpsOperators(tables, insert, nativeRun);
+        tables.executeSql(insert).await(45, TimeUnit.SECONDS);
+        assertEquals(List.of(11L, 21L), readback(odps, endpoint, target));
+      }
+    } finally {
+      if (previous == null) System.clearProperty(setting);
+      else System.setProperty(setting, previous);
+      for (String table : List.of(nativeTarget, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({"true", "false"})
   void catalogTablesApplySqlOptionsAndKeepProjectionColumnar(boolean streaming, @TempDir Path conf)
       throws Exception {
@@ -123,25 +195,7 @@ class OdpsSqlIT {
                 + "SELECT id+1,ds FROM warehouse.test_project." + source
                 + " /*+ OPTIONS('scan.mode'='bounded','splitstrategy'='ROW_OFFSET') */ ";
         String insert = write + "WHERE ds='west'";
-        var planner = ((TableEnvironmentImpl) tables).getPlanner();
-        var operation = (ModifyOperation) planner.getParser().parse(insert).get(0);
-        var operators =
-            planner.translate(List.of(operation)).stream()
-                .flatMap(transform -> transform.getTransitivePredecessors().stream())
-                .map(org.apache.flink.api.dag.Transformation::getName)
-                .collect(java.util.stream.Collectors.toList());
-        assertEquals(nativeRun, operators.contains("NativeOdpsSource"), operators.toString());
-        assertEquals(
-            nativeRun,
-            operators.stream().anyMatch(name -> name.contains("NativeOdpsSink")),
-            operators.toString());
-        if (nativeRun) {
-          assertFalse(
-              operators.stream()
-                  .anyMatch(
-                      name -> name.contains("RowDataToArrow") || name.contains("ArrowToRowData")),
-              operators.toString());
-        }
+        assertOdpsOperators(tables, insert, nativeRun);
         tables.executeSql(insert).await(45, TimeUnit.SECONDS);
         assertEquals(List.of(2L, 4L), readback(odps, endpoint, target, "west"));
         if (!streaming) {
@@ -155,6 +209,28 @@ class OdpsSqlIT {
       for (String table : List.of(accelerated, stock, source)) {
         sql(odps, "DROP TABLE IF EXISTS " + table);
       }
+    }
+  }
+
+  private static void assertOdpsOperators(
+      TableEnvironment tables, String insert, boolean nativeRun) {
+    var planner = ((TableEnvironmentImpl) tables).getPlanner();
+    var operation = (ModifyOperation) planner.getParser().parse(insert).get(0);
+    var operators =
+        planner.translate(List.of(operation)).stream()
+            .flatMap(transform -> transform.getTransitivePredecessors().stream())
+            .map(org.apache.flink.api.dag.Transformation::getName)
+            .collect(java.util.stream.Collectors.toList());
+    assertEquals(nativeRun, operators.contains("NativeOdpsSource"), operators.toString());
+    assertEquals(
+        nativeRun,
+        operators.stream().anyMatch(name -> name.contains("NativeOdpsSink")),
+        operators.toString());
+    if (nativeRun) {
+      assertFalse(
+          operators.stream()
+              .anyMatch(name -> name.contains("RowDataToArrow") || name.contains("ArrowToRowData")),
+          operators.toString());
     }
   }
 
