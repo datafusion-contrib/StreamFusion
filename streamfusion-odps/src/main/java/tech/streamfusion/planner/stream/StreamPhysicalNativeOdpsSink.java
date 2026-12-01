@@ -37,6 +37,7 @@ public final class StreamPhysicalNativeOdpsSink extends StreamPhysicalNativeSing
     return super.explainTerms(writer)
         .itemIf("transport", "Tunnel", sink.usesTunnel())
         .itemIf("transport", "Checkpointed Storage", sink.usesCheckpointedStorage())
+        .itemIf("sharedSessions", true, sink.usesSharedSessions())
         .itemIf("fileCached", true, sink.fileCached())
         .itemIf("enforceLength", "TRIM_PAD", sink.enforcesLength())
         .itemIf("upsertMaterialize", true, sink.materializes());

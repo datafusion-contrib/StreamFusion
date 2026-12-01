@@ -139,7 +139,14 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
         context.decline(context.keyedStateUnsupportedReason());
         return null;
       }
-      var plan = OdpsSinkPlan.capture(sink, materialize ? original : null);
+      var config = org.apache.flink.table.planner.utils.ShortcutUtils.unwrapTableConfig(sink)
+          .getConfiguration();
+      boolean alignedExactlyOnce =
+          context.usesAlignedExactlyOnceCheckpoints()
+              && !config.getBoolean("execution.checkpointing.unaligned.enabled", false)
+              && "EXACTLY_ONCE".equalsIgnoreCase(
+                  config.getString("execution.checkpointing.mode", "EXACTLY_ONCE"));
+      var plan = OdpsSinkPlan.capture(sink, materialize ? original : null, alignedExactlyOnce);
       if (plan != null && !plan.acceptsUpdates && !insertOnly) {
         context.decline("MaxCompute append requires insert-only input");
         return null;

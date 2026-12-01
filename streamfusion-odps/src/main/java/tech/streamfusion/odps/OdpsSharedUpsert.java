@@ -3,11 +3,14 @@ package tech.streamfusion.odps;
 import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import flink.connector.odps.com.aliyun.odps.Table;
 import flink.connector.odps.com.aliyun.odps.storage.MaxStorageClient;
+import flink.connector.odps.com.aliyun.odps.storage.write.TableWriteSession;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
@@ -15,6 +18,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.api.common.operators.MailboxExecutor;
+import org.apache.flink.api.common.state.ListState;
+import org.apache.flink.api.common.state.ListStateDescriptor;
+import org.apache.flink.api.common.typeutils.base.LongSerializer;
 import org.apache.flink.api.common.typeinfo.PrimitiveArrayTypeInfo;
 import org.apache.flink.api.connector.sink2.Committer;
 import org.apache.flink.api.connector.sink2.TwoPhaseCommittingSink;
@@ -25,6 +31,8 @@ import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
 import org.apache.flink.runtime.operators.coordination.OperatorEventGateway;
 import org.apache.flink.runtime.operators.coordination.OperatorEventHandler;
+import org.apache.flink.runtime.state.StateInitializationContext;
+import org.apache.flink.runtime.state.StateSnapshotContext;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperatorFactory;
@@ -45,17 +53,18 @@ import tech.streamfusion.odps.OdpsTransactionalUpsertSink.StagedPartition;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 
-/** Coordinates one Storage session per partition for a bounded Flink batch job. */
-final class OdpsSharedBatchUpsert {
-  private OdpsSharedBatchUpsert() {}
+/** Coordinates Storage sessions across parallel Arrow writers. */
+final class OdpsSharedUpsert {
+  private OdpsSharedUpsert() {}
 
   static Transformation<?> attach(
-      OdpsTransactionalUpsertSink sink, DataStream<ArrowBatch> input, int parallelism) {
+      OdpsTransactionalUpsertSink sink, DataStream<ArrowBatch> input, int parallelism,
+      boolean streaming) {
     var writers =
         new OneInputTransformation<>(
             input.getTransformation(),
             "NativeOdpsSink: Shared Arrow Writer",
-            new WriterFactory(sink),
+            new WriterFactory(sink, streaming),
             PrimitiveArrayTypeInfo.BYTE_PRIMITIVE_ARRAY_TYPE_INFO,
             parallelism,
             true);
@@ -63,9 +72,13 @@ final class OdpsSharedBatchUpsert {
     // attempts available before any shared session is published.
     var manifests =
         new PartitionTransformation<byte[]>(
-            writers, new GlobalPartitioner<>(), StreamExchangeMode.BATCH);
+            writers, new GlobalPartitioner<>(),
+            streaming ? StreamExchangeMode.PIPELINED : StreamExchangeMode.BATCH);
+    var commit = streaming
+        ? new OdpsStreamingUpsertManifests(sink, parallelism)
+        : new CommitSink(sink);
     return new DataStream<>(input.getExecutionEnvironment(), manifests)
-        .sinkTo(new CommitSink(sink))
+        .sinkTo(commit)
         .name("NativeOdpsSink: Shared Storage")
         .setParallelism(1)
         .getTransformation();
@@ -76,8 +89,11 @@ final class OdpsSharedBatchUpsert {
           CoordinatedOperatorFactory<byte[]> {
     private final OdpsTransactionalUpsertSink sink;
 
-    WriterFactory(OdpsTransactionalUpsertSink sink) {
+    private final boolean streaming;
+
+    WriterFactory(OdpsTransactionalUpsertSink sink, boolean streaming) {
       this.sink = sink;
+      this.streaming = streaming;
       setChainingStrategy(ChainingStrategy.HEAD);
     }
 
@@ -90,7 +106,7 @@ final class OdpsSharedBatchUpsert {
       // Flink delivers coordinator events at task priority, below the chain-local mailbox.
       var mailbox = parameters.getContainingTask().getMailboxExecutorFactory()
           .createExecutor(TaskMailbox.MIN_PRIORITY);
-      var writer = new UploadOperator(sink, mailbox, dispatcher.getOperatorEventGateway(id));
+      var writer = new UploadOperator(sink, mailbox, dispatcher.getOperatorEventGateway(id), streaming);
       writer.setup(parameters.getContainingTask(), parameters.getStreamConfig(), parameters.getOutput());
       dispatcher.registerEventHandler(id, writer);
       return (T) writer;
@@ -98,7 +114,7 @@ final class OdpsSharedBatchUpsert {
 
     @Override
     public OperatorCoordinator.Provider getCoordinatorProvider(String name, OperatorID id) {
-      return new Provider(id, sink);
+      return new Provider(id, sink, streaming);
     }
 
     @Override
@@ -113,12 +129,40 @@ final class OdpsSharedBatchUpsert {
     private final MailboxExecutor mailbox;
     private final OperatorEventGateway gateway;
     private final Map<String, String> sessions = new HashMap<>();
+    private final TreeMap<Long, String> leases = new TreeMap<>();
+    private final boolean streaming;
     private transient OdpsTransactionalUpsertSink.Writer writer;
+    private transient ListState<Long> checkpointEpoch;
+    private long epoch;
+    private boolean finished;
+    private boolean announced;
 
-    UploadOperator(OdpsTransactionalUpsertSink sink, MailboxExecutor mailbox, OperatorEventGateway gateway) {
+    UploadOperator(OdpsTransactionalUpsertSink sink, MailboxExecutor mailbox,
+        OperatorEventGateway gateway, boolean streaming) {
       this.sink = sink;
       this.mailbox = mailbox;
       this.gateway = gateway;
+      this.streaming = streaming;
+    }
+
+    @Override
+    public void initializeState(StateInitializationContext context) throws Exception {
+      super.initializeState(context);
+      if (streaming) {
+        checkpointEpoch = context.getOperatorStateStore().getListState(
+            new ListStateDescriptor<>("maxcompute-shared-writer-epoch", LongSerializer.INSTANCE));
+        epoch = context.getRestoredCheckpointId().orElse(0);
+        for (long restored : checkpointEpoch.get()) {
+          if (restored != epoch) throw new IOException("Inconsistent MaxCompute writer checkpoint");
+        }
+      }
+    }
+
+    @Override
+    public void snapshotState(StateSnapshotContext context) throws Exception {
+      super.snapshotState(context);
+      // Flink does not assign a restored checkpoint ID to a completely stateless vertex.
+      if (streaming) checkpointEpoch.update(List.of(context.getCheckpointId()));
     }
 
     @Override
@@ -137,24 +181,35 @@ final class OdpsSharedBatchUpsert {
     }
 
     private String session(String partition) throws IOException {
+      if (streaming) {
+        while (!leases.containsKey(epoch)) awaitSession();
+        return leases.get(epoch);
+      }
       if (!sessions.containsKey(partition)) {
         gateway.sendEventToCoordinator(new SessionRequest(partition));
-        while (!sessions.containsKey(partition)) {
-          try {
-            mailbox.yield();
-          } catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted awaiting a MaxCompute batch session", failure);
-          }
-        }
+        while (!sessions.containsKey(partition)) awaitSession();
       }
       return sessions.get(partition);
     }
 
+    private void awaitSession() throws IOException {
+      try {
+        mailbox.yield();
+      } catch (InterruptedException failure) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted awaiting a MaxCompute session", failure);
+      }
+    }
+
     @Override
     public void handleOperatorEvent(OperatorEvent event) {
-      var assignment = (SessionAssigned) event;
-      sessions.put(assignment.partition, assignment.id);
+      if (event instanceof CheckpointSession) {
+        var assignment = (CheckpointSession) event;
+        if (assignment.epoch >= epoch) leases.put(assignment.epoch, assignment.id);
+      } else {
+        var assignment = (SessionAssigned) event;
+        sessions.put(assignment.partition, assignment.id);
+      }
     }
 
     @Override
@@ -163,11 +218,43 @@ final class OdpsSharedBatchUpsert {
     }
 
     @Override
+    public void prepareSnapshotPreBarrier(long checkpointId) throws Exception {
+      super.prepareSnapshotPreBarrier(checkpointId);
+      if (streaming && !finished) sealEpoch(checkpointId);
+    }
+
+    @Override
     public void endInput() throws IOException {
-      var serializer = sink.getCommittableSerializer();
-      for (var partition : writer.prepareCommit()) {
-        output.collect(new StreamRecord<>(serializer.serialize(partition)));
+      if (streaming) {
+        sealEpoch(Long.MAX_VALUE);
+        finished = true;
+      } else {
+        var serializer = sink.getCommittableSerializer();
+        for (var partition : writer.prepareCommit()) {
+          output.collect(new StreamRecord<>(serializer.serialize(partition)));
+        }
       }
+    }
+
+    private void sealEpoch(long nextEpoch) throws IOException {
+      int subtask = getRuntimeContext().getIndexOfThisSubtask();
+      var serializer = sink.getCommittableSerializer();
+      if (!announced) {
+        // A formerly finished subtask may participate again after Flink restores the vertex.
+        output.collect(new StreamRecord<>(OdpsStreamingUpsertManifests.manifest(
+            subtask, epoch, epoch, List.of(), serializer)));
+        announced = true;
+      }
+      var staged = writer.prepareCommit();
+      output.collect(new StreamRecord<>(OdpsStreamingUpsertManifests.manifest(
+          subtask,
+          epoch,
+          nextEpoch,
+          staged,
+          serializer)));
+      gateway.sendEventToCoordinator(new EpochReport(epoch, nextEpoch, !staged.isEmpty()));
+      leases.headMap(nextEpoch, false).clear();
+      epoch = nextEpoch;
     }
 
     @Override
@@ -198,13 +285,38 @@ final class OdpsSharedBatchUpsert {
     }
   }
 
+  private static final class CheckpointSession implements OperatorEvent {
+    final long epoch;
+    final String id;
+
+    CheckpointSession(long epoch, String id) {
+      this.epoch = epoch;
+      this.id = id;
+    }
+  }
+
+  private static final class EpochReport implements OperatorEvent {
+    final long epoch;
+    final long next;
+    final boolean used;
+
+    EpochReport(long epoch, long next, boolean used) {
+      this.epoch = epoch;
+      this.next = next;
+      this.used = used;
+    }
+  }
+
   private static final class Provider implements OperatorCoordinator.Provider {
     private final OperatorID id;
     private final OdpsTransactionalUpsertSink sink;
 
-    Provider(OperatorID id, OdpsTransactionalUpsertSink sink) {
+    private final boolean streaming;
+
+    Provider(OperatorID id, OdpsTransactionalUpsertSink sink, boolean streaming) {
       this.id = id;
       this.sink = sink;
+      this.streaming = streaming;
     }
 
     @Override
@@ -214,18 +326,20 @@ final class OdpsSharedBatchUpsert {
 
     @Override
     public OperatorCoordinator create(OperatorCoordinator.Context context) {
-      return new SessionCoordinator(sink, context);
+      return streaming
+          ? new StreamingSessions(sink, context)
+          : new SessionCoordinator(sink, context);
     }
   }
 
-  private static final class SessionCoordinator implements OperatorCoordinator {
-    private final OdpsTransactionalUpsertSink sink;
-    private final Context context;
-    private final Map<Integer, Map<Integer, SubtaskGateway>> gateways = new HashMap<>();
+  private static class SessionCoordinator implements OperatorCoordinator {
+    final OdpsTransactionalUpsertSink sink;
+    final Context context;
+    final Map<Integer, Map<Integer, SubtaskGateway>> gateways = new HashMap<>();
     // Session and SDK resources are confined to the executor.
     private final Map<String, String> sessions = new HashMap<>();
-    private ExecutorService executor;
-    private MaxStorageClient client;
+    ExecutorService executor;
+    MaxStorageClient client;
     private Table table;
 
     SessionCoordinator(OdpsTransactionalUpsertSink sink, Context context) {
@@ -236,7 +350,7 @@ final class OdpsSharedBatchUpsert {
     @Override
     public void start() {
       executor = Executors.newSingleThreadExecutor(runnable -> {
-        var thread = new Thread(runnable, "maxcompute-batch-sessions");
+        var thread = new Thread(runnable, "maxcompute-write-sessions");
         thread.setDaemon(true);
         return thread;
       });
@@ -307,6 +421,162 @@ final class OdpsSharedBatchUpsert {
       });
       executor.shutdown();
       if (!executor.awaitTermination(5, TimeUnit.SECONDS)) executor.shutdownNow();
+    }
+  }
+
+  /** Prepares the next session before Flink closes its coordinator event gates. */
+  private static final class StreamingSessions extends SessionCoordinator {
+    private static final org.slf4j.Logger LOG =
+        org.slf4j.LoggerFactory.getLogger(StreamingSessions.class);
+
+    private final TreeMap<Long, Lease> leases = new TreeMap<>();
+    private final Map<Integer, TreeMap<Long, EpochReport>> reports = new HashMap<>();
+    private long firstEpoch;
+    private boolean resettingSubtasks;
+    private long[] progress;
+
+    StreamingSessions(OdpsTransactionalUpsertSink sink, Context context) {
+      super(sink, context);
+    }
+
+    @Override
+    public void start() {
+      super.start();
+      resetProgress(firstEpoch);
+    }
+
+    @Override
+    public void executionAttemptReady(int subtask, int attempt, SubtaskGateway gateway) {
+      super.executionAttemptReady(subtask, attempt, gateway);
+      resettingSubtasks = false;
+      long first = firstEpoch;
+      executor.execute(() -> {
+        try {
+          // Initialization and restoration need the current epoch before consuming any input.
+          reserve(first);
+          for (var entry : leases.entrySet()) {
+            gateway.sendEvent(new CheckpointSession(entry.getKey(), entry.getValue().session.getId()));
+          }
+        } catch (RuntimeException failure) {
+          context.failJob(new IOException("Opening initial MaxCompute Storage session", failure));
+        }
+      });
+    }
+
+    @Override
+    public void checkpointCoordinator(long checkpoint, CompletableFuture<byte[]> result) {
+      var targets = new HashMap<Integer, SubtaskGateway>();
+      gateways.forEach((subtask, attempts) ->
+          attempts.values().forEach(gateway -> targets.put(subtask, gateway)));
+      executor.execute(() -> {
+        try {
+          var sends = new ArrayList<CompletableFuture<?>>();
+          for (var target : targets.entrySet()) {
+            if (progress[target.getKey()] != Long.MAX_VALUE) {
+              var lease = reserve(checkpoint);
+              sends.add(target.getValue().sendEvent(new CheckpointSession(
+                  checkpoint, lease.session.getId())));
+            }
+          }
+          // This completes before the holder gates events and starts propagating the barrier.
+          CompletableFuture.allOf(sends.toArray(new CompletableFuture<?>[0]))
+              .whenComplete((ignored, failure) -> {
+                if (failure == null) result.complete(new byte[0]);
+                else result.completeExceptionally(failure);
+              });
+        } catch (RuntimeException failure) {
+          result.completeExceptionally(failure);
+        }
+      });
+    }
+
+    private Lease reserve(long epoch) {
+      return leases.computeIfAbsent(epoch, ignored -> {
+        if (client == null) client = sink.createClient();
+        return new Lease(sink.session(client, sink.staticPartition()).build());
+      });
+    }
+
+    @Override
+    public void handleEventFromOperator(int subtask, int attempt, OperatorEvent event) {
+      if (!gateways.getOrDefault(subtask, Map.of()).containsKey(attempt)) return;
+      var report = (EpochReport) event;
+      executor.execute(() -> receive(subtask, report));
+    }
+
+    private void receive(int subtask, EpochReport report) {
+      if (report.epoch < progress[subtask]) return;
+      var unprocessed = reports.computeIfAbsent(subtask, ignored -> new TreeMap<>());
+      unprocessed.put(report.epoch, report);
+      EpochReport next;
+      while ((next = unprocessed.remove(progress[subtask])) != null) {
+        var lease = leases.get(next.epoch);
+        if (lease != null && next.used) lease.used = true;
+        progress[subtask] = next.next;
+      }
+      long common = Arrays.stream(progress).min().orElse(Long.MAX_VALUE);
+      var retired = leases.headMap(common, false);
+      retired.values().forEach(lease -> {
+        if (!lease.used) abort(lease);
+      });
+      retired.clear();
+    }
+
+    @Override
+    public void subtaskReset(int subtask, long checkpoint) {
+      super.subtaskReset(subtask, checkpoint);
+      if (!resettingSubtasks) {
+        // The pipelined manifest exchange keeps all stream writers in the same failover region.
+        resettingSubtasks = true;
+        reset(checkpoint);
+      }
+    }
+
+    @Override
+    public void resetToCheckpoint(long checkpoint, byte[] state) {
+      reset(checkpoint);
+    }
+
+    private void reset(long checkpoint) {
+      firstEpoch = Math.max(0, checkpoint);
+      if (executor == null) return;
+      long restoredEpoch = firstEpoch;
+      executor.execute(() -> {
+        // Completed checkpoint manifests refer to older sessions. Their committer owns them.
+        leases.tailMap(restoredEpoch, true).values().forEach(this::abort);
+        leases.clear();
+        resetProgress(restoredEpoch);
+      });
+    }
+
+    private void resetProgress(long epoch) {
+      progress = new long[context.currentParallelism()];
+      Arrays.fill(progress, epoch);
+      reports.clear();
+    }
+
+    @Override
+    public void notifyCheckpointComplete(long checkpoint) {
+      // Finished writers may have no gateway after restore. Bound coordinator state even if
+      // a final usage report was unavailable. The committer owns all staged older sessions.
+      executor.execute(() -> leases.headMap(checkpoint, false).clear());
+    }
+
+    private void abort(Lease lease) {
+      try {
+        lease.session.abort();
+      } catch (RuntimeException failure) {
+        LOG.warn("Could not discard MaxCompute session {}", lease.session.getId(), failure);
+      }
+    }
+
+    private static final class Lease {
+      final TableWriteSession session;
+      boolean used;
+
+      Lease(TableWriteSession session) {
+        this.session = session;
+      }
     }
   }
 

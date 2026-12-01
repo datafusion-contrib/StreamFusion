@@ -60,6 +60,15 @@ publishes the selected streams together at bounded end of input. The native buck
 replaces the stock partition-grouping sort, and the writer groups partition keys within the
 Arrow batches it receives. The emulator tests confirm two streams per static or dynamic
 partition, successful recovery of a failed writer attempt, and a lost commit response.
+
+Streaming SQL supports multiple bucket writers for an unpartitioned table or a static
+partition with aligned exactly-once checkpoints. The coordinator reserves the next
+session and delivers it to the writers before Flink starts the barrier. Each writer
+seals its current Arrow stream and emits its commit metadata before forwarding the
+barrier. The metadata accumulator waits for every writer to move beyond an epoch
+before Flink's committer publishes its streams. Only checkpoint markers and stream
+metadata enter Flink state. Tests exercise lost responses, a skipped checkpoint,
+and writer recovery after earlier checkpoints have published data.
 [Java SDK Storage sessions](https://aliyun.github.io/aliyun-odps-java-sdk/reference/TableWriteSession/)
 
 Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel writer when
@@ -96,10 +105,9 @@ The run recorded 255 native MaxCompute source nodes and 81 native sink nodes in 
 jobs. The harness retains the original assertions and returns failure for this matrix.
 
 
-The focused Storage regression passed 20 adapter tests, 16 upstream partition and upsert
-cases, and 10 core batch sort tests. The SQL job inventory recorded three successful
-shared-session batch jobs with a native source, writer and committer and no row/Arrow
-transpose operators.
+The focused Storage regression passed 51 cases, including 28 upstream partition, upsert
+and recovery cases. The SQL job inventory recorded four shared-session jobs with a native
+source, writer and committer and no row/Arrow transpose operators.
 
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
 Partitioned real-time upsert also requires service validation. See the

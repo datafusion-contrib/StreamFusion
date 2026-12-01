@@ -99,3 +99,13 @@ sink and coordinator stacks contained 17 allocation and two CPU samples. Nine al
 samples included the SDK Arrow writer. The runtime recorded no row/Arrow transpose stacks.
 The planner still resolved the stock scan's metadata while explaining the native source.
 This short correctness workload provides stack evidence.
+
+## Shared streaming upsert profile
+
+A short JDK 17 Flight Recorder run covered two-bucket writes, periodic checkpoints,
+and a writer restart after earlier commits had published rows. The shared path
+appeared in 323 allocation and nine CPU samples. SDK Arrow writing appeared in 132
+allocation samples, and reservation of the next checkpoint session appeared in 86.
+No writer or coordinator stack included a row/Arrow transpose. The periodic-input
+fixture maps a Flink sequence to rows before the ODPS sink.
+These counts describe sampled stacks in a correctness run.

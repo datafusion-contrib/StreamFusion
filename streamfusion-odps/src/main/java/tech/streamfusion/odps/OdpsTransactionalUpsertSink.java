@@ -16,6 +16,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,7 +48,13 @@ public final class OdpsTransactionalUpsertSink
   private final RowType type;
   private final String staticPartition;
   private final OdpsTunnelPartitions dynamicPartitions;
-  private final boolean sharedBatch;
+  public enum Sharing {
+    LOCAL,
+    BATCH,
+    STREAMING
+  }
+
+  private final Sharing sharing;
 
   public OdpsTransactionalUpsertSink(
       OdpsConf connection,
@@ -56,14 +63,14 @@ public final class OdpsTransactionalUpsertSink
       RowType type,
       String staticPartition,
       OdpsTunnelPartitions dynamicPartitions,
-      boolean sharedBatch) {
+      Sharing sharing) {
     this.connection = connection;
     this.options = options;
     this.identifier = identifier;
     this.type = type;
     this.staticPartition = staticPartition;
     this.dynamicPartitions = dynamicPartitions;
-    this.sharedBatch = sharedBatch;
+    this.sharing = sharing;
   }
 
   @Override
@@ -88,7 +95,13 @@ public final class OdpsTransactionalUpsertSink
         if (requests.isEmpty()) return;
         if (client == null) client = OdpsUtils.getMaxStorageClient(connection, options);
         int maxRetries = options.get(OdpsOptions.UPSERT_COMMIT_MAX_RETRIES);
-        for (var request : requests) {
+        Collection<CommitRequest<StagedPartition>> ordered = requests;
+        if (sharing == Sharing.STREAMING && requests.size() > 1) {
+          var byEpoch = new ArrayList<>(requests);
+          byEpoch.sort(Comparator.comparingLong(request -> request.getCommittable().epoch));
+          ordered = byEpoch;
+        }
+        for (var request : ordered) {
           var partition = request.getCommittable();
           for (int attempt = 0; ; attempt++) {
             try {
@@ -122,12 +135,20 @@ public final class OdpsTransactionalUpsertSink
   }
 
   public boolean usesSharedBatch() {
-    return sharedBatch;
+    return sharing == Sharing.BATCH;
   }
 
-  public org.apache.flink.api.dag.Transformation<?> attachSharedBatch(
+  public boolean usesSharedSessions() {
+    return sharing != Sharing.LOCAL;
+  }
+
+  public org.apache.flink.api.dag.Transformation<?> attachShared(
       org.apache.flink.streaming.api.datastream.DataStream<ArrowBatch> input, int parallelism) {
-    return OdpsSharedBatchUpsert.attach(this, input, parallelism);
+    return OdpsSharedUpsert.attach(this, input, parallelism, sharing == Sharing.STREAMING);
+  }
+
+  String staticPartition() {
+    return staticPartition;
   }
 
   MaxStorageClient createClient() {
@@ -343,12 +364,19 @@ public final class OdpsTransactionalUpsertSink
     final String session;
     final List<String> streams;
     final List<Long> versions;
+    final long epoch;
 
     StagedPartition(String partition, String session, List<String> streams, List<Long> versions) {
+      this(partition, session, streams, versions, 0);
+    }
+
+    StagedPartition(
+        String partition, String session, List<String> streams, List<Long> versions, long epoch) {
       this.partition = partition;
       this.session = session;
       this.streams = List.copyOf(streams);
       this.versions = List.copyOf(versions);
+      this.epoch = epoch;
     }
   }
 
@@ -357,7 +385,7 @@ public final class OdpsTransactionalUpsertSink
     return new SimpleVersionedSerializer<StagedPartition>() {
       @Override
       public int getVersion() {
-        return 2;
+        return 3;
       }
 
       @Override
@@ -371,13 +399,14 @@ public final class OdpsTransactionalUpsertSink
             out.writeUTF(value.streams.get(i));
             out.writeLong(value.versions.get(i));
           }
+          out.writeLong(value.epoch);
         }
         return bytes.toByteArray();
       }
 
       @Override
       public StagedPartition deserialize(int version, byte[] bytes) throws IOException {
-        if (version != 1 && version != 2) {
+        if (version < 1 || version > 3) {
           throw new IOException("Unsupported MaxCompute commit version " + version);
         }
         try (var input = new DataInputStream(new ByteArrayInputStream(bytes))) {
@@ -396,7 +425,7 @@ public final class OdpsTransactionalUpsertSink
             streams.add(input.readUTF());
             versions.add(input.readLong());
           }
-          return new StagedPartition(partition, session, streams, versions);
+          return new StagedPartition(partition, session, streams, versions, version >= 3 ? input.readLong() : 0);
         }
       }
     };

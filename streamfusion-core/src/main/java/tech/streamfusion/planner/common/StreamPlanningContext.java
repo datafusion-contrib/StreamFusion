@@ -10,5 +10,9 @@ public interface StreamPlanningContext {
 
   String keyedStateUnsupportedReason();
 
+  default boolean usesAlignedExactlyOnceCheckpoints() {
+    return false;
+  }
+
   RelNode originalNode(RelNode rewritten);
 }

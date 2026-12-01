@@ -39,6 +39,7 @@ import tech.streamfusion.compat.FlinkCompat;
 import tech.streamfusion.odps.OdpsArrowSink;
 import tech.streamfusion.odps.OdpsBucketRouter;
 import tech.streamfusion.odps.OdpsTransactionalUpsertSink;
+import tech.streamfusion.odps.OdpsTransactionalUpsertSink.Sharing;
 import tech.streamfusion.odps.OdpsTunnelArrowWriter;
 import tech.streamfusion.odps.OdpsTunnelPartitions;
 import tech.streamfusion.operator.ArrowBatch;
@@ -105,6 +106,11 @@ final class OdpsSinkPlan {
         && ((OdpsTransactionalUpsertSink) writer).usesSharedBatch();
   }
 
+  boolean usesSharedSessions() {
+    return writer instanceof OdpsTransactionalUpsertSink
+        && ((OdpsTransactionalUpsertSink) writer).usesSharedSessions();
+  }
+
   boolean fileCached() {
     return tunnel != null && tunnel.isFileCached();
   }
@@ -114,10 +120,11 @@ final class OdpsSinkPlan {
   }
 
   static OdpsSinkPlan capture(Sink node) {
-    return capture(node, null);
+    return capture(node, null, false);
   }
 
-  static OdpsSinkPlan capture(Sink node, StreamPhysicalSink materializedSink) {
+  static OdpsSinkPlan capture(
+      Sink node, StreamPhysicalSink materializedSink, boolean alignedExactlyOnce) {
     if (node.tableSink().getClass() != OdpsDynamicTableSink.class) return null;
     RowType type =
         (RowType)
@@ -207,10 +214,17 @@ final class OdpsSinkPlan {
           materializedSink == null ? null : Materializer.capture(materializedSink, type);
       if (coordinated && operation == WriteOperationType.UPSERT) {
         boolean dynamic = !dynamicPartitions.isEmpty();
-        boolean grouped = dynamic && options.get(OdpsOptions.SINK_GROUP_PARTITION);
+        boolean groupPartitions = options.get(OdpsOptions.SINK_GROUP_PARTITION);
+        boolean grouped = dynamic && groupPartitions;
         boolean singleWriter = Integer.valueOf(1).equals(parallelism);
-        boolean sharedBatch = node instanceof BatchPhysicalSink && !grouped && !singleWriter;
-        if ((!grouped && !singleWriter && !sharedBatch)
+        boolean share = !grouped && !singleWriter;
+        Sharing sharing = Sharing.LOCAL;
+        if (share && !groupPartitions && node instanceof BatchPhysicalSink) {
+          sharing = Sharing.BATCH;
+        } else if (share && !groupPartitions && !dynamic && alignedExactlyOnce) {
+          sharing = Sharing.STREAMING;
+        }
+        if ((share && sharing == Sharing.LOCAL)
             || !checkpointedStorageOptions(options)
             || dynamicPartitions.stream()
                 .anyMatch(
@@ -231,7 +245,7 @@ final class OdpsSinkPlan {
                     type, partitions, writePartition, options.get(OdpsOptions.PARTITION_DEFAULT_VALUE))
                 : null;
         Route sharedRoute =
-            sharedBatch && !options.get(OdpsOptions.SINK_GROUP_PARTITION)
+            sharing != Sharing.LOCAL
                 ? new Route(
                     schema.getColumns(),
                     table.getClusterInfo().getClusterCols(),
@@ -246,7 +260,7 @@ final class OdpsSinkPlan {
             type,
             true,
             new OdpsTransactionalUpsertSink(
-                connection, options, identifier, type, writePartition, partitioning, sharedBatch),
+                connection, options, identifier, type, writePartition, partitioning, sharing),
             null,
             parallelism,
             sharedRoute,
@@ -474,8 +488,8 @@ final class OdpsSinkPlan {
       return result;
     }
     var result =
-        usesSharedBatch()
-            ? ((OdpsTransactionalUpsertSink) writer).attachSharedBatch(stream, writers)
+        usesSharedSessions()
+            ? ((OdpsTransactionalUpsertSink) writer).attachShared(stream, writers)
             : stream.sinkTo(writer).name("NativeOdpsSink").setParallelism(writers).getTransformation();
     result.setDescription(description);
     return result;
