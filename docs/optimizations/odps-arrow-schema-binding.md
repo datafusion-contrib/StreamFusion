@@ -44,3 +44,22 @@ mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
   -Dtest=OdpsReadWriteBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
   -Demulator.endpoint=http://127.0.0.1:8080
 ```
+
+## File-cached Tunnel profile
+
+A separate Flight Recorder trial per route used the same query with coordinated file caching.
+With stock perimeters, 36 allocation samples crossed the Arrow-to-row bridge and 50 crossed
+the row-to-Arrow bridge. Neither bridge appeared with native ODPS perimeters. The native
+cache's Arrow IPC serializer appeared in three allocation samples and one CPU sample.
+Flink's row cache serializer appeared in one allocation sample with stock perimeters
+and two in stock Flink. The run checked the output row count and the native file-cache plan.
+The upstream suite was running concurrently, so this probe provides stack evidence only.
+
+To reproduce the profiling trials, add these flags to the benchmark command and point
+the paths to writable scratch directories.
+
+```sh
+-Dodps.benchmark.samples=0 -Dodps.benchmark.warmups=0 \
+  -Dodps.benchmark.profiles=/tmp/odps-profiles \
+  -Dodps.benchmark.file-cache=/tmp/odps-cache
+```

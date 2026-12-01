@@ -28,8 +28,9 @@ the SDK. Byte-size splits skip the completed prefix in Arrow batches.
 
 The published emulator covers bounded snapshot reads, including stock parity for bucket
 metadata, partition pruning and the upstream source options suite. Incremental read and
-continuous-discovery qualification require service capabilities beyond that release. Lookup joins, unsupported watermark expressions, and unsupported
-physical layouts use the stock connector.
+continuous-discovery qualification require service capabilities beyond that release. The stock
+connector rejects lookup joins. Unsupported watermark expressions and physical layouts use the
+stock connector.
 
 ## SQL sink
 

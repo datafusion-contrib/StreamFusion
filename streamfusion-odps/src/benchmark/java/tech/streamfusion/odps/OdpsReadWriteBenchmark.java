@@ -30,6 +30,7 @@ class OdpsReadWriteBenchmark {
     String endpoint = System.getProperty("emulator.endpoint");
     int count = Integer.getInteger("odps.benchmark.rows", 32768);
     int samples = Integer.getInteger("odps.benchmark.samples", 5);
+    int warmups = Integer.getInteger("odps.benchmark.warmups", 2);
     Path profileDirectory =
         System.getProperty("odps.benchmark.profiles") == null
             ? null
@@ -57,7 +58,7 @@ class OdpsReadWriteBenchmark {
       }
       upload.commit(new Long[] {0L});
       var modes = Mode.values();
-      for (int sample = -2; sample < samples; sample++) {
+      for (int sample = -warmups; sample < samples; sample++) {
         for (int index = 0; index < modes.length; index++) {
           Mode mode = modes[Math.floorMod(sample + index, modes.length)];
           trial(endpoint, odps, tunnel, src, count, sample, mode, null);
@@ -92,7 +93,7 @@ class OdpsReadWriteBenchmark {
       Path recording)
       throws Exception {
     String label = mode.name().toLowerCase(Locale.ROOT);
-    String target = source + "_" + label + "_" + (sample + 2);
+    String target = source + "_" + label + "_" + (sample < 0 ? "warmup_" + -sample : sample);
     sql(odps, "CREATE TABLE " + target + "(id BIGINT,name STRING)");
     try {
       long nanos = run(endpoint, source, target, mode, recording);
@@ -134,10 +135,20 @@ class OdpsReadWriteBenchmark {
         "CREATE TABLE src(id BIGINT,name STRING,extra BIGINT) WITH ("
             + options(endpoint, src)
             + ",'scan.mode'='bounded','splitbatchreadsize'='256')");
+    String fileCache = System.getProperty("odps.benchmark.file-cache");
+    String writeOptions =
+        fileCache == null
+            ? ",'sink.coordinator.enable'='false'"
+            : ",'sink.coordinator.enable'='true','sink.file-cached.enable'='true',"
+                + "'insert.arrow-writer.enable'='true','sink.file-cached.writer.num'='1',"
+                + "'sink.file-cached.tmp.dirs'='"
+                + fileCache.replace("'", "''")
+                + "'";
     table.executeSql(
         "CREATE TABLE dst(id BIGINT,name STRING) WITH ("
             + options(endpoint, dst)
-            + ",'sink.coordinator.enable'='false','insert.arrow-writer.batch-size'='256')");
+            + writeOptions
+            + ",'insert.arrow-writer.batch-size'='256')");
     String query = "INSERT INTO dst SELECT id + 1, name FROM src";
     String plan = table.explainSql(query);
     if (mode == Mode.NATIVE) {
@@ -147,6 +158,7 @@ class OdpsReadWriteBenchmark {
               && !plan.contains("ArrowToRowData")
               && !plan.contains("RowDataToArrow"),
           plan);
+      if (fileCache != null) assertTrue(plan.contains("fileCached=[true]"), plan);
     } else if (mode == Mode.HOST) {
       assertTrue(plan.contains("ArrowToRowData") && plan.contains("RowDataToArrow"), plan);
     }
