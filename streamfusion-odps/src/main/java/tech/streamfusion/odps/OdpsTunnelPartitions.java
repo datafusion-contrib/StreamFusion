@@ -6,9 +6,11 @@ import java.io.Serializable;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
+import org.apache.arrow.memory.util.ByteFunctionHelpers;
 import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
@@ -52,22 +54,34 @@ public final class OdpsTunnelPartitions implements Serializable {
   }
 
   void group(VectorSchemaRoot root, Output output) throws IOException {
-    var groups = new LinkedHashMap<String, Integer>();
-    var names = new ArrayList<String>();
-    var destinations = new int[root.getRowCount()];
     boolean retained = false;
     try {
-      if (destinations.length == 0) return;
+      int rows = root.getRowCount();
+      if (rows == 0) return;
       var columns = columns(root);
-      for (int row = 0; row < destinations.length; row++) {
-        String name = at(columns, row);
-        destinations[row] =
+      String first = at(columns, 0);
+      int row = partitionRunEnd(columns, 0, rows);
+      if (row == rows) {
+        retained = true;
+        output.accept(first, root);
+        return;
+      }
+      var groups = new HashMap<String, Integer>();
+      groups.put(first, 0);
+      var names = new ArrayList<String>();
+      names.add(first);
+      var destinations = new int[rows];
+      while (row < rows) {
+        int end = partitionRunEnd(columns, row, rows);
+        int destination =
             groups.computeIfAbsent(
-                name,
+                at(columns, row),
                 key -> {
                   names.add(key);
                   return names.size() - 1;
                 });
+        Arrays.fill(destinations, row, end, destination);
+        row = end;
       }
       if (names.size() == 1) {
         retained = true;
@@ -89,6 +103,29 @@ public final class OdpsTunnelPartitions implements Serializable {
     } finally {
       if (!retained) root.close();
     }
+  }
+
+  private static int partitionRunEnd(BaseVariableWidthVector[] columns, int start, int rows) {
+    int row = start + 1;
+    while (row < rows && samePartition(columns, start, row)) row++;
+    return row;
+  }
+
+  private static boolean samePartition(BaseVariableWidthVector[] columns, int left, int right) {
+    for (var column : columns) {
+      int leftLength = column.isNull(left) ? 0 : column.getValueLength(left);
+      int rightLength = column.isNull(right) ? 0 : column.getValueLength(right);
+      if (leftLength != rightLength) return false;
+      if (leftLength != 0) {
+        var data = column.getDataBuffer();
+        int leftStart = column.getStartOffset(left);
+        int rightStart = column.getStartOffset(right);
+        if (ByteFunctionHelpers.equal(
+                data, leftStart, leftStart + leftLength, data, rightStart, rightStart + rightLength)
+            == 0) return false;
+      }
+    }
+    return true;
   }
 
   private BaseVariableWidthVector[] columns(VectorSchemaRoot root) {

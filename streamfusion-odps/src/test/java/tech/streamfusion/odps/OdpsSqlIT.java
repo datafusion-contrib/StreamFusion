@@ -403,7 +403,7 @@ class OdpsSqlIT {
     String source = base + "_input";
     try {
       sql(odps, "CREATE TABLE " + source + "(id BIGINT, ds STRING)");
-      sql(odps, "INSERT INTO " + source + " VALUES (1,'a'),(2,'b'),(3,NULL),(4,'')");
+      sql(odps, "INSERT INTO " + source + " VALUES (1,'a'),(5,'a'),(2,'b'),(3,NULL),(4,'')");
       for (String mode :
           List.of("coordinated", "standalone", "grouped", "cached", "grouped_cached")) {
         boolean standalone = mode.equals("standalone");
@@ -454,7 +454,7 @@ class OdpsSqlIT {
           assertTrue(plan.contains("transport=[Tunnel]"), plan);
           if (cached) assertTrue(plan.contains("fileCached=[true]"), plan);
           tables.executeSql(insert).await(60, TimeUnit.SECONDS);
-          assertEquals(List.of(1L), readback(odps, endpoint, target, "a"));
+          assertEquals(List.of(1L, 5L), readback(odps, endpoint, target, "a"));
           assertEquals(List.of(2L), readback(odps, endpoint, target, "b"));
           assertEquals(List.of(3L, 4L), readback(odps, endpoint, target, "missing"));
           if (cached) {

@@ -63,3 +63,15 @@ the paths to writable scratch directories.
   -Dodps.benchmark.profiles=/tmp/odps-profiles \
   -Dodps.benchmark.file-cache=/tmp/odps-cache
 ```
+
+## Tunnel partition routing
+
+The Tunnel router compares adjacent partition keys directly in Arrow's validity, offset
+and value buffers. It builds a partition string once per equal-key run. A batch with one
+run forwards its original buffers without allocating the route array or calling Rust to gather.
+
+A JDK 17 Flight Recorder probe exercised 1,500 batches of 1,024 rows with a repeated UTF-8
+partition key after 250 warmup batches. The original router recorded 1,123 allocation samples
+and 28 CPU samples on grouping stacks. With the direct comparison it recorded two allocation
+samples and three CPU samples. Both versions verified the same partition and original vectors
+for every batch. This probe isolated grouping from Flink and service I/O.
