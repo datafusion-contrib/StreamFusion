@@ -77,6 +77,13 @@ streaming checkpoint epoch. Grouped writes use the released connector's grouping
 semantics. The emulator tests cover rejection before publication and successful
 reuse at the configured limit.
 
+The pinned SQL upsert keeps its coordinated writer when
+`sink.standalone.enable` or `insert.streaming-tunnel.enable` is set.
+The released SQL upsert also accepts `sink.commit.async.enable`,
+`sink.partition.assigner.class`, and `upsert.write.bucket.num` without
+applying them to its write path. Setting any of these options keeps eligible
+cached and uncached upserts on the Arrow path.
+
 Each writer seals its Arrow streams and sends commit metadata before forwarding the
 barrier. The committer waits for every writer to move beyond the epoch and then publishes
 each partition using its shared session. Only checkpoint markers and stream metadata enter

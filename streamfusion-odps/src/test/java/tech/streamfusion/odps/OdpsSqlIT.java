@@ -210,6 +210,65 @@ class OdpsSqlIT {
   }
 
   @Test
+  void coordinatedUpsertKeepsItsWriterWithInsertAndDataStreamSettings(@TempDir Path directory)
+      throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_input";
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,v STRING,unused BIGINT)");
+      sql(odps, "INSERT INTO " + source + " VALUES (1,'updated',9),(2,'new',8)");
+      for (boolean cached : List.of(false, true)) {
+        for (boolean nativeRun : List.of(false, true)) {
+          String target = base + (cached ? "_cached" : "_memory") + (nativeRun ? "_arrow" : "_stock");
+          try {
+            sql(
+                odps,
+                "CREATE TABLE " + target + "(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id))"
+                    + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+            sql(odps, "INSERT INTO " + target + " VALUES (1,'old'),(3,'keep')");
+            var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+            runtime.setParallelism(1);
+            runtime.enableCheckpointing(60_000);
+            var tables = StreamTableEnvironment.create(runtime);
+            var planner = nativeRun ? NativePlanner.install(tables) : null;
+            tables.executeSql(
+                "CREATE TABLE src(id BIGINT,v STRING,unused BIGINT) WITH ("
+                    + options(endpoint, source)
+                    + ",'scan.mode'='bounded')");
+            tables.executeSql(
+                "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id) NOT ENFORCED) WITH ("
+                    + options(endpoint, target)
+                    + ",'sink.coordinator.enable'='true','sink.operation'='upsert',"
+                    + "'sink.parallelism'='1','sink.standalone.enable'='true',"
+                    + "'insert.streaming-tunnel.enable'='true','sink.commit.async.enable'='true',"
+                    + "'sink.partition.assigner.class'='example.UnavailablePartitionAssigner',"
+                    + "'upsert.write.bucket.num'='1'"
+                    + (cached ? upsertSpillOptions(directory.resolve(target), 1)
+                        + ",'sink.file-cached.writer.num'='1'" : "")
+                    + ")");
+            String insert = "INSERT INTO dst SELECT id,v FROM src";
+            if (planner != null) {
+              String plan = tables.explainSql(insert);
+              assertArrowPlan(plan, planner.explainSummary());
+              assertTrue(plan.contains("transport=[Checkpointed Storage]"), plan);
+              assertEquals(cached, plan.contains("fileCached=[true]"), plan);
+            }
+            tables.executeSql(insert).await(40, TimeUnit.SECONDS);
+            assertEquals(List.of("1:updated", "2:new", "3:keep"), readKeyValues(odps, endpoint, target));
+            if (cached && nativeRun) assertSpillClean(directory.resolve(target));
+          } finally {
+            sql(odps, "DROP TABLE IF EXISTS " + target);
+          }
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
   void checkpointedArrowUpsertCommitsStaticAndGroupedPartitions() throws Exception {
     checkLocalUpsert(null);
   }

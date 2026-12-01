@@ -224,3 +224,12 @@ six allocation samples on the Arrow fetch stack, 78 on the staged Arrow writer,
 and 35 while opening shared sessions. Neither a transpose nor the limit check
 appeared in these sampled stacks. The limit is checked when a new session opens,
 using the number of active sessions already tracked by the writer or coordinator.
+
+## Coordinated upsert option compatibility
+
+An 8,192-row JDK 17 fixture ran the same projected upsert with the five
+INSERT and DataStream options accepted by SQL. It checked every output value
+in stock Flink and StreamFusion, with and without file caching. Both native
+plans had no row/Arrow exchange. The recording captured 60 allocation samples on
+the Arrow reader stack and one CPU sample on the staged writer. It contained no
+row/Arrow transpose samples. This was a stack diagnostic.

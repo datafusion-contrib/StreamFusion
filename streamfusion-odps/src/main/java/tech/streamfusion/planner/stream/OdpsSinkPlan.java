@@ -377,13 +377,6 @@ final class OdpsSinkPlan {
     if (options.get(OdpsOptions.SINK_FILE_CACHED_ENABLE) && !supportsUpsertSpill(options)) {
       return false;
     }
-    if (options.get(OdpsOptions.SINK_STANDALONE_ENABLE)
-        || options.get(OdpsOptions.SINK_ASYNC_COMMIT_ENABLE)
-        || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
-        || options.getOptional(OdpsOptions.PARTITION_ASSIGNER_CLASS).isPresent()
-        || options.getOptional(OdpsOptions.UPSERT_WRITE_BUCKET_NUM).isPresent()) {
-      return false;
-    }
     return List.of(
             OdpsOptions.UPSERT_WRITE_SLOT_NUM,
             OdpsOptions.UPSERT_WRITER_THREAD_NUM,
