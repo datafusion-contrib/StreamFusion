@@ -293,13 +293,22 @@ final class OdpsSinkPlan {
             materializer);
       }
       if (coordinated) {
+        // An explicit Arrow selection takes precedence over the legacy record buffer setting.
+        boolean arrow =
+            options
+                .getOptional(OdpsOptions.INSERT_ARROW_WRITER_ENABLE)
+                .orElseGet(
+                    () -> options.get(OdpsOptions.INSERT_WRITER_BUFFER_SIZE)
+                        .equals(OdpsOptions.INSERT_WRITER_BUFFER_SIZE.defaultValue()));
         if (operation != WriteOperationType.INSERT
             || options.get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
-            || !options.get(OdpsOptions.INSERT_ARROW_WRITER_ENABLE)
+            || !arrow
             || !supportedPartitions) {
           throw new IllegalArgumentException(
               "MaxCompute coordinated write requires Tunnel Arrow INSERT with integer or string partitions");
         }
+        // The released writer checks this setting when it opens timers and commits blocks.
+        options.set(OdpsOptions.INSERT_ARROW_WRITER_ENABLE, true);
         var tunnel =
             new OdpsWriteOperatorFactoryBuilder(path.getProjectName(), path.getTableName())
                 .setConf(options)

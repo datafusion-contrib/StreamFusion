@@ -64,6 +64,25 @@ allocations and two CPU samples on transpose stacks with stock perimeters.
 The Arrow perimeter profile had 18 allocation samples on source stacks and
 seven on writer stacks, with zero transpose samples.
 
+### Default coordinated Tunnel append
+
+Set `-Dodps.benchmark.tunnel=true` to run the same projected append with the
+coordinated Tunnel sink and leave the Arrow writer option unset. In the
+Flink 1.18.1 release build, one warmup and three measured trials per route
+uploaded 8,192 rows and checked every ID and string by Tunnel readback.
+
+| Route | Median | Trial range |
+| --- | ---: | ---: |
+| Stock Flink | 1.325 s | 1.319–1.326 s |
+| StreamFusion calculation with stock MaxCompute perimeters | 1.310 s | 1.292–1.332 s |
+| StreamFusion with Arrow MaxCompute perimeters | 1.293 s | 1.291–1.312 s |
+
+Separate recordings sampled 65 allocations and three CPU stacks on the
+transpose path when only the calculation was native. The native-perimeter
+recording sampled 11 allocations on reader stacks, six on Arrow writer
+stacks, and zero on transpose stacks. The measured trials include job
+startup and emulator I/O.
+
 ## Compressed upstream reads
 
 The emulator's upstream SQL matrix exercises uncompressed, ZSTD, and LZ4 frame

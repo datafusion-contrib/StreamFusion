@@ -236,7 +236,13 @@ the checkpoint into a new job and checks the resumed source offset and all rows.
 [Unaligned checkpoints in Flink 1.18](https://nightlies.apache.org/flink/flink-docs-release-1.18/docs/ops/state/checkpointing_under_backpressure/)
 
 Unpartitioned, static and dynamic partition INSERT use the Arrow Tunnel writer when
-`'insert.arrow-writer.enable' = 'true'`. Coordinated, standalone and grouped modes retain
+eligible, including when `insert.arrow-writer.enable` is omitted. Set
+`'insert.arrow-writer.enable' = 'false'` to select the released Tunnel record writer.
+An omitted Arrow option also keeps the record writer when the table configures a
+non-default `insert.writer.buffer-size`.
+When the Flink declaration omits warehouse data columns, the Arrow writer
+supplies null vectors for those columns and retains the supplied column buffers.
+Coordinated, standalone and grouped modes retain
 the released connector's session, block and checkpoint lifecycle. Grouped mode sends each
 partition's Arrow batch to its assigned writer in one shuffle. The writer reads the partition
 from the first batch position. Coordinated Tunnel append and checkpointed Storage upsert
@@ -299,13 +305,21 @@ The runner validates the release archive checksum and uses the verified local
 image ID for both modes. This replaces the registry pull for the emulator.
 The suite still resolves Maven dependencies and the pinned upstream test sources normally.
 
-The harness validates the submitted job separately for 57 upstream SQL
+The harness validates the submitted job separately for 63 upstream SQL
 invocations. These cover projected reads, the codec and writer-mode matrices,
 arrays and type boundaries, partition writes, and primary-key mutations.
-Arrow round trips must use both native ODPS operators in the INSERT job and
-keep Arrow between them. The record-writer round trips must show the native
+Arrow round trips, including the upstream SQL cases that leave the Arrow writer
+option unset, must use both native ODPS operators in the INSERT job and
+keep Arrow between them. The Streaming Tunnel record-pack cases must show the native
 scan and stock sink in the INSERT job. The primary-key cases check the streaming
 update and delete job, including the released partial-column writers.
+
+With the default Tunnel Arrow writer, the 38 upstream writer-mode, codec, array
+and type-boundary invocations passed in stock and StreamFusion on Flink 1.18.1.
+The adapter also checks persisted results for batch and streaming SQL with
+explicit record selection, a non-default record buffer and omitted scalar
+and nested warehouse fields. All 63 native job graph checks passed, including
+eight successful upstream static and dynamic partition invocations.
 
 The focused archive-backed run passed the same 66 invocations across eight
 upstream classes in stock Flink and StreamFusion. Native runs recorded 88

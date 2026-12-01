@@ -11,7 +11,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
-import java.util.Set;
 import org.apache.flink.api.common.typeutils.SimpleTypeSerializerSnapshot;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.common.typeutils.TypeSerializerSnapshot;
@@ -330,14 +329,7 @@ final class OdpsCachedArrowWriter {
                   WriterAttemptId.of(0),
                   WriterOptions.newBuilder().withSettings(settings).build());
           try (var template = writer.newElement()) {
-            buffers =
-                new OdpsArrowBuffers.ExportPlan(
-                    template.getSchema(),
-                    template.getVector(0).getAllocator(),
-                    type.getFieldNames(),
-                    type,
-                    Set.of(),
-                    "");
+            buffers = OdpsArrowBuffers.ExportPlan.forTunnelAppend(template, type);
           }
         }
         buffers.writeSlices(input, maxBatchRows, writer);

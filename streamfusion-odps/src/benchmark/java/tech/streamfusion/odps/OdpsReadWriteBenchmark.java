@@ -157,14 +157,14 @@ class OdpsReadWriteBenchmark {
             + options(endpoint, src)
             + ",'scan.mode'='bounded','splitbatchreadsize'='256')");
     String fileCache = System.getProperty("odps.benchmark.file-cache");
-    String writeOptions =
-        fileCache == null
-            ? ",'sink.coordinator.enable'='false'"
-            : ",'sink.coordinator.enable'='true','sink.file-cached.enable'='true',"
-                + "'insert.arrow-writer.enable'='true','sink.file-cached.writer.num'='1',"
-                + "'sink.file-cached.tmp.dirs'='"
-                + fileCache.replace("'", "''")
-                + "'";
+    boolean tunnel = fileCache != null || Boolean.getBoolean("odps.benchmark.tunnel");
+    String writeOptions = tunnel ? "" : ",'sink.coordinator.enable'='false'";
+    if (fileCache != null) {
+      writeOptions =
+          ",'sink.coordinator.enable'='true','sink.file-cached.enable'='true',"
+              + "'insert.arrow-writer.enable'='true','sink.file-cached.writer.num'='1',"
+              + "'sink.file-cached.tmp.dirs'='" + fileCache.replace("'", "''") + "'";
+    }
     table.executeSql(
         "CREATE TABLE dst(id BIGINT,name STRING) WITH ("
             + options(endpoint, dst)
@@ -179,6 +179,7 @@ class OdpsReadWriteBenchmark {
               && !plan.contains("ArrowToRowData")
               && !plan.contains("RowDataToArrow"),
           plan);
+      if (tunnel) assertTrue(plan.contains("transport=[Tunnel]"), plan);
       if (fileCache != null) assertTrue(plan.contains("fileCached=[true]"), plan);
     } else if (mode == Mode.HOST) {
       assertTrue(plan.contains("ArrowToRowData") && plan.contains("RowDataToArrow"), plan);

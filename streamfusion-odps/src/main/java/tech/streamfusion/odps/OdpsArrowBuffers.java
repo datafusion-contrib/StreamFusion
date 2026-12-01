@@ -152,6 +152,9 @@ final class OdpsArrowBuffers {
 
   /** Binds the SDK writer's destination ordinals once for its session. */
   static final class ExportPlan {
+    private static final int OPERATION_COLUMN = -1;
+    private static final int NULL_COLUMN = -2;
+
     private final flink.connector.odps.org.apache.arrow.vector.types.pojo.Schema layout;
     private final flink.connector.odps.org.apache.arrow.memory.BufferAllocator allocator;
     private final List<Field> wireFields;
@@ -167,6 +170,31 @@ final class OdpsArrowBuffers {
         RowType logicalType,
         Set<String> normalizedPartitions,
         String defaultPartition) {
+      this(
+          layout,
+          allocator,
+          logicalNames,
+          logicalType,
+          normalizedPartitions,
+          defaultPartition,
+          false);
+    }
+
+    static ExportPlan forTunnelAppend(
+        flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot template, RowType type) {
+      return new ExportPlan(
+          template.getSchema(), template.getVector(0).getAllocator(), type.getFieldNames(), type,
+          Set.of(), "", true);
+    }
+
+    private ExportPlan(
+        flink.connector.odps.org.apache.arrow.vector.types.pojo.Schema layout,
+        flink.connector.odps.org.apache.arrow.memory.BufferAllocator allocator,
+        List<String> logicalNames,
+        RowType logicalType,
+        Set<String> normalizedPartitions,
+        String defaultPartition,
+        boolean missingColumnsAsNull) {
       this.layout = layout;
       this.allocator = allocator;
       this.defaultPartition = defaultPartition;
@@ -180,10 +208,15 @@ final class OdpsArrowBuffers {
       normalize = new boolean[wireFields.size()];
       for (int i = 0; i < wireFields.size(); i++) {
         String name = wireFields.get(i).getName();
-        positions[i] = "__operation".equals(name) ? -1 : logicalNames.indexOf(name);
-        if (positions[i] < 0 && !"__operation".equals(name)) {
+        if ("__operation".equals(name)) {
+          positions[i] = OPERATION_COLUMN;
+          continue;
+        }
+        int position = logicalNames.indexOf(name);
+        if (position < 0 && !missingColumnsAsNull) {
           throw new IllegalArgumentException("MaxCompute writer requires input column " + name);
         }
+        positions[i] = position < 0 ? NULL_COLUMN : position;
         normalize[i] = normalizedPartitions.contains(name);
       }
     }
@@ -210,8 +243,14 @@ final class OdpsArrowBuffers {
       try {
         for (int i = 0; i < positions.length; i++) {
           var output = result.getVector(i);
-          if (positions[i] < 0) {
+          if (positions[i] == OPERATION_COLUMN) {
             writeOperations(source, output);
+            continue;
+          }
+          if (positions[i] == NULL_COLUMN) {
+            // Arrow initializes the validity and offset buffers to zero.
+            output.setInitialCapacity(source.getRowCount());
+            output.allocateNew();
             continue;
           }
           var vector = source.getVector(positions[i]);

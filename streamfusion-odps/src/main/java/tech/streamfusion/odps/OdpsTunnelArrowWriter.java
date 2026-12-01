@@ -9,7 +9,6 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Set;
 import org.apache.flink.odps.sink.common.AbstractWriteFunction;
 import org.apache.flink.odps.sink.common.AbstractWriteOperator;
 import org.apache.flink.odps.sink.common.AbstractWriteOperatorFactory;
@@ -233,14 +232,7 @@ public final class OdpsTunnelArrowWriter {
               WriterOptions.newBuilder().withSettings(settings).build());
       odpsArrowWriterMap.put(key, writer);
       try (var template = writer.newElement()) {
-        batch.buffers =
-            new OdpsArrowBuffers.ExportPlan(
-                template.getSchema(),
-                template.getVector(0).getAllocator(),
-                rowType.getFieldNames(),
-                rowType,
-                Set.of(),
-                "");
+        batch.buffers = OdpsArrowBuffers.ExportPlan.forTunnelAppend(template, rowType);
       }
       odpsArrowWriterBlockNumber.put(key, block);
       return writer;

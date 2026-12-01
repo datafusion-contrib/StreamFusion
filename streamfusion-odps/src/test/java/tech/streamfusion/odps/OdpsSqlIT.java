@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -84,8 +85,8 @@ class OdpsSqlIT {
       sql(odps, "CREATE TABLE " + accelerated + "(id BIGINT)");
       String scanOptions =
           spill ? ",'scan.disk-spill.enabled'='true','scan.disk-spill.memory-capacity'='0'" : "";
-      execute(endpoint, source, stock, false, false, scanOptions);
-      execute(endpoint, source, accelerated, true, false, scanOptions);
+      execute(endpoint, source, stock, false, scanOptions);
+      execute(endpoint, source, accelerated, true, scanOptions);
       assertEquals(List.of(2L, 4L), readback(odps, endpoint, stock));
       assertEquals(readback(odps, endpoint, stock), readback(odps, endpoint, accelerated));
     } finally {
@@ -2335,22 +2336,72 @@ class OdpsSqlIT {
     }
   }
 
-  @Test
-  void coordinatedTunnelWritesTheSameProjectedBatches() throws Exception {
+  @ParameterizedTest
+  @CsvSource({
+    "false,false,false", "true,false,false",
+    "false,true,false", "true,true,false", "false,true,true", "true,true,true"
+  })
+  void coordinatedTunnelUsesArrowByDefaultAndHonorsTheRecordOption(
+      boolean streaming, boolean partialSchema, boolean cached, @TempDir Path spill)
+      throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);
     String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
     String source = base + "_input";
-    String target = base + "_arrow";
+    String stock = base + "_stock";
+    String arrow = base + "_arrow";
+    String record = base + "_record";
+    String buffered = base + "_buffered";
     try {
       sql(odps, "CREATE TABLE " + source + "(payload STRING,id BIGINT,unused BIGINT)");
-      sql(odps, "INSERT INTO " + source + " VALUES ('ignored',1,9),('wide',3,8)");
-      sql(odps, "CREATE TABLE " + target + "(id BIGINT)");
-      execute(endpoint, source, target, true, true, "");
-      assertEquals(List.of(2L, 4L), readback(odps, endpoint, target));
+      sql(odps, "INSERT INTO " + source + " VALUES ('ignored',1,9),('wide',3,8),('null',NULL,7)");
+      String omittedFields = partialSchema
+          ? ",s STRING,a ARRAY<BIGINT>,m MAP<STRING,BIGINT>,r STRUCT<k:BIGINT>" : "";
+      String cacheOptions = cached
+          ? ",'sink.file-cached.enable'='true','sink.file-cached.writer.num'='1',"
+              + "'sink.file-cached.tmp.dirs'='" + spill + "'" : "";
+      var tunnel = new TableTunnel(odps);
+      tunnel.setEndpoint(endpoint);
+      for (String target : List.of(stock, arrow, record, buffered)) {
+        sql(odps, "CREATE TABLE " + target + "(id BIGINT" + omittedFields + ")");
+        boolean nativeRun = !target.equals(stock);
+        var tables = createSqlTables(streaming, nativeRun);
+        if (streaming && nativeRun) NativePlanner.install(tables);
+        tables.getConfig().set("parallelism.default", "1");
+        tables.executeSql(
+            "CREATE TABLE src(payload STRING,id BIGINT,unused BIGINT) WITH ("
+                + options(endpoint, source) + ",'scan.mode'='bounded')");
+        tables.executeSql(
+            "CREATE TABLE dst(id BIGINT) WITH (" + options(endpoint, target)
+                + cacheOptions
+                + (target.equals(record) ? ",'insert.arrow-writer.enable'='false'" : "")
+                + (target.equals(buffered) ? ",'insert.writer.buffer-size'='1 mb'" : "") + ")");
+        String insert = "INSERT INTO dst SELECT id + 1 FROM src WHERE id IS NOT NULL";
+        if (target.equals(arrow)) {
+          assertOdpsOperators(tables, insert, true);
+        } else {
+          String plan = tables.explainSql(insert);
+          assertFalse(plan.contains("NativeOdpsSink"), plan);
+        }
+        tables.executeSql(insert).await(45, TimeUnit.SECONDS);
+        var session = tunnel.createDownloadSession("test_project", target);
+        var ids = new ArrayList<Long>();
+        try (var reader = session.openRecordReader(0, session.getRecordCount())) {
+          flink.connector.odps.com.aliyun.odps.data.Record row;
+          while ((row = reader.read()) != null) {
+            ids.add(row.getBigint(0));
+            for (int column = 1; column < row.getColumnCount(); column++) {
+              assertNull(row.get(column), row.getColumns()[column].getName());
+            }
+          }
+        }
+        ids.sort(Long::compareTo);
+        assertEquals(List.of(2L, 4L), ids);
+      }
     } finally {
-      sql(odps, "DROP TABLE IF EXISTS " + target);
-      sql(odps, "DROP TABLE IF EXISTS " + source);
+      for (String table : List.of(buffered, record, arrow, stock, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + table);
+      }
     }
   }
 
@@ -2517,14 +2568,13 @@ class OdpsSqlIT {
   }
 
   private static void execute(
-      String endpoint, String source, String target, boolean nativeRun, boolean tunnel,
-      String scanOptions)
+      String endpoint, String source, String target, boolean nativeRun, String scanOptions)
       throws Exception {
     String setting = "streamfusion.odps.enabled";
     String previous = System.getProperty(setting);
     try {
       System.setProperty(setting, Boolean.toString(nativeRun));
-      executeProjectedAppend(endpoint, source, target, nativeRun, tunnel, scanOptions);
+      executeProjectedAppend(endpoint, source, target, nativeRun, scanOptions);
     } finally {
       if (previous == null) System.clearProperty(setting);
       else System.setProperty(setting, previous);
@@ -2532,8 +2582,7 @@ class OdpsSqlIT {
   }
 
   private static void executeProjectedAppend(
-      String endpoint, String source, String target, boolean nativeRun, boolean tunnel,
-      String scanOptions)
+      String endpoint, String source, String target, boolean nativeRun, String scanOptions)
       throws Exception {
     var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
     runtime.setParallelism(1);
@@ -2546,15 +2595,11 @@ class OdpsSqlIT {
     tables.executeSql(
         "CREATE TABLE dst(id BIGINT) WITH ("
             + options(endpoint, target)
-            + ",'insert.arrow-writer.batch-size'='1'"
-            + (tunnel
-                ? ",'sink.coordinator.enable'='true','insert.arrow-writer.enable'='true')"
-                : ",'sink.coordinator.enable'='false')"));
+            + ",'insert.arrow-writer.batch-size'='1','sink.coordinator.enable'='false')");
     String insert = "INSERT INTO dst SELECT id + 1 FROM src WHERE id IS NOT NULL";
     if (nativeRun) {
       String plan = tables.explainSql(insert);
       assertArrowPlan(plan, nativePlan.explainSummary());
-      if (tunnel) assertTrue(plan.contains("transport=[Tunnel]"), plan);
     }
     tables.executeSql(insert).await(60, TimeUnit.SECONDS);
   }

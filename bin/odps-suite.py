@@ -138,7 +138,7 @@ def verify_upstream_native_jobs(path, invocations):
     source, sink = "NativeOdpsSource", "NativeOdpsSink"
     conversions = ("ArrowToRowData", "RowDataToArrow")
     columnar_round_trip = ((source, sink), conversions)
-    # Record writer scenarios still need a native read in the INSERT job.
+    # Streaming Tunnel record packs still need a native read in the INSERT job.
     # The later SELECT aggregate can also contain a native scan.
     record_round_trip = ((source, "Odps sink"), (sink,))
     options_case = "readsOnlySelectedPartitionsWithProjectionAndLimit"
@@ -154,13 +154,17 @@ def verify_upstream_native_jobs(path, invocations):
         for mode in ("false", "true")
     }
     expected.update({
-        ("EmulatorPartitionSqlITCase", f"{partition_case}[modern/static]"):
-            ((sink,), ()),
-        ("EmulatorPartitionSqlITCase", f"{partition_case}[modern/dynamic]"):
-            ((sink,), ("NativeSort", "Sort[")),
+        ("EmulatorPartitionSqlITCase", f"{partition_case}[{writer}/{route}]"): (
+            (sink,), ("NativeSort", "Sort[") if route == "dynamic" else ()
+        )
+        for writer in ("record", "cached", "grouped-record", "grouped-cached", "modern")
+        for route in ("static", "dynamic")
+        if route == "dynamic" or not writer.startswith("grouped")
+    })
+    expected.update({
         ("EmulatorArraySqlITCase", f"{round_trip_case}[arrow]"): columnar_round_trip,
         ("EmulatorArraySqlITCase", f"{round_trip_case}[modern]"): columnar_round_trip,
-        ("EmulatorArraySqlITCase", f"{round_trip_case}[cached]"): record_round_trip,
+        ("EmulatorArraySqlITCase", f"{round_trip_case}[cached]"): columnar_round_trip,
     })
     expected.update({
         ("EmulatorSqlBoundaryITCase", f"{round_trip_case}[{writer}/{split}]"): columnar_round_trip
@@ -187,12 +191,13 @@ def verify_upstream_native_jobs(path, invocations):
     })
     # The invocation fingerprint verifies the pinned codec/cache matrix separately.
     expected.update({
-        (suite, case): record_round_trip
+        (suite, case): columnar_round_trip
         for suite, case in invocations
         if suite == "EmulatorSqlRoundTripITCase"
     })
-    arrow_writers = ("arrow", "standalone-arrow", "modern")
-    record_writers = ("record", "standalone-record", "cached", "stream-record", "stream-arrow")
+    # The upstream record and cached cases leave the Arrow option unset.
+    arrow_writers = ("record", "arrow", "standalone-record", "standalone-arrow", "cached", "modern")
+    record_writers = ("stream-record", "stream-arrow")
     for mode in arrow_writers + record_writers:
         route = columnar_round_trip if mode in arrow_writers else record_round_trip
         for parallelism in (1, 2):
