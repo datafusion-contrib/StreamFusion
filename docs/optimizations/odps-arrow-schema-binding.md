@@ -325,3 +325,13 @@ With the same skew and a 100 ms drift, the stock probe reached its 45-second
 wait limit and the native probe reached its 24-second wait limit. This is
 consistent with the bounded-subtask alignment stall in
 [FLINK-35157](https://issues.apache.org/jira/browse/FLINK-35157), which affects Flink 1.18.1.
+
+## Current-main integration profile
+
+After integrating canonical main at `3bbe85689`, a focused emulator run
+covered bounded projection, watermarks, source checkpoint offsets and
+upserts with Arrow shuffles. The JDK 17 recording included 32 allocation
+samples on native reader stacks, 93 on native writer stacks and 10 on
+the bucket router. The submitted graphs placed row conversion only at the
+SQL collection boundary in the six upstream source-option cases. The
+successful jobs writing to ODPS kept their payloads columnar.

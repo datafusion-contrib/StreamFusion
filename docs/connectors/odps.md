@@ -184,10 +184,20 @@ failures. Each passed all 24 concurrent-writer cases, 12 recovery cases and 84 i
 write-fault cases. Two `EmulatorYieldMitigationITCase` invocations and two
 `EmulatorYieldRecoveryITCase` invocations timed out while waiting for an upload-session
 acknowledgment through the released DataStream record writer. The released artifact
-predates the [coordinated-writer mailbox fix](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/26ee09e).
+predates the [upstream mailbox mitigation](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/26ee09e).
 The native run at `37767f61a` recorded 278 native MaxCompute source nodes and 171 native
 sink nodes in successful submitted jobs. The harness retains the original assertions
 and returns failure for this matrix.
+
+A 20-minute local repeat at `3bbe85689` ended during the stock write-fault class.
+JUnit finalized 117 invocations across 17 classes with 113 passes and the same
+four mailbox failures. The unfinished write-fault class recorded 74 successful
+fixture readbacks. The repeat did not complete the stock and native comparison.
+A focused native run at the same source revision passed 20 invocations,
+including all six upstream SQL source-option cases, the aligned window queries,
+checkpoint and offset probes, and unaligned and at-least-once upsert cases. The
+successful jobs included 21 native MaxCompute source nodes and 25 native sink
+nodes.
 
 That run also exposed a timing assumption in the adapter's unaligned recovery fixture.
 The first checkpoint could finish before the injected session delay fired. The fixture
