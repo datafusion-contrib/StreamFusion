@@ -20,11 +20,11 @@ final class SinkConstraintGate {
   }
 
   static String fallbackReason(Sink sink, boolean enforcesNotNullErrors) {
-    return fallbackReason(sink, enforcesNotNullErrors, false);
+    return fallbackReason(sink, enforcesNotNullErrors, false, false);
   }
 
   static String fallbackReason(
-      Sink sink, boolean enforcesNotNullErrors, boolean enforcesNotNullDrop) {
+      Sink sink, boolean enforcesNotNullErrors, boolean enforcesNotNullDrop, boolean enforcesLength) {
     ResolvedCatalogTable table =
         (ResolvedCatalogTable) sink.contextResolvedTable().getResolvedTable();
     RowType targetType =
@@ -57,7 +57,7 @@ final class SinkConstraintGate {
     ExecutionConfigOptions.TypeLengthEnforcer typeLengthEnforcer =
         ShortcutUtils.unwrapTableConfig(sink)
             .get(ExecutionConfigOptions.TABLE_EXEC_SINK_TYPE_LENGTH_ENFORCER);
-    if (typeLengthEnforcer == ExecutionConfigOptions.TypeLengthEnforcer.IGNORE) {
+    if (enforcesLength || typeLengthEnforcer == ExecutionConfigOptions.TypeLengthEnforcer.IGNORE) {
       return null;
     }
     for (RowType.RowField field : targetType.getFields()) {

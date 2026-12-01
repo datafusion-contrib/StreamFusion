@@ -122,7 +122,7 @@ def run_suite(build_native, classes, modes):
             if mode == "native":
                 selection += (
                     ",OdpsSqlIT,OdpsArrowBuffersTest,OdpsBucketRouterTest"
-                    ",OdpsArrowSourceCheckpointIT"
+                    ",OdpsArrowSourceCheckpointIT,OdpsLengthEnforcerTest"
                 )
                 jvm_arguments += (
                     f" -javaagent:{agent} -Dstreamfusion.flink-suite.flink-line=1.18"

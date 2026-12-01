@@ -42,6 +42,7 @@ import tech.streamfusion.odps.OdpsTunnelPartitions;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeConstraintEnforcer;
+import tech.streamfusion.operator.OdpsLengthEnforcer;
 import tech.streamfusion.operator.OrderedKeyGroupReassembler;
 import tech.streamfusion.operator.SplitByKeyGroupOperator;
 import tech.streamfusion.planner.ColumnarKeyGroupPartitioner;
@@ -56,6 +57,7 @@ final class OdpsSinkPlan {
   private final Route route;
   private final String[] requiredFields;
   private final boolean dropNulls;
+  private final boolean constrainLength;
   private final Materializer materializer;
 
   private OdpsSinkPlan(
@@ -67,6 +69,7 @@ final class OdpsSinkPlan {
       Route route,
       String[] requiredFields,
       boolean dropNulls,
+      boolean constrainLength,
       Materializer materializer) {
     this.type = type;
     this.acceptsUpdates = acceptsUpdates;
@@ -76,7 +79,12 @@ final class OdpsSinkPlan {
     this.route = route;
     this.requiredFields = requiredFields;
     this.dropNulls = dropNulls;
+    this.constrainLength = constrainLength;
     this.materializer = materializer;
+  }
+
+  boolean enforcesLength() {
+    return constrainLength;
   }
 
   boolean usesTunnel() {
@@ -102,11 +110,15 @@ final class OdpsSinkPlan {
     if (!OdpsPlannerExtension.supportsLayout(type)) {
       throw new IllegalArgumentException("Unsupported MaxCompute sink Arrow layout");
     }
-    String constraint = SinkConstraintGate.fallbackReason(node, true, true);
+    var tableConfig = ShortcutUtils.unwrapTableConfig(node);
     boolean dropNulls =
-        ShortcutUtils.unwrapTableConfig(node)
-                .get(ExecutionConfigOptions.TABLE_EXEC_SINK_NOT_NULL_ENFORCER)
+        tableConfig.get(ExecutionConfigOptions.TABLE_EXEC_SINK_NOT_NULL_ENFORCER)
             == ExecutionConfigOptions.NotNullEnforcer.DROP;
+    boolean constrainLength =
+        tableConfig.get(ExecutionConfigOptions.TABLE_EXEC_SINK_TYPE_LENGTH_ENFORCER)
+                == ExecutionConfigOptions.TypeLengthEnforcer.TRIM_PAD
+            && OdpsLengthEnforcer.required(type);
+    String constraint = SinkConstraintGate.fallbackReason(node, true, true, constrainLength);
     if (constraint != null) throw new IllegalArgumentException(constraint);
     var requiredFields = new String[type.getFieldCount()];
     for (int i = 0; i < type.getFieldCount(); i++) {
@@ -201,6 +213,7 @@ final class OdpsSinkPlan {
             null,
             requiredFields,
             dropNulls,
+            constrainLength,
             null);
       }
       var primary = table.getPrimaryKey();
@@ -247,6 +260,7 @@ final class OdpsSinkPlan {
           route,
           requiredFields,
           dropNulls,
+          constrainLength,
           materializedSink == null ? null : Materializer.capture(materializedSink, type));
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {
       throw new IllegalArgumentException("Incompatible MaxCompute sink API", incompatible);
@@ -272,6 +286,16 @@ final class OdpsSinkPlan {
               input,
               "MaxCompute NOT NULL enforcer",
               SimpleOperatorFactory.of(new NativeConstraintEnforcer(requiredFields, dropNulls)),
+              ArrowBatchTypeInformation.INSTANCE,
+              input.getParallelism(),
+              false);
+    }
+    if (constrainLength) {
+      input =
+          new OneInputTransformation<>(
+              input,
+              "MaxCompute Arrow length enforcer",
+              SimpleOperatorFactory.of(new OdpsLengthEnforcer(type)),
               ArrowBatchTypeInformation.INSTANCE,
               input.getParallelism(),
               false);

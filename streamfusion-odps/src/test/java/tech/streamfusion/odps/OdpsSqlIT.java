@@ -285,6 +285,53 @@ class OdpsSqlIT {
   }
 
   @Test
+  void lengthEnforcementMatchesStockFlinkWithArrowReadAndWrite() throws Exception {
+    String endpoint = endpoint();
+    Odps odps = client(endpoint);
+    String base = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String source = base + "_input";
+    String stock = base + "_stock";
+    String target = base + "_arrow";
+    try {
+      for (String name : List.of(source, stock, target)) {
+        sql(odps, "CREATE TABLE " + name + "(id BIGINT,v CHAR(3))");
+      }
+      sql(odps, "INSERT INTO " + source + " VALUES (1,'字a'),(2,'abc')");
+      for (String name : List.of(stock, target)) {
+        var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+        runtime.setParallelism(1);
+        var tables = StreamTableEnvironment.create(runtime);
+        tables
+            .getConfig()
+            .getConfiguration()
+            .setString("table.exec.sink.type-length-enforcer", "TRIM_PAD");
+        var planner = name.equals(target) ? NativePlanner.install(tables) : null;
+        tables.executeSql(
+            "CREATE TABLE src(id BIGINT,v CHAR(3)) WITH ("
+                + options(endpoint, source)
+                + ",'scan.mode'='bounded')");
+        tables.executeSql(
+            "CREATE TABLE dst(id BIGINT,v CHAR(3)) WITH ("
+                + options(endpoint, name)
+                + ",'sink.coordinator.enable'='false')");
+        String write = "INSERT INTO dst SELECT id,v FROM src";
+        if (planner != null) {
+          String plan = tables.explainSql(write);
+          assertArrowPlan(plan, planner.explainSummary());
+          assertTrue(plan.contains("enforceLength=[TRIM_PAD]"), plan);
+        }
+        tables.executeSql(write).await(60, TimeUnit.SECONDS);
+      }
+      assertEquals(List.of("1:字a", "2:abc"), readKeyValues(odps, endpoint, target));
+      assertEquals(readKeyValues(odps, endpoint, stock), readKeyValues(odps, endpoint, target));
+    } finally {
+      for (String name : List.of(stock, target, source)) {
+        sql(odps, "DROP TABLE IF EXISTS " + name);
+      }
+    }
+  }
+
+  @Test
   void coordinatedTunnelWritesTheSameProjectedBatches() throws Exception {
     String endpoint = endpoint();
     Odps odps = client(endpoint);

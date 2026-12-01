@@ -19,6 +19,10 @@ just to reach this operator.
 [MaxCompute](../connectors/odps.md) uses the shared enforcer for ERROR and DROP. DROP checks
 the required validity bitmaps and gathers surviving positions in each Arrow vector. Fully
 valid batches pass through unchanged. Row kinds and routing metadata follow the same mask.
+MaxCompute also applies Flink 1.18's TRIM_PAD policy with Arrow string and binary vectors.
+String limits use Flink's character counting and binary limits use byte counts. A rewritten
+column gets new buffers, while unaffected columns keep their buffers when the whole batch
+survives. The SQL comparison checks stock parity for Unicode CHAR values.
 
 Doris uses the same fast NOT NULL ERROR path when no length checking is needed. Other admitted
 policies call released Flink 2.2's `ConstraintEnforcerExecutor` through the connector-neutral

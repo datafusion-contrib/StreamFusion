@@ -53,9 +53,9 @@ the released connector's session, block and checkpoint lifecycle. Grouped mode s
 partition's Arrow batch to its assigned writer in one shuffle. The writer reads the partition
 from the first batch position.
 
-Top-level NOT NULL ERROR and DROP policies apply to batches before routing. File-cache and
-Streaming Tunnel writers, partial-column mutations, and Flink's bounded length enforcement
-use stock execution. The real-time writer has
+Top-level NOT NULL ERROR and DROP and Flink 1.18's TRIM_PAD length policy apply to batches
+before routing. TRIM_PAD rewrites affected CHAR, VARCHAR, BINARY and VARBINARY vectors.
+File-cache and Streaming Tunnel writers and partial-column mutations use stock execution. The real-time writer has
 the same at-least-once delivery as the released real-time path. SDK IPC serialization, compression and transport allocate their output buffers. The
 Arrow handoff retains compatible arrays, while physical conversion and bucket gathering
 allocate only the vectors or outputs they change.

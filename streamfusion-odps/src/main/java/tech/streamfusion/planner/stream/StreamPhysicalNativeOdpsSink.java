@@ -36,6 +36,7 @@ public final class StreamPhysicalNativeOdpsSink extends StreamPhysicalNativeSing
   public RelWriter explainTerms(RelWriter writer) {
     return super.explainTerms(writer)
         .itemIf("transport", "Tunnel", sink.usesTunnel())
+        .itemIf("enforceLength", "TRIM_PAD", sink.enforcesLength())
         .itemIf("upsertMaterialize", true, sink.materializes());
   }
 
