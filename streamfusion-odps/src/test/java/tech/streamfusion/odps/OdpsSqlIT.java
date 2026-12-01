@@ -3,6 +3,7 @@ package tech.streamfusion.odps;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -20,8 +21,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -459,24 +462,19 @@ class OdpsSqlIT {
       int rows = 640;
       var result = submitUnalignedUpsert(endpoint, target, checkpoints, null, rows, spill);
       original = result.getJobClient().orElseThrow();
-      Path firstCheckpoint = checkpoints.resolve(original.getJobID().toHexString())
-          .resolve("chk-1").resolve("_metadata");
+      Path jobCheckpoints = checkpoints.resolve(original.getJobID().toHexString());
       long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-      while (!Files.exists(firstCheckpoint) && System.nanoTime() < limit) Thread.sleep(50);
-      assertTrue(Files.isRegularFile(firstCheckpoint), "The first checkpoint did not complete");
+      Path checkpoint = null;
+      while (checkpoint == null && System.nanoTime() < limit) {
+        if (faultHits(endpoint, delay) == 1) checkpoint = checkpointWithChannelState(jobCheckpoints);
+        if (checkpoint == null) Thread.sleep(50);
+      }
+      assertEquals(1, faultHits(endpoint, delay), "Expected a Storage session delay");
+      assertNotNull(checkpoint, "Expected a completed checkpoint with in-flight batches");
       original.cancel().get(15, TimeUnit.SECONDS);
       original = null;
-      try (var input = new DataInputStream(Files.newInputStream(firstCheckpoint))) {
-        var metadata = Checkpoints.loadCheckpointMetadata(
-            input, getClass().getClassLoader(), firstCheckpoint.toUri().toString());
-        assertTrue(metadata.getOperatorStates().stream()
-            .flatMap(state -> state.getSubtaskStates().values().stream())
-            .anyMatch(state -> state.getInputChannelState().getStateSize() > 0
-                || state.getResultSubpartitionState().getStateSize() > 0),
-            "Expected the checkpoint to contain in-flight batches");
-      }
-      assertEquals(1, faultHits(endpoint, delay));
-      var resumed = submitUnalignedUpsert(endpoint, target, checkpoints, firstCheckpoint, rows, spill);
+      assertTrue(Files.isRegularFile(checkpoint), "The selected checkpoint must survive cancellation");
+      var resumed = submitUnalignedUpsert(endpoint, target, checkpoints, checkpoint, rows, spill);
       restored = resumed.getJobClient().orElseThrow();
       resumed.await(45, TimeUnit.SECONDS);
       long sourceRows = (Long) restored.getAccumulators().get(10, TimeUnit.SECONDS)
@@ -497,6 +495,35 @@ class OdpsSqlIT {
       if (restored != null) cancelRunning(restored);
       control(endpoint, delay, "DELETE", null);
       sql(odps, "DROP TABLE IF EXISTS " + target);
+    }
+  }
+
+  private static Path checkpointWithChannelState(Path jobCheckpoints) throws IOException {
+    if (!Files.isDirectory(jobCheckpoints)) return null;
+    try (var files = Files.list(jobCheckpoints)) {
+      var retained =
+          files.filter(path -> path.getFileName().toString().startsWith("chk-"))
+              .sorted(
+                  Comparator.comparingLong(
+                          (Path path) -> Long.parseLong(path.getFileName().toString().substring(4)))
+                      .reversed())
+              .collect(java.util.stream.Collectors.toList());
+      for (Path directory : retained) {
+        Path file = directory.resolve("_metadata");
+        try (var input = new DataInputStream(Files.newInputStream(file))) {
+          var metadata = Checkpoints.loadCheckpointMetadata(
+              input, OdpsSqlIT.class.getClassLoader(), file.toUri().toString());
+          if (metadata.getOperatorStates().stream()
+              .flatMap(state -> state.getSubtaskStates().values().stream())
+              .anyMatch(state -> state.getInputChannelState().getStateSize() > 0
+                  || state.getResultSubpartitionState().getStateSize() > 0)) {
+            return file;
+          }
+        } catch (NoSuchFileException ignored) {
+          // A newer checkpoint can still be finalizing or can subsume an older one.
+        }
+      }
+      return null;
     }
   }
 

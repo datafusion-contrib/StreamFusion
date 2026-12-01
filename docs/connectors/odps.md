@@ -83,9 +83,9 @@ With unaligned checkpoints, Flink captures in-flight Arrow IPC on the bucket shu
 The single committer still receives an aligned barrier on the manifest exchange, so it
 can publish all the streams for each partition together. Restoring channel state across
 this bucket edge requires the original parallelism on both sides. Use an aligned savepoint
-when changing that parallelism. The emulator fixture verifies that a retained checkpoint
-actually contains channel data, restores it into a new job, and checks the resumed
-source offset and all rows.
+when changing that parallelism. The emulator fixture waits for the injected Storage
+session delay and selects a retained checkpoint containing channel data. It restores
+the checkpoint into a new job and checks the resumed source offset and all rows.
 [Unaligned checkpoints in Flink 1.18](https://nightlies.apache.org/flink/flink-docs-release-1.18/docs/ops/state/checkpointing_under_backpressure/)
 
 Unpartitioned, static and dynamic string-partition INSERT use the Arrow Tunnel writer when
