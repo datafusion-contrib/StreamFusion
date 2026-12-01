@@ -54,6 +54,9 @@ cache's Arrow IPC serializer appeared in three allocation samples and one CPU sa
 Flink's row cache serializer appeared in one allocation sample with stock perimeters
 and two in stock Flink. The run checked the output row count and the native file-cache plan.
 The upstream suite was running concurrently, so this probe provides stack evidence only.
+A standalone JVM check also found two idle partition-creation workers left after a grouped
+file-cache job. The Arrow adapter now closes those workers on teardown. The same
+test completed and its JVM exited after the change.
 
 To reproduce the profiling trials, add these flags to the benchmark command and point
 the paths to writable scratch directories.

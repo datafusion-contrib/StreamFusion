@@ -97,6 +97,14 @@ final class OdpsCachedArrowWriter {
     }
 
     @Override
+    public void close() throws Exception {
+      // The released file-cache function leaves its partition creation executor open.
+      try (var executor = partitionCreateExecutor) {
+        super.close();
+      }
+    }
+
+    @Override
     public void write(ArrowBatch batch) throws IOException {
       var root = batch.root();
       if (inputEnded || root.getRowCount() == 0) {
