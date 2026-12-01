@@ -960,6 +960,16 @@ All invocations' reports contribute to the result and native execution checks; a
 failure remains blocking, including a process timeout without a finished JUnit report.
 Explicit `FLINK_SUITE_TEST` selectors keep their requested grouping for diagnosis.
 
+## MaxCompute emulator tests
+
+`bin/odps-suite.py` runs the pinned upstream MaxCompute tests in stock and
+StreamFusion Flink 1.18.1 and compares their invocation identities. The
+upstream native run loads the planner agent and records the submitted
+job graphs. The adapter tests run against their own emulator process
+without the agent so each SQL comparison can select the stock or native
+planner explicitly. The gate checks the adapter reports independently for
+missing suites, failures, and skips. See [MaxCompute verification](connectors/odps.md#emulator-verification).
+
 ## Paimon compaction fixtures
 
 The modern maintenance corpus includes **152 unchanged compaction invocations** from the canonical released

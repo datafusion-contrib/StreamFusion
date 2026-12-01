@@ -95,10 +95,10 @@ def prepare_sources():
     return sorted(name[:-5] for name in sources if name.endswith("ITCase.java"))
 
 
-def read_invocations(path, classes):
+def read_invocations(path, classes, report_prefix="org.apache.flink.odps.test.emulator"):
     counts = Counter()
     failed = []
-    for report in sorted(path.glob("TEST-org.apache.flink.odps.test.emulator.*.xml")):
+    for report in sorted(path.glob(f"TEST-{report_prefix}.*.xml")):
         root = ET.parse(report).getroot()
         class_name = root.attrib["name"].rsplit(".", 1)[-1]
         if class_name not in classes:
@@ -232,6 +232,32 @@ def verify_upstream_native_jobs(path, invocations):
     return verified == expected.keys()
 
 
+def run_adapter_suite(base, path, image):
+    suites = (
+        "OdpsSqlIT", "OdpsArrowBuffersTest", "OdpsBucketRouterTest",
+        "OdpsArrowSourceCheckpointIT", "OdpsCheckpointManifestTest", "OdpsLengthEnforcerTest",
+    )
+    reports = path / "adapter-reports"
+    fixture = path / "adapter-fixtures"
+    fixture.mkdir()
+    arguments = [arg for arg in base if arg != "-Dnative.build.skip=true"]
+    arguments.extend([
+        "-Dnative.build.skip=true", f"-Dtest={','.join(suites)}",
+        f"-Dodps.test.reports={reports}", f"-Dodps.test.workdir={fixture}",
+        f"-Dsf.extraJvmArgs=-Dfile.encoding=UTF-8 -Duser.timezone=UTC -Djava.io.tmpdir={fixture}",
+    ])
+    process_failed = False
+    try:
+        with_emulator(lambda endpoint: command(arguments + [f"-Demulator.endpoint={endpoint}"]), image)
+    except subprocess.CalledProcessError:
+        process_failed = True
+    counts, failed = read_invocations(reports, suites, "tech.streamfusion")
+    print(f"Adapter: {sum(counts.values())} invocations, {len(failed)} failures or missing classes.", flush=True)
+    for failure in failed:
+        print(f"  {failure}", flush=True)
+    return not process_failed and not failed
+
+
 def run_suite(build_native, classes, modes, image):
     base = [
         "mvn", "-B", "-ntp", "-Pflink-1.18,odps,odps-upstream", "-pl", "streamfusion-odps", "-am",
@@ -258,12 +284,7 @@ def run_suite(build_native, classes, modes, image):
             fixture = path / f"{mode}-fixtures"
             fixture.mkdir()
             jvm_arguments += f" -Djava.io.tmpdir={fixture}"
-            selection = upstream_selection
             if mode == "native":
-                selection += (
-                    ",OdpsSqlIT,OdpsArrowBuffersTest,OdpsBucketRouterTest"
-                    ",OdpsArrowSourceCheckpointIT,OdpsCheckpointManifestTest,OdpsLengthEnforcerTest"
-                )
                 jvm_arguments += (
                     f" -javaagent:{agent} -Dstreamfusion.flink-suite.flink-line=1.18"
                     f" -Dstreamfusion.flink-suite.native-reports={path / 'native-reports'}"
@@ -272,7 +293,7 @@ def run_suite(build_native, classes, modes, image):
             try:
                 with_emulator(
                     lambda endpoint: command(base + [
-                        f"-Dtest={selection}", f"-Demulator.endpoint={endpoint}",
+                        f"-Dtest={upstream_selection}", f"-Demulator.endpoint={endpoint}",
                         f"-Dodps.test.reports={reports}", f"-Dodps.test.workdir={fixture}",
                         f"-Dsf.extraJvmArgs={jvm_arguments}",
                     ]),
@@ -298,6 +319,8 @@ def run_suite(build_native, classes, modes, image):
             print("Stock and StreamFusion did not run the same MaxCompute invocations.", flush=True)
             incomplete = True
         if "native" in modes:
+            # Adapter SQL tests select their own planner for each parity run.
+            incomplete |= not run_adapter_suite(base, path, image)
             nodes = native_nodes(path / "sql-inventory")
             print(f"Native ODPS nodes in successful submitted jobs: {dict(nodes)}.", flush=True)
             incomplete |= not all(nodes[name] > 0 for name in ("NativeOdpsSource", "NativeOdpsSink"))
