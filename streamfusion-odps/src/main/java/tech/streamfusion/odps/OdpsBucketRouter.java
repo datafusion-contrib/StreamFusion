@@ -58,6 +58,8 @@ import tech.streamfusion.operator.NativeSourceRecord;
 public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch> {
   private static final long serialVersionUID = 1L;
+  private static final int PARTITION_COMPARISON_MISSES = 8;
+  private static final int PARTITION_COMPARISON_INTERVAL = 32;
 
   private final int[] keyPositions;
   private final TypeInfo[] keyTypes;
@@ -238,6 +240,9 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
         partitions[i] = scalarVector(root.getVector(partitionPositions[i]));
       }
     }
+    String partitionName = staticPrefix;
+    int nextPartitionComparison = 1;
+    int consecutivePartitionChanges = 0;
     for (int row = 0; row < result.length; row++) {
       for (int key = 0; key < keyPositions.length; key++) {
         Object value = keyValue(keyVectors[key], row, logicalTypes[key], timestamps[key]);
@@ -252,7 +257,17 @@ public final class OdpsBucketRouter extends FlinkStreamOperator<ArrowBatch>
       } else if (fixedRoutes != null) {
         target = fixedRoutes[bucket];
       } else {
-        var key = new PartitionBucketKey(partition(partitions, row), bucket);
+        boolean compare = row >= nextPartitionComparison;
+        if (compare && OdpsTunnelPartitions.samePartition(partitions, row - 1, row)) {
+          consecutivePartitionChanges = 0;
+        } else {
+          partitionName = partition(partitions, row);
+          // Sample periodically once consecutive comparisons stop finding repeated partitions.
+          if (compare && ++consecutivePartitionChanges >= PARTITION_COMPARISON_MISSES) {
+            nextPartitionComparison = row + PARTITION_COMPARISON_INTERVAL;
+          }
+        }
+        var key = new PartitionBucketKey(partitionName, bucket);
         if (statistics != null) statistics.increment(key, 1);
         target = assignment.route(key, writers);
       }

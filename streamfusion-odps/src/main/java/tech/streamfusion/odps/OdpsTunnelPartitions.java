@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Set;
 import org.apache.arrow.memory.util.ByteFunctionHelpers;
 import org.apache.arrow.vector.BaseVariableWidthVector;
+import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
@@ -111,10 +112,13 @@ public final class OdpsTunnelPartitions implements Serializable {
     return row;
   }
 
-  private static boolean samePartition(BaseVariableWidthVector[] columns, int left, int right) {
-    for (var column : columns) {
-      int leftLength = column.isNull(left) ? 0 : column.getValueLength(left);
-      int rightLength = column.isNull(right) ? 0 : column.getValueLength(right);
+  static boolean samePartition(FieldVector[] columns, int left, int right) {
+    for (var field : columns) {
+      if (!(field instanceof BaseVariableWidthVector)) return false;
+      var column = (BaseVariableWidthVector) field;
+      // getValueLength returns zero for both null and empty strings, which route to the default.
+      int leftLength = column.getValueLength(left);
+      int rightLength = column.getValueLength(right);
       if (leftLength != rightLength) return false;
       if (leftLength != 0) {
         var data = column.getDataBuffer();

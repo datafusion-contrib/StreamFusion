@@ -165,6 +165,23 @@ partition/bucket keys on the original routing stack. The lookup capture
 sampled neither. The separate emulator capture sampled 15 native read and
 21 native write allocations across five primary-key SQL cases.
 
+## Dynamic-partition bucket routing
+
+The primary-key router compares adjacent dynamic partition values directly in
+Arrow and builds the partition name once per run of equal values. It compares
+only periodically after eight consecutive changes and resumes adjacent
+comparisons when a probe finds a repeated value. Bucket hashing, assignment,
+and checkpoint statistics still run for every row.
+
+A warmed JDK 17 diagnostic alternated the previous and current router in
+separate JVMs. Each of six trials per router processed 1,048,576 keys in
+4,096-row batches across 257 buckets and seven writers. With 512 consecutive
+rows per partition, median allocated bytes per key fell from 418 to 37 and
+median routing time fell from 139.6 to 66.1 ms. With alternating partitions,
+allocated bytes stayed at 418 per key and median routing time was 146.2 ms
+before and 150.1 ms after. Both input layouts produced identical destination
+checksums. The diagnostic exercises the router in isolation.
+
 ## Shared streaming upsert profile
 
 A short JDK 17 Flight Recorder run covered two-bucket writes, periodic checkpoints,
