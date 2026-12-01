@@ -94,6 +94,7 @@ public final class OdpsTunnelArrowWriter {
 
     private final boolean standalone;
     private final OdpsTunnelPartitions partitioning;
+    private final int maxBatchRows;
 
     private transient Map<String, PartitionBatches> partitions;
     private transient long pendingRows;
@@ -114,6 +115,9 @@ public final class OdpsTunnelArrowWriter {
           builder.getWriteOperationType(),
           builder.getRowType());
       standalone = builder.isStandalone();
+      long batchSize = builder.getConf().get(OdpsOptions.INSERT_ARROW_WRITE_BATCH_SIZE);
+      // The released InsertFunction flushes after the row count exceeds this setting.
+      maxBatchRows = (int) Math.min(Integer.MAX_VALUE - 1L, Math.max(0, batchSize)) + 1;
       partitioning =
           new OdpsTunnelPartitions(
               rowType,
@@ -188,10 +192,9 @@ public final class OdpsTunnelArrowWriter {
       var writer = odpsArrowWriterMap.get(key);
       if (writer == null) writer = openBlock(key, batch);
       while (!batch.pending.isEmpty()) {
-        try (var input = batch.pending.removeFirst();
-            var output = batch.buffers.borrow(input)) {
+        try (var input = batch.pending.removeFirst()) {
           pendingRows -= input.getRowCount();
-          writer.write(output);
+          batch.buffers.writeSlices(input, maxBatchRows, writer);
         }
       }
       odpsArrowWriterUpdateTime.put(key, processingTimeService.getCurrentProcessingTime());

@@ -55,11 +55,16 @@ public final class OdpsArrowSink implements Sink<ArrowBatch> {
     private final ProcessingTimeService timers;
     private final long flushMillis;
     private final int subtask;
+    private final int maxBatchRows;
     private final org.apache.flink.metrics.Counter batches;
     private final org.apache.flink.metrics.Counter rows;
+    private final OdpsArrowBuffers.SliceConsumer writeSlice = this::uploadSlice;
     private ScheduledFuture<?> timer;
 
     Writer(InitContext context) throws IOException {
+      long batchSize = options.get(OdpsOptions.INSERT_ARROW_WRITE_BATCH_SIZE);
+      if (batchSize <= 0) throw new IOException("Writer batch and buffer limits must be positive");
+      maxBatchRows = (int) Math.min(batchSize, Integer.MAX_VALUE);
       TaskOffHeapMemory.registerMetrics(context.metricGroup());
       timers = context.getProcessingTimeService();
       flushMillis = options.get(OdpsOptions.SINK_FLUSH_MAX_INTERVAL).toMillis();
@@ -82,14 +87,16 @@ public final class OdpsArrowSink implements Sink<ArrowBatch> {
     @Override
     public void write(ArrowBatch batch, Context context) throws IOException {
       try (var root = batch.root()) {
-        int count = root.getRowCount();
-        if (count == 0) return;
-        upload.write(root);
-        batches.inc();
-        rows.inc(count);
+        OdpsArrowBuffers.forEachSlice(root, maxBatchRows, writeSlice);
       } catch (UncheckedIOException failure) {
         throw failure.getCause();
       }
+    }
+
+    private void uploadSlice(org.apache.arrow.vector.VectorSchemaRoot slice) {
+      upload.write(slice);
+      batches.inc();
+      rows.inc(slice.getRowCount());
     }
 
     @Override
@@ -121,6 +128,7 @@ public final class OdpsArrowSink implements Sink<ArrowBatch> {
             table,
             partition,
             subtask,
+            // Each storage encoder input already contains a complete bounded Arrow batch.
             1,
             options.get(OdpsOptions.INSERT_WRITER_BUFFER_SIZE).getBytes(),
             options.get(OdpsOptions.INSERT_WRITER_MAX_PENDING_BUFFERS),

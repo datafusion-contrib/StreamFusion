@@ -1,9 +1,13 @@
 package tech.streamfusion.odps;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.arrow.c.ArrowArray;
@@ -12,14 +16,110 @@ import org.apache.arrow.c.CDataDictionaryProvider;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import tech.streamfusion.Native;
+import tech.streamfusion.operator.RowDataArrowConverter;
 
 class OdpsArrowBuffersTest {
+  @Test
+  void boundsWriterBatchesWhileRetainingCompatibleValueBuffers() throws Exception {
+    var idField = Field.nullable("id", new ArrowType.Int(32, true));
+    var payloadField = Field.nullable("payload", ArrowType.Utf8.INSTANCE);
+    var byteType = new ArrowType.Int(8, true);
+    var schema =
+        new Schema(
+            List.of(
+                idField,
+                payloadField,
+                Field.notNullable(RowDataArrowConverter.ROW_KIND_COLUMN, byteType)));
+    var exportSchema =
+        new Schema(List.of(idField, payloadField, Field.notNullable("__operation", byteType)));
+    var wireSchema =
+        flink.connector.odps.org.apache.arrow.vector.types.pojo.Schema.fromJSON(
+            exportSchema.toJson());
+    byte[] payload = "arrow 字".getBytes(StandardCharsets.UTF_8);
+    try (var sdkAllocator = new flink.connector.odps.org.apache.arrow.memory.RootAllocator();
+        var nativeAllocator = new RootAllocator();
+        var source = VectorSchemaRoot.create(schema, nativeAllocator)) {
+      source.allocateNew();
+      var ids = (IntVector) source.getVector(0);
+      var text = (VarCharVector) source.getVector(1);
+      var rowKinds = (TinyIntVector) source.getVector(2);
+      for (int row = 0; row < 19; row++) {
+        ids.setSafe(row, row * 3);
+        rowKinds.setSafe(row, (row % 2 == 0 ? RowKind.UPDATE_AFTER : RowKind.DELETE).toByteValue());
+        if (row % 3 == 0) text.setNull(row);
+        else text.setSafe(row, payload);
+      }
+      source.setRowCount(19);
+      var batches = new AtomicInteger();
+      OdpsArrowBuffers.forEachSlice(
+          source,
+          19,
+          batch -> {
+            assertSame(source, batch);
+            batches.incrementAndGet();
+          });
+      assertEquals(1, batches.get());
+      long allocated = nativeAllocator.getAllocatedMemory();
+      for (int maxRows : List.of(8, 5)) {
+        var lengths = new ArrayList<Integer>();
+        var consumed = new AtomicInteger();
+        OdpsArrowBuffers.forEachSlice(
+            source,
+            maxRows,
+            batch -> {
+              try (var output = OdpsArrowBuffers.exportBatch(batch, wireSchema, sdkAllocator)) {
+                int offset = consumed.getAndAdd(batch.getRowCount());
+                lengths.add(output.getRowCount());
+                var sdkIds =
+                    (flink.connector.odps.org.apache.arrow.vector.IntVector) output.getVector(0);
+                var sdkText =
+                    (flink.connector.odps.org.apache.arrow.vector.VarCharVector) output.getVector(1);
+                var operations =
+                    (flink.connector.odps.org.apache.arrow.vector.TinyIntVector) output.getVector(2);
+                assertEquals(
+                    ids.getDataBuffer().memoryAddress() + offset * Integer.BYTES,
+                    sdkIds.getDataBuffer().memoryAddress());
+                assertEquals(
+                    text.getDataBuffer().memoryAddress() + text.getStartOffset(offset),
+                    sdkText.getDataBuffer().memoryAddress());
+                for (int index = 0; index < batch.getRowCount(); index++) {
+                  assertEquals((offset + index) * 3, sdkIds.get(index));
+                  assertEquals((byte) ((offset + index) % 2 == 0 ? 'U' : 'D'), operations.get(index));
+                  if ((offset + index) % 3 == 0) assertTrue(sdkText.isNull(index));
+                  else {
+                    assertEquals("arrow 字", new String(sdkText.get(index), StandardCharsets.UTF_8));
+                  }
+                }
+              }
+            });
+        assertEquals(maxRows == 8 ? List.of(8, 8, 3) : List.of(5, 5, 5, 4), lengths);
+        assertEquals(19, consumed.get());
+        assertEquals(allocated, nativeAllocator.getAllocatedMemory());
+        assertEquals(0, sdkAllocator.getAllocatedMemory());
+      }
+      var failure = new IOException("write failure");
+      assertSame(
+          failure,
+          assertThrows(
+              IOException.class,
+              () ->
+                  OdpsArrowBuffers.forEachSlice(
+                      source, 5, batch -> {
+                        throw failure;
+                      })));
+      assertEquals(allocated, nativeAllocator.getAllocatedMemory());
+    }
+  }
+
   @Test
   void payloadAndValidityKeepTheirAddressesThroughRustAndBackToTheSinkSdk() throws Exception {
     var schema =

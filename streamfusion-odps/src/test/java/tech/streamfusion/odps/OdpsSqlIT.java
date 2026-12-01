@@ -1556,7 +1556,7 @@ class OdpsSqlIT {
     String source = base + "_input";
     try {
       sql(odps, "CREATE TABLE " + source + "(id BIGINT, ds STRING)");
-      sql(odps, "INSERT INTO " + source + " VALUES (1,'a'),(5,'a'),(2,'b'),(3,NULL),(4,'')");
+      sql(odps, "INSERT INTO " + source + " VALUES (1,'a'),(5,'a'),(2,'b'),(3,NULL),(4,''),(6,'a')");
       for (String mode :
           List.of("coordinated", "standalone", "grouped", "cached", "grouped_cached")) {
         boolean standalone = mode.equals("standalone");
@@ -1590,7 +1590,8 @@ class OdpsSqlIT {
               "CREATE TABLE dst(id BIGINT,ds STRING) PARTITIONED BY(ds) WITH ("
                   + options(endpoint, target)
                   + ",'sink.coordinator.enable'='true',"
-                  + "'insert.arrow-writer.enable'='true','sink.partition.default-value'='missing',"
+                  + "'insert.arrow-writer.enable'='true','insert.arrow-writer.batch-size'='1',"
+                  + "'sink.partition.default-value'='missing',"
                   + "'sink.standalone.enable'='"
                   + standalone
                   + "','sink.group-partition.enable'='"
@@ -1607,7 +1608,7 @@ class OdpsSqlIT {
           assertTrue(plan.contains("transport=[Tunnel]"), plan);
           if (cached) assertTrue(plan.contains("fileCached=[true]"), plan);
           tables.executeSql(insert).await(60, TimeUnit.SECONDS);
-          assertEquals(List.of(1L, 5L), readback(odps, endpoint, target, "a"));
+          assertEquals(List.of(1L, 5L, 6L), readback(odps, endpoint, target, "a"));
           assertEquals(List.of(2L), readback(odps, endpoint, target, "b"));
           assertEquals(List.of(3L, 4L), readback(odps, endpoint, target, "missing"));
           if (cached) {
@@ -1653,6 +1654,20 @@ class OdpsSqlIT {
   private static void execute(
       String endpoint, String source, String target, boolean nativeRun, boolean tunnel)
       throws Exception {
+    String setting = "streamfusion.odps.enabled";
+    String previous = System.getProperty(setting);
+    try {
+      System.setProperty(setting, Boolean.toString(nativeRun));
+      executeProjectedAppend(endpoint, source, target, nativeRun, tunnel);
+    } finally {
+      if (previous == null) System.clearProperty(setting);
+      else System.setProperty(setting, previous);
+    }
+  }
+
+  private static void executeProjectedAppend(
+      String endpoint, String source, String target, boolean nativeRun, boolean tunnel)
+      throws Exception {
     var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
     runtime.setParallelism(1);
     var tables = StreamTableEnvironment.create(runtime);
@@ -1664,6 +1679,7 @@ class OdpsSqlIT {
     tables.executeSql(
         "CREATE TABLE dst(id BIGINT) WITH ("
             + options(endpoint, target)
+            + ",'insert.arrow-writer.batch-size'='1'"
             + (tunnel
                 ? ",'sink.coordinator.enable'='true','insert.arrow-writer.enable'='true')"
                 : ",'sink.coordinator.enable'='false')"));

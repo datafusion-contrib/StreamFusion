@@ -74,6 +74,10 @@ Arrow batches to the released connector's real-time writer. It uses the SDK's bu
 flush, and session lifecycle. It generates an Arrow operation column for primary-key writes.
 Batch append sends mixed-partition Arrow batches to that writer for server-side routing.
 The planner removes the partition-key grouping sort and preserves ordered limits.
+The Storage writer applies `insert.arrow-writer.batch-size` to the rows in each
+Arrow write. Tunnel INSERT and cached Tunnel INSERT also use the setting with
+their released writer's flush threshold. A batch within the limit is sent
+directly. Larger ones are sliced within Arrow and kept in order.
 The bucket router reads key vector values using the stock connector's ODPS hash rules and
 groups Arrow batches by writer. The dynamic shuffle uses the released connector's
 assignment coordinator and updates at checkpoint boundaries. When a batch has one destination,
@@ -229,6 +233,10 @@ readback passed in all three probes. Stock parity for these jobs remains unverif
 Emulator 1.2.0 lacks the Storage API behavior needed to verify CDC and physical bucket splits.
 Partitioned real-time upsert also requires service validation. See the
 [pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0).
+
+The emulator also rejects table DDL with TINYINT, SMALLINT, INT, BIGINT, CHAR or
+VARCHAR partition columns. Dynamic Arrow writes to these typed partitions
+through coordinated Tunnel or checkpointed Storage still need service qualification.
 
 The [Arrow schema binding profile](../optimizations/odps-arrow-schema-binding.md) records the
 read and write allocation diagnostic.

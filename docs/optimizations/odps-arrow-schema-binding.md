@@ -99,6 +99,19 @@ Tunnel Arrow writer and three on the shared upsert writer. SDK socket polling
 accounted for five of six native-method samples under the Storage writer.
 The recording includes planning, fixture startup, and the stock SQL cases.
 
+## Writer batch row limits
+
+The append writers pass an input batch through as-is when its row count fits the
+configured Arrow limit. A larger input is written as consecutive slices. The
+buffer test verifies numeric and UTF-8 value addresses in the shaded SDK, the
+row order and nulls, and the alignment of primary-key operations after slicing.
+Arrow can rebuild offsets or validity bits for a slice whose first row changes.
+
+A JDK 17 recording across 25 focused checks sampled 100 reader allocations,
+25 on the real-time Storage writer, 36 on the Tunnel Arrow writer and eight on
+the cached writer. No sample on those writer stacks included the slice method.
+The run included startup, the delayed 10,032-row Tunnel upload and nested types.
+
 ## Checkpointed upsert profile
 
 Two small JDK 17 Flight Recorder runs exercised checkpointed Arrow upserts against the emulator,

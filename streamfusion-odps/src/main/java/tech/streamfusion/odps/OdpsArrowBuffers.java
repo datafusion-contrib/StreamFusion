@@ -1,5 +1,6 @@
 package tech.streamfusion.odps;
 
+import flink.connector.odps.com.aliyun.odps.table.write.BatchWriter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -41,6 +42,30 @@ import tech.streamfusion.operator.RowDataArrowConverter;
 /** Retains vector buffers across the stock connector's shaded Arrow namespace. */
 final class OdpsArrowBuffers {
   private OdpsArrowBuffers() {}
+
+  @FunctionalInterface
+  interface SliceConsumer {
+    void accept(VectorSchemaRoot batch) throws IOException;
+  }
+
+  /** The caller owns the input. Each slice is valid for the duration of its write. */
+  static void forEachSlice(VectorSchemaRoot source, int maxRows, SliceConsumer output)
+      throws IOException {
+    if (maxRows <= 0) throw new IllegalArgumentException("Arrow batch size must be positive");
+    int rows = source.getRowCount();
+    if (rows == 0) return;
+    if (rows <= maxRows) {
+      output.accept(source);
+      return;
+    }
+    for (int offset = 0; offset < rows; ) {
+      int length = Math.min(maxRows, rows - offset);
+      try (var slice = source.slice(offset, length)) {
+        output.accept(slice);
+      }
+      offset += length;
+    }
+  }
 
   static VectorSchemaRoot importBatch(
       flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot source,
@@ -160,6 +185,21 @@ final class OdpsArrowBuffers {
         }
         normalize[i] = normalizedPartitions.contains(name);
       }
+    }
+
+    void writeSlices(
+        VectorSchemaRoot source,
+        int maxRows,
+        BatchWriter<flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot> writer)
+        throws IOException {
+      forEachSlice(
+          source,
+          maxRows,
+          slice -> {
+            try (var output = borrow(slice)) {
+              writer.write(output);
+            }
+          });
     }
 
     flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot borrow(VectorSchemaRoot source)

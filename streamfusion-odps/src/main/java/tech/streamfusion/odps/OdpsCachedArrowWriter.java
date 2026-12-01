@@ -51,6 +51,7 @@ final class OdpsCachedArrowWriter {
   static final class CachedInsert extends FileCachedInsertFunction
       implements OdpsTunnelArrowWriter.BatchWriterFunction {
     private final OdpsTunnelPartitions partitioning;
+    private final int maxBatchRows;
 
     CachedInsert(OdpsWriteOperatorFactoryBuilder builder) {
       super(
@@ -66,6 +67,8 @@ final class OdpsCachedArrowWriter {
           builder.getPartitionAssigner(),
           builder.getWriteOperationType(),
           builder.getRowType());
+      long batchSize = config.get(OdpsOptions.INSERT_ARROW_WRITE_BATCH_SIZE);
+      maxBatchRows = (int) Math.min(Integer.MAX_VALUE, Math.max(1, batchSize));
       partitioning =
           new OdpsTunnelPartitions(
               rowType,
@@ -166,7 +169,7 @@ final class OdpsCachedArrowWriter {
         var session =
             OdpsUtils.getOrCreateWriteSession(
                 tableIdentifier, partition, sessionId, settings, false);
-        return new Upload(session, partition, taskID, taskParallel, rowType, settings);
+        return new Upload(session, partition, taskID, taskParallel, rowType, settings, maxBatchRows);
       }
 
       @Override
@@ -292,6 +295,7 @@ final class OdpsCachedArrowWriter {
     private final int taskParallel;
     private final RowType type;
     private final EnvironmentSettings settings;
+    private final int maxBatchRows;
     private final ArrayList<Long> committedBlocks = new ArrayList<>();
     private long block;
     private long rows;
@@ -304,12 +308,14 @@ final class OdpsCachedArrowWriter {
         int subtask,
         int taskParallel,
         RowType type,
-        EnvironmentSettings settings) {
+        EnvironmentSettings settings,
+        int maxBatchRows) {
       this.session = session;
       this.partition = partition;
       this.taskParallel = taskParallel;
       this.type = type;
       this.settings = settings;
+      this.maxBatchRows = maxBatchRows;
       block = subtask;
     }
 
@@ -334,10 +340,8 @@ final class OdpsCachedArrowWriter {
                     "");
           }
         }
-        try (var batch = buffers.borrow(input)) {
-          writer.write(batch);
-          rows += input.getRowCount();
-        }
+        buffers.writeSlices(input, maxBatchRows, writer);
+        rows += input.getRowCount();
       }
     }
 
