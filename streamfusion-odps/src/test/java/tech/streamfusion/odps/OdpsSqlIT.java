@@ -387,13 +387,13 @@ class OdpsSqlIT {
     assertFalse(plan.contains("RowDataToArrow"), diagnostics);
   }
 
-  private static String endpoint() {
+  static String endpoint() {
     String endpoint = System.getProperty("emulator.endpoint");
     if (endpoint == null) throw new IllegalArgumentException("Missing emulator.endpoint");
     return endpoint;
   }
 
-  private static Odps client(String endpoint) {
+  static Odps client(String endpoint) {
     Odps odps = new Odps(new AliyunAccount("test-ak", "test-sk"));
     odps.setEndpoint(endpoint);
     odps.setTunnelEndpoint(endpoint);
@@ -415,7 +415,7 @@ class OdpsSqlIT {
         + "'odps.access.id'='test-ak','odps.access.key'='test-sk'";
   }
 
-  private static void sql(Odps odps, String statement) throws Exception {
+  static void sql(Odps odps, String statement) throws Exception {
     SQLTask.run(odps, statement).waitForSuccess();
   }
 

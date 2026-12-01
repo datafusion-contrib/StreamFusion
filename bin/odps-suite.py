@@ -120,7 +120,10 @@ def run_suite(build_native, classes, modes):
             jvm_arguments += f" -Djava.io.tmpdir={fixture}"
             selection = upstream_selection
             if mode == "native":
-                selection += ",OdpsSqlIT,OdpsArrowBuffersTest,OdpsBucketRouterTest"
+                selection += (
+                    ",OdpsSqlIT,OdpsArrowBuffersTest,OdpsBucketRouterTest"
+                    ",OdpsArrowSourceCheckpointIT"
+                )
                 jvm_arguments += (
                     f" -javaagent:{agent} -Dstreamfusion.flink-suite.flink-line=1.18"
                     f" -Dstreamfusion.flink-suite.native-reports={path / 'native-reports'}"

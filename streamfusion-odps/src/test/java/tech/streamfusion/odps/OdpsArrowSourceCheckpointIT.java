@@ -1,0 +1,210 @@
+package tech.streamfusion.odps;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
+import flink.connector.odps.com.aliyun.odps.table.configuration.CompressionCodec;
+import flink.connector.odps.com.aliyun.odps.table.read.TableReadSessionBuilder;
+import flink.connector.odps.com.aliyun.odps.type.TypeInfoFactory;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.flink.api.common.eventtime.Watermark;
+import org.apache.flink.api.connector.source.ReaderOutput;
+import org.apache.flink.api.connector.source.SourceEvent;
+import org.apache.flink.api.connector.source.SourceOutput;
+import org.apache.flink.api.connector.source.SourceReader;
+import org.apache.flink.api.connector.source.SourceReaderContext;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.MemorySize;
+import org.apache.flink.configuration.TaskManagerOptions;
+import org.apache.flink.core.io.InputStatus;
+import org.apache.flink.metrics.groups.SourceReaderMetricGroup;
+import org.apache.flink.odps.schema.OdpsColumn;
+import org.apache.flink.odps.sink.table.TableUtils;
+import org.apache.flink.odps.source.BatchOdpsSource;
+import org.apache.flink.odps.source.OdpsSplitStrategy;
+import org.apache.flink.odps.source.split.OdpsSourceSplit;
+import org.apache.flink.odps.table.OdpsOptions;
+import org.apache.flink.odps.util.OdpsConf;
+import org.apache.flink.runtime.metrics.groups.InternalSourceReaderMetricGroup;
+import org.apache.flink.runtime.metrics.groups.UnregisteredMetricGroups;
+import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
+import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.util.SimpleUserCodeClassLoader;
+import org.apache.flink.util.UserCodeClassLoader;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import tech.streamfusion.operator.ArrowBatch;
+
+@Timeout(90)
+class OdpsArrowSourceCheckpointIT {
+  @Test
+  void resumesInsideTheFirstSdkBatchFromTheSerializedSplitOffset() throws Exception {
+    String endpoint = OdpsSqlIT.endpoint();
+    var odps = OdpsSqlIT.client(endpoint);
+    String table = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      OdpsSqlIT.sql(odps, "CREATE TABLE " + table + "(id BIGINT)");
+      OdpsSqlIT.sql(odps, "INSERT INTO " + table + " VALUES (10),(20),(30),(40)");
+      var connection = new OdpsConf("test-ak", "test-sk", endpoint, "test_project", endpoint);
+      var identifier = TableIdentifier.of("test_project", "default", table);
+      var type = RowType.of(new LogicalType[] {new BigIntType()}, new String[] {"id"});
+      var strategy = OdpsSplitStrategy.BYTE_SIZE;
+      long bytes = 256L * 1024 * 1024;
+      var session =
+          new TableReadSessionBuilder()
+              .identifier(identifier)
+              .requiredDataColumns(List.of("id"))
+              .withSettings(TableUtils.getEnvironmentSettings(connection))
+              .withSplitOptions(strategy.init(bytes).withCrossPartition(false).build())
+              .buildBatchReadSession();
+      var splits = strategy.getSplits(session.getInputSplitAssigner());
+      assertEquals(1, splits.length);
+      var split = new OdpsSourceSplit("test-split", 0, splits[0], session);
+
+      var original = source(connection, identifier, type, bytes, 1);
+      var first = new BatchOutput();
+      OdpsSourceSplit checkpoint;
+      try (var reader = start(original, split)) {
+        while (first.rows.isEmpty()) poll(reader, first);
+        assertEquals(List.of(10L), first.rows);
+        var pending = reader.snapshotState(1);
+        assertEquals(1, pending.size());
+        assertEquals(1L, pending.get(0).getRecordsToSkip());
+        var serializer = original.getSplitSerializer();
+        checkpoint =
+            serializer.deserialize(serializer.getVersion(), serializer.serialize(pending.get(0)));
+      }
+
+      var restored = source(connection, identifier, type, bytes, 3);
+      var remaining = new BatchOutput();
+      try (var reader = start(restored, checkpoint)) {
+        while (poll(reader, remaining) != InputStatus.END_OF_INPUT) {
+          // The checkpoint falls in the middle of the first SDK batch in this reader.
+        }
+      }
+      assertEquals(List.of(20L, 30L, 40L), remaining.rows);
+    } finally {
+      OdpsSqlIT.sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  private static OdpsArrowSource<?> source(
+      OdpsConf connection, TableIdentifier table, RowType type, long bytes, int batchRows) {
+    var options = new Configuration().set(OdpsOptions.SPLIT_BATCH_READ_SIZE, batchRows);
+    var delegate =
+        new BatchOdpsSource(
+            connection,
+            false,
+            table,
+            List.of(),
+            new OdpsColumn[] {new OdpsColumn("id", TypeInfoFactory.BIGINT)},
+            new OdpsColumn[0],
+            InternalTypeInfo.of(type),
+            batchRows,
+            false,
+            OdpsSplitStrategy.BYTE_SIZE,
+            CompressionCodec.NO_COMPRESSION,
+            bytes,
+            null,
+            ZoneId.of("UTC"));
+    return new OdpsArrowSource<>(
+        delegate, connection, options, type, List.of(), Set.of(), -1, null, 0);
+  }
+
+  private static SourceReader<ArrowBatch, OdpsSourceSplit> start(
+      OdpsArrowSource<?> source, OdpsSourceSplit split) {
+    var reader = source.createReader(new ReaderContext());
+    reader.addSplits(List.of(split));
+    reader.notifyNoMoreSplits();
+    reader.start();
+    return reader;
+  }
+
+  private static InputStatus poll(SourceReader<ArrowBatch, OdpsSourceSplit> reader, BatchOutput out)
+      throws Exception {
+    reader.isAvailable().get(10, TimeUnit.SECONDS);
+    return reader.pollNext(out);
+  }
+
+  private static final class ReaderContext implements SourceReaderContext {
+    private final Configuration options =
+        new Configuration()
+            .set(TaskManagerOptions.TASK_OFF_HEAP_MEMORY, MemorySize.ofMebiBytes(128));
+    private final SourceReaderMetricGroup metrics =
+        InternalSourceReaderMetricGroup.wrap(
+            UnregisteredMetricGroups.createUnregisteredOperatorMetricGroup());
+
+    @Override
+    public SourceReaderMetricGroup metricGroup() {
+      return metrics;
+    }
+
+    @Override
+    public Configuration getConfiguration() {
+      return options;
+    }
+
+    @Override
+    public String getLocalHostName() {
+      return "localhost";
+    }
+
+    @Override
+    public int getIndexOfSubtask() {
+      return 0;
+    }
+
+    @Override
+    public void sendSplitRequest() {}
+
+    @Override
+    public void sendSourceEventToCoordinator(SourceEvent event) {}
+
+    @Override
+    public UserCodeClassLoader getUserCodeClassLoader() {
+      return SimpleUserCodeClassLoader.create(getClass().getClassLoader());
+    }
+  }
+
+  private static final class BatchOutput implements ReaderOutput<ArrowBatch> {
+    private final List<Long> rows = new ArrayList<>();
+
+    @Override
+    public void collect(ArrowBatch batch) {
+      try (var root = batch.root()) {
+        var id = (BigIntVector) root.getVector(0);
+        for (int index = 0; index < root.getRowCount(); index++) rows.add(id.get(index));
+      }
+    }
+
+    @Override
+    public void collect(ArrowBatch batch, long timestamp) {
+      collect(batch);
+    }
+
+    @Override
+    public void emitWatermark(Watermark watermark) {}
+
+    @Override
+    public void markIdle() {}
+
+    @Override
+    public void markActive() {}
+
+    @Override
+    public SourceOutput<ArrowBatch> createOutputForSplit(String split) {
+      return this;
+    }
+
+    @Override
+    public void releaseOutputForSplit(String split) {}
+  }
+}

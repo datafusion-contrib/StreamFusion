@@ -21,8 +21,9 @@ SQL result. For a partition-only or metadata-only query, the adapter requests on
 column because the SDK interprets an empty data projection as all columns. It prefers a
 fixed-width scalar and discards the extra vector before the Rust handoff. The adapter wraps the SDK's Arrow buffers as retained foreign allocations, passes
 them through the Arrow C Data Interface, and ties SDK reader lifetime to the last retained
-buffer. The split offset advances after a batch is emitted. Recovery can resume in the middle
-of a batch.
+buffer. The split offset advances after a batch is emitted. A checkpoint test serializes the split
+after emitting one row and restores it with a larger SDK batch size. It verifies that the reader
+slices the first restored batch and returns each remaining row exactly once.
 
 The published emulator covers bounded snapshot reads, including stock parity for bucket
 metadata, partition pruning and the upstream source options suite. Incremental read and
