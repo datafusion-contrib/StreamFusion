@@ -1,13 +1,16 @@
 package tech.streamfusion.odps;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import flink.connector.odps.com.aliyun.odps.Odps;
 import flink.connector.odps.com.aliyun.odps.account.AliyunAccount;
+import flink.connector.odps.com.aliyun.odps.data.Record;
 import flink.connector.odps.com.aliyun.odps.task.SQLTask;
 import flink.connector.odps.com.aliyun.odps.tunnel.TableTunnel;
 import java.nio.file.Path;
+import java.util.BitSet;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -97,7 +100,7 @@ class OdpsReadWriteBenchmark {
     sql(odps, "CREATE TABLE " + target + "(id BIGINT,name STRING)");
     try {
       long nanos = run(endpoint, source, target, mode, recording);
-      assertEquals(rows, tunnel.createDownloadSession("test_project", target).getRecordCount());
+      verifyOutput(tunnel, target, rows);
       if (recording == null && sample >= 0) {
         System.out.printf(
             Locale.ROOT,
@@ -110,6 +113,24 @@ class OdpsReadWriteBenchmark {
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + target);
     }
+  }
+
+  private static void verifyOutput(TableTunnel tunnel, String table, int rows) throws Exception {
+    var download = tunnel.createDownloadSession("test_project", table);
+    assertEquals(rows, download.getRecordCount());
+    var seen = new BitSet(rows);
+    try (var reader = download.openRecordReader(0, rows)) {
+      Record row;
+      while ((row = reader.read()) != null) {
+        long id = row.getBigint(0);
+        assertTrue(id >= 1 && id <= rows, "Unexpected output id " + id);
+        int sourceId = (int) id - 1;
+        assertFalse(seen.get(sourceId), "Duplicate output id " + id);
+        seen.set(sourceId);
+        assertEquals("row-" + sourceId % 4119, row.getString(1));
+      }
+    }
+    assertEquals(rows, seen.cardinality());
   }
 
   private static long run(String endpoint, String src, String dst, Mode mode, Path profilePath)

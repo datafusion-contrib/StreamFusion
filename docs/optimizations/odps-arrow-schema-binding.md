@@ -45,6 +45,25 @@ mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
   -Demulator.endpoint=http://127.0.0.1:8080
 ```
 
+### Full-row readback for the projected append profile
+
+On Flink 1.18.1 and JDK 17, the release profile used 8,192 rows, one subtask,
+two warmups and three measured trials per route. Each trial checked every
+output ID and its UTF-8 value through a separate Tunnel read outside the timer.
+The native SQL plan retained Arrow from the projected read through calculation
+and the Storage append.
+
+| Route | Median | Trial range |
+| --- | ---: | ---: |
+| Stock Flink | 1.256 s | 1.255–1.299 s |
+| StreamFusion calculation with stock MaxCompute perimeters | 1.319 s | 1.260–1.341 s |
+| StreamFusion with Arrow MaxCompute perimeters | 1.286 s | 1.268–1.290 s |
+
+The trial ranges overlap. In separate profiling trials, JFR sampled 42
+allocations and two CPU samples on transpose stacks with stock perimeters.
+The Arrow perimeter profile had 18 allocation samples on source stacks and
+seven on writer stacks, with zero transpose samples.
+
 ## Compressed upstream reads
 
 The emulator's upstream SQL matrix exercises uncompressed, ZSTD, and LZ4 frame

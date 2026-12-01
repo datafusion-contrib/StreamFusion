@@ -258,6 +258,13 @@ The native run at `37767f61a` recorded 278 native MaxCompute source nodes and 17
 sink nodes in successful submitted jobs. The harness retains the original assertions
 and returns failure for this matrix.
 
+A dedicated vendor Flink 1.18.1 build from the same upstream source passed all
+214 invocations against the pinned emulator, with zero skips and the same
+invocation fingerprint. It also passed 198 offline tests and five packaged-JAR
+consumer tests. StreamFusion still resolves the published 1.17 dependency. A
+published vendor Flink 1.18.1 artifact is required before repeating the full
+stock and native comparison with that distribution.
+
 A 20-minute local repeat at `3bbe85689` ended during the stock write-fault class.
 JUnit finalized 117 invocations across 17 classes with 113 passes and the same
 four mailbox failures. The unfinished write-fault class recorded 74 successful
