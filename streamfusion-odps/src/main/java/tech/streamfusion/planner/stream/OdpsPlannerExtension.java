@@ -147,6 +147,11 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     if (source == null) return null;
     return new BatchSource() {
       @Override
+      public boolean requiresStockInput() {
+        return false;
+      }
+
+      @Override
       public boolean guaranteesUtf8Strings() {
         // Storage exposes character columns as Arrow UTF-8. The C Data import validates them.
         return true;

@@ -21,7 +21,9 @@ The adapter reuses the stock table source's partition selection and column proje
 FLIP-27 split enumeration and serializers. Its reader receives Arrow batches from the SDK.
 The projected column list reaches MaxCompute's read-session API. A focused emulator test
 selects one field from a three-field table and checks both the physical Arrow schema and the
-SQL result. For a partition-only or metadata-only query, the adapter requests one extra data
+SQL result. In batch SQL, the admitted Arrow reader supplies its own Flink source
+transformation, avoiding setup of the stock scan and row-conversion schema.
+For a partition-only or metadata-only query, the adapter requests one extra data
 column because the SDK interprets an empty data projection as all columns. It prefers a
 fixed-width scalar and discards the extra vector before the Rust handoff when the query
 needs a payload read. A bounded row-offset scan projecting only bucket metadata gets the
@@ -328,6 +330,10 @@ The adapter also checks persisted results for batch and streaming SQL with
 explicit record selection, a non-default record buffer and omitted scalar
 and nested warehouse fields. All 63 native job graph checks passed, including
 eight successful upstream static and dynamic partition invocations.
+
+After deferring stock scan setup, the release build passed the same 32 pinned
+source, partition, upsert and SQL boundary invocations in stock and native mode.
+All 29 expected native job graph checks passed.
 
 The focused archive-backed run passed the same 66 invocations across eight
 upstream classes in stock Flink and StreamFusion. Native runs recorded 88

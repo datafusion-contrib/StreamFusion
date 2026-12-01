@@ -83,6 +83,16 @@ recording sampled 11 allocations on reader stacks, six on Arrow writer
 stacks, and zero on transpose stacks. The measured trials include job
 startup and emulator I/O.
 
+### Bounded source planning
+
+A Flink 1.18.1 release-build comparison explained the same projected, filtered
+batch query against a three-column MaxCompute table. Each route had 20 measured
+plans, including ten in a separate JDK 17 recording. Every plan used the native
+source. Catalog requests per plan dropped from four to three. The unprofiled
+medians were 34.3 ms and 32.8 ms, with overlapping ranges. JFR sampled nine
+allocations on the stock scan-provider stack during boundary translation before
+the change and none afterward. This measurement covers planning only.
+
 ## Compressed upstream reads
 
 The emulator's upstream SQL matrix exercises uncompressed, ZSTD, and LZ4 frame
@@ -309,8 +319,8 @@ A separate JDK 17 recording covered three stock and native upsert comparisons
 with omitted nullable warehouse columns. It sampled 15 allocations on Arrow
 reader stacks and three CPU stacks in the staged Arrow writer. The native job
 graphs had no transpose operators, and the recording sampled no runtime
-transpose. The batch planner still built the fallback conversion schema before
-selecting the connector's Arrow reader.
+transpose. Before deferring fallback setup, the batch planner built the conversion
+schema before selecting the connector's Arrow reader.
 
 ## Shared batch upsert profile
 

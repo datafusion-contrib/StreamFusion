@@ -38,6 +38,10 @@ global reductions and sorted limits. There is no performance whitelist based on
 operator names, expression names, source representation or work above/below an
 aggregate. Each UNION ALL branch must meet the same compatibility checks.
 Optional connector substitution remains independent when computation retains stock Flink.
+An independent Arrow reader can supply its own Flink source transformation. The planner
+translates the host scan into a source transformation only when the reader needs it
+or declines translation. The row-to-Arrow schema is materialized only when a
+conversion needs it.
 See [Paimon bounded execution](../connectors/paimon.md#bounded-batch-source-and-sink)
 and [Iceberg bounded execution](../connectors/iceberg.md#bounded-batch-source-and-sink).
 
