@@ -90,6 +90,7 @@ finished-subtask limitation in [FLINK-35157](https://issues.apache.org/jira/brow
 
 Coordinated writes use the released connector's column type checks during planning.
 Partition grouping requires at least one dynamic partition column.
+The upstream SQL sink rejects `INSERT OVERWRITE`.
 
 Use `'sink.coordinator.enable' = 'false'` to select the Storage API. The adapter supplies
 Arrow batches to the released connector's real-time writer. It uses the SDK's buffers, retries,
@@ -216,7 +217,9 @@ duration of that case. Native source acceleration can still run. The separate St
 tests exercise the Arrow sink and its fault rules. Each mode uses a separate loopback-only,
 digest-pinned emulator.
 
-If Docker cannot reach the registry, download the official Linux amd64 archive.
+The runner reuses a local image when its ID matches the pinned emulator release.
+If Docker cannot reach the registry and the image is missing, download the official
+Linux amd64 archive.
 [Pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0)
 
 Run the same suite with the archive path.

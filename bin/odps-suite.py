@@ -306,12 +306,21 @@ def run_suite(build_native, classes, modes, image):
         raise SystemExit("MaxCompute SQL verification did not pass.")
 
 
-def archive_image_id():
+def local_image_id(reference):
     result = subprocess.run(
-        ["docker", "image", "inspect", "--format", "{{.Id}}", EMULATOR_ARCHIVE_TAG],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", reference],
         capture_output=True, text=True, check=False,
     )
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def cached_emulator_image():
+    for reference in sorted(EMULATOR_ARCHIVE_IDS):
+        image = local_image_id(reference)
+        if image in EMULATOR_ARCHIVE_IDS:
+            print(f"Using locally cached pinned MaxCompute emulator image {image}.", flush=True)
+            return image
+    return EMULATOR
 
 
 def load_emulator_archive(path):
@@ -321,11 +330,11 @@ def load_emulator_archive(path):
             checksum.update(chunk)
         if checksum.hexdigest() != EMULATOR_ARCHIVE_SHA256:
             raise SystemExit(f"{path} does not match the pinned MaxCompute emulator release archive")
-        image = archive_image_id()
+        image = local_image_id(EMULATOR_ARCHIVE_TAG)
         if image is None:
             archive.seek(0)
             subprocess.run(["docker", "image", "load"], stdin=archive, check=True)
-            image = archive_image_id()
+            image = local_image_id(EMULATOR_ARCHIVE_TAG)
         if image not in EMULATOR_ARCHIVE_IDS:
             raise SystemExit(f"{EMULATOR_ARCHIVE_TAG} does not resolve to the pinned release image")
     print(f"Verified MaxCompute emulator release archive. Using {image}.", flush=True)
@@ -372,8 +381,12 @@ def main():
     )
     args = parser.parse_args()
     image = EMULATOR
-    if args.emulator_archive and not args.prepare_only:
-        image = load_emulator_archive(args.emulator_archive)
+    if not args.prepare_only:
+        image = (
+            load_emulator_archive(args.emulator_archive)
+            if args.emulator_archive
+            else cached_emulator_image()
+        )
     classes = prepare_sources()
     print(f"Prepared {len(classes)} upstream MaxCompute integration test classes.", flush=True)
     if not args.prepare_only:
