@@ -17,9 +17,11 @@ import flink.connector.odps.com.aliyun.odps.tunnel.TableTunnel;
 import java.net.URI;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.flink.api.dag.Transformation;
@@ -80,6 +82,49 @@ public class OdpsLiveSqlIT {
       assertEquals(List.of("1:11", "2:21"), service.readback(output, "west"));
       assertEquals(List.of(), service.readback(output, "east"));
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void latestPartitionIgnoresLateWritesToRetiredPartitions(boolean nativeRun, boolean materializedView)
+      throws Exception {
+    try (var service = new Service()) {
+      String base = service.create("(" + KEYED_DATA + ",PRIMARY KEY(id))"
+          + PARTITIONED + CHANGE_LOG);
+      String view = materializedView ? service.createLatestView(base) : null;
+      publish(service, base, view, "p01", "(1,'discard',10)");
+
+      var tables = streaming(nativeRun);
+      tables.executeSql("CREATE TABLE latest_src(" + KEYED_DATA + ",ds STRING,"
+          + "PRIMARY KEY(id) NOT ENFORCED)" + PARTITION_KEYS
+          + service.options(materializedView ? view : base, "'scan.mode'='from-snapshot',"
+              + "'scan.snapshot-version'='1','scan.incremental.mode'='cdc','splitstrategy'='BUCKET',"
+              + "'scan.partition.latest'='true','scan.partition.ready-mode'='partition-visible',"
+              + "'continuousDiscoveryInterval'='30 s'"));
+      String query = "SELECT id,quantity+1,ds FROM latest_src";
+      assertSource(tables, query, nativeRun);
+      var running = tables.executeSql(query);
+      try (var rows = running.collect()) {
+        assertTrue(rows.hasNext());
+        assertEquals(Row.of(1L, 11L, "p01"), rows.next());
+        publish(service, base, view, "p02", "(2,'discard',20)");
+        assertTrue(rows.hasNext());
+        assertEquals(Row.of(2L, 21L, "p02"), rows.next());
+        publish(service, base, view, "p01", "(99,'late',99)");
+        publish(service, base, view, "p02", "(3,'discard',30)");
+        assertTrue(rows.hasNext());
+        assertEquals(Row.of(3L, 31L, "p02"), rows.next());
+      } finally {
+        cancelRunning(running);
+      }
+    }
+  }
+
+  private static void publish(Service service, String base, String view, String partition, String values)
+      throws Exception {
+    service.insert(base, partition, values);
+    if (view != null) service.dlmvSql("ALTER MATERIALIZED VIEW " + service.qualified(view)
+        + " REBUILD PARTITION(ds=" + literal(partition) + ")");
   }
 
   @ParameterizedTest
@@ -292,7 +337,7 @@ public class OdpsLiveSqlIT {
     private final String endpoint = endpoint(required("MAXCOMPUTE_ENDPOINT"));
     private final String tunnelEndpoint = System.getenv("MAXCOMPUTE_TUNNEL_ENDPOINT");
     private final String region = System.getenv("ODPS_REGION_ID");
-    private final ArrayDeque<String> tables = new ArrayDeque<>();
+    private final ArrayDeque<Callable<Instance>> cleanup = new ArrayDeque<>();
     private final Odps odps;
 
     Service() {
@@ -308,10 +353,27 @@ public class OdpsLiveSqlIT {
     }
 
     String create(String declaration) throws Exception {
+      String table = reserveName();
+      cleanup.addFirst(() -> sql("DROP TABLE IF EXISTS " + qualified(table)));
+      sql("CREATE TABLE " + qualified(table) + declaration + " LIFECYCLE 1");
+      return table;
+    }
+
+    String createLatestView(String base) throws Exception {
+      String view = reserveName();
+      cleanup.addFirst(() -> dlmvSql("DROP MATERIALIZED VIEW IF EXISTS " + qualified(view)));
+      dlmvSql("CREATE MATERIALIZED VIEW " + qualified(view) + " PRIMARY KEY(id) LIFECYCLE 1"
+          + " BUILD DEFERRED PARTITIONED ON(ds) TBLPROPERTIES('refresh_mode'='incremental',"
+          + "'enable_auto_refresh'='false','acid.cdc.mode.enable'='true',"
+          + "'acid.cdc.build.async'='false','write.bucket.num'='4',"
+          + "'refresh_job_settings'='set odps.task.major.version=sql_flighting_dlmv;')"
+          + " AS SELECT id,payload,quantity,ds FROM " + qualified(base));
+      return view;
+    }
+
+    private String reserveName() throws Exception {
       String table = "sf_e2e_" + UUID.randomUUID().toString().replace("-", "");
       assertFalse(odps.tables().exists(project, schema, table));
-      tables.addLast(table);
-      sql("CREATE TABLE " + qualified(table) + declaration + " LIFECYCLE 1");
       return table;
     }
 
@@ -330,8 +392,18 @@ public class OdpsLiveSqlIT {
     }
 
     Instance sql(String statement) throws Exception {
-      var instance = SQLTask.run(odps, project, statement, Map.of("odps.namespace.schema", "true",
-          "odps.sql.allow.namespace.schema", "true", "odps.sql.type.system.odps2", "true"), null);
+      return sql(statement, Map.of());
+    }
+
+    Instance dlmvSql(String statement) throws Exception {
+      return sql(statement, Map.of("odps.task.major.version", "sql_flighting_dlmv"));
+    }
+
+    private Instance sql(String statement, Map<String, String> extra) throws Exception {
+      var settings = new HashMap<>(Map.of("odps.namespace.schema", "true",
+          "odps.sql.allow.namespace.schema", "true", "odps.sql.type.system.odps2", "true"));
+      settings.putAll(extra);
+      var instance = SQLTask.run(odps, project, statement, settings, null);
       instance.waitForSuccess();
       return instance;
     }
@@ -380,12 +452,12 @@ public class OdpsLiveSqlIT {
     @Override
     public void close() throws Exception {
       Exception failure = null;
-      while (!tables.isEmpty()) {
+      while (!cleanup.isEmpty()) {
         try {
-          sql("DROP TABLE IF EXISTS " + qualified(tables.removeLast()));
-        } catch (Exception cleanup) {
-          if (failure == null) failure = cleanup;
-          else failure.addSuppressed(cleanup);
+          cleanup.removeFirst().call();
+        } catch (Exception dropFailure) {
+          if (failure == null) failure = dropFailure;
+          else failure.addSuppressed(dropFailure);
         }
       }
       if (failure != null) throw failure;

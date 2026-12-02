@@ -21,12 +21,14 @@ final class OdpsLatestPartitionReadFixture implements AutoCloseable {
   private final byte[] first;
   private final byte[] retired;
   private final byte[] second;
+  private final byte[] third;
 
   OdpsLatestPartitionReadFixture(String emulator, String table) throws IOException {
     first = OdpsContinuousReadFixture.encode(new long[] {10}, new byte[] {2});
     retired = OdpsContinuousReadFixture.encode(new long[] {99}, new byte[] {2});
     second = OdpsContinuousReadFixture.encode(
         new long[] {100, 100, 200, 200}, new byte[] {2, 16, 8, 4});
+    third = OdpsContinuousReadFixture.encode(new long[] {300}, new byte[] {2});
     wire = OdpsWireFixture.reads(emulator, table, this::storage,
         OdpsWireFixture.latestVersionQuery(table, latestVersion::get));
   }
@@ -37,6 +39,10 @@ final class OdpsLatestPartitionReadFixture implements AutoCloseable {
 
   void advanceToSecondVersion() {
     latestVersion.set(12);
+  }
+
+  void advanceToThirdVersion() {
+    latestVersion.set(13);
   }
 
   @Override
@@ -90,6 +96,10 @@ final class OdpsLatestPartitionReadFixture implements AutoCloseable {
         }
         if (params.contains("session_id=b-12")) {
           OdpsWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", second);
+          return;
+        }
+        if (params.contains("session_id=b-13")) {
+          OdpsWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", third);
           return;
         }
       }

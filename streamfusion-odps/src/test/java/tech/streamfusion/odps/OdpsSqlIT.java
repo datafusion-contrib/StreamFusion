@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -489,16 +490,16 @@ class OdpsSqlIT {
           assertFalse(names.stream().anyMatch(name -> name.contains("RowDataToArrow")),
               names.toString());
         }
-        var probe = new ContinuousRecoveryProbe();
-        ContinuousRecoverySink.probes.put(table, probe);
+        var probe = new ChangeRecoveryProbe(3, "-D17:21");
+        ChangeRecoverySink.probes.put(table, probe);
         JobClient job = null;
         try {
-          changes.addSink(new ContinuousRecoverySink(table)).name("Observe MaxCompute changes");
+          changes.addSink(new ChangeRecoverySink(table)).name("Observe MaxCompute changes");
           job = runtime.executeAsync("Recover MaxCompute continuous Arrow read");
           for (String expected : List.of("+I17:11", "-U17:11", "+U17:21")) {
             assertEquals(expected, probe.rows.poll(20, TimeUnit.SECONDS));
           }
-          probe.checkpointWithFirstWindow.get(15, TimeUnit.SECONDS);
+          probe.checkpoint.get(15, TimeUnit.SECONDS);
           storage.publishNextVersion();
           assertEquals("-D17:21", probe.rows.poll(50, TimeUnit.SECONDS));
           assertNull(probe.rows.poll(250, TimeUnit.MILLISECONDS));
@@ -532,7 +533,7 @@ class OdpsSqlIT {
           try {
             if (job != null) cancelRunning(job);
           } finally {
-            ContinuousRecoverySink.probes.remove(table);
+            ChangeRecoverySink.probes.remove(table);
           }
         }
       }
@@ -541,37 +542,45 @@ class OdpsSqlIT {
     }
   }
 
-  private static final class ContinuousRecoveryProbe {
+  private static final class ChangeRecoveryProbe {
+    final int checkpointRows;
+    final String failOn;
     final LinkedBlockingQueue<String> rows = new LinkedBlockingQueue<>();
-    final CompletableFuture<Long> checkpointWithFirstWindow = new CompletableFuture<>();
+    final CompletableFuture<Long> checkpoint = new CompletableFuture<>();
     final AtomicBoolean failed = new AtomicBoolean();
+
+    ChangeRecoveryProbe(int checkpointRows, String failOn) {
+      this.checkpointRows = checkpointRows;
+      this.failOn = failOn;
+    }
   }
 
-  private static final class ContinuousRecoverySink
+  private static final class ChangeRecoverySink
       implements SinkFunction<Row>, CheckpointedFunction, CheckpointListener {
-    static final Map<String, ContinuousRecoveryProbe> probes = new ConcurrentHashMap<>();
+    static final Map<String, ChangeRecoveryProbe> probes = new ConcurrentHashMap<>();
     private final String id;
     private int rows;
-    private long firstWindowCheckpoint = -1;
+    private long checkpoint = -1;
 
-    ContinuousRecoverySink(String id) {
+    ChangeRecoverySink(String id) {
       this.id = id;
     }
 
     @Override
     public void invoke(Row row, Context context) throws Exception {
       var probe = probes.get(id);
-      if (row.getKind() == RowKind.DELETE && probe.failed.compareAndSet(false, true)) {
-        throw new IOException("Injected failure while reading the second MaxCompute change window");
+      String change = changeRecord(row);
+      if (change.equals(probe.failOn) && probe.failed.compareAndSet(false, true)) {
+        throw new IOException("Injected failure on MaxCompute change " + change);
       }
       rows++;
-      probe.rows.add(changeRecord(row));
+      probe.rows.add(change);
     }
 
     @Override
     public void snapshotState(FunctionSnapshotContext context) {
-      if (rows >= 3 && firstWindowCheckpoint < 0) {
-        firstWindowCheckpoint = context.getCheckpointId();
+      if (rows >= probes.get(id).checkpointRows && checkpoint < 0) {
+        checkpoint = context.getCheckpointId();
       }
     }
 
@@ -580,8 +589,8 @@ class OdpsSqlIT {
 
     @Override
     public void notifyCheckpointComplete(long checkpointId) {
-      if (firstWindowCheckpoint >= 0 && checkpointId >= firstWindowCheckpoint) {
-        probes.get(id).checkpointWithFirstWindow.complete(checkpointId);
+      if (checkpoint >= 0 && checkpointId >= checkpoint) {
+        probes.get(id).checkpoint.complete(checkpointId);
       }
     }
   }
@@ -730,7 +739,7 @@ class OdpsSqlIT {
 
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
-  void latestPartitionSqlFollowsPublicationAndLeavesTheOldPartition(boolean nativeRun)
+  void latestPartitionSqlRestoresTheNewPartitionWithoutReplayingRetiredRows(boolean nativeRun)
       throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);
@@ -744,6 +753,8 @@ class OdpsSqlIT {
       try (var storage = new OdpsLatestPartitionReadFixture(endpoint, source)) {
         var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
         runtime.setParallelism(1);
+        runtime.enableCheckpointing(200);
+        runtime.setRestartStrategy(RestartStrategies.fixedDelayRestart(1, Time.milliseconds(100)));
         var tables = StreamTableEnvironment.create(runtime);
         if (nativeRun) NativePlanner.install(tables);
         tables.executeSql(
@@ -760,21 +771,35 @@ class OdpsSqlIT {
           assertTrue(plan.contains("NativeCalc"), plan);
           assertFalse(plan.contains("RowDataToArrow"), plan);
         }
-        var remainder = List.of("+I17:101", "-U17:101", "+U17:201", "-D17:201");
-        try (var rows = tables.executeSql(query).collect()) {
-          assertTrue(rows.hasNext());
-          assertEquals("+I17:11", changeRecord(rows.next()));
+        var probe = new ChangeRecoveryProbe(5, "+I17:301");
+        ChangeRecoverySink.probes.put(source, probe);
+        JobClient job = null;
+        try {
+          tables.toChangelogStream(tables.sqlQuery(query))
+              .addSink(new ChangeRecoverySink(source)).name("Observe latest MaxCompute partition");
+          job = runtime.executeAsync("Recover latest MaxCompute partition");
+          assertEquals("+I17:11", probe.rows.poll(20, TimeUnit.SECONDS));
           sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='b')");
           sql(odps, "INSERT INTO " + source + " PARTITION(ds='a') VALUES (17,'late',99)");
           storage.advanceToSecondVersion();
-          for (var expected : remainder) {
-            assertTrue(rows.hasNext());
-            assertEquals(expected, changeRecord(rows.next()));
+          for (var expected : List.of("+I17:101", "-U17:101", "+U17:201", "-D17:201")) {
+            assertEquals(expected, probe.rows.poll(40, TimeUnit.SECONDS));
+          }
+          probe.checkpoint.get(10, TimeUnit.SECONDS);
+          storage.advanceToThirdVersion();
+          assertEquals("+I17:301", probe.rows.poll(45, TimeUnit.SECONDS));
+          assertTrue(probe.failed.get());
+          assertNull(probe.rows.poll(250, TimeUnit.MILLISECONDS));
+        } finally {
+          try {
+            if (job != null) cancelRunning(job);
+          } finally {
+            ChangeRecoverySink.probes.remove(source);
           }
         }
-        assertTrue(storage.probes.get() >= 2);
+        assertTrue(storage.probes.get() >= 3);
         var windows = List.copyOf(storage.windows);
-        assertEquals(2, windows.size());
+        assertTrue(windows.size() >= 3);
         for (int index = 0; index < windows.size(); index++) {
           var window = windows.get(index);
           assertEquals("[\"id\",\"quantity\"]", window.getAsJsonArray("RequiredDataColumns").toString());
@@ -782,12 +807,14 @@ class OdpsSqlIT {
           assertEquals(1, partition.size());
           assertEquals(index == 0 ? "a" : "b", new PartitionSpec(partition.get(0).getAsString()).get("ds"));
           var options = window.getAsJsonObject("IncrementalReadOptions");
-          assertEquals(10, options.get("StartVersion").getAsInt());
-          assertEquals(11 + index, options.get("EndVersion").getAsInt());
+          assertEquals(index < 2 ? 10 : 12, options.get("StartVersion").getAsInt());
+          assertEquals(Math.min(11 + index, 13), options.get("EndVersion").getAsInt());
         }
-        assertEquals(2, storage.dataRequests.size());
-        assertTrue(storage.dataRequests.stream()
-            .noneMatch(uri -> uri.getQuery().contains("session_id=a-12")));
+        assertEquals(List.of("session_id=a-11", "session_id=b-12",
+                "session_id=b-13", "session_id=b-13"),
+            storage.dataRequests.stream().map(uri -> Arrays.stream(uri.getQuery().split("&"))
+                .filter(param -> param.startsWith("session_id=")).findFirst().orElseThrow())
+                .collect(java.util.stream.Collectors.toList()));
       }
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + source);

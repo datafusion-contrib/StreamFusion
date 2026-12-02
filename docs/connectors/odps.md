@@ -98,9 +98,11 @@ The opt-in `scan.partition.latest` mode uses the released enumerator's
 partition discovery and version windows with the Arrow reader. Before
 acknowledging a switch, the reader closes the old fetcher and drops unread
 batches. SQL parity tests publish a new partition through the emulator
-catalog, verify the projected CDC session for that partition, and check
-that the retired partition is never reopened. Live CDC and Delta
-materialized views still need service qualification. Continuous scans
+catalog, verify the projected CDC session for that partition, and checkpoint
+after the switch. After an injected task failure, stock and native Flink
+recover the new partition's version cursor and emit the retried change once.
+Both leave the retired partition closed and omit its late writes. Live CDC
+and Delta materialized views still need service qualification. Continuous scans
 with connector metadata or pushed watermarks use the stock path.
 A loopback fixture using the released Java SDK verifies that a projected incremental
 read keeps both supported operation-column layouts aligned with their rows when an
@@ -452,15 +454,18 @@ that coverage. [Emulator 1.2.1 release preparation](https://github.com/dingxin-t
 `OdpsLiveSqlIT` runs stock and native Flink 1.18.1 against a disposable
 MaxCompute test project. It checks projected append through Storage and Tunnel,
 physical bucket metadata, bounded CDC windows by version and timestamp,
-continuous startup from both kinds of offsets, and persisted partitioned
-real-time upserts. The timestamp window uses the MaxCompute clock and checks
+continuous startup from both kinds of offsets, latest-partition switches on
+primary-key Delta tables and Delta Live Materialized Views, and persisted
+partitioned real-time upserts. The timestamp window uses the MaxCompute clock and checks
 that a later committed row only appears in the continuous scan. Append and
 upsert jobs also check the Flink job graph for native ODPS operators and Arrow
 continuity.
-Each invocation creates uniquely named tables with a one-day lifecycle and drops
-them at teardown.
-The CDC checks require a project with the MaxCompute CDC feature enabled.
+Each invocation creates uniquely named tables or views with a one-day lifecycle
+and drops them at teardown.
+The CDC and materialized-view cases require the corresponding MaxCompute
+features in the test project.
 [Alibaba Cloud CDC guide](https://www.alibabacloud.com/help/en/maxcompute/change-data-capture)
+[Alibaba Cloud Delta Live MV quickstart](https://www.alibabacloud.com/help/en/maxcompute/quick-start-for-dynamic-materialized-views-delta-live-mv)
 
 Provide `MAXCOMPUTE_PROJECT`, `MAXCOMPUTE_ENDPOINT`, `ODPS_ACCESS_ID` and
 `ODPS_ACCESS_KEY` in the test process environment. Set `ODPS_SECURITY_TOKEN`
