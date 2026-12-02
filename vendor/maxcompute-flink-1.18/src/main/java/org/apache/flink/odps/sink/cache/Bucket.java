@@ -518,7 +518,7 @@ public class Bucket<IN, BucketID> {
         public ReUploadCommittingFileRequest(List<InProgressFileWriter.CommittingFile<IN>> committingFileList,
                                              WriterInfo writerInfo, long checkpointId,
                                              WriterThread.RequestDoneCallback callback) {
-            this.committingFileList = committingFileList;
+            this.committingFileList = new ArrayList<>(committingFileList);
             this.writerInfo = writerInfo;
             this.checkpointId = checkpointId;
             this.callback = callback;

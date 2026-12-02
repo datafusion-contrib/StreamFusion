@@ -66,6 +66,7 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
 
     // partition -> session id -> session info
     protected transient Map<String, Map<String, ActiveSessionInfo>> currentActiveSessions;
+    private final Map<String, Set<Integer>> replayParticipants = new HashMap<>();
 
     protected transient Map<Long, Boolean[]> taskStatus;
 
@@ -276,8 +277,11 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
     private void commitSessionIfReady(final String partition, final String sessionId,
                               final ActiveSessionInfo activeSessionInfo,
                               final long checkpointId, final int taskId) {
-        boolean commit = false;
-        if (!isGroupPartition) {
+        final Set<Integer> replay = replayParticipants.get(sessionId);
+        boolean commit = isGroupPartition;
+        if (replay != null) {
+            commit = activeSessionInfo.getTaskIds().containsAll(replay);
+        } else if (!isGroupPartition) {
             Set<Integer> allCompleteTask = new HashSet<>(completedTaskIds);
             allCompleteTask.addAll(activeSessionInfo.getTaskIds());
             if (checkpointId == Long.MAX_VALUE) {
@@ -286,20 +290,17 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
                 allCompleteTask.addAll(pendingCompletedTaskIds);
             }
 
-            if (allCompleteTask.size() == this.parallelism) {
-                Map<String, ActiveSessionInfo> currentActiveSession =
-                        currentActiveSessions.get(partition);
-                currentActiveSession.remove(sessionId);
-
-                commit = true;
-            } else {
+            commit = allCompleteTask.size() == this.parallelism;
+            if (!commit) {
                 LOG.debug("Wait commit: task Ids {}, session {}", allCompleteTask, sessionId);
             }
-        } else {
-            commit = true;
         }
 
         if (commit) {
+            if (!isGroupPartition) {
+                currentActiveSessions.get(partition).remove(sessionId);
+                replayParticipants.remove(sessionId);
+            }
             final long generation = attemptGeneration;
             final Set<Integer> participants = new HashSet<>(activeSessionInfo.getTaskIds());
 
@@ -307,12 +308,16 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
 
                 @Override
                 public void execute() throws IOException {
+                    // A throttled request or lost response can be retried against the same
+                    // session and block list. Reopen it on each attempt to observe a prior commit.
+                    OdpsUtils.executeWithRetry(() -> {
+                        commitWriteSession(activeSessionInfo.getCommitMessageList(), partition, sessionId,
+                                activeSessionInfo.getTotalRowCount());
+                        return null;
+                    }, conf.get(RETRY_MAX_TIMES), conf.get(RETRY_DELAY_MILLIS));
                     if (commitRowCount.containsKey(checkpointId)) {
                         commitRowCount.get(checkpointId).addAndGet(activeSessionInfo.getTotalRowCount());
                     }
-
-                    commitWriteSession(activeSessionInfo.getCommitMessageList(), partition, sessionId,
-                            activeSessionInfo.getTotalRowCount());
                 }
 
                 @Override
@@ -339,7 +344,9 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
                             }, "Commit session response");
                         } else {
                             executor.execute(() -> {
-                                handleReUploadBootStrap(partition, checkpointId);
+                                if (generation == attemptGeneration) {
+                                    handleReuploadBootstrap(partition, checkpointId, participants, generation);
+                                }
                             }, "Re upload session boot strap");
                         }
                     } else {
@@ -347,7 +354,7 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
                             if (generation != attemptGeneration) {
                                 return;
                             }
-                            if (isGroupPartition || checkpointId == Long.MAX_VALUE) {
+                            if (isGroupPartition || checkpointId == Long.MAX_VALUE || replay != null) {
                                 // A bounded peer can finish while other partitions are committing.
                                 // Only tasks that submitted this session can be waiting for its ACK.
                                 for (int participant : participants) {
@@ -516,7 +523,8 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
         }
     }
 
-    protected void handleReUploadBootStrap(String partition, long checkpointId) {
+    private void handleReuploadBootstrap(String partition, long checkpointId,
+                                         Set<Integer> participants, long generation) {
 
         final AsyncExecuteThread.BootstrapRequest bootstrapRequest = new AsyncExecuteThread.BootstrapRequest() {
 
@@ -530,6 +538,9 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
 
             @Override
             public void requestDone(IOException ex, String sessionId) {
+                if (generation != attemptGeneration) {
+                    return;
+                }
                 if (ex != null) {
                     if (ex.getMessage().contains("Request has been cancelled")) {
                         // ignore thread shutdown
@@ -537,10 +548,16 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
                     }
                     // if bootstrap failed, should fail job
                     context.failJob(new FlinkOdpsException("ReUpload create session error", ex));
+                    return;
                 }
                 executor.execute(() -> {
-                    sendAckEventsWithoutCompletedTask(checkpointId, partition,
-                            sessionId, false, false, false, false, true);
+                    if (generation != attemptGeneration) {
+                        return;
+                    }
+                    replayParticipants.put(sessionId, participants);
+                    for (int participant : participants) {
+                        sendSingleTaskAckEvents(checkpointId, participant, partition, sessionId, false);
+                    }
                 }, "Create session response");
             }
 
@@ -826,6 +843,7 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
             executor.execute(() -> {
                 pendingCompletedTaskIds.clear();
                 currentActiveSessions.clear();
+                replayParticipants.clear();
                 pendingBootstrapRequest.clear();
                 taskStatus.clear();
                 taskCheckpointStatus.clear();

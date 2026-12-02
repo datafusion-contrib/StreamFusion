@@ -4,11 +4,14 @@
 and JDK 17. The reactor builds a separate shaded MaxCompute connector from the pinned
 Flink 1.18.1 port, including the released Java Storage SDK `0.61.2-public`.
 The pinned revision and removal criteria are in `vendor/maxcompute-flink-1.18/UPSTREAM.md`.
+[Upstream Flink 1.18 port](https://github.com/aliyun/maxcompute-connector-for-apache-flink/pull/17)
 
 Bounded file-cached Tunnel writes acknowledge each committed partition session
 to the writers that submitted it. End-of-input events account for peers
 without data, so a task can finish while other partition sessions commit.
-[Upstream Flink 1.18 port](https://github.com/aliyun/maxcompute-connector-for-apache-flink/pull/17)
+Commit retries reopen the original session and reuse its block list. If the
+connector opens a replacement session, it waits for replay from every writer
+that submitted the original one.
 
 Build the standalone adapter with `mvn -Pflink-1.18,odps -pl streamfusion-odps -am package -DskipTests`
 or include it in an optimized Flink 1.18 archive.

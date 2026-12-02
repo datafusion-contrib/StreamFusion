@@ -10,6 +10,8 @@ MaxCompute SDK `0.61.2-public` and upstream's shading rules.
 The local build limits bounded file-cache commit acknowledgements to the
 writers that submitted each session so finished peers cannot trigger a Flink
 task restart. Bounded end-of-input events account for peers without data.
+The coordinator retries commits against the original session before allocating a
+replacement. A replacement commits only after every original writer replays.
 
 StreamFusion builds the connector and its adapter as separate JARs. The local
 Maven coordinates identify this build inside the StreamFusion reactor. Once
