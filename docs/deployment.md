@@ -181,10 +181,10 @@ The MOR writer does not require the separate Rust MOR reader or a Hudi native DS
 See [Hudi](connectors/hudi.md).
 
 MaxCompute on Flink 1.18.1 and JDK 17 uses the optional
-`streamfusion-odps-flink1.18` adapter and the released
-`flink-connector-maxcompute-1.0.0-1.17-shaded.jar`. Install both with the
-matching loader and core in Flink's `lib` directory. The adapter uses core's
-native library. See [MaxCompute](connectors/odps.md).
+`streamfusion-odps-flink1.18` adapter and the locally built
+`maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar`. Install both with the matching loader
+and core in Flink's `lib` directory. The adapter uses core's native library.
+[MaxCompute installation and coverage](connectors/odps.md)
 
 ## Bare metal
 
@@ -313,9 +313,8 @@ bin/check-artifacts.sh --host-only --flink-line 1.18 --with-odps
 bin/package-release.sh --flink-line 1.18 --with-odps
 ```
 
-The `-with-odps-bin.tar.gz` archive contains the StreamFusion adapter. Install the released
-shaded MaxCompute connector alongside the StreamFusion payloads.
-[MaxCompute connector download](https://repo.maven.apache.org/maven2/com/aliyun/odps/flink-connector-maxcompute/1.0.0-1.17/)
+The `-with-odps-bin.tar.gz` archive contains the StreamFusion adapter and the shaded
+Flink 1.18.1 connector as separate JARs. Install them with the matching StreamFusion payloads.
 
 Image CI applies these checks and archives the Flink 1.18 Linux x86-64 build.
 

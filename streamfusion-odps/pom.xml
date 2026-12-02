@@ -11,7 +11,7 @@
   <artifactId>streamfusion-odps${streamfusion.artifact.suffix}</artifactId>
   <name>StreamFusion MaxCompute</name>
   <properties>
-    <odps.connector.version>1.0.0-1.17</odps.connector.version>
+    <odps.connector.version>1.0.1-1.18-streamfusion</odps.connector.version>
     <native.test.resource.skip>true</native.test.resource.skip>
     <odps.test.workdir>${project.basedir}</odps.test.workdir>
     <odps.test.reports>${project.build.directory}/surefire-reports</odps.test.reports>
@@ -37,8 +37,8 @@
       <scope>provided</scope>
     </dependency>
     <dependency>
-      <groupId>com.aliyun.odps</groupId>
-      <artifactId>flink-connector-maxcompute</artifactId>
+      <groupId>tech.streamfusion.vendor</groupId>
+      <artifactId>maxcompute-connector</artifactId>
       <version>${odps.connector.version}</version>
       <classifier>shaded</classifier>
       <scope>provided</scope>

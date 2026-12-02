@@ -1,17 +1,19 @@
 # Alibaba MaxCompute (ODPS)
 
-**Status:** Experimental, partial. The `streamfusion-odps-flink1.18` adapter targets Flink 1.18.1
-and JDK 17. It uses the shaded Maven Central release
-`com.aliyun.odps:flink-connector-maxcompute:1.0.0-1.17:shaded`, including its Java Storage API.
-MaxCompute publishes a connector for Flink 1.17 and the adapter runs that artifact on 1.18.1.
+**Status:** Experimental. The `streamfusion-odps-flink1.18` adapter targets Flink 1.18.1
+and JDK 17. The reactor builds a separate shaded MaxCompute connector from the pinned
+Flink 1.18.1 port, including the released Java Storage SDK `0.61.2-public`.
+The pinned revision and removal criteria are in `vendor/maxcompute-flink-1.18/UPSTREAM.md`.
+[Upstream Flink 1.18 port](https://github.com/aliyun/maxcompute-connector-for-apache-flink/pull/17)
 
 Build the standalone adapter with `mvn -Pflink-1.18,odps -pl streamfusion-odps -am package -DskipTests`
 or include it in an optimized Flink 1.18 archive.
 [Archive build instructions](../deployment.md#experimental-flink-118-artifacts)
 
-Install the adapter, stock MaxCompute connector and matching StreamFusion loader and core
-in Flink's `lib` directory. The loader discovers the adapter from its JAR manifest and shares
-the shaded SDK classes in the stock connector JAR. The adapter uses core's native library.
+Install the adapter, `maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar` and matching StreamFusion
+loader and core in Flink's `lib` directory. Keep one MaxCompute connector JAR in that
+directory. The adapter uses the shaded SDK classes in the connector JAR and the native
+library in core.
 Enable StreamFusion as usual and continue using `'connector' = 'maxcompute'` or the
 MaxCompute catalog in SQL.
 `-Dstreamfusion.odps.enabled=false` selects stock MaxCompute source and sink perimeters.
@@ -150,7 +152,9 @@ finished-subtask limitation in [FLINK-35157](https://issues.apache.org/jira/brow
 
 Coordinated writes use the released connector's column type checks during planning.
 Partition grouping requires at least one dynamic partition column.
-The upstream SQL sink rejects `INSERT OVERWRITE`.
+The original SQL connector lacks Flink's `SupportsOverwrite` ability. Stock Flink
+and StreamFusion reject `INSERT OVERWRITE` before writing to either a whole table
+or a static partition.
 
 Use `'sink.coordinator.enable' = 'false'` to select the Storage API. The adapter supplies
 Arrow batches to the released connector's real-time writer. It uses the SDK's buffers, retries,
@@ -399,9 +403,12 @@ record-buffer selection and omitted-column checks.
 A dedicated vendor Flink 1.18.1 build from the same upstream source passed all
 214 invocations against the pinned emulator, with zero skips and the same
 invocation fingerprint. It also passed 198 offline tests and five packaged-JAR
-consumer tests. StreamFusion still resolves the published 1.17 dependency. A
-published vendor Flink 1.18.1 artifact is required before repeating the full
-stock and native comparison with that distribution.
+consumer tests. These runs preceded the in-tree Flink 1.18.1 build.
+
+The in-tree build passed 16 focused invocations on Flink 1.18.1 and emulator
+1.2.0. The selection included all four mailbox mitigation and recovery cases,
+projected Arrow source-to-sink round trips, buffer ownership, and unchanged
+readback after whole-table or static-partition overwrite rejection.
 
 A 20-minute local repeat at `3bbe85689` ended during the stock write-fault class.
 JUnit finalized 117 invocations across 17 classes with 113 passes and the same

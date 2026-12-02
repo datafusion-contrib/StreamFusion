@@ -174,6 +174,21 @@ fi
 
 if [ "$with_odps" = true ]; then
   odps_jar="$repo_root/streamfusion-odps/target/streamfusion-odps${artifact_suffix}-$version.jar"
+  odps_connector="$repo_root/vendor/maxcompute-flink-1.18/target/maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar"
+  if [ ! -f "$odps_connector" ]; then
+    echo "missing MaxCompute artifact: $odps_connector" >&2
+    exit 1
+  fi
+  if ! unzip -p "$odps_connector" META-INF/maven/tech.streamfusion.vendor/maxcompute-connector/pom.properties \
+      | grep -Fxq 'version=1.0.1-1.18-streamfusion'; then
+    echo "unexpected MaxCompute connector version in $odps_connector" >&2
+    exit 1
+  fi
+  if ! unzip -p "$odps_connector" META-INF/services/org.apache.flink.table.factories.Factory \
+      | grep -Fxq 'org.apache.flink.odps.table.factories.OdpsDynamicTableFactory'; then
+    echo "the MaxCompute connector is missing its Flink SQL factory" >&2
+    exit 1
+  fi
   assert_no_native_payload "$odps_jar" streamfusion-odps
   if jar tf "$odps_jar" | grep -Eq '^(com/aliyun|flink/connector/odps|org/apache/flink/odps)/|[.]jar$'; then
     echo "streamfusion-odps must use Flink's separately installed MaxCompute connector" >&2
@@ -243,7 +258,7 @@ for module in [*modules.split(), "runtime", "loader"]:
             if dep is None or (value(dep, "scope") or "compile") != scope:
                 raise SystemExit(f"{path}: missing inherited {artifact} dependency in {scope} scope")
     if module == "odps":
-        vendor = dependencies.get(("com.aliyun.odps", "flink-connector-maxcompute"))
+        vendor = dependencies.get(("tech.streamfusion.vendor", "maxcompute-connector"))
         if vendor is None or (value(vendor, "scope"), value(vendor, "classifier")) != ("provided", "shaded"):
             raise SystemExit(f"{path}: MaxCompute connector must be a provided, shaded dependency")
     if module == "core":

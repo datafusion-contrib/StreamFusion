@@ -36,6 +36,13 @@ class PackageReleaseTest(unittest.TestCase):
                         (target / artifact).write_text(module)
                         if module != "odps" or with_odps:
                             artifacts.append(artifact)
+                    if line == "1.18":
+                        vendor = root / "vendor/maxcompute-flink-1.18/target"
+                        vendor.mkdir(parents=True)
+                        artifact = "maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar"
+                        (vendor / artifact).write_text("vendor")
+                        if with_odps:
+                            artifacts.append(artifact)
                     mock_bin = Path(tmp) / "mock-bin"
                     mock_bin.mkdir()
                     mvn = mock_bin / "mvn"

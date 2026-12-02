@@ -1,0 +1,3 @@
+# Keep imported source and license files byte-for-byte.
+licenses/** -text -whitespace linguist-vendored
+src/** -text -whitespace linguist-vendored

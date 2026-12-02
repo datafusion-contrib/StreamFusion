@@ -56,6 +56,9 @@ cp "$repo_root/streamfusion-core/target/streamfusion-core${artifact_suffix}-$ver
 for suffix in $modules; do
   cp "$repo_root/streamfusion-$suffix/target/streamfusion-$suffix${artifact_suffix}-$version.jar" "$bundle_dir/"
 done
+if [ "$with_odps" = true ]; then
+  cp "$repo_root/vendor/maxcompute-flink-1.18/target/maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar" "$bundle_dir/"
+fi
 
 archive=$output_dir/$bundle_name-bin.tar.gz
 (cd "$stage_dir" && COPYFILE_DISABLE=1 LC_ALL=C tar -czf "$archive" "$bundle_name")

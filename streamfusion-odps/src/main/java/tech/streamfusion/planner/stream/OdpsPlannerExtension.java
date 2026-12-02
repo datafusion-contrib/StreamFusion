@@ -3,6 +3,7 @@ package tech.streamfusion.planner.stream;
 import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.JarURLConnection;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
@@ -330,13 +331,21 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
   }
 
   private static boolean verifiedConnector() {
-    try (var resource =
-        OdpsDynamicTableSource.class.getResourceAsStream(
-            "/META-INF/maven/com.aliyun.odps/flink-connector-maxcompute/pom.properties")) {
-      if (resource == null) return false;
-      var properties = new Properties();
-      properties.load(resource);
-      return "1.0.0-1.17".equals(properties.getProperty("version"));
+    Class<?> connector = OdpsDynamicTableSource.class;
+    var origin = connector.getProtectionDomain().getCodeSource();
+    var metadata = connector.getResource(
+        "/META-INF/maven/tech.streamfusion.vendor/maxcompute-connector/pom.properties");
+    if (origin == null || metadata == null) return false;
+    try {
+      var connection = metadata.openConnection();
+      if (!(connection instanceof JarURLConnection)) return false;
+      var jar = (JarURLConnection) connection;
+      if (!jar.getJarFileURL().sameFile(origin.getLocation())) return false;
+      try (var input = jar.getInputStream()) {
+        var properties = new Properties();
+        properties.load(input);
+        return "1.0.1-1.18-streamfusion".equals(properties.getProperty("version"));
+      }
     } catch (IOException unavailable) {
       return false;
     }

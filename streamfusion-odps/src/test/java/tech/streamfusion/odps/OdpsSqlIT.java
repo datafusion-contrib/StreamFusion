@@ -1401,6 +1401,36 @@ class OdpsSqlIT {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void overwriteIsRejectedBeforeChangingRows(boolean nativeRun, boolean partitioned)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String warehousePartition = partitioned ? " PARTITIONED BY (ds STRING)" : "";
+    String flinkPartition = partitioned ? " PARTITIONED BY (ds)" : "";
+    String staticPartition = partitioned ? " PARTITION (ds='west')" : "";
+    try {
+      sql(odps, "CREATE TABLE " + target + "(id BIGINT)" + warehousePartition);
+      sql(odps, "INSERT INTO " + target + staticPartition + " VALUES (7)");
+      var tables = createSqlTables(false, nativeRun);
+      tables.executeSql(
+          "CREATE TABLE dst(id BIGINT" + (partitioned ? ",ds STRING" : "") + ")"
+              + flinkPartition + " WITH (" + options(endpoint, target)
+              + ",'sink.coordinator.enable'='true','insert.arrow-writer.enable'='true')");
+      var failure =
+          assertThrows(
+              org.apache.flink.table.api.ValidationException.class,
+              () -> tables.executeSql("INSERT OVERWRITE dst" + staticPartition + " VALUES (9)"));
+      assertTrue(failure.getMessage().contains("SupportsOverwrite"), failure::toString);
+      assertEquals(
+          List.of(7L), readback(odps, endpoint, target, partitioned ? "west" : null));
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+    }
+  }
+
   @Test
   void coordinatedArrowPlanningPreservesReleasedSinkValidation() throws Exception {
     String endpoint = endpoint();
