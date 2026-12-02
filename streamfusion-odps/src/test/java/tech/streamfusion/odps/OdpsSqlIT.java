@@ -37,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.transformations.SourceTransformation;
 import org.apache.flink.api.common.accumulators.LongCounter;
@@ -57,6 +58,7 @@ import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.functions.sink.SinkFunction;
+import org.apache.flink.streaming.api.functions.source.SourceFunction;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
@@ -539,6 +541,183 @@ class OdpsSqlIT {
       }
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void continuousAppendReadKeepsOnlyInsertsAndProjectsInStorage(boolean nativeRun) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source
+          + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+          + " PARTITIONED BY(ds STRING)"
+          + " TBLPROPERTIES('transactional'='true')");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='west') PARTITION(ds='east')");
+      try (var storage = OdpsContinuousReadFixture.manualAppendDiscovery(endpoint, source)) {
+        var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+        runtime.setParallelism(1);
+        var tables = StreamTableEnvironment.create(runtime);
+        if (nativeRun) NativePlanner.install(tables);
+        tables.executeSql(
+            "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                + "PRIMARY KEY(id) NOT ENFORCED)"
+                + " PARTITIONED BY(ds) WITH (" + options(storage.endpoint(), source)
+                + ",'scan.mode'='from-snapshot','scan.snapshot-version'='10',"
+                + "'scan.incremental.mode'='append','continuousDiscoveryInterval'='30 s')");
+        String query = "SELECT id,quantity+1 FROM src WHERE ds='west'";
+        String plan = tables.explainSql(query);
+        assertEquals(nativeRun, plan.contains("NativeOdpsSource"), plan);
+        try (var rows = tables.executeSql(query).collect()) {
+          assertTrue(rows.hasNext());
+          assertEquals("+I17:11", changeRecord(rows.next()));
+          storage.publishNextVersion();
+          assertTrue(rows.hasNext());
+          assertEquals("+I17:21", changeRecord(rows.next()));
+        }
+        var sessions = List.copyOf(storage.sessions);
+        assertEquals(2, sessions.size());
+        for (int index = 0; index < sessions.size(); index++) {
+          var request = sessions.get(index).request;
+          assertEquals("[\"id\",\"quantity\"]", request.getAsJsonArray("RequiredDataColumns").toString());
+          var partitions = request.getAsJsonArray("RequiredPartitions");
+          assertEquals(1, partitions.size());
+          assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
+          var window = request.getAsJsonObject("IncrementalReadOptions");
+          assertEquals(10 + index, window.get("StartVersion").getAsInt());
+          assertTrue("append".equalsIgnoreCase(window.get("Mode").getAsString()), window::toString);
+        }
+        assertEquals(2, storage.dataRequests.size());
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void unkeyedAppendTableKeepsTheReleasedBoundedScan(boolean nativeRun) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT,quantity BIGINT)"
+          + " TBLPROPERTIES('transactional'='true')");
+      sql(odps, "INSERT INTO " + source + " VALUES (17,10)");
+      var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+      runtime.setParallelism(1);
+      var tables = StreamTableEnvironment.create(runtime);
+      if (nativeRun) NativePlanner.install(tables);
+      tables.executeSql("CREATE TABLE src(id BIGINT,quantity BIGINT) WITH (" + options(endpoint, source)
+          + ",'scan.mode'='from-snapshot','scan.snapshot-version'='10','scan.incremental.mode'='append')");
+      String query = "SELECT id,quantity+1 FROM src";
+      String plan = tables.explainSql(query);
+      assertEquals(nativeRun, plan.contains("NativeOdpsSource"), plan);
+      assertEquals(List.of("+I17:11"), batchChanges(tables, query));
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,timer", "true,timer", "false,checkpoint", "true,checkpoint",
+    "false,tunnel", "true,tunnel", "false,streaming-tunnel", "true,streaming-tunnel"})
+  void continuousAppendPublishesWhileInputIsIdle(boolean nativeRun, String mode) throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    boolean timer = mode.equals("timer");
+    boolean legacy = mode.equals("streaming-tunnel");
+    boolean coordinated = mode.equals("tunnel") || legacy;
+    var input = new LinkedBlockingQueue<Long>();
+    ContinuousAppendInput.inputs.put(target, input);
+    JobClient job = null;
+    try {
+      sql(odps, "CREATE TABLE " + target + "(id BIGINT)");
+      var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
+      runtime.setParallelism(1);
+      runtime.setRestartStrategy(RestartStrategies.noRestart());
+      if (!timer) runtime.enableCheckpointing(400);
+      var tables = StreamTableEnvironment.create(runtime);
+      if (nativeRun) NativePlanner.install(tables);
+      var records = runtime.addSource(new ContinuousAppendInput(target), Types.ROW_NAMED(
+          new String[] {"id"}, Types.LONG));
+      tables.createTemporaryView("src", tables.fromDataStream(records));
+      tables.executeSql("CREATE TABLE dst(id BIGINT) WITH (" + options(endpoint, target)
+          + ",'sink.coordinator.enable'='" + coordinated + "','sink.flush.timeout'='"
+          + (timer ? "250 ms" : "0 ms") + "'"
+          + (legacy ? ",'insert.streaming-tunnel.enable'='true'" : "") + ")");
+      String query = "INSERT INTO dst SELECT id+1 FROM src";
+      String plan = tables.explainSql(query);
+      assertEquals(nativeRun && !legacy, plan.contains("NativeOdpsSink"), plan);
+      if (nativeRun && !legacy) {
+        assertEquals(coordinated, plan.contains("transport=[Tunnel]"), plan);
+        assertTrue(plan.contains("RowDataToArrow"), plan);
+        assertFalse(plan.contains("ArrowToRowData"), plan);
+      }
+      job = tables.executeSql(query).getJobClient().orElseThrow();
+      input.add(10L);
+      awaitAppendReadback(odps, endpoint, target, job, List.of(11L));
+      input.add(20L);
+      awaitAppendReadback(odps, endpoint, target, job, List.of(11L, 21L));
+    } finally {
+      try {
+        if (job != null) cancelRunning(job);
+      } finally {
+        ContinuousAppendInput.inputs.remove(target);
+        sql(odps, "DROP TABLE IF EXISTS " + target);
+      }
+    }
+  }
+
+  private static void awaitAppendReadback(
+      Odps odps, String endpoint, String target, JobClient job, List<Long> expected) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    List<Long> persisted = List.of();
+    while (System.nanoTime() < deadline) {
+      var status = job.getJobStatus().get(5, TimeUnit.SECONDS);
+      if (status.isGloballyTerminalState()) {
+        job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
+        throw new IllegalStateException("Continuous append job ended with " + status);
+      }
+      persisted = readback(odps, endpoint, target);
+      if (persisted.equals(expected)) {
+        assertEquals(JobStatus.RUNNING, status);
+        return;
+      }
+      assertEquals(expected.subList(0, Math.min(expected.size(), persisted.size())), persisted);
+      Thread.sleep(150);
+    }
+    assertEquals(expected, persisted, "Rows must be visible while the unbounded source stays idle");
+  }
+
+  private static final class ContinuousAppendInput implements SourceFunction<Row> {
+    static final Map<String, LinkedBlockingQueue<Long>> inputs = new ConcurrentHashMap<>();
+    private final String target;
+    private volatile boolean running = true;
+
+    ContinuousAppendInput(String target) {
+      this.target = target;
+    }
+
+    @Override
+    public void run(SourceContext<Row> context) throws InterruptedException {
+      var input = inputs.get(target);
+      while (running) {
+        Long value = input.poll(100, TimeUnit.MILLISECONDS);
+        if (value != null) {
+          synchronized (context.getCheckpointLock()) {
+            context.collect(Row.of(value));
+          }
+        }
+      }
+    }
+
+    @Override
+    public void cancel() {
+      running = false;
     }
   }
 

@@ -51,17 +51,29 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
     return new OdpsContinuousReadFixture(emulator, table, false, false);
   }
 
+  static OdpsContinuousReadFixture manualAppendDiscovery(String emulator, String table)
+      throws IOException {
+    return new OdpsContinuousReadFixture(emulator, table, false, false,
+        encode(new long[] {10}, new byte[] {2}), encode(new long[] {20}, new byte[] {2}));
+  }
+
   private OdpsContinuousReadFixture(
       String emulator, String table, boolean startWithSnapshot, boolean advanceOnRead)
       throws IOException {
+    this(emulator, table, startWithSnapshot, advanceOnRead,
+        startWithSnapshot ? encode(new long[] {10}, new byte[0])
+            : encode(new long[] {10, 10, 20}, new byte[] {2, 16, 8}),
+        startWithSnapshot ? encode(new long[] {10, 20, 20}, new byte[] {16, 8, 4})
+            : encode(new long[] {20}, new byte[] {4}));
+  }
+
+  private OdpsContinuousReadFixture(
+      String emulator, String table, boolean startWithSnapshot, boolean advanceOnRead,
+      byte[] first, byte[] second) throws IOException {
     this.startWithSnapshot = startWithSnapshot;
     this.advanceOnRead = advanceOnRead;
-    first = startWithSnapshot
-        ? encode(new long[] {10}, new byte[0])
-        : encode(new long[] {10, 10, 20}, new byte[] {2, 16, 8});
-    second = startWithSnapshot
-        ? encode(new long[] {10, 20, 20}, new byte[] {16, 8, 4})
-        : encode(new long[] {20}, new byte[] {4});
+    this.first = first;
+    this.second = second;
     wire = OdpsWireFixture.reads(emulator, table, this::storage,
         OdpsWireFixture.latestVersionQuery(table, () -> {
           versionQueries.incrementAndGet();
@@ -103,7 +115,7 @@ final class OdpsContinuousReadFixture implements AutoCloseable {
               + "\"SessionType\":\"" + type + "\",\"SplitsCount\":1,\"SplitMode\":\"Bucket\","
               + "\"SplitBucketId\":[3],\"LatestVersion\":" + version
               + (snapshot ? "" : ",\"IncrementalReadOptions\":{\"StartVersion\":" + start
-                  + ",\"EndVersion\":" + version + ",\"Mode\":\"cdc\"}") + "}";
+                  + ",\"EndVersion\":" + version + ",\"Mode\":" + incremental.get("Mode") + "}") + "}";
           OdpsWireFixture.respond(
               exchange, "application/json", json.getBytes(StandardCharsets.UTF_8));
           return;

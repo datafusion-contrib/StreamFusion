@@ -86,6 +86,13 @@ checkpoint and deliver the delete once. The first window's rows appear once.
 After a timestamp start, subsequent requests use the resolved version and
 retain the data projection and partition filter. Live Storage CDC still needs
 qualification.
+Continuous scans require a transactional primary-key table. For an unkeyed
+append table, the released connector uses a bounded snapshot even when the
+SQL requests a continuous start mode. On a primary-key Delta table,
+continuous append mode requests `APPEND` windows from Storage. The loopback
+SQL fixture verifies that two projected, partition-pruned windows deliver
+only inserts. The released connector declares an update-capable changelog
+to Flink for all continuous scans, including append mode.
 Bounded incremental reads accept the connector's version and timestamp windows
 for append and CDC. The Storage request keeps projection and partition pruning.
 An unmodified scan or filter-only batch Calc forwards CDC row kinds. A batch Calc
@@ -141,6 +148,10 @@ Use `'sink.coordinator.enable' = 'false'` to select the Storage API. The adapter
 Arrow batches to the released connector's real-time writer. It uses the SDK's buffers, retries,
 flush, and session lifecycle. It generates an Arrow operation column for primary-key writes.
 Batch append sends mixed-partition Arrow batches to that writer for server-side routing.
+The streaming SQL fixture holds an unbounded input idle between two records
+and reads each result back from the pinned emulator before the job ends. It exercises
+timer and checkpoint flushes with the Storage writer and checkpoint commits
+with coordinated Tunnel Arrow append.
 The planner drops Flink's generated partition-grouping sort for Storage append,
 Tunnel append and full-row batch upsert. These writers group Arrow batches where
 needed. Explicit SQL ordering, ordered limits and partition exchanges are preserved.
@@ -292,7 +303,9 @@ Top-level NOT NULL ERROR and DROP and Flink 1.18's TRIM_PAD length policy apply 
 before routing. TRIM_PAD rewrites affected CHAR, VARCHAR, BINARY and VARBINARY vectors.
 Streaming Tunnel's record packs, explicitly selected record writers, coordinated primary-key
 Tunnel upserts outside the checkpointed Storage route, and partial-column mutations use stock
-execution. The real-time writer has the same at-least-once delivery as the released real-time path.
+execution. The released streaming Tunnel session accepts record packs. The same
+idle-input test verifies its checkpoint flush with both planner configurations.
+The real-time writer has the same at-least-once delivery as the released real-time path.
 SDK IPC serialization, compression and transport allocate their output buffers. The Arrow handoff
 retains compatible arrays. Physical conversion and bucket gathering
 allocate only the vectors or outputs they change.
