@@ -86,6 +86,42 @@ public class OdpsLiveSqlIT {
 
   @ParameterizedTest
   @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void projectedAppendRoutesTypedWarehousePartitions(boolean nativeRun, boolean tunnel) throws Exception {
+    try (var service = new Service()) {
+      String keys = "byte_key,short_key,int_key,long_key,region";
+      String typed = "byte_key TINYINT,short_key SMALLINT,int_key INT,long_key BIGINT,region VARCHAR(8)";
+      String west = "byte_key='-7',short_key='-300',int_key='-70000',long_key='-4294967296',region='west'";
+      String east = "byte_key='7',short_key='300',int_key='70000',long_key='4294967296',region='east'";
+      String partitioned = " PARTITIONED BY (" + typed + ")";
+      String input = service.create("(" + DATA + ")" + partitioned);
+      String output = service.create("(id BIGINT,quantity BIGINT)" + partitioned);
+      for (String table : List.of(input, output)) {
+        service.sql("ALTER TABLE " + service.qualified(table)
+            + " ADD PARTITION(" + west + ") PARTITION(" + east + ")");
+      }
+      service.sql("INSERT INTO " + service.qualified(input)
+          + " PARTITION(" + west + ") VALUES (1,'discard',10),(2,'discard',20)");
+      service.sql("INSERT INTO " + service.qualified(input)
+          + " PARTITION(" + east + ") VALUES (9,'discard',90)");
+
+      var tables = batch(nativeRun);
+      tables.getConfig().set("table.exec.resource.default-parallelism", "2");
+      String partitionKeys = " PARTITIONED BY (" + keys + ")";
+      tables.executeSql("CREATE TABLE src(" + DATA + "," + typed + ")" + partitionKeys
+          + service.options(input, "'scan.mode'='bounded','splitstrategy'='ROW_OFFSET'"));
+      tables.executeSql("CREATE TABLE dst(id BIGINT,quantity BIGINT," + typed + ")" + partitionKeys
+          + service.options(output, "'sink.coordinator.enable'='" + tunnel + "',"
+              + "'sink.group-partition.enable'='" + tunnel + "','insert.arrow-writer.enable'='true'"));
+      String query = "INSERT INTO dst SELECT id,quantity+1," + keys + " FROM src";
+      assertColumnarInsert(tables, query, nativeRun);
+      awaitInsert(tables.executeSql(query));
+      assertEquals(List.of("1:11", "2:21"), service.readback(output, new PartitionSpec(west)));
+      assertEquals(List.of("9:91"), service.readback(output, new PartitionSpec(east)));
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
   void latestPartitionIgnoresLateWritesToRetiredPartitions(boolean nativeRun, boolean materializedView)
       throws Exception {
     try (var service = new Service()) {
@@ -433,10 +469,13 @@ public class OdpsLiveSqlIT {
     }
 
     List<String> readback(String table, String partition) throws Exception {
+      return readback(table, new PartitionSpec("ds=" + literal(partition)));
+    }
+
+    List<String> readback(String table, PartitionSpec partition) throws Exception {
       var tunnel = new TableTunnel(odps);
       if (tunnelEndpoint != null) tunnel.setEndpoint(tunnelEndpoint);
-      var session = tunnel.createDownloadSession(project, schema, table,
-          new PartitionSpec("ds=" + literal(partition)), false);
+      var session = tunnel.createDownloadSession(project, schema, table, partition, false);
       long count = session.getRecordCount();
       if (count == 0) return List.of();
       var rows = new ArrayList<String>();

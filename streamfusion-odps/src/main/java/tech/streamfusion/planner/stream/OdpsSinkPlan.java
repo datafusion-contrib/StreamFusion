@@ -179,10 +179,14 @@ final class OdpsSinkPlan {
       var options = new Configuration((Configuration) field(sink, "flinkConf"));
       var operation = (WriteOperationType) field(sink, "writeOperationType");
       boolean coordinated = options.get(OdpsOptions.SINK_COORDINATOR_ENABLE);
-      if (options.get(OdpsOptions.UPSERT_PARTIAL_COLUMN_ENABLE)
-          || (operation != WriteOperationType.INSERT && operation != WriteOperationType.UPSERT)
+      if ((operation != WriteOperationType.INSERT && operation != WriteOperationType.UPSERT)
           || (boolean) field(sink, "overwrite")) {
         throw new IllegalArgumentException("MaxCompute write requires the full-row Storage writer");
+      }
+      // The Tunnel INSERT writer does not use the partial-column upsert settings.
+      if (options.get(OdpsOptions.UPSERT_PARTIAL_COLUMN_ENABLE)
+          && (!coordinated || operation == WriteOperationType.UPSERT)) {
+        throw new IllegalArgumentException("MaxCompute partial-column writes require the stock writer");
       }
 
       var connection = (OdpsConf) field(sink, "odpsConf");

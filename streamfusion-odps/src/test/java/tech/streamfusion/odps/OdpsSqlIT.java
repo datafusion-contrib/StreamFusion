@@ -2777,6 +2777,9 @@ class OdpsSqlIT {
     String arrow = base + "_arrow";
     String record = base + "_record";
     String buffered = base + "_buffered";
+    String stockShared = base + "_stock_shared";
+    String arrowShared = base + "_arrow_shared";
+    List<String> targets = List.of(stock, arrow, record, buffered, stockShared, arrowShared);
     try {
       sql(odps, "CREATE TABLE " + source + "(payload STRING,id BIGINT,unused BIGINT)");
       sql(odps, "INSERT INTO " + source + " VALUES ('ignored',1,9),('wide',3,8),('null',NULL,7)");
@@ -2787,9 +2790,13 @@ class OdpsSqlIT {
               + "'sink.file-cached.tmp.dirs'='" + spill + "'" : "";
       var tunnel = new TableTunnel(odps);
       tunnel.setEndpoint(endpoint);
-      for (String target : List.of(stock, arrow, record, buffered)) {
+      for (String target : targets) {
         sql(odps, "CREATE TABLE " + target + "(id BIGINT" + omittedFields + ")");
-        boolean nativeRun = !target.equals(stock);
+        boolean nativeRun = !target.equals(stock) && !target.equals(stockShared);
+        String sharedOptions = target.equals(stockShared) || target.equals(arrowShared)
+            ? ",'sink.operation'='insert','upsert.partial-column.enable'='true',"
+                + "'upsert.partial-column.name'='unused_upsert_column'"
+            : "";
         var tables = createSqlTables(streaming, nativeRun);
         if (streaming && nativeRun) NativePlanner.install(tables);
         tables.getConfig().set("parallelism.default", "1");
@@ -2799,10 +2806,11 @@ class OdpsSqlIT {
         tables.executeSql(
             "CREATE TABLE dst(id BIGINT) WITH (" + options(endpoint, target)
                 + cacheOptions
+                + sharedOptions
                 + (target.equals(record) ? ",'insert.arrow-writer.enable'='false'" : "")
                 + (target.equals(buffered) ? ",'insert.writer.buffer-size'='1 mb'" : "") + ")");
         String insert = "INSERT INTO dst SELECT id + 1 FROM src WHERE id IS NOT NULL";
-        if (target.equals(arrow)) {
+        if (target.equals(arrow) || target.equals(arrowShared)) {
           assertOdpsOperators(tables, insert, true);
         } else {
           String plan = tables.explainSql(insert);
@@ -2824,9 +2832,10 @@ class OdpsSqlIT {
         assertEquals(List.of(2L, 4L), ids);
       }
     } finally {
-      for (String table : List.of(buffered, record, arrow, stock, source)) {
+      for (String table : targets) {
         sql(odps, "DROP TABLE IF EXISTS " + table);
       }
+      sql(odps, "DROP TABLE IF EXISTS " + source);
     }
   }
 

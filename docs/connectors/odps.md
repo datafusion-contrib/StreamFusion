@@ -270,6 +270,9 @@ eligible, including when `insert.arrow-writer.enable` is omitted. Set
 `'insert.arrow-writer.enable' = 'false'` to select the released Tunnel record writer.
 An omitted Arrow option also keeps the record writer when the table configures a
 non-default `insert.writer.buffer-size`.
+Coordinated INSERT accepts shared `upsert.partial-column.*` table options
+and keeps eligible appends in Arrow. The released INSERT writer ignores those
+options. Partial-column upserts use the released Tunnel writer.
 When the Flink declaration omits warehouse data columns, the Arrow writer
 supplies null vectors for those columns and retains the supplied column buffers.
 Coordinated, standalone and grouped modes retain
@@ -468,8 +471,10 @@ that coverage. [Emulator 1.2.1 release preparation](https://github.com/dingxin-t
 
 `OdpsLiveSqlIT` runs stock and native Flink 1.18.1 against a disposable
 MaxCompute test project. It checks projected append through Storage and Tunnel,
-physical bucket metadata, bounded CDC windows by version and timestamp,
-continuous startup from both kinds of offsets, latest-partition switches on
+including grouped Tunnel writes to composite partitions with signed integer
+and VARCHAR keys. [MaxCompute partition column types](https://www.alibabacloud.com/help/en/maxcompute/user-guide/partition-table-overview)
+The suite also checks physical bucket metadata, bounded CDC windows by version
+and timestamp, continuous startup from both kinds of offsets, latest-partition switches on
 primary-key Delta tables and Delta Live Materialized Views, and persisted
 partitioned real-time upserts. The timestamp window uses the MaxCompute clock and checks
 that a later committed row only appears in the continuous scan. Append and
