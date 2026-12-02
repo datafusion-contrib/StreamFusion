@@ -300,6 +300,8 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
         }
 
         if (commit) {
+            final long generation = attemptGeneration;
+            final Set<Integer> participants = new HashSet<>(activeSessionInfo.getTaskIds());
 
             final AsyncExecuteThread.CommitRequest commitRequest = new AsyncExecuteThread.CommitRequest() {
 
@@ -320,6 +322,9 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
 
                 @Override
                 public void requestDone(IOException ex) {
+                    if (generation != attemptGeneration) {
+                        return;
+                    }
                     if (ex != null) {
                         if (ex.getMessage().contains("Request has been cancelled")) {
                             // ignore thread shutdown
@@ -338,17 +343,22 @@ public class FileCachedInsertCoordinator extends OdpsWriteCoordinator {
                             }, "Re upload session boot strap");
                         }
                     } else {
-                        if (isGroupPartition) {
-                            executor.execute(() -> {
-                                sendSingleTaskAckEvents(checkpointId, taskId, partition,
-                                        sessionId, true);
-                            }, "Commit session response");
-                        } else {
-                            executor.execute(() -> {
+                        executor.execute(() -> {
+                            if (generation != attemptGeneration) {
+                                return;
+                            }
+                            if (isGroupPartition || checkpointId == Long.MAX_VALUE) {
+                                // A bounded peer can finish while other partitions are committing.
+                                // Only tasks that submitted this session can be waiting for its ACK.
+                                for (int participant : participants) {
+                                    sendSingleTaskAckEvents(checkpointId, participant, partition,
+                                            sessionId, true);
+                                }
+                            } else {
                                 sendAllTaskAckEvents(checkpointId, partition,
                                         sessionId, true, false, false, false);
-                            }, "Commit session response");
-                        }
+                            }
+                        }, "Commit session response");
                     }
                 }
 

@@ -240,7 +240,8 @@ def verify_upstream_native_jobs(path, invocations):
 def run_adapter_suite(base, path, image):
     suites = (
         "OdpsSqlIT", "OdpsArrowBuffersTest", "OdpsBucketRouterTest",
-        "OdpsArrowSourceCheckpointIT", "OdpsCheckpointManifestTest", "OdpsLengthEnforcerTest",
+        "OdpsArrowSourceCheckpointIT", "OdpsCheckpointManifestTest",
+        "OdpsCachedCommitCoordinatorTest", "OdpsLengthEnforcerTest",
     )
     reports = path / "adapter-reports"
     fixture = path / "adapter-fixtures"

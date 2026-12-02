@@ -375,7 +375,11 @@ public class FileCachedInsertFunction extends OdpsWriteFunction<RowData> {
                 throw new IOException(e);
             }
         }
-        buckets.addEmptyBuckets(checkpointId);
+        // Bounded end-input events already account for peers without data in a session.
+        // A late bootstrap can only add an empty bucket after the final data flush.
+        if (checkpointId != Long.MAX_VALUE) {
+            buckets.addEmptyBuckets(checkpointId);
+        }
 
         // wait for current checkpoint
         while (!buckets.isCommittedForCheckpoint(checkpointId)) {
