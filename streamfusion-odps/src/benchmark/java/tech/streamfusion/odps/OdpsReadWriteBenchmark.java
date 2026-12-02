@@ -34,7 +34,9 @@ class OdpsReadWriteBenchmark {
     String endpoint = System.getProperty("emulator.endpoint");
     int count = Integer.getInteger("odps.benchmark.rows", 32768);
     int partitions = Integer.getInteger("odps.benchmark.partitions", 0);
+    boolean partitionDefaults = Boolean.getBoolean("odps.benchmark.partition-defaults");
     assertTrue(count > 0 && partitions >= 0 && partitions <= count);
+    assertTrue(!partitionDefaults || partitions > 0);
     int samples = Integer.getInteger("odps.benchmark.samples", 5);
     int warmups = Integer.getInteger("odps.benchmark.warmups", 2);
     Path profileDirectory =
@@ -60,7 +62,11 @@ class OdpsReadWriteBenchmark {
           row.setBigint(0, (long) i);
           row.setString(1, "row-" + (i % 4119));
           row.setBigint(2, (long) i + 100);
-          if (partitions != 0) row.setString(3, "p" + i % partitions);
+          if (partitions != 0) {
+            int partition = i % partitions;
+            if (!partitionDefaults || partition != 0) row.setString(3, "p" + partition);
+            else if (i / partitions % 2 == 1) row.setString(3, "");
+          }
           writer.write(row);
         }
       }
@@ -185,7 +191,8 @@ class OdpsReadWriteBenchmark {
             + options(endpoint, src)
             + ",'scan.mode'='bounded','splitbatchreadsize'='256')");
     String fileCache = System.getProperty("odps.benchmark.file-cache");
-    boolean tunnel = partitions != 0 || fileCache != null
+    boolean partitionDefaults = Boolean.getBoolean("odps.benchmark.partition-defaults");
+    boolean tunnel = (partitions != 0 && !partitionDefaults) || fileCache != null
         || Boolean.getBoolean("odps.benchmark.tunnel");
     String writeOptions = tunnel ? "" : ",'sink.coordinator.enable'='false'";
     if (fileCache != null) {
@@ -194,6 +201,7 @@ class OdpsReadWriteBenchmark {
               + "'insert.arrow-writer.enable'='true','sink.file-cached.writer.num'='1',"
               + "'sink.file-cached.tmp.dirs'='" + fileCache.replace("'", "''") + "'";
     }
+    if (partitionDefaults) writeOptions += ",'sink.partition.default-value'='p0'";
     table.executeSql(
         "CREATE TABLE dst(id BIGINT,name STRING" + partitionColumn + ")"
             + (partitions == 0 ? "" : " PARTITIONED BY(ds)")

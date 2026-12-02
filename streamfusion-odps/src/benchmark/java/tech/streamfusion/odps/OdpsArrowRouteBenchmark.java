@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.VarCharVector;
@@ -82,6 +83,59 @@ class OdpsArrowRouteBenchmark {
           measurePartitions(router, interleaved, 64, true, trial);
           measurePartitions(router, repeated, 4, true, trial);
         }
+      }
+    }
+  }
+
+  @Test
+  void measureStoragePartitionDefaults() throws IOException {
+    assertEquals("release", Path.of(System.getProperty("java.library.path")).getFileName().toString());
+    var type = RowType.of(new LogicalType[] {new VarCharType(128)}, new String[] {"ds"});
+    String supplied = "zone-0123456789".repeat(4);
+    byte[] utf8 = supplied.getBytes(StandardCharsets.UTF_8);
+    try (var sourceAllocator = NativeAllocator.SHARED.newChildAllocator(
+            "odps-defaults-bench", 0, Long.MAX_VALUE);
+        var sdkAllocator = new flink.connector.odps.org.apache.arrow.memory.RootAllocator();
+        var batch = VectorSchemaRoot.of(new VarCharVector("ds", sourceAllocator))) {
+      var values = (VarCharVector) batch.getVector(0);
+      values.setInitialCapacity(ROWS, utf8.length);
+      batch.allocateNew();
+      for (int row = 0; row < ROWS; row++) {
+        if (row % 17 == 0) values.setNull(row);
+        else if (row % 29 == 0) values.setSafe(row, new byte[0]);
+        else values.setSafe(row, utf8);
+      }
+      batch.setRowCount(ROWS);
+      var wireSchema = flink.connector.odps.org.apache.arrow.vector.types.pojo.Schema.fromJSON(
+          batch.getSchema().toJson());
+      var export = new OdpsArrowBuffers.ExportPlan(wireSchema, sdkAllocator,
+          type.getFieldNames(), type, Set.of("ds"), "missing");
+      int bytes;
+      try (var output = export.borrow(batch)) {
+        var normalized = (flink.connector.odps.org.apache.arrow.vector.VarCharVector) output.getVector(0);
+        for (int row = 0; row < ROWS; row++) {
+          String expected = row % 17 == 0 || row % 29 == 0 ? "missing" : supplied;
+          assertEquals(expected, normalized.getObject(row).toString());
+        }
+        bytes = normalized.getEndOffset(ROWS - 1);
+      }
+      var memory = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+      long thread = Thread.currentThread().getId();
+      for (int trial = -3; trial < 7; trial++) {
+        long checksum = 0;
+        long before = memory.getThreadAllocatedBytes(thread);
+        long start = System.nanoTime();
+        for (int batchNumber = 0; batchNumber < BATCHES; batchNumber++) {
+          try (var output = export.borrow(batch)) {
+            var normalized = (flink.connector.odps.org.apache.arrow.vector.VarCharVector) output.getVector(0);
+            checksum += normalized.getEndOffset(ROWS - 1);
+          }
+        }
+        long elapsed = System.nanoTime() - start;
+        long allocated = memory.getThreadAllocatedBytes(thread) - before;
+        assertEquals((long) bytes * BATCHES, checksum);
+        if (trial >= 0) System.out.printf(Locale.ROOT, "odps-defaults,%d,%d,%.3f,%d%n",
+            trial, BATCHES, elapsed / 1e6, allocated);
       }
     }
   }

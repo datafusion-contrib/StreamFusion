@@ -292,7 +292,7 @@ final class OdpsArrowBuffers {
     if (values == null) return false;
     boolean needed = false;
     for (int row = 0; row < rows; row++) {
-      if (values.isNull(row) || values.getValueLength(row) == 0) {
+      if (values.getValueLength(row) == 0) {
         needed = true;
         break;
       }
@@ -301,23 +301,26 @@ final class OdpsArrowBuffers {
     var normalized = (flink.connector.odps.org.apache.arrow.vector.VarCharVector) target;
     int limit = stringLength(type);
     byte[] missing = clipString(defaultPartition, limit).getBytes(StandardCharsets.UTF_8);
+    int end = values.getEndOffset(rows - 1);
+    var data = end == 0 ? null : values.getDataBuffer().nioBuffer(0, end);
     normalized.allocateNew();
     for (int row = 0; row < rows; row++) {
-      normalized.setSafe(
-          row,
-          values.isNull(row) || values.getValueLength(row) == 0
-              ? missing
-              : partitionString(values, row, limit));
+      int length = values.getValueLength(row);
+      if (length == 0) {
+        normalized.setSafe(row, missing);
+        continue;
+      }
+      byte[] trimmed = length > limit ? clipValue(values, row, limit) : null;
+      if (trimmed != null) normalized.setSafe(row, trimmed);
+      else normalized.setSafe(row, data, values.getStartOffset(row), length);
     }
     return true;
   }
 
-  private static byte[] partitionString(BaseVariableWidthVector values, int row, int limit) {
-    byte[] bytes = stringBytes(values, row);
-    if (bytes.length <= limit) return bytes;
-    String value = new String(bytes, StandardCharsets.UTF_8);
+  private static byte[] clipValue(BaseVariableWidthVector values, int row, int limit) {
+    String value = new String(stringBytes(values, row), StandardCharsets.UTF_8);
     String clipped = clipString(value, limit);
-    return clipped == value ? bytes : clipped.getBytes(StandardCharsets.UTF_8);
+    return clipped == value ? null : clipped.getBytes(StandardCharsets.UTF_8);
   }
 
   static BaseVariableWidthVector stringVector(FieldVector vector) {
@@ -616,20 +619,21 @@ final class OdpsArrowBuffers {
     int count = values.getValueCount();
     byte[][] clipped = null;
     for (int row = 0; row < count; row++) {
-      if (!values.isNull(row) && values.getValueLength(row) > limit) {
-        String text = new String(stringBytes(values, row), StandardCharsets.UTF_8);
-        String trimmed = clipString(text, limit);
-        if (trimmed != text) {
+      if (values.getValueLength(row) > limit) {
+        byte[] trimmed = clipValue(values, row, limit);
+        if (trimmed != null) {
           if (clipped == null) clipped = new byte[count][];
-          clipped[row] = trimmed.getBytes(StandardCharsets.UTF_8);
+          clipped[row] = trimmed;
         }
       }
     }
     if (clipped == null) return false;
+    var data = values.getDataBuffer().nioBuffer(0, values.getEndOffset(count - 1));
     output.allocateNew();
     for (int row = 0; row < count; row++) {
       if (values.isNull(row)) output.setNull(row);
-      else output.setSafe(row, clipped[row] == null ? stringBytes(values, row) : clipped[row]);
+      else if (clipped[row] != null) output.setSafe(row, clipped[row]);
+      else output.setSafe(row, data, values.getStartOffset(row), values.getValueLength(row));
     }
     output.setValueCount(count);
     return true;

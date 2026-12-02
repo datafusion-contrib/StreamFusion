@@ -9,12 +9,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.CDataDictionaryProvider;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.VarCharVector;
@@ -22,12 +24,71 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.Native;
+import tech.streamfusion.arrow.ByteStringTransport;
 import tech.streamfusion.operator.RowDataArrowConverter;
 
 class OdpsArrowBuffersTest {
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void rewrittenStringsKeepCodePointWidthsAndSliceOffsets(boolean byteString, boolean normalize)
+      throws Exception {
+    var schema = new Schema(List.of(Field.nullable("ds", ArrowType.Utf8.INSTANCE)));
+    var sourceSchema = byteString ? ByteStringTransport.resultSchema(schema) : schema;
+    var wireSchema = flink.connector.odps.org.apache.arrow.vector.types.pojo.Schema.fromJSON(
+        schema.toJson());
+    var type = RowType.of(new LogicalType[] {new VarCharType(4)}, new String[] {"ds"});
+    try (var allocator = new RootAllocator();
+        var sdkAllocator = new flink.connector.odps.org.apache.arrow.memory.RootAllocator()) {
+      var export = new OdpsArrowBuffers.ExportPlan(wireSchema, sdkAllocator,
+          type.getFieldNames(), type, normalize ? Set.of("ds") : Set.of(), "💡é字abc");
+      flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot rewritten;
+      try (var source = VectorSchemaRoot.create(sourceSchema, allocator)) {
+        source.allocateNew();
+        var values = (BaseVariableWidthVector) source.getVector(0);
+        values.setSafe(0, "outside slice".getBytes(StandardCharsets.UTF_8));
+        values.setNull(1);
+        values.setSafe(2, new byte[0]);
+        values.setSafe(3, "aé😀zq".getBytes(StandardCharsets.UTF_8));
+        values.setSafe(4, "字😀".getBytes(StandardCharsets.UTF_8));
+        values.setSafe(5, "keep".getBytes(StandardCharsets.UTF_8));
+        source.setRowCount(6);
+        if (normalize) {
+          try (var slice = source.slice(1, 2); var defaults = export.borrow(slice)) {
+            var output = (flink.connector.odps.org.apache.arrow.vector.VarCharVector) defaults.getVector(0);
+            assertEquals("💡é字a", output.getObject(0).toString());
+            assertEquals("💡é字a", output.getObject(1).toString());
+          }
+        }
+        try (var slice = source.slice(1, 5)) {
+          rewritten = export.borrow(slice);
+        }
+      }
+      try (rewritten) {
+        var values = (flink.connector.odps.org.apache.arrow.vector.VarCharVector) rewritten.getVector(0);
+        if (normalize) {
+          assertEquals("💡é字a", values.getObject(0).toString());
+          assertEquals("💡é字a", values.getObject(1).toString());
+        } else {
+          assertTrue(values.isNull(0));
+          assertEquals("", values.getObject(1).toString());
+        }
+        assertEquals("aé😀z", values.getObject(2).toString());
+        assertEquals("字😀", values.getObject(3).toString());
+        assertEquals("keep", values.getObject(4).toString());
+      }
+      assertEquals(0, sdkAllocator.getAllocatedMemory());
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
+
   @Test
   void boundsWriterBatchesWhileRetainingCompatibleValueBuffers() throws Exception {
     var idField = Field.nullable("id", new ArrowType.Int(32, true));

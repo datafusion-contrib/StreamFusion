@@ -305,6 +305,40 @@ The profile includes job startup and emulator I/O.
 
 ## Partitioned real-time writes
 
+When null or empty partition keys trigger a rewrite, the writer fills the
+new vector from one direct view of the source Arrow value buffer. It uses the
+same copy path for unchanged values when width clipping requires a rewrite.
+Values whose byte length exceeds the declared character width still go
+through the Unicode clipping check. Unchanged compatible columns retain
+their buffers.
+
+A release-build Java diagnostic normalized 240 batches of 4,096 rows per
+trial. The input mixed null, empty, and 60-byte partition values. Each fork
+checked every row before timing and checked the output byte count in each
+trial. The previous and current revisions ran in alternating order with two
+forks per revision, three warmups and seven timed trials per fork.
+
+| Normalization measurement | Previous median (range) | Current median (range) |
+| --- | ---: | ---: |
+| Elapsed time | 14.9 ms (12.2–20.1) | 11.4 ms (7.9–15.8) |
+| JVM thread heap allocation | 68.74 MiB (68.74–68.75) | 0.62 MiB (0.62–0.63) |
+
+The corresponding Flink 1.18.1 SQL workload used 8,192 rows on the pinned
+emulator. Half the rows used null or empty partition values and the Storage
+writer routed them to the configured default. Each timed job was verified by
+separate Tunnel readback for every ID, value, and destination. Across six
+timed jobs per route and revision, median times were 1,523 ms and 1,524 ms for
+stock Flink, 1,527 ms and 1,543 ms for native calculation with stock MaxCompute
+operators, and 1,524 ms and 1,533 ms for native calculation with Arrow MaxCompute
+operators. The whole-job ranges overlapped. Separate recordings sampled one
+allocation during partition normalization before the change and zero afterward.
+Both native revisions recorded zero row/Arrow transpose samples.
+
+Run the isolated case with `-Dtest=OdpsArrowRouteBenchmark#measureStoragePartitionDefaults`
+and the release routing benchmark settings above. Add
+`-Dodps.benchmark.partition-defaults=true -Dodps.benchmark.partitions=2 -Dodps.benchmark.rows=8192`
+to the read/write benchmark settings to run the SQL workload.
+
 A release-build Flink 1.18.1 and JDK 17 SQL job projected 8,192 rows and
 appended to two partitions through the emulator's real-time Storage API.
 The input mixed null, empty and populated partition keys. The configured

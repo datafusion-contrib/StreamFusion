@@ -179,8 +179,9 @@ Tests verify append-only writes and full-row primary-key mutations. The real-tim
 path supports fixed partitions and dynamic STRING, CHAR, VARCHAR and signed integer
 partitions with the released table-wide Storage stream. The batch carries each partition
 value alongside its operation on primary-key writes. String defaults for null and empty keys
-respect the SQL column width. The real-time writer rejects null integer keys before sending
-the batch, matching the released writer's failure when its string default reaches an integer
+respect the SQL column width. When string normalization rewrites a vector, unchanged
+values copy directly between Arrow buffers. The real-time writer rejects null integer keys
+before sending the batch, matching the released writer's failure when its string default reaches an integer
 column. Non-null integer keys retain their Arrow width.
 
 Loopback tests compare the released writer and the native writer for fixed and dynamic
