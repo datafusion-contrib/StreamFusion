@@ -660,6 +660,13 @@
             <modules><module>streamfusion-doris</module></modules>
         </profile>
         <profile>
+            <id>odps</id>
+            <modules>
+                <module>vendor/maxcompute-flink-1.18</module>
+                <module>streamfusion-odps</module>
+            </modules>
+        </profile>
+        <profile>
             <id>flink-1.18</id>
             <properties>
                 <flink.version>1.18.1</flink.version>

@@ -18,6 +18,10 @@ Arrow boundary, including nested ARRAY, MAP, and ROW payloads. Operator and
 Structured/RAW and unverified collection expressions retain whole-query fallback.
 Stock sources, constant relations and row sinks may remain at the perimeter.
 
+Native batch Calc follows Flink's row-kind behavior. A filter with identity
+projection forwards the input row kinds. A Calc that builds projected rows
+drops the Arrow row-kind vector and uses the default insert kind.
+
 A row source with character fields requires a producer that guarantees valid UTF-8. Sources without
 that guarantee retain stock batch computation. Connectors with native Arrow output declare their
 reader's string contract explicitly before native batch computation can use it.
@@ -34,6 +38,10 @@ global reductions and sorted limits. There is no performance whitelist based on
 operator names, expression names, source representation or work above/below an
 aggregate. Each UNION ALL branch must meet the same compatibility checks.
 Optional connector substitution remains independent when computation retains stock Flink.
+An independent Arrow reader can supply its own Flink source transformation. The planner
+translates the host scan into a source transformation only when the reader needs it
+or declines translation. The row-to-Arrow schema is materialized only when a
+conversion needs it.
 See [Paimon bounded execution](../connectors/paimon.md#bounded-batch-source-and-sink)
 and [Iceberg bounded execution](../connectors/iceberg.md#bounded-batch-source-and-sink).
 

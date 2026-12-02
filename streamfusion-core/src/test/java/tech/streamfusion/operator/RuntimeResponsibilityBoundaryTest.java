@@ -28,6 +28,7 @@ import tech.streamfusion.operator.stream.MiniBatchMetrics;
 import tech.streamfusion.operator.window.stream.FlinkWindowMetrics;
 import tech.streamfusion.operator.window.stream.WindowCalendarRuntime;
 import tech.streamfusion.operator.window.stream.WindowTimeDomain;
+import tech.streamfusion.planner.common.ExpressionKind;
 
 class RuntimeResponsibilityBoundaryTest {
   private static final List<Class<?>> HELPERS =
@@ -110,6 +111,42 @@ class RuntimeResponsibilityBoundaryTest {
       var copy = InstantiationUtil.clone(operator, getClass().getClassLoader());
       assertEquals(operator.getClass(), copy.getClass());
       assertEquals(operator.preserveBoundaries(), copy.preserveBoundaries());
+    }
+  }
+
+  @Test
+  void calcRowKindModesSurviveDeploymentSerialization() throws Exception {
+    int[] kinds = {ExpressionKind.INPUT_REF.code()};
+    int[] columns = {0};
+    long[] longs = {};
+    double[] doubles = {};
+    String[] strings = {};
+    String[] outputNames = {"value"};
+    var binding = NativeUdf.Binding.EMPTY;
+    var ordinary = new NativeCalcOperator(
+        kinds, columns, columns, longs, doubles, strings, columns, -1, outputNames, binding);
+    var bounded = new NativeBoundedProjectionCalcOperator(
+        kinds, columns, columns, longs, doubles, strings, columns, -1, outputNames, binding);
+    assertTrue(ordinary.preserveRowKinds());
+    assertFalse(bounded.preserveRowKinds());
+    for (var operator : List.of(ordinary, bounded)) {
+      var copy = InstantiationUtil.clone(operator, getClass().getClassLoader());
+      assertEquals(operator.getClass(), copy.getClass());
+      assertEquals(operator.preserveRowKinds(), copy.preserveRowKinds());
+    }
+  }
+
+  @Test
+  void notNullPoliciesSurviveDeploymentSerialization() throws Exception {
+    String[] fields = {"value"};
+    var enforcing = new NativeConstraintEnforcer(fields);
+    var dropping = new NativeDropNullConstraintEnforcer(fields);
+    assertFalse(enforcing.dropsNullRows());
+    assertTrue(dropping.dropsNullRows());
+    for (var operator : List.of(enforcing, dropping)) {
+      var copy = InstantiationUtil.clone(operator, getClass().getClassLoader());
+      assertEquals(operator.getClass(), copy.getClass());
+      assertEquals(operator.dropsNullRows(), copy.dropsNullRows());
     }
   }
 

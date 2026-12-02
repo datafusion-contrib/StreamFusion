@@ -25,7 +25,7 @@ class BuildReleaseTest(unittest.TestCase):
             "uname": 'print(os.environ["PLATFORM"] if sys.argv[1] == "-s" else "arm64")',
             "nm": "pass",
             "rustup": "pass",
-            "mvn": '(root / "maven-ran").touch()',
+            "mvn": '(root / "maven.json").write_text(json.dumps(sys.argv[1:]))',
             "docker": '''
 if sys.argv[1] == "create": print("fixture-container")
 if sys.argv[1] == "cp": Path(sys.argv[-1]).write_text("linux library")
@@ -56,7 +56,8 @@ for index, arg in enumerate(args):
                  "PLATFORM": platform, "FIXTURE_ROOT": str(root), "FAIL_BUILD": str(fail).lower()},
             capture_output=True, text=True, timeout=30,
         )
-        calls = [json.loads(value) for value in (root / "cargo.jsonl").read_text().splitlines()]
+        build_log = root / "cargo.jsonl"
+        calls = [json.loads(value) for value in build_log.read_text().splitlines()] if build_log.exists() else []
         return result, repository, calls
 
     def assert_packages(self, calls, line):
@@ -80,7 +81,28 @@ for index, arg in enumerate(args):
                     staged = list((repository / "native/target/universal").rglob("libstreamfusion*"))
                     self.assertEqual(12 if line == "2.2" else 11, len(staged))
                     self.assertEqual(line == "2.2", any("iceberg" in path.name for path in staged))
-                    self.assertTrue((root / "maven-ran").exists())
+                    args = json.loads((root / "maven.json").read_text())
+                    self.assertNotIn("odps", next(arg for arg in args if arg.startswith("-P"))[2:].split(","))
+
+    def test_odps_opt_in_selects_only_the_java_adapter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result, repository, calls = self.run_build(root, "1.18", "Linux", "--host-only", "--with-odps")
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(1, len(calls))
+            self.assert_packages(calls, "1.18")
+            args = json.loads((root / "maven.json").read_text())
+            self.assertIn("odps", next(arg for arg in args if arg.startswith("-P"))[2:].split(","))
+            self.assertFalse(list((repository / "native/target/universal").rglob("*odps*")))
+
+    def test_odps_opt_in_rejects_flink_22_before_compiling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result, _, calls = self.run_build(root, "2.2", "Linux", "--host-only", "--with-odps")
+            self.assertEqual(64, result.returncode)
+            self.assertIn("--with-odps requires --flink-line 1.18", result.stderr)
+            self.assertEqual([], calls)
+            self.assertFalse((root / "maven.json").exists())
 
     def test_universal_builds_once_per_darwin_target(self):
         for line in ("2.2", "1.18"):
@@ -98,7 +120,7 @@ for index, arg in enumerate(args):
             result, _, calls = self.run_build(root, "2.2", "Linux", "--host-only", fail=True)
             self.assertEqual(17, result.returncode)
             self.assertEqual(1, len(calls))
-            self.assertFalse((root / "maven-ran").exists())
+            self.assertFalse((root / "maven.json").exists())
 
 
 if __name__ == "__main__":

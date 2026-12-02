@@ -1,0 +1,10 @@
+StreamFusion MaxCompute adapter
+
+The latest-partition reader and partition assignment protocol are adapted
+from the Alibaba MaxCompute Connector for Apache Flink, which includes
+software developed at The Apache Software Foundation (https://www.apache.org/).
+The connector and Apache Flink are licensed under the Apache License,
+Version 2.0. Apache Flink: Copyright 2014-2022 The Apache Software Foundation.
+
+The original project and NOTICE are available at
+https://github.com/aliyun/maxcompute-connector-for-apache-flink.

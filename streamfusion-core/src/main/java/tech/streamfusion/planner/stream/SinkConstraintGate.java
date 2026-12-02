@@ -20,6 +20,11 @@ final class SinkConstraintGate {
   }
 
   static String fallbackReason(Sink sink, boolean enforcesNotNullErrors) {
+    return fallbackReason(sink, enforcesNotNullErrors, false, false);
+  }
+
+  static String fallbackReason(
+      Sink sink, boolean enforcesNotNullErrors, boolean enforcesNotNullDrop, boolean enforcesLength) {
     ResolvedCatalogTable table =
         (ResolvedCatalogTable) sink.contextResolvedTable().getResolvedTable();
     RowType targetType =
@@ -34,8 +39,9 @@ final class SinkConstraintGate {
     for (int i = 0; i < targetType.getFieldCount(); i++) {
       if (!targetType.getTypeAt(i).isNullable()
           && inputType.getFieldList().get(i).getType().isNullable()) {
-        if (enforcesNotNullErrors
-            && notNullEnforcer == ExecutionConfigOptions.NotNullEnforcer.ERROR) {
+        if (enforcesNotNullErrors && notNullEnforcer == ExecutionConfigOptions.NotNullEnforcer.ERROR
+            || enforcesNotNullDrop
+                && notNullEnforcer == ExecutionConfigOptions.NotNullEnforcer.DROP) {
           continue;
         }
         return "nullable input for NOT NULL column "
@@ -51,7 +57,7 @@ final class SinkConstraintGate {
     ExecutionConfigOptions.TypeLengthEnforcer typeLengthEnforcer =
         ShortcutUtils.unwrapTableConfig(sink)
             .get(ExecutionConfigOptions.TABLE_EXEC_SINK_TYPE_LENGTH_ENFORCER);
-    if (typeLengthEnforcer == ExecutionConfigOptions.TypeLengthEnforcer.IGNORE) {
+    if (enforcesLength || typeLengthEnforcer == ExecutionConfigOptions.TypeLengthEnforcer.IGNORE) {
       return null;
     }
     for (RowType.RowField field : targetType.getFields()) {

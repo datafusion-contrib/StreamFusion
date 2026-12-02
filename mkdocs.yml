@@ -70,6 +70,7 @@ nav:
       - Parquet: connectors/parquet.md
       - ORC: connectors/orc.md
       - Delta Lake: connectors/delta.md
+      - Alibaba MaxCompute: connectors/odps.md
       - Apache Doris: connectors/doris.md
       - Apache Iceberg: connectors/iceberg.md
       - Apache Hudi: connectors/hudi.md
@@ -184,6 +185,7 @@ nav:
       - Native collection edits: optimizations/native-collection-edits.md
       - Native collection state: optimizations/native-collection-state.md
       - Export Calc schemas once: optimizations/calc-schema-once-c-data.md
+      - Bind MaxCompute Arrow schemas once: optimizations/odps-arrow-schema-binding.md
       - Shared FFI allocator: optimizations/shared-ffi-allocator.md
       - DataFusion hash joins: optimizations/datafusion-hash-joins.md
       - Row-major transpose: optimizations/row-major-transpose.md

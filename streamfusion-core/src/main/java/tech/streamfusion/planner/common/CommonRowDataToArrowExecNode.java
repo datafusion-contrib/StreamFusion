@@ -36,8 +36,10 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
   private final RowType rowType;
   private final boolean carryRowKind;
   private final RowType sourceType;
-  private byte[] arrowSchema;
+  private final boolean preserveCollections;
+  private final boolean jsonDocuments;
   private final boolean preserveStringCaches;
+  private byte[] arrowSchema;
   private boolean binaryRowKeys;
   private int[] binaryRowKeyColumns;
   private SourceConversion fileSource;
@@ -57,6 +59,11 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
   /** A mode-specific source lowering may replace the ordinary row transpose. */
   @FunctionalInterface
   public interface SourceConversion {
+    /** An independent reader is called with null and may still request the fallback by returning null. */
+    default boolean requiresStockInput() {
+      return true;
+    }
+
     Transformation<ArrowBatch> translate(
         PlannerBase planner, Transformation<RowData> input, RowType output, int rows);
   }
@@ -134,7 +141,13 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
     this.rowType = rowType;
     this.carryRowKind = carryRowKind;
     this.sourceType = sourceType;
+    this.preserveCollections = preserveCollections;
+    this.jsonDocuments = jsonDocuments;
     this.preserveStringCaches = preserveStringCaches;
+  }
+
+  private byte[] arrowSchema() {
+    if (arrowSchema != null) return arrowSchema;
     var schema = ArrowConversion.toArrowInputSchema(rowType, preserveCollections);
     if (jsonDocuments) {
       var fields =
@@ -153,7 +166,8 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
               .collect(Collectors.toList());
       schema = new Schema(fields, schema.getCustomMetadata());
     }
-    this.arrowSchema = schema.serializeAsMessage();
+    arrowSchema = schema.serializeAsMessage();
+    return arrowSchema;
   }
 
   public CommonRowDataToArrowExecNode withBinaryRowKeys() {
@@ -170,7 +184,7 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
 
   public CommonRowDataToArrowExecNode withByteStringColumns(int[] columns) {
     if (columns.length > 0) {
-      var schema = Schema.deserializeMessage(java.nio.ByteBuffer.wrap(arrowSchema));
+      var schema = Schema.deserializeMessage(java.nio.ByteBuffer.wrap(arrowSchema()));
       arrowSchema =
           tech.streamfusion.arrow.ByteStringTransport.inputSchema(schema, columns)
               .serializeAsMessage();
@@ -188,16 +202,20 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
   }
 
   @Override
-  @SuppressWarnings("unchecked")
   protected Transformation<ArrowBatch> translateToPlanInternal(
       PlannerBase planner, ExecNodeConfig config) {
-    Transformation<RowData> input =
-        (Transformation<RowData>) getInputEdges().get(0).translateToPlan(planner);
+    Transformation<RowData> input = null;
     if (fileSource != null && acceptsNativeFileSource()) {
+      if (fileSource.requiresStockInput()) input = stockInput(planner);
       var converted = fileSource.translate(planner, input, rowType, batchRows);
       if (converted != null) return converted;
     }
-    return ordinaryTranspose(input, config);
+    return ordinaryTranspose(input == null ? stockInput(planner) : input, config);
+  }
+
+  @SuppressWarnings("unchecked")
+  private Transformation<RowData> stockInput(PlannerBase planner) {
+    return (Transformation<RowData>) getInputEdges().get(0).translateToPlan(planner);
   }
 
   private Transformation<ArrowBatch> ordinaryTranspose(
@@ -216,7 +234,7 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
                         ? binaryRowKeySchema(rowType)
                         : ArrowConversion.toBinaryRowKeySchema(rowType, binaryRowKeyColumns))
                     .serializeAsMessage()
-                : arrowSchema,
+                : arrowSchema(),
             config.get(org.apache.flink.configuration.ExecutionOptions.RUNTIME_MODE)
                 == org.apache.flink.api.common.RuntimeExecutionMode.BATCH),
         ArrowBatchTypeInformation.INSTANCE,

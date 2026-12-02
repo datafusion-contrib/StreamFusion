@@ -90,6 +90,11 @@ final class PlanContext implements tech.streamfusion.planner.common.StreamPlanni
     return scan.keyedStateUnsupportedReason();
   }
 
+  @Override
+  public boolean usesExactlyOnceCheckpoints() {
+    return scan.usesExactlyOnceCheckpoints();
+  }
+
   /** Counts one host node replaced by a native one. */
   void substituted() {
     scan.countSubstitution();

@@ -49,6 +49,16 @@ public interface NativePlannerExtension {
 
   @FunctionalInterface
   interface BatchSink {
+    /** Selects the input after removing any traits supplied by this connector itself. */
+    default org.apache.calcite.rel.RelNode input(org.apache.calcite.rel.RelNode original) {
+      return original;
+    }
+
+    /** Whether the writer can accept input without a sort that groups only partition keys. */
+    default boolean acceptsUnsortedPartitions() {
+      return false;
+    }
+
     org.apache.flink.api.dag.Transformation<?> translate(
         org.apache.flink.table.planner.delegation.PlannerBase planner,
         org.apache.flink.api.dag.Transformation<tech.streamfusion.operator.ArrowBatch> input,

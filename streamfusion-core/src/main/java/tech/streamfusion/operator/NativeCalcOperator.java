@@ -198,6 +198,10 @@ public class NativeCalcOperator extends FlinkStreamOperator<ArrowBatch>
     super.processWatermark(mark);
   }
 
+  protected boolean preserveRowKinds() {
+    return true;
+  }
+
   @Override
   public void processElement(StreamRecord<ArrowBatch> element) throws Exception {
     ColumnarRecordMetrics.countIngested(getMetricGroup(), element.getValue().rowCount());
@@ -205,7 +209,8 @@ public class NativeCalcOperator extends FlinkStreamOperator<ArrowBatch>
     // appends OVER-frame constants there). The projection does not change the batch's routing, so
     // retain the key group used by the downstream keyed operator's Flink state-key context.
     int keyGroup = element.getValue().keyGroup();
-    VectorSchemaRoot in = element.getValue().root();
+    VectorSchemaRoot root = element.getValue().root();
+    VectorSchemaRoot in = preserveRowKinds() ? root : RowDataArrowConverter.withoutRowKinds(root);
     // A complete JVM Calc has no Rust expressions left to execute. Read its borrowed input and
     // write flat Arrow results here, avoiding the C Data round trip and nullable struct envelope.
     int directCalc = directPrimitiveCalc >= 0 ? directPrimitiveCalc : directRowCalc;

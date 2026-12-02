@@ -13,6 +13,7 @@ import org.apache.flink.table.planner.plan.nodes.exec.utils.ExecNodeUtil;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
+import tech.streamfusion.operator.NativeBoundedProjectionCalcOperator;
 import tech.streamfusion.operator.NativeCalcOperator;
 import tech.streamfusion.operator.NativeUdf;
 
@@ -35,14 +36,21 @@ public class CommonCalcExecNode extends ExecNodeBase<ArrowBatch>
   private final int conditionRoot;
   private final String[] outputNames;
   private final NativeUdf.Binding udfBinding;
+  private final boolean dropRowKind;
 
   public CommonCalcExecNode(
       ReadableConfig tableConfig, InputProperty inputProperty, String description, CalcSpec spec) {
+    this(tableConfig, inputProperty, description, spec, false);
+  }
+
+  public CommonCalcExecNode(
+      ReadableConfig tableConfig, InputProperty inputProperty, String description, CalcSpec spec,
+      boolean dropRowKind) {
     this(tableConfig, inputProperty, spec.outputType(), description,
         spec.expression().kinds(), spec.expression().payload(), spec.expression().childCounts(),
         spec.expression().longs(), spec.expression().doubles(), spec.expression().strings(),
         spec.expression().projectionRoots(), spec.expression().conditionRoot(),
-        spec.expression().outputNames(), spec.expression().udfBinding());
+        spec.expression().outputNames(), spec.expression().udfBinding(), dropRowKind);
   }
 
   public CommonCalcExecNode(
@@ -60,6 +68,26 @@ public class CommonCalcExecNode extends ExecNodeBase<ArrowBatch>
       int conditionRoot,
       String[] outputNames,
       NativeUdf.Binding udfBinding) {
+    this(tableConfig, inputProperty, outputType, description, kinds, payload, childCounts, longs,
+        doubles, strings, projectionRoots, conditionRoot, outputNames, udfBinding, false);
+  }
+
+  private CommonCalcExecNode(
+      ReadableConfig tableConfig,
+      InputProperty inputProperty,
+      RowType outputType,
+      String description,
+      int[] kinds,
+      int[] payload,
+      int[] childCounts,
+      long[] longs,
+      double[] doubles,
+      String[] strings,
+      int[] projectionRoots,
+      int conditionRoot,
+      String[] outputNames,
+      NativeUdf.Binding udfBinding,
+      boolean dropRowKind) {
     super(
         ExecNodeContext.newNodeId(),
         new ExecNodeContext("stream-exec-native-calc_1"),
@@ -77,6 +105,7 @@ public class CommonCalcExecNode extends ExecNodeBase<ArrowBatch>
     this.conditionRoot = conditionRoot;
     this.outputNames = outputNames;
     this.udfBinding = udfBinding;
+    this.dropRowKind = dropRowKind;
   }
 
   @Override
@@ -113,6 +142,10 @@ public class CommonCalcExecNode extends ExecNodeBase<ArrowBatch>
       int[] kinds, int[] payload, int[] childCounts, long[] longs, double[] doubles,
       String[] strings, int[] projectionRoots, int conditionRoot, String[] outputNames,
       NativeUdf.Binding udfBinding) {
+    if (dropRowKind) {
+      return new NativeBoundedProjectionCalcOperator(kinds, payload, childCounts, longs, doubles,
+          strings, projectionRoots, conditionRoot, outputNames, udfBinding);
+    }
     return new NativeCalcOperator(kinds, payload, childCounts, longs, doubles, strings,
         projectionRoots, conditionRoot, outputNames, udfBinding);
   }

@@ -28,7 +28,21 @@ public final class NativePlannerExtensions {
   }
 
   public static NativePlannerExtensions load(ClassLoader loader) {
-    return load(ServiceLoader.load(NativePlannerExtension.class, loader).iterator());
+    return load(ServiceLoader.load(NativePlannerExtension.class, providerLoader(loader)).iterator());
+  }
+
+  private static ClassLoader providerLoader(ClassLoader loader) {
+    // In a packaged Flink installation the isolated planner owns its own copy of this SPI.
+    // Embedded planners can still discover providers from a compatible application loader.
+    if (loader != null) {
+      try {
+        if (Class.forName(NativePlannerExtension.class.getName(), false, loader)
+            == NativePlannerExtension.class) return loader;
+      } catch (ClassNotFoundException ignored) {
+        // The application loader cannot see the planner SPI.
+      }
+    }
+    return NativePlannerExtension.class.getClassLoader();
   }
 
   static NativePlannerExtensions load(Iterator<NativePlannerExtension> providers) {

@@ -654,6 +654,33 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  maxcompute-tests:
+    needs: [native-build, maven-dependencies]
+    name: MaxCompute (Flink 1.18, JDK 17, ${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [stock, native-upstream, adapter]
+    env:
+      MAVEN_ARGS: -o
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: ./.github/actions/maven-cache
+        with:
+          jdk: '17'
+      - uses: actions/download-artifact@v5
+        with:
+          name: test-native-${{ github.sha }}
+          path: native/target/debug
+      - name: Run the MaxCompute emulator suite
+        run: python3 bin/odps-suite.py --reuse-native --mode ${{ matrix.mode }}
+
   image-integration:
     needs: maven-dependencies
     name: Image integration (Flink ${{ matrix.line }})
@@ -701,8 +728,10 @@ jobs:
         env:
           FLINK_LINE: ${{ matrix.line }}
         run: |
-          bin/build-release.sh --host-only --flink-line "$FLINK_LINE"
-          bin/check-artifacts.sh --host-only --flink-line "$FLINK_LINE"
+          set --
+          if [ "$FLINK_LINE" = 1.18 ]; then set -- --with-odps; fi
+          bin/build-release.sh --host-only --flink-line "$FLINK_LINE" "$@"
+          bin/check-artifacts.sh --host-only --flink-line "$FLINK_LINE" "$@"
           bin/build-flink-image.sh --flink-line "$FLINK_LINE" --tag streamfusion-flink:image-it --load --skip-release-build
 
       - name: Run Fluss SQL correctness checks
@@ -740,7 +769,7 @@ jobs:
 
       - name: Package qualified Flink 1.18 payloads
         if: matrix.line == '1.18'
-        run: bin/package-release.sh --flink-line 1.18
+        run: bin/package-release.sh --flink-line 1.18 --with-odps
 
       - name: Execute the packaged loader and mixed-line identity tests
         if: matrix.line == '1.18'

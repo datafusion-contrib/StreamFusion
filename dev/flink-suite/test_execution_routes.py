@@ -47,11 +47,15 @@ class RuntimeRoutesTest(unittest.TestCase):
                 self.assertEqual(expected, self.classify({'job': self.job(classes, work)}))
 
     def test_bounded_work_requires_matching_admitted_batch_operators(self):
-        for name in ('NativeCalcOperator', 'NativeBatchSortOperator', 'NativeBatchAggregateOperator'):
+        for name, work_kind in (
+                ('NativeCalcOperator', 'NativeCalcOperator'),
+                ('NativeBoundedProjectionCalcOperator', 'NativeCalcOperator'),
+                ('NativeBatchSortOperator', 'NativeBatchSortOperator'),
+                ('NativeBatchAggregateOperator', 'NativeBatchAggregateOperator')):
             classes = [self.SOURCE, 'tech.streamfusion.operator.RowDataToArrowOperator',
                        'tech.streamfusion.operator.' + name,
                        'tech.streamfusion.operator.ArrowToRowDataOperator', self.SINK]
-            job = self.job(classes, {name: 3})
+            job = self.job(classes, {work_kind: 3})
             job['graph']['job_type'] = 'BATCH'
             with self.subTest(operator=name):
                 self.assertEqual('native', self.classify({'batch': job}))

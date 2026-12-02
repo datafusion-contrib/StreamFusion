@@ -5,14 +5,16 @@ set -eu
 host_only=false
 linux_only=false
 flink_line=2.2
+with_odps=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --host-only) host_only=true; shift ;;
     --linux-only) linux_only=true; shift ;;
+    --with-odps) with_odps=true; shift ;;
     --flink-line)
       if [ "$#" -lt 2 ]; then echo "--flink-line requires 2.2 or 1.18" >&2; exit 64; fi
       flink_line=$2; shift 2 ;;
-    *) echo "usage: $0 [--host-only | --linux-only] [--flink-line 2.2|1.18]" >&2; exit 64 ;;
+    *) echo "usage: $0 [--host-only | --linux-only] [--flink-line 2.2|1.18] [--with-odps]" >&2; exit 64 ;;
   esac
 done
 if [ "$host_only" = true ] && [ "$linux_only" = true ]; then
@@ -25,6 +27,13 @@ case "$flink_line" in
   1.18) maven_profiles=dist,universal,release,paimon,hudi,flink-1.18 ;;
   *) echo "unsupported Flink line: $flink_line" >&2; exit 64 ;;
 esac
+if [ "$with_odps" = true ]; then
+  if [ "$flink_line" != 1.18 ]; then
+    echo "--with-odps requires --flink-line 1.18" >&2
+    exit 64
+  fi
+  maven_profiles="$maven_profiles,odps"
+fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(cd "$script_dir/.." && pwd)

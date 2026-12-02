@@ -23,38 +23,41 @@ import tech.streamfusion.operator.WatermarkExpression;
  * out-of-orderness ({@code rt} or {@code rt - INTERVAL const}, with a day-time or year-month
  * interval) where the rowtime read from the scan is either a physical timestamp column or {@code
  * TO_TIMESTAMP_LTZ(bigintCol, 3)} (a computed rowtime over epoch millis — the common Kafka-table
- * idiom), periodic emit, no alignment. Flink pushes the table's {@code WATERMARK} clause into a
+ * idiom). Flink pushes the table's {@code WATERMARK} clause into a
  * scan whose connector supports watermark push-down (as Kafka does), so no separate assigner node
  * exists in the plan — whichever operator replaces the scan must regenerate the watermarks or the
  * query never fires its event-time timers. {@link #UNSUPPORTED} marks a watermarked scan outside
- * the reproducible shapes (any other computed rowtime, on-event emit, alignment); the caller must
- * then leave the whole scan on the host.
+ * the reproducible shapes; the caller must then leave the whole scan on the host.
  */
 final class ScanWatermarkSpec {
 
   /** Watermarked, but not in a shape the native source reproduces — leave the scan on the host. */
-  static final ScanWatermarkSpec UNSUPPORTED = new ScanWatermarkSpec(-1, null, null, 0);
+  static final ScanWatermarkSpec UNSUPPORTED = new ScanWatermarkSpec(-1, null, null, 0, false);
 
   final int rowtimeIndex;
   final String rowtimeFieldName;
   final WatermarkExpression expression;
   final long idleTimeoutMillis;
+  final boolean emitOnEvent;
 
   private ScanWatermarkSpec(
       int rowtimeIndex,
       String rowtimeFieldName,
       WatermarkExpression expression,
-      long idleTimeoutMillis) {
+      long idleTimeoutMillis,
+      boolean emitOnEvent) {
     this.rowtimeIndex = rowtimeIndex;
     this.rowtimeFieldName = rowtimeFieldName;
     this.expression = expression;
     this.idleTimeoutMillis = idleTimeoutMillis;
+    this.emitOnEvent = emitOnEvent;
   }
 
   /** This spec with the rowtime column re-indexed for a projected output type. */
   ScanWatermarkSpec withRowtimeIndex(int index) {
     return new ScanWatermarkSpec(
-        index, rowtimeFieldName, expression.remapInput(rowtimeIndex, index), idleTimeoutMillis);
+        index, rowtimeFieldName, expression.remapInput(rowtimeIndex, index), idleTimeoutMillis,
+        emitOnEvent);
   }
 
   /**
@@ -62,6 +65,10 @@ final class ScanWatermarkSpec {
    * declares one the native source can't reproduce, else the parsed spec.
    */
   static ScanWatermarkSpec of(StreamPhysicalTableSourceScan scan) {
+    return of(scan, false);
+  }
+
+  static ScanWatermarkSpec of(StreamPhysicalTableSourceScan scan, boolean supportsAdvancedWatermarks) {
     TableSourceTable table = scan.getTable().unwrap(TableSourceTable.class);
     if (table == null) {
       return null;
@@ -92,10 +99,17 @@ final class ScanWatermarkSpec {
       rowtimeFromExpr = index;
     }
     Map<String, String> options = FilesystemTables.options(scan);
-    // On-event emit would need a watermark between rows of one Arrow batch; alignment needs the
-    // strategy's alignment params mirrored — both decline rather than approximate.
-    if ("on-event".equalsIgnoreCase(options.get("scan.watermark.emit.strategy"))
-        || options.containsKey("scan.watermark.alignment.group")) {
+    if (options == null) return UNSUPPORTED;
+    var hint = scan.getHints().stream()
+        .filter(option -> "OPTIONS".equalsIgnoreCase(option.hintName))
+        .findFirst();
+    if (hint.isPresent()) {
+      options = new java.util.HashMap<>(options);
+      options.putAll(hint.get().kvOptions);
+    }
+    boolean emitOnEvent = "on-event".equalsIgnoreCase(options.get("scan.watermark.emit.strategy"));
+    if (!supportsAdvancedWatermarks
+        && (emitOnEvent || options.containsKey("scan.watermark.alignment.group"))) {
       return UNSUPPORTED;
     }
     RexNode term = rowtimeOperand(pushed.getWatermarkExpr());
@@ -129,7 +143,8 @@ final class ScanWatermarkSpec {
         rowtimeIndex,
         scan.getRowType().getFieldNames().get(rowtimeIndex),
         expression,
-        idleTimeoutMillis(scan, options));
+        idleTimeoutMillis(scan, options),
+        emitOnEvent);
   }
 
   /**

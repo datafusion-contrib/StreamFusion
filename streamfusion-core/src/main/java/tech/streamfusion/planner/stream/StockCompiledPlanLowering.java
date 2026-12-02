@@ -71,7 +71,7 @@ import tech.streamfusion.planner.HostStringInputs;
 import tech.streamfusion.planner.JsonStringIdentity;
 import tech.streamfusion.planner.NativeCalcExecNode;
 import tech.streamfusion.planner.NativeConfig;
-import tech.streamfusion.planner.NativePlannerExtension;
+import tech.streamfusion.planner.NativePlannerExtensions;
 import tech.streamfusion.planner.NativeShareExecNode;
 import tech.streamfusion.planner.RowDataToArrowExecNode;
 import tech.streamfusion.planner.common.CalcSpec;
@@ -590,6 +590,7 @@ final class StockCompiledPlanLowering {
   static boolean canBindOrdinary(SqlPlanOrigins.RuntimeGraph graph, ClassLoader loader) {
     Set<ExecNode<?>> nodes = Collections.newSetFromMap(new IdentityHashMap<>());
     collectOrdinaryNodes(graph.getRootNodes(), nodes);
+    var extensions = NativePlannerExtensions.load(loader).extensions();
     for (ExecNode<?> node : nodes) {
       if (needsBinaryRowKeyTemplate(node)
           || needsStringTemplate(node, graph)
@@ -602,13 +603,11 @@ final class StockCompiledPlanLowering {
       if (!graph.originals.containsKey(node)) return false;
       if (graph.originals.get(node) instanceof StreamExecTableSourceScan
           && node.getInputEdges().isEmpty()
-          && ServiceLoader.load(NativePlannerExtension.class, loader).stream()
-              .map(ServiceLoader.Provider::get)
+          && extensions.stream()
               .anyMatch(extension -> extension.preservesStockSourceState(node))) continue;
       if (graph.originals.get(node) instanceof StreamExecSink
           && node.getInputEdges().size() == 1
-          && ServiceLoader.load(NativePlannerExtension.class, loader).stream()
-              .map(ServiceLoader.Provider::get)
+          && extensions.stream()
               .anyMatch(extension -> extension.preservesStockSinkState(node))) continue;
       if (node.getClass().getName().startsWith("tech.streamfusion.")
           && !(node instanceof NativeDeduplicateExecNode
@@ -650,10 +649,7 @@ final class StockCompiledPlanLowering {
       SqlPlanOrigins.RuntimeGraph graph, ClassLoader loader) {
     Set<ExecNode<?>> nodes = Collections.newSetFromMap(new IdentityHashMap<>());
     collectOrdinaryNodes(graph.getRootNodes(), nodes);
-    var extensions =
-        ServiceLoader.load(NativePlannerExtension.class, loader).stream()
-            .map(ServiceLoader.Provider::get)
-            .collect(java.util.stream.Collectors.toList());
+    var extensions = NativePlannerExtensions.load(loader).extensions();
     for (ExecNode<?> node : nodes) {
       if (ordinaryHelper(node) || !node.getClass().getName().startsWith("tech.streamfusion."))
         continue;
@@ -3751,8 +3747,7 @@ final class StockCompiledPlanLowering {
     Configuration config = new Configuration(planner.getTableConfig().getConfiguration());
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
     for (var extension :
-        ServiceLoader.load(
-            NativePlannerExtension.class, planner.getFlinkContext().getClassLoader())) {
+        NativePlannerExtensions.load(planner.getFlinkContext().getClassLoader()).extensions()) {
       var sink = extension.lowerCompiledSink(physical, config, mode);
       if (sink == null) continue;
       connect(
@@ -3955,8 +3950,7 @@ final class StockCompiledPlanLowering {
     Configuration config = new Configuration(planner.getTableConfig().getConfiguration());
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
     for (var extension :
-        ServiceLoader.load(
-            NativePlannerExtension.class, planner.getFlinkContext().getClassLoader())) {
+        NativePlannerExtensions.load(planner.getFlinkContext().getClassLoader()).extensions()) {
       var source = extension.lowerCompiledSource(scan, config);
       if (source == null) continue;
       source.setInputEdges(List.of());
@@ -4588,14 +4582,13 @@ final class StockCompiledPlanLowering {
   }
 
   void configureOperators() {
+    var extensions =
+        NativePlannerExtensions.load(planner.getFlinkContext().getClassLoader()).extensions();
     bindings.forEach(
         (node, binding) -> {
           Transformation<?> transformation = ((ExecNodeBase<?>) node).getTransformation();
           if (node instanceof StreamExecSink
-              || ServiceLoader.load(
-                      NativePlannerExtension.class, planner.getFlinkContext().getClassLoader())
-                  .stream()
-                  .map(ServiceLoader.Provider::get)
+              || extensions.stream()
                   .anyMatch(extension -> extension.preservesStockSinkState(node)))
             transformation.setName(stockTransformations.get(binding.originalId).getName());
           if (binding.uid != null) transformation.setUid(binding.uid);

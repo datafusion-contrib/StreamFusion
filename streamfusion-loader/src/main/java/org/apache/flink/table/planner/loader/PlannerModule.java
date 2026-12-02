@@ -67,7 +67,8 @@ public class PlannerModule {
           "streamfusion-avro",
           "streamfusion-avro-confluent-registry",
           "streamfusion-protobuf",
-          "streamfusion-parquet");
+          "streamfusion-parquet",
+          "streamfusion-odps");
   private static final String STREAMFUSION_PLANNER_FACTORY =
       "tech.streamfusion.planner.StreamFusionPlannerFactory";
 
@@ -75,6 +76,8 @@ public class PlannerModule {
       Stream.concat(
               Arrays.stream(CoreOptions.PARENT_FIRST_LOGGING_PATTERNS),
               Stream.of(
+                  // The vendor connector owns the relocated MaxCompute SDK and Arrow classes.
+                  "flink.connector.odps.",
                   "org.codehaus.janino",
                   "org.codehaus.commons",
                   "org.apache.commons.lang3",

@@ -11,9 +11,9 @@ import unittest
 class PackageReleaseTest(unittest.TestCase):
     def test_output_paths_and_qualified_artifacts(self):
         script = (Path(__file__).resolve().parents[3] / "bin/package-release.sh")
-        for line in ("2.2", "1.18"):
+        for line, with_odps in (("2.2", False), ("1.18", False), ("1.18", True)):
             for relative in (True, False):
-                with self.subTest(line=line, relative=relative), tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(line=line, relative=relative, with_odps=with_odps), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp) / "repository"
                     (root / "bin").mkdir(parents=True)
                     shutil.copy2(script, root / "bin/package-release.sh")
@@ -26,7 +26,7 @@ class PackageReleaseTest(unittest.TestCase):
                     if line == "2.2":
                         modules.extend(["delta", "iceberg", "doris"])
                     else:
-                        modules.append("hudi")
+                        modules.extend(["hudi", "odps"])
                     artifacts = []
                     for module in modules:
                         target = root / f"streamfusion-{module}/target"
@@ -34,7 +34,15 @@ class PackageReleaseTest(unittest.TestCase):
                         classifier = "-runtime" if module == "core" else ""
                         artifact = f"streamfusion-{module}{suffix}-{version}{classifier}.jar"
                         (target / artifact).write_text(module)
-                        artifacts.append(artifact)
+                        if module != "odps" or with_odps:
+                            artifacts.append(artifact)
+                    if line == "1.18":
+                        vendor = root / "vendor/maxcompute-flink-1.18/target"
+                        vendor.mkdir(parents=True)
+                        artifact = "maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar"
+                        (vendor / artifact).write_text("vendor")
+                        if with_odps:
+                            artifacts.append(artifact)
                     mock_bin = Path(tmp) / "mock-bin"
                     mock_bin.mkdir()
                     mvn = mock_bin / "mvn"
@@ -44,11 +52,14 @@ class PackageReleaseTest(unittest.TestCase):
                     destination = Path("output with spaces")
                     if not relative:
                         destination = Path(tmp) / destination
+                    options = ["--with-odps"] if with_odps else []
                     result = subprocess.run(
-                        [str(root / "bin/package-release.sh"), "--flink-line", line, str(destination)],
-                        cwd=tmp, env=env, text=True, capture_output=True, check=True,
+                        [str(root / "bin/package-release.sh"), "--flink-line", line, *options, str(destination)],
+                        cwd=tmp, env=env, text=True, capture_output=True,
                     )
-                    bundle = f"streamfusion{suffix}-{version}"
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    bundle_suffix = "-with-odps" if with_odps else ""
+                    bundle = f"streamfusion{suffix}-{version}{bundle_suffix}"
                     archive = Path(tmp) / destination / f"{bundle}-bin.tar.gz"
                     self.assertEqual(archive.resolve(), Path(result.stdout.strip()).resolve())
                     with tarfile.open(archive) as packed:
