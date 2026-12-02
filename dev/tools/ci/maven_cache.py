@@ -81,44 +81,54 @@ def metadata(key, jdk):
     return {"key": key, "jdk": jdk, "recipes": recipes(jdk)}
 
 
-def graph_artifacts(node):
+def graph_artifacts(node, vendored_modules):
     result = set()
-    if node["groupId"] != "tech.streamfusion":
+    project = (node["groupId"], node["artifactId"], node["version"])
+    if project[0] != "tech.streamfusion" and project not in vendored_modules:
         kind = node["type"]
         classifier = node.get("classifier", "")
         if kind == "test-jar":
             kind, classifier = "jar", classifier or "tests"
         elif kind in ("bundle", "maven-plugin"):
             kind = "jar"
-        coordinate = (node["groupId"], node["artifactId"], node["version"], kind, classifier)
-        result.add(coordinate)
+        result.add((*project, kind, classifier))
     for child in node.get("children", []):
-        result.update(graph_artifacts(child))
+        result.update(graph_artifacts(child, vendored_modules))
     return result
+
+
+def graph_paths(recipe):
+    yield ROOT / "target/ci-maven-graph.json"
+    yield ROOT / "dev/flink-suite/agent/target/ci-maven-graph.json"
+    yield from ROOT.glob("streamfusion-*/target/ci-maven-graph.json")
+    yield from ROOT.glob("vendor/*/target/ci-maven-graph.json")
+    if "--pom" in recipe:
+        pom = ROOT / recipe[recipe.index("--pom") + 1]
+        yield pom.parent / "target/ci-maven-graph.json"
 
 
 def complete_graph(repository, recipe):
     # go-offline traverses original POMs; compilation uses Maven's mediated graph.
     # Resolve that graph too, without building/installing our reactor artifacts.
-    paths = [ROOT / "target/ci-maven-graph.json", ROOT / "dev/flink-suite/agent/target/ci-maven-graph.json"]
-    paths.extend(ROOT.glob("streamfusion-*/target/ci-maven-graph.json"))
-    if "--pom" in recipe:
-        paths.append((ROOT / recipe[recipe.index("--pom") + 1]).parent / "target/ci-maven-graph.json")
-    for path in paths:
+    for path in set(graph_paths(recipe)):
         path.unlink(missing_ok=True)
     subprocess.run([sys.executable, str(ROOT / "bin/ci-maven-dependencies.py"),
                     "--repository", str(repository),
                     *(value for value in recipe if value != "--model-only"), "--graph"],
                    cwd=ROOT, check=True)
-    paths = [ROOT / "target/ci-maven-graph.json", ROOT / "dev/flink-suite/agent/target/ci-maven-graph.json"]
-    paths.extend(ROOT.glob("streamfusion-*/target/ci-maven-graph.json"))
-    if "--pom" in recipe:
-        paths.append((ROOT / recipe[recipe.index("--pom") + 1]).parent / "target/ci-maven-graph.json")
-    artifacts = set()
-    for path in paths:
+    graphs = {}
+    for path in set(graph_paths(recipe)):
         if path.exists():
-            artifacts.update(graph_artifacts(json.loads(path.read_text())))
+            graphs[path] = json.loads(path.read_text())
             path.unlink()
+    vendored_modules = {
+        (node["groupId"], node["artifactId"], node["version"])
+        for path, node in graphs.items()
+        if path.is_relative_to(ROOT / "vendor")
+    }
+    artifacts = set()
+    for graph in graphs.values():
+        artifacts.update(graph_artifacts(graph, vendored_modules))
     if not artifacts:
         raise ValueError("Maven produced no external dependency graph")
     missing, missing_paths = [], []

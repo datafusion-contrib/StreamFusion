@@ -67,6 +67,41 @@ class MavenCacheTest(unittest.TestCase):
                              calls[1][calls[1].index('--artifact'):])
             self.assertFalse(graph.exists())
 
+    def test_vendored_reactor_keeps_sdk_dependencies_and_builds_its_own_classifier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            graph = root / 'target/ci-maven-graph.json'
+            vendor_graph = root / 'vendor/maxcompute-flink-1.18/target/ci-maven-graph.json'
+            repository = root / 'm2'
+            vendor = {'groupId': 'tech.streamfusion.vendor', 'artifactId': 'maxcompute-connector',
+                      'version': '1.0.1-1.18-streamfusion', 'type': 'jar'}
+            sdk = {'groupId': 'com.aliyun.odps', 'artifactId': 'odps-sdk-core',
+                   'version': '0.61.2-public', 'type': 'jar'}
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append(command)
+                if '--graph' in command:
+                    graph.parent.mkdir(parents=True)
+                    graph.write_text(json.dumps({
+                        'groupId': 'tech.streamfusion', 'artifactId': 'streamfusion-odps',
+                        'version': '1', 'type': 'jar', 'children': [{**vendor, 'classifier': 'shaded'}]}))
+                    vendor_graph.parent.mkdir(parents=True)
+                    vendor_graph.write_text(json.dumps({**vendor, 'children': [sdk]}))
+                else:
+                    artifact = (repository / 'com/aliyun/odps/odps-sdk-core/0.61.2-public'
+                                / 'odps-sdk-core-0.61.2-public.jar')
+                    artifact.parent.mkdir(parents=True)
+                    artifact.touch()
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.object(cache, 'ROOT', root), patch.object(cache.subprocess, 'run', run):
+                cache.complete_graph(repository, ['--profile', 'flink-1.18,odps', '--also-make'])
+            self.assertEqual(2, len(calls))
+            self.assertEqual(['--artifact', 'com.aliyun.odps:odps-sdk-core:0.61.2-public:jar'],
+                             calls[1][calls[1].index('--artifact'):])
+            self.assertFalse(vendor_graph.exists())
+
     def test_standalone_fixture_graph_preserves_mediated_exclusions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

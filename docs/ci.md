@@ -56,6 +56,10 @@ can traverse original POMs without downloading the versions chosen for actual co
 an older compatible cache, but only publish the new key after every resolution succeeds.
 Failed preparation removes its completion marker; it cannot publish an incomplete repository.
 
+For the Flink 1.18 MaxCompute profile, dependency preparation reads the vendored module's
+mediated graph as well as the adapter's graph. It caches released SDK and plugin dependencies.
+The selected Maven reactor builds the vendored module's shaded classifier during the build.
+
 Each producer also uploads a checksum-protected, immutable repository artifact for the current
 campaign. Consumers download that artifact rather than racing to fill independent Maven caches
 or relying on a cache entry surviving eviction throughout the long matrix. Restore checks the
