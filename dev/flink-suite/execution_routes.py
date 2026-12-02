@@ -63,6 +63,11 @@ SINK_OPERATORS = {
     'org.apache.flink.table.runtime.operators.sink.SinkOperator',
 }
 ALIASED_FILTER_OPERATOR = 'tech.streamfusion.operator.NativeAliasedFilterOperator'
+BOUNDED_PROJECTION_CALC = 'tech.streamfusion.operator.NativeBoundedProjectionCalcOperator'
+OPERATOR_WORK_KINDS = {
+    ALIASED_FILTER_OPERATOR: 'NativeFilterOperator',
+    BOUNDED_PROJECTION_CALC: 'NativeCalcOperator',
+}
 NATIVE_OPERATORS = {
     'tech.streamfusion.operator.' + name for name in (
         'NativeBatchSortOperator', 'NativeBatchAggregateOperator', 'NativeBatchJoinOperator',
@@ -74,12 +79,12 @@ NATIVE_OPERATORS = {
         'NativeColumnarTableFunctionOperator', 'NativeColumnarBuiltinTableFunctionOperator',
         'NativeColumnarUpdatingJoinOperator', 'NativeColumnarTopNOperator',
         'NativeColumnarGlobalWindowAggregateOperator')
-} | {ALIASED_FILTER_OPERATOR}
+} | set(OPERATOR_WORK_KINDS)
 BATCH_NATIVE_OPERATORS = {
     'tech.streamfusion.operator.' + name for name in (
         'NativeCalcOperator', 'NativeFilterOperator', 'NativeBatchSortOperator',
         'NativeBatchAggregateOperator', 'NativeBatchJoinOperator')
-}
+} | {BOUNDED_PROJECTION_CALC}
 BOUNDARY_OPERATORS = SOURCE_OPERATORS | SINK_OPERATORS | {
     'tech.streamfusion.operator.RowDataToArrowOperator',
     'tech.streamfusion.operator.ArrowToRowDataOperator',
@@ -226,10 +231,7 @@ def job_route(result, row=None):
     if not host <= host_classes:
         return 'unclassified'
     work = result.get('native_work', {})
-    expected = {
-        'NativeFilterOperator' if name == ALIASED_FILTER_OPERATOR else name.rsplit('.', 1)[1]
-        for name in native
-    }
+    expected = {OPERATOR_WORK_KINDS.get(name, name.rsplit('.', 1)[1]) for name in native}
     if confirmed_failure:
         if (not set(work) <= expected
                 or graph['job_type'] == 'BATCH' and not native <= BATCH_NATIVE_OPERATORS):

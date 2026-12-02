@@ -35,6 +35,7 @@ tech.streamfusion.operator.NativeBatchLimitOperator	batch-execution	batch	deploy
 tech.streamfusion.operator.NativeBatchSortOperator	sort	batch	deployment-serialization
 tech.streamfusion.operator.NativeBatchWindowOperator	window	batch	deployment-serialization
 tech.streamfusion.operator.NativeBoundedBatchOperator	batch-execution	batch	deployment-serialization
+tech.streamfusion.operator.NativeBoundedProjectionCalcOperator	calc	batch	deployment-serialization
 tech.streamfusion.operator.NativeBuiltinFunctions	functions	shared	implementation
 tech.streamfusion.operator.NativeBytesDecodeOperator	columnar-transport	shared	deployment-serialization
 tech.streamfusion.operator.NativeCalcOperator	calc	shared	deployment-serialization
@@ -68,6 +69,7 @@ tech.streamfusion.operator.NativeColumnarWatermarkAssignerOperator	stream-lifecy
 tech.streamfusion.operator.NativeColumnarWindowAggregateOperator	window	stream	deployment-serialization
 tech.streamfusion.operator.NativeColumnarWindowRankOperator	window	stream	deployment-serialization
 tech.streamfusion.operator.NativeConstraintEnforcer	sink	shared	deployment-serialization
+tech.streamfusion.operator.NativeDropNullConstraintEnforcer	sink	shared	deployment-serialization
 tech.streamfusion.operator.NativeExpandOperator	expand	shared	deployment-serialization
 tech.streamfusion.operator.NativeFileBulkWriterFactory	source-sink	shared	deployment-serialization
 tech.streamfusion.operator.NativeFileRollingPolicy	source-sink	shared	deployment-serialization

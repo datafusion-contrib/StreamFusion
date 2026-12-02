@@ -238,6 +238,7 @@ public final class NativeExecution {
     Class<?> type = operator.getClass();
     return type.getName().equals("tech.streamfusion.operator.NativeAliasedFilterOperator")
             || type.getName().equals("tech.streamfusion.operator.AdaptiveTextCalcOperator")
+            || type.getName().equals("tech.streamfusion.operator.NativeBoundedProjectionCalcOperator")
         ? type.getSuperclass().getSimpleName()
         : type.getSimpleName();
   }

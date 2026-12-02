@@ -528,6 +528,8 @@ without an explicit execution contract. Opening an operator or observing an empt
 no work. Bindings are removed when the invocation finishes, so later callbacks from an already
 bound operator cannot credit a subsequent test. This retains the suite's serial-invocation
 requirement and existing instrumented-operator coverage; an empty map is not proof of fallback.
+The bounded projection variant retains its deployed class in each recorded job graph and
+counts completed input rows as native Calc work.
 
 The inventory's `execution_contracts` entries link each written witness filename (`record_id`)
 and its test/fixture selector to the inventory's exact invocation UUID. The legacy four-field
