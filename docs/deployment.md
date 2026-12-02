@@ -180,7 +180,7 @@ immutable append and admitted MOR upsert writes reuse the separate Parquet modul
 The MOR writer does not require the separate Rust MOR reader or a Hudi native DSO.
 See [Hudi](connectors/hudi.md).
 
-MaxCompute on Flink 1.18.1 and JDK 17 uses the separately built
+MaxCompute on Flink 1.18.1 and JDK 17 uses the optional
 `streamfusion-odps-flink1.18` adapter and the released
 `flink-connector-maxcompute-1.0.0-1.17-shaded.jar`. Install both with the
 matching loader and core in Flink's `lib` directory. The adapter uses core's
@@ -302,6 +302,22 @@ the requested configuration; startup JVM options remain the reliable override in
 
 See [Configuration](configuration.md) for the full `-Dstreamfusion.*` runtime flag surface,
 including off-heap sizing for Arrow batches and native operator state.
+
+## Experimental Flink 1.18 artifacts
+
+Use JDK 17 and opt in to include the MaxCompute adapter in an optimized archive for the current host.
+
+```sh
+bin/build-release.sh --host-only --flink-line 1.18 --with-odps
+bin/check-artifacts.sh --host-only --flink-line 1.18 --with-odps
+bin/package-release.sh --flink-line 1.18 --with-odps
+```
+
+The `-with-odps-bin.tar.gz` archive contains the StreamFusion adapter. Install the released
+shaded MaxCompute connector alongside the StreamFusion payloads.
+[MaxCompute connector download](https://repo.maven.apache.org/maven2/com/aliyun/odps/flink-connector-maxcompute/1.0.0-1.17/)
+
+Image CI applies these checks and archives the Flink 1.18 Linux x86-64 build.
 
 ## Experimental Flink 1.18 images
 

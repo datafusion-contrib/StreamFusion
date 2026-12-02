@@ -5,15 +5,23 @@ and JDK 17. It uses the shaded Maven Central release
 `com.aliyun.odps:flink-connector-maxcompute:1.0.0-1.17:shaded`, including its Java Storage API.
 MaxCompute publishes a connector for Flink 1.17 and the adapter runs that artifact on 1.18.1.
 
-Build with `mvn -Pflink-1.18,odps -pl streamfusion-odps -am package -DskipTests`. Install the
-adapter, stock MaxCompute connector and matching StreamFusion loader and core in Flink's
-`lib` directory. The loader discovers the adapter from its JAR manifest and shares the
-shaded SDK classes in the stock connector JAR. The adapter uses core's native library.
+Build the standalone adapter with `mvn -Pflink-1.18,odps -pl streamfusion-odps -am package -DskipTests`
+or include it in an optimized Flink 1.18 archive.
+[Archive build instructions](../deployment.md#experimental-flink-118-artifacts)
+
+Install the adapter, stock MaxCompute connector and matching StreamFusion loader and core
+in Flink's `lib` directory. The loader discovers the adapter from its JAR manifest and shares
+the shaded SDK classes in the stock connector JAR. The adapter uses core's native library.
 Enable StreamFusion as usual and continue using `'connector' = 'maxcompute'` or the
 MaxCompute catalog in SQL.
 `-Dstreamfusion.odps.enabled=false` selects stock MaxCompute source and sink perimeters.
 The emulator tests run catalog-backed batch and streaming SQL with per-statement
 `OPTIONS` hints, partition pruning, and native Arrow reads and writes.
+
+The optimized macOS arm64 archive was loaded by the official Flink 1.18.1 distribution
+with the separate MaxCompute connector JAR. Projected Arrow reads fed both Storage
+and coordinated Tunnel append jobs on emulator 1.2.0. Both plans kept Arrow between
+the MaxCompute operators, and both tables returned the expected rows.
 
 ## SQL source
 
@@ -500,6 +508,12 @@ mvn -Pflink-1.18,odps,bench -pl streamfusion-odps -am test \
   -Dtest=OdpsLiveSqlIT -Dsurefire.failIfNoSpecifiedTests=false \
   -Dmaxcompute.e2e.allow-write=true
 ```
+
+The full run reports 16 invocations in
+`streamfusion-odps/target/surefire-reports/TEST-tech.streamfusion.odps.OdpsLiveSqlIT.xml`.
+For an append-first run, use `-Dtest=OdpsLiveSqlIT#projectedAppendRoundTrip` for its four
+stock/native Storage and Tunnel cases. Record the tested commit and invocation outcomes
+when sharing results from the test project.
 
 Local verification checked the opt-in and passed all four append cases against
 the pinned emulator. Both real-time upsert cases reached the Storage API and

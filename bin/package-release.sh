@@ -3,31 +3,42 @@
 set -eu
 
 flink_line=2.2
+with_odps=false
 output_dir=
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --with-odps) with_odps=true; shift ;;
     --flink-line)
       if [ "$#" -lt 2 ]; then echo "--flink-line requires 2.2 or 1.18" >&2; exit 64; fi
       flink_line=$2; shift 2 ;;
-    --*) echo "usage: $0 [--flink-line 2.2|1.18] [output-directory]" >&2; exit 64 ;;
+    --*) echo "usage: $0 [--flink-line 2.2|1.18] [--with-odps] [output-directory]" >&2; exit 64 ;;
     *)
       if [ -n "$output_dir" ]; then echo "only one output directory is allowed" >&2; exit 64; fi
       output_dir=$1; shift ;;
   esac
 done
 artifact_suffix=""
+bundle_suffix=""
 modules="kafka fluss json csv raw avro avro-confluent-registry protobuf parquet orc paimon"
 case "$flink_line" in
   2.2) set --; modules="$modules delta iceberg doris" ;;
   1.18) artifact_suffix=-flink1.18; modules="$modules hudi"; set -- -Pflink-1.18 ;;
   *) echo "unsupported Flink line: $flink_line" >&2; exit 64 ;;
 esac
+if [ "$with_odps" = true ]; then
+  if [ "$flink_line" != 1.18 ]; then
+    echo "--with-odps requires --flink-line 1.18" >&2
+    exit 64
+  fi
+  modules="$modules odps"
+  bundle_suffix=-with-odps
+fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(cd "$script_dir/.." && pwd)
 version=$(cd "$repo_root" && mvn "$@" -q -DforceStdout help:evaluate -Dexpression=project.version)
 output_dir=${output_dir:-"$repo_root/target/release"}
-bundle_name=streamfusion${artifact_suffix}-$version
+bundle_name=streamfusion${artifact_suffix}-$version$bundle_suffix
 stage_dir=$(mktemp -d)
 bundle_dir=$stage_dir/$bundle_name
 
@@ -47,7 +58,7 @@ for suffix in $modules; do
 done
 
 archive=$output_dir/$bundle_name-bin.tar.gz
-(cd "$stage_dir" && COPYFILE_DISABLE=1 tar -czf "$archive" "$bundle_name")
-(cd "$output_dir" && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
+(cd "$stage_dir" && COPYFILE_DISABLE=1 LC_ALL=C tar -czf "$archive" "$bundle_name")
+(cd "$output_dir" && LC_ALL=C shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
 
 printf '%s\n' "$archive"
