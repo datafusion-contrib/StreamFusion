@@ -117,7 +117,9 @@ partition discovery and version windows with the Arrow reader. Before
 acknowledging a switch, the reader closes the old fetcher and drops unread
 batches. SQL parity tests publish a new partition through the emulator
 catalog, verify the projected CDC session for that partition, and checkpoint
-after the switch. After an injected task failure, stock and native Flink
+after the switch. The initial read can wait until the first regular discovery
+tick when the startup scan begins before the reader is ready. After an injected
+task failure, stock and native Flink
 recover the new partition's version cursor and emit the retried change once.
 Both leave the retired partition closed and omit its late writes. Live CDC
 and Delta materialized views still need service qualification. Continuous scans

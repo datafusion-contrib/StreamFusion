@@ -920,6 +920,7 @@ class OdpsSqlIT {
   @ValueSource(booleans = {true, false})
   void latestPartitionSqlRestoresTheNewPartitionWithoutReplayingRetiredRows(boolean nativeRun)
       throws Exception {
+    long discoverySeconds = 30;
     String endpoint = endpoint();
     var odps = client(endpoint);
     String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -942,7 +943,7 @@ class OdpsSqlIT {
                 + options(storage.endpoint(), source) + ",'scan.mode'='from-snapshot',"
                 + "'scan.snapshot-version'='10','scan.incremental.mode'='cdc',"
                 + "'scan.partition.latest'='true','scan.partition.ready-mode'='partition-visible',"
-                + "'continuousDiscoveryInterval'='30 s')");
+                + "'continuousDiscoveryInterval'='" + discoverySeconds + " s')");
         String query = "SELECT id,quantity+1 FROM src";
         String plan = tables.explainSql(query);
         assertEquals(nativeRun, plan.contains("NativeOdpsSource"), plan);
@@ -957,7 +958,12 @@ class OdpsSqlIT {
           tables.toChangelogStream(tables.sqlQuery(query))
               .addSink(new ChangeRecoverySink(source)).name("Observe latest MaxCompute partition");
           job = runtime.executeAsync("Recover latest MaxCompute partition");
-          assertEquals("+I17:11", probe.rows.poll(20, TimeUnit.SECONDS));
+          // The startup scan can finish after the reader becomes ready. The next discovery
+          // tick then plans the first partition window.
+          assertEquals(
+              "+I17:11", probe.rows.poll(discoverySeconds + 15, TimeUnit.SECONDS),
+              () -> "Storage probes=" + storage.probes.get() + ", windows=" + storage.windows
+                  + ", reads=" + storage.dataRequests);
           sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='b')");
           sql(odps, "INSERT INTO " + source + " PARTITION(ds='a') VALUES (17,'late',99)");
           storage.advanceToSecondVersion();
