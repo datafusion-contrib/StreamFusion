@@ -1,0 +1,38 @@
+"""Keep the standalone MaxCompute jobs equivalent to the combined suite."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from dev.tools.suites import odps
+
+
+class OdpsSuiteTest(unittest.TestCase):
+    def test_modes_keep_upstream_and_adapter_coverage(self):
+        for mode, upstream_modes, adapter in (
+            ("stock", ("stock",), False),
+            ("native-upstream", ("native",), False),
+            ("adapter", (), True),
+            ("native", ("native",), True),
+            ("both", ("stock", "native"), True),
+        ):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                classes = ["PinnedUpstreamITCase"]
+                with (
+                    patch("sys.argv", ["odps-suite.py", "--reuse-native", "--mode", mode]),
+                    patch.object(odps, "TARGET", Path(directory)),
+                    patch.object(odps, "prepare_sources", return_value=classes) as prepare,
+                    patch.object(odps, "cached_emulator_image", return_value="digest-pin"),
+                    patch.object(odps, "run_suite") as run,
+                ):
+                    odps.main()
+                self.assertEqual(bool(upstream_modes), prepare.called)
+                run.assert_called_once_with(
+                    False, classes if upstream_modes else [], upstream_modes, "digest-pin",
+                    include_adapter=adapter,
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

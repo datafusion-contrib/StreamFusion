@@ -656,9 +656,13 @@ jobs:
 
   maxcompute-tests:
     needs: [native-build, maven-dependencies]
-    name: MaxCompute (Flink 1.18, JDK 17)
+    name: MaxCompute (Flink 1.18, JDK 17, ${{ matrix.mode }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [stock, native-upstream, adapter]
     env:
       MAVEN_ARGS: -o
     steps:
@@ -674,8 +678,8 @@ jobs:
         with:
           name: test-native-${{ github.sha }}
           path: native/target/debug
-      - name: Run stock and native MaxCompute emulator suites
-        run: python3 bin/odps-suite.py --reuse-native
+      - name: Run the MaxCompute emulator suite
+        run: python3 bin/odps-suite.py --reuse-native --mode ${{ matrix.mode }}
 
   image-integration:
     needs: maven-dependencies

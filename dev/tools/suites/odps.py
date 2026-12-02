@@ -246,12 +246,11 @@ def run_adapter_suite(base, path, image):
     reports = path / "adapter-reports"
     fixture = path / "adapter-fixtures"
     fixture.mkdir()
-    arguments = [arg for arg in base if arg != "-Dnative.build.skip=true"]
-    arguments.extend([
-        "-Dnative.build.skip=true", f"-Dtest={','.join(suites)}",
+    arguments = [
+        *base, f"-Dtest={','.join(suites)}",
         f"-Dodps.test.reports={reports}", f"-Dodps.test.workdir={fixture}",
         f"-Dsf.extraJvmArgs=-Dfile.encoding=UTF-8 -Duser.timezone=UTC -Djava.io.tmpdir={fixture}",
-    ])
+    ]
     process_failed = False
     try:
         with_emulator(lambda endpoint: command(arguments + [f"-Demulator.endpoint={endpoint}"]), image)
@@ -264,9 +263,10 @@ def run_adapter_suite(base, path, image):
     return not process_failed and not failed
 
 
-def run_suite(build_native, classes, modes, image):
+def run_suite(build_native, classes, modes, image, include_adapter):
+    profiles = "flink-1.18,odps,odps-upstream" if modes else "flink-1.18,odps"
     base = [
-        "mvn", "-B", "-ntp", "-Pflink-1.18,odps,odps-upstream", "-pl", "streamfusion-odps", "-am",
+        "mvn", "-B", "-ntp", f"-P{profiles}", "-pl", "streamfusion-odps", "-am",
         "test", "-Dsurefire.failIfNoSpecifiedTests=false", "-Dsf.testForks=1",
     ]
     if not build_native:
@@ -325,12 +325,14 @@ def run_suite(build_native, classes, modes, image):
             print("Stock and StreamFusion did not run the same MaxCompute invocations.", flush=True)
             incomplete = True
         if "native" in modes:
-            # Adapter SQL tests select their own planner for each parity run.
-            incomplete |= not run_adapter_suite(base, path, image)
             nodes = native_nodes(path / "sql-inventory")
             print(f"Native ODPS nodes in successful submitted jobs: {dict(nodes)}.", flush=True)
             incomplete |= not all(nodes[name] > 0 for name in ("NativeOdpsSource", "NativeOdpsSink"))
             incomplete |= not verify_upstream_native_jobs(path / "sql-inventory", results["native"])
+        if include_adapter:
+            # Adapter SQL tests select their own planner for each parity run.
+            adapter_base = base + ["-Dnative.build.skip=true"] if modes and build_native else base
+            incomplete |= not run_adapter_suite(adapter_base, path, image)
     if incomplete:
         raise SystemExit("MaxCompute SQL verification did not pass.")
 
@@ -403,7 +405,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--reuse-native", action="store_true")
-    parser.add_argument("--mode", choices=("stock", "native", "both"), default="both")
+    parser.add_argument(
+        "--mode", choices=("stock", "native", "native-upstream", "adapter", "both"), default="both",
+        help="choose an upstream mode, the adapter suite, or both engines and the adapter suite",
+    )
     parser.add_argument(
         "--emulator-archive", type=Path, metavar="PATH",
         help="use the official pinned MaxCompute emulator release archive on disk",
@@ -416,11 +421,24 @@ def main():
             if args.emulator_archive
             else cached_emulator_image()
         )
-    classes = prepare_sources()
-    print(f"Prepared {len(classes)} upstream MaxCompute integration test classes.", flush=True)
+    modes = {
+        "stock": ("stock",),
+        "native": ("native",),
+        "native-upstream": ("native",),
+        "adapter": (),
+        "both": ("stock", "native"),
+    }[args.mode]
+    if modes or args.prepare_only:
+        classes = prepare_sources()
+        print(f"Prepared {len(classes)} upstream MaxCompute integration test classes.", flush=True)
+    else:
+        classes = []
+        TARGET.mkdir(parents=True, exist_ok=True)
     if not args.prepare_only:
-        modes = ("stock", "native") if args.mode == "both" else (args.mode,)
-        run_suite(not args.reuse_native, classes, modes, image)
+        run_suite(
+            not args.reuse_native, classes, modes, image,
+            include_adapter=args.mode in ("native", "adapter", "both"),
+        )
 
 
 if __name__ == "__main__":
