@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import org.apache.arrow.memory.util.ByteFunctionHelpers;
+import org.apache.arrow.memory.util.hash.MurmurHasher;
 import org.apache.arrow.vector.BaseIntVector;
 import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.FieldVector;
@@ -30,6 +31,9 @@ public final class OdpsTunnelPartitions implements Serializable {
   private static final long serialVersionUID = 1L;
   private static final int REPEATED_KEY_LIMIT = 8;
   private static final int MAX_CACHE_RUN_ROWS = 8;
+  private static final int HASHED_KEY_LIMIT = 64;
+  private static final int HASH_PROBE_LIMIT = 8;
+  private static final MurmurHasher PARTITION_HASHER = new MurmurHasher();
 
   private final String prefix;
   private final String defaultPartition;
@@ -110,27 +114,90 @@ public final class OdpsTunnelPartitions implements Serializable {
       ArrayList<String> names, int row) {
     var keyRows = new int[REPEATED_KEY_LIMIT];
     int keyCount = 1;
-    int missesAtCapacity = 0;
-    while (row < destinations.length && missesAtCapacity < keyRows.length) {
-      int end = partitionRunEnd(columns, row, destinations.length);
+    while (row < destinations.length) {
       int destination = -1;
       for (int i = 0; i < keyCount; i++) {
         int previous = keyRows[i];
         if (samePartition(columns, previous, row)) {
           destination = destinations[previous];
-          missesAtCapacity = 0;
           break;
         }
       }
       if (destination < 0) {
+        if (keyCount == keyRows.length) {
+          return routeHashedKeys(columns, destinations, groups, names, row, keyRows);
+        }
         destination = destinationOf(groups, names, at(columns, row));
-        if (keyCount < keyRows.length) keyRows[keyCount++] = row;
-        else missesAtCapacity++;
+        keyRows[keyCount++] = row;
       }
+      int end = partitionRunEnd(columns, row, destinations.length);
       Arrays.fill(destinations, row, end, destination);
       row = end;
     }
     return row;
+  }
+
+  private int routeHashedKeys(
+      FieldVector[] columns, int[] destinations, HashMap<String, Integer> groups,
+      ArrayList<String> names, int row, int[] knownRows) {
+    // The lookup lives for this batch. Store positions plus one so zero marks a free slot.
+    var keyRows = new int[HASHED_KEY_LIMIT * 2];
+    int keyCount = 0;
+    for (int known : knownRows) {
+      int slot = keySlot(columns, known, keyRows);
+      if (slot >= 0) {
+        keyRows[slot] = known + 1;
+        keyCount++;
+      }
+    }
+    int uncachedRuns = 0;
+    while (row < destinations.length && uncachedRuns < REPEATED_KEY_LIMIT) {
+      int slot = keySlot(columns, row, keyRows);
+      int previous = slot < 0 ? -1 : keyRows[slot] - 1;
+      int destination;
+      if (previous >= 0) {
+        destination = destinations[previous];
+        uncachedRuns = 0;
+      } else {
+        destination = destinationOf(groups, names, at(columns, row));
+        if (slot >= 0 && keyCount < HASHED_KEY_LIMIT) {
+          keyRows[slot] = row + 1;
+          keyCount++;
+          uncachedRuns = 0;
+        } else {
+          uncachedRuns++;
+        }
+      }
+      int end = partitionRunEnd(columns, row, destinations.length);
+      Arrays.fill(destinations, row, end, destination);
+      row = end;
+    }
+    return row;
+  }
+
+  private static int keySlot(FieldVector[] columns, int row, int[] keyRows) {
+    int hash = 1;
+    for (var field : columns) {
+      int valueHash = 0;
+      if (field instanceof BaseVariableWidthVector) {
+        var text = (BaseVariableWidthVector) field;
+        int length = text.getValueLength(row);
+        if (length != 0) {
+          int start = text.getStartOffset(row);
+          valueHash = PARTITION_HASHER.hashCode(text.getDataBuffer(), start, length);
+        }
+      } else if (field instanceof BaseIntVector && !field.isNull(row)) {
+        valueHash = Long.hashCode(((BaseIntVector) field).getValueAsLong(row));
+      }
+      hash = 31 * hash + valueHash;
+    }
+    int mask = keyRows.length - 1;
+    int slot = (hash ^ (hash >>> 16)) & mask;
+    for (int probe = 0; probe < HASH_PROBE_LIMIT; probe++) {
+      if (keyRows[slot] == 0 || samePartition(columns, row, keyRows[slot] - 1)) return slot;
+      slot = (slot + 1) & mask;
+    }
+    return -1;
   }
 
   private static int destinationOf(HashMap<String, Integer> groups, ArrayList<String> names, String key) {

@@ -141,7 +141,9 @@ For batches that start with a short partition run, the Tunnel router also
 remembers up to eight representative Arrow positions. A repeated key reuses
 its destination ID without decoding a string. The router resolves unfamiliar
 values through the partition spec, which still merges aliased destinations.
-Once the cache is full, eight consecutive misses return the rest of the batch
+The ninth distinct key activates a bounded hash table for up to 64 Arrow
+positions. A hash match still checks the original keys in the vectors.
+Eight consecutive runs that cannot be cached return the rest of the batch
 to direct partition-spec resolution.
 
 A JDK 17 release diagnostic compared 240 prebuilt batches of 4,096 rows per
@@ -159,6 +161,35 @@ the change and 29 afterward. The 64-destination control ranges overlap.
 
 Run the diagnostic with `-Dtest=OdpsArrowRouteBenchmark#measureTunnelPartitionKeys`
 and the release benchmark settings below.
+
+The bounded hash lookup was compared with the previous router in four release
+build JVM forks, ordered previous, current, current, previous. Each fork used
+three warmups and seven measured trials per workload. Each fork checked
+every routed ID against its target partition before timing. Each measured
+trial routed 240 batches of 4,096 Arrow rows and checked the destination
+checksum. The JVM thread counter measures allocated heap bytes during
+routing and batch teardown.
+
+| Workload | Previous median (range) | Current median (range) | Previous / current median heap allocation |
+| --- | ---: | ---: | ---: |
+| Four interleaved partitions | 47.2 ms (45.8–48.5) | 47.9 ms (47.5–48.9) | 17.63 / 17.62 MiB |
+| 64 interleaved partitions | 184.5 ms (174.9–192.9) | 100.9 ms (99.9–107.5) | 503.85 / 179.15 MiB |
+| 64 partitions in consecutive runs | 14.0 ms (13.8–14.3) | 14.2 ms (14.0–15.2) | 41.08 / 41.08 MiB |
+
+The accompanying Flink 1.18.1 SQL benchmark used one subtask and 8,192
+rows striped across 16 dynamic Tunnel partitions. It projected three of four
+columns and verified every ID, string and partition through separate Tunnel
+readback. Each route had six timed jobs per revision. Whole-job medians were
+1,705 ms and 1,688 ms for stock Flink, 1,710 ms and 1,707 ms for native
+calculation with stock MaxCompute operators, and 1,676 ms and 1,663 ms
+for native calculation with Arrow MaxCompute operators. The trial ranges
+overlap. The recordings from the two previous native runs sampled 12
+allocations while building partition specs. The two current native recordings
+sampled zero on those stacks. Both native revisions recorded zero row/Arrow
+transpose samples. This measures a local emulator, including job startup and I/O.
+
+Add `-Dodps.benchmark.partitions=16 -Dodps.benchmark.rows=8192` to the
+read/write benchmark command to reproduce the partitioned SQL workload.
 
 ## Contiguous destination slices
 

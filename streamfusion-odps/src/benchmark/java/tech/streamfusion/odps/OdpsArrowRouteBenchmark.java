@@ -2,7 +2,9 @@ package tech.streamfusion.odps;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import com.sun.management.ThreadMXBean;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -65,16 +67,20 @@ class OdpsArrowRouteBenchmark {
     try (var allocator = NativeAllocator.SHARED.newChildAllocator(
             "odps-partition-route-bench", 0, Long.MAX_VALUE);
         var repeated = partitionInput(allocator, 4, true);
+        var interleaved = partitionInput(allocator, 64, true);
         var numerous = partitionInput(allocator, 64, false)) {
       verifyPartitions(router, repeated, 4, true);
+      verifyPartitions(router, interleaved, 64, true);
       verifyPartitions(router, numerous, 64, false);
       for (int trial = -3; trial < 7; trial++) {
         if (Math.floorMod(trial, 2) == 0) {
-          measurePartitions(router, repeated, 4, trial);
-          measurePartitions(router, numerous, 64, trial);
+          measurePartitions(router, repeated, 4, true, trial);
+          measurePartitions(router, interleaved, 64, true, trial);
+          measurePartitions(router, numerous, 64, false, trial);
         } else {
-          measurePartitions(router, numerous, 64, trial);
-          measurePartitions(router, repeated, 4, trial);
+          measurePartitions(router, numerous, 64, false, trial);
+          measurePartitions(router, interleaved, 64, true, trial);
+          measurePartitions(router, repeated, 4, true, trial);
         }
       }
     }
@@ -125,7 +131,7 @@ class OdpsArrowRouteBenchmark {
   }
 
   private static void measurePartitions(
-      OdpsTunnelPartitions router, VectorSchemaRoot source, int keys, int trial)
+      OdpsTunnelPartitions router, VectorSchemaRoot source, int keys, boolean interleaved, int trial)
       throws IOException {
     long[] checksum = {0};
     OdpsTunnelPartitions.Output output = (name, part) -> {
@@ -134,12 +140,17 @@ class OdpsArrowRouteBenchmark {
         checksum[0] += ids.get(0) + ids.get(part.getRowCount() - 1);
       }
     };
+    var memory = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    long thread = Thread.currentThread().getId();
+    long before = memory.getThreadAllocatedBytes(thread);
     long start = System.nanoTime();
     for (int i = 0; i < BATCHES; i++) router.group(source.slice(0, ROWS), output);
     long elapsed = System.nanoTime() - start;
+    long allocated = memory.getThreadAllocatedBytes(thread) - before;
     assertEquals((ROWS - 1L) * keys * BATCHES, checksum[0]);
     if (trial >= 0) {
-      System.out.printf(Locale.ROOT, "odps-partitions,%d,%d,%d,%.3f%n", keys, trial, BATCHES, elapsed / 1e6);
+      System.out.printf(Locale.ROOT, "odps-partitions,%d,%s,%d,%d,%.3f,%d%n",
+          keys, interleaved ? "interleaved" : "grouped", trial, BATCHES, elapsed / 1e6, allocated);
     }
   }
 

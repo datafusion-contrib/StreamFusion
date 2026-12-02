@@ -31,31 +31,39 @@ import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.operator.NativeAllocator;
 
 class OdpsBucketRouterTest {
-  @Test
-  void tunnelRoutingKeepsFirstSeenPartitionsAfterRepeatedKeyLookupsStop() throws Exception {
+  @ParameterizedTest
+  @ValueSource(ints = {24, 80})
+  void tunnelRoutingKeepsOrderAndDefaultAliasesWithManyKeys(int distinct) throws Exception {
     var type = RowType.of(
         new LogicalType[] {new BigIntType(), new VarCharType()}, new String[] {"id", "ds"});
     var partitions = new OdpsTunnelPartitions(type, List.of("ds"), "", "missing");
-    int distinct = 24;
+    int defaultGroup = 12;
     try (var allocator = NativeAllocator.SHARED.newChildAllocator("odps-key-test", 0, Long.MAX_VALUE);
         var input = VectorSchemaRoot.of(new BigIntVector("id", allocator), new VarCharVector("ds", allocator))) {
       var ids = (BigIntVector) input.getVector(0);
       var keys = (VarCharVector) input.getVector(1);
       input.allocateNew();
-      for (int row = 0; row <= distinct; row++) {
+      for (int row = 0; row < distinct + 3; row++) {
         ids.setSafe(row, row);
-        keys.setSafe(row, ("k" + row % distinct).getBytes(StandardCharsets.UTF_8));
+        if (row == defaultGroup) continue;
+        String key = row == distinct + 1 ? "" : row == distinct + 2 ? "missing"
+            : "k" + row % distinct;
+        keys.setSafe(row, key.getBytes(StandardCharsets.UTF_8));
       }
-      input.setRowCount(distinct + 1);
+      input.setRowCount(distinct + 3);
       int[] groups = {0};
       partitions.group(input.slice(0, input.getRowCount()), (name, part) -> {
         try (part) {
           int group = groups[0]++;
-          assertEquals("ds='k" + group + "'", name);
+          assertEquals(group == defaultGroup ? "ds='missing'" : "ds='k" + group + "'", name);
           var routed = (BigIntVector) part.getVector(0);
-          assertEquals(group == 0 ? 2 : 1, part.getRowCount());
+          assertEquals(group == 0 ? 2 : group == defaultGroup ? 3 : 1, part.getRowCount());
           assertEquals(group, routed.get(0));
           if (group == 0) assertEquals(distinct, routed.get(1));
+          if (group == defaultGroup) {
+            assertEquals(distinct + 1L, routed.get(1));
+            assertEquals(distinct + 2L, routed.get(2));
+          }
         }
       });
       assertEquals(distinct, groups[0]);

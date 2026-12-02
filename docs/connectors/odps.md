@@ -264,7 +264,9 @@ supplies null vectors for those columns and retains the supplied column buffers.
 Coordinated, standalone and grouped modes retain
 the released connector's session, block and checkpoint lifecycle. Grouped mode sends each
 partition's Arrow batch to its assigned writer in one shuffle. The writer reads the partition
-from the first batch position. Coordinated Tunnel append and checkpointed Storage upsert
+from the first batch position. The Tunnel router reuses destinations for repeated Arrow keys
+within each batch, including interleaved batches with dozens of partitions.
+Coordinated Tunnel append and checkpointed Storage upsert
 read STRING, VARCHAR, CHAR, TINYINT, SMALLINT, INT and BIGINT partition keys directly from
 Arrow vectors. Integers are formatted as signed decimal values. Null keys use the configured
 partition default. The Arrow file-cache path preserves the released coordinator,

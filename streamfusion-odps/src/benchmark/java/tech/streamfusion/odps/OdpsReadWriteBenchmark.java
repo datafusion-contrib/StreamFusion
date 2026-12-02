@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import flink.connector.odps.com.aliyun.odps.Odps;
+import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import flink.connector.odps.com.aliyun.odps.account.AliyunAccount;
 import flink.connector.odps.com.aliyun.odps.data.Record;
 import flink.connector.odps.com.aliyun.odps.task.SQLTask;
@@ -32,6 +33,8 @@ class OdpsReadWriteBenchmark {
   void compareBothRoutes() throws Exception {
     String endpoint = System.getProperty("emulator.endpoint");
     int count = Integer.getInteger("odps.benchmark.rows", 32768);
+    int partitions = Integer.getInteger("odps.benchmark.partitions", 0);
+    assertTrue(count > 0 && partitions >= 0 && partitions <= count);
     int samples = Integer.getInteger("odps.benchmark.samples", 5);
     int warmups = Integer.getInteger("odps.benchmark.warmups", 2);
     Path profileDirectory =
@@ -48,7 +51,8 @@ class OdpsReadWriteBenchmark {
     String name = "profile_" + UUID.randomUUID().toString().replace("-", "");
     String src = name + "_src";
     try {
-      sql(odps, "CREATE TABLE " + src + "(id BIGINT,name STRING,extra BIGINT)");
+      sql(odps, "CREATE TABLE " + src + "(id BIGINT,name STRING,extra BIGINT"
+          + (partitions == 0 ? "" : ",ds STRING") + ")");
       var upload = tunnel.createUploadSession("test_project", src);
       try (var writer = upload.openRecordWriter(0)) {
         for (int i = 0; i < count; i++) {
@@ -56,6 +60,7 @@ class OdpsReadWriteBenchmark {
           row.setBigint(0, (long) i);
           row.setString(1, "row-" + (i % 4119));
           row.setBigint(2, (long) i + 100);
+          if (partitions != 0) row.setString(3, "p" + i % partitions);
           writer.write(row);
         }
       }
@@ -64,7 +69,7 @@ class OdpsReadWriteBenchmark {
       for (int sample = -warmups; sample < samples; sample++) {
         for (int index = 0; index < modes.length; index++) {
           Mode mode = modes[Math.floorMod(sample + index, modes.length)];
-          trial(endpoint, odps, tunnel, src, count, sample, mode, null);
+          trial(endpoint, odps, tunnel, src, count, partitions, sample, mode, null);
         }
       }
       if (profileDirectory != null) {
@@ -75,6 +80,7 @@ class OdpsReadWriteBenchmark {
               tunnel,
               src,
               count,
+              partitions,
               samples,
               mode,
               profileDirectory.resolve(mode.name().toLowerCase(Locale.ROOT) + ".jfr"));
@@ -91,16 +97,18 @@ class OdpsReadWriteBenchmark {
       TableTunnel tunnel,
       String source,
       int rows,
+      int partitions,
       int sample,
       Mode mode,
       Path recording)
       throws Exception {
     String label = mode.name().toLowerCase(Locale.ROOT);
     String target = source + "_" + label + "_" + (sample < 0 ? "warmup_" + -sample : sample);
-    sql(odps, "CREATE TABLE " + target + "(id BIGINT,name STRING)");
+    sql(odps, "CREATE TABLE " + target + "(id BIGINT,name STRING)"
+        + (partitions == 0 ? "" : " PARTITIONED BY(ds STRING)"));
     try {
-      long nanos = run(endpoint, source, target, mode, recording);
-      verifyOutput(tunnel, target, rows);
+      long nanos = run(endpoint, source, target, partitions, mode, recording);
+      verifyOutput(tunnel, target, rows, partitions);
       if (recording == null && sample >= 0) {
         System.out.printf(
             Locale.ROOT,
@@ -115,49 +123,70 @@ class OdpsReadWriteBenchmark {
     }
   }
 
-  private static void verifyOutput(TableTunnel tunnel, String table, int rows) throws Exception {
-    var download = tunnel.createDownloadSession("test_project", table);
-    assertEquals(rows, download.getRecordCount());
+  private static void verifyOutput(TableTunnel tunnel, String table, int rows, int partitions)
+      throws Exception {
     var seen = new BitSet(rows);
-    try (var reader = download.openRecordReader(0, rows)) {
-      Record row;
-      while ((row = reader.read()) != null) {
-        long id = row.getBigint(0);
-        assertTrue(id >= 1 && id <= rows, "Unexpected output id " + id);
-        int sourceId = (int) id - 1;
-        assertFalse(seen.get(sourceId), "Duplicate output id " + id);
-        seen.set(sourceId);
-        assertEquals("row-" + sourceId % 4119, row.getString(1));
+    if (partitions == 0) {
+      var download = tunnel.createDownloadSession("test_project", table);
+      verifyPartition(download, rows, 0, 1, seen);
+    } else {
+      for (int partition = 0; partition < partitions; partition++) {
+        var download = tunnel.createDownloadSession("test_project", "default", table,
+            new PartitionSpec("ds='p" + partition + "'"), false);
+        verifyPartition(download, rows, partition, partitions, seen);
       }
     }
     assertEquals(rows, seen.cardinality());
   }
 
-  private static long run(String endpoint, String src, String dst, Mode mode, Path profilePath)
+  private static void verifyPartition(
+      TableTunnel.DownloadSession download, int rows, int partition, int partitions, BitSet seen)
+      throws Exception {
+    long count = (rows - 1L - partition) / partitions + 1;
+    assertEquals(count, download.getRecordCount());
+    try (var reader = download.openRecordReader(0, count)) {
+      Record row;
+      while ((row = reader.read()) != null) {
+        long id = row.getBigint(0);
+        assertTrue(id >= 1 && id <= rows, "Unexpected output id " + id);
+        int sourceId = (int) id - 1;
+        assertEquals(partition, sourceId % partitions);
+        assertFalse(seen.get(sourceId), "Duplicate output id " + id);
+        seen.set(sourceId);
+        assertEquals("row-" + sourceId % 4119, row.getString(1));
+      }
+    }
+  }
+
+  private static long run(
+      String endpoint, String src, String dst, int partitions, Mode mode, Path profilePath)
       throws Exception {
     String property = "streamfusion.odps.enabled";
     String previous = System.getProperty(property);
     try {
       System.setProperty(property, Boolean.toString(mode == Mode.NATIVE));
-      return execute(endpoint, src, dst, mode, profilePath);
+      return execute(endpoint, src, dst, partitions, mode, profilePath);
     } finally {
       if (previous == null) System.clearProperty(property);
       else System.setProperty(property, previous);
     }
   }
 
-  private static long execute(String endpoint, String src, String dst, Mode mode, Path profilePath)
+  private static long execute(
+      String endpoint, String src, String dst, int partitions, Mode mode, Path profilePath)
       throws Exception {
     var env = StreamExecutionEnvironment.getExecutionEnvironment();
     env.setParallelism(1);
     var table = StreamTableEnvironment.create(env);
     if (mode != Mode.STOCK) NativePlanner.install(table);
+    String partitionColumn = partitions == 0 ? "" : ",ds STRING";
     table.executeSql(
-        "CREATE TABLE src(id BIGINT,name STRING,extra BIGINT) WITH ("
+        "CREATE TABLE src(id BIGINT,name STRING,extra BIGINT" + partitionColumn + ") WITH ("
             + options(endpoint, src)
             + ",'scan.mode'='bounded','splitbatchreadsize'='256')");
     String fileCache = System.getProperty("odps.benchmark.file-cache");
-    boolean tunnel = fileCache != null || Boolean.getBoolean("odps.benchmark.tunnel");
+    boolean tunnel = partitions != 0 || fileCache != null
+        || Boolean.getBoolean("odps.benchmark.tunnel");
     String writeOptions = tunnel ? "" : ",'sink.coordinator.enable'='false'";
     if (fileCache != null) {
       writeOptions =
@@ -166,11 +195,13 @@ class OdpsReadWriteBenchmark {
               + "'sink.file-cached.tmp.dirs'='" + fileCache.replace("'", "''") + "'";
     }
     table.executeSql(
-        "CREATE TABLE dst(id BIGINT,name STRING) WITH ("
+        "CREATE TABLE dst(id BIGINT,name STRING" + partitionColumn + ")"
+            + (partitions == 0 ? "" : " PARTITIONED BY(ds)")
+            + " WITH ("
             + options(endpoint, dst)
             + writeOptions
             + ",'insert.arrow-writer.batch-size'='256')");
-    String query = "INSERT INTO dst SELECT id + 1, name FROM src";
+    String query = "INSERT INTO dst SELECT id + 1,name" + (partitions == 0 ? "" : ",ds") + " FROM src";
     String plan = table.explainSql(query);
     if (mode == Mode.NATIVE) {
       assertTrue(
