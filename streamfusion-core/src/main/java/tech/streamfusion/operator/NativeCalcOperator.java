@@ -42,7 +42,6 @@ public class NativeCalcOperator extends FlinkStreamOperator<ArrowBatch>
   private final int conditionRoot;
   private final String[] outputNames;
   private final NativeUdf.Binding udfBinding;
-  private final boolean dropRowKind;
 
   private transient BufferAllocator allocator;
   private transient CDataDictionaryProvider dictionaries;
@@ -132,22 +131,6 @@ public class NativeCalcOperator extends FlinkStreamOperator<ArrowBatch>
       int conditionRoot,
       String[] outputNames,
       NativeUdf.Binding udfBinding) {
-    this(kinds, payload, childCounts, longs, doubles, strings, projectionRoots, conditionRoot,
-        outputNames, udfBinding, false);
-  }
-
-  public NativeCalcOperator(
-      int[] kinds,
-      int[] payload,
-      int[] childCounts,
-      long[] longs,
-      double[] doubles,
-      String[] strings,
-      int[] projectionRoots,
-      int conditionRoot,
-      String[] outputNames,
-      NativeUdf.Binding udfBinding,
-      boolean dropRowKind) {
     this.kinds = kinds;
     this.payload = payload;
     this.childCounts = childCounts;
@@ -158,7 +141,6 @@ public class NativeCalcOperator extends FlinkStreamOperator<ArrowBatch>
     this.conditionRoot = conditionRoot;
     this.outputNames = outputNames;
     this.udfBinding = udfBinding;
-    this.dropRowKind = dropRowKind;
   }
 
   private transient NativeResources resources;
@@ -216,6 +198,10 @@ public class NativeCalcOperator extends FlinkStreamOperator<ArrowBatch>
     super.processWatermark(mark);
   }
 
+  protected boolean preserveRowKinds() {
+    return true;
+  }
+
   @Override
   public void processElement(StreamRecord<ArrowBatch> element) throws Exception {
     ColumnarRecordMetrics.countIngested(getMetricGroup(), element.getValue().rowCount());
@@ -224,7 +210,7 @@ public class NativeCalcOperator extends FlinkStreamOperator<ArrowBatch>
     // retain the key group used by the downstream keyed operator's Flink state-key context.
     int keyGroup = element.getValue().keyGroup();
     VectorSchemaRoot root = element.getValue().root();
-    VectorSchemaRoot in = dropRowKind ? RowDataArrowConverter.withoutRowKinds(root) : root;
+    VectorSchemaRoot in = preserveRowKinds() ? root : RowDataArrowConverter.withoutRowKinds(root);
     // A complete JVM Calc has no Rust expressions left to execute. Read its borrowed input and
     // write flat Arrow results here, avoiding the C Data round trip and nullable struct envelope.
     int directCalc = directPrimitiveCalc >= 0 ? directPrimitiveCalc : directRowCalc;

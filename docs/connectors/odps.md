@@ -105,9 +105,10 @@ only inserts. The released connector declares an update-capable changelog
 to Flink for all continuous scans, including append mode.
 Bounded incremental reads accept the connector's version and timestamp windows
 for append and CDC. The Storage request keeps projection and partition pruning.
-An unmodified scan or filter-only batch Calc forwards CDC row kinds. A batch Calc
-that builds new projected rows follows Flink's insert-row convention. The
-uncached Tunnel INSERT writer applies the same insert-only check as the released
+An unmodified scan or filter-only batch Calc forwards CDC row kinds. A dedicated
+batch Calc follows Flink's insert-row convention when it builds new projected
+rows. The existing Calc retains its serialized operator descriptor. The uncached
+Tunnel INSERT writer applies the same insert-only check as the released
 writer before routing batches. Local tests verify the fixed-window Arrow
 responses and the exact timestamp bounds in the Storage API request. Live
 version and timestamp windows still need service qualification.

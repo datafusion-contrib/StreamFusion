@@ -8,23 +8,23 @@ import tech.streamfusion.compat.FlinkConstraintExceptions;
 import tech.streamfusion.compat.FlinkStreamOperator;
 
 /** Enforces top-level NOT NULL constraints on Arrow batches. */
-public final class NativeConstraintEnforcer extends FlinkStreamOperator<ArrowBatch>
+public class NativeConstraintEnforcer extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch> {
+  private static final long serialVersionUID = 4112707879885811698L;
+
   private static final String NOT_NULL_ERROR =
       "Column '%s' is NOT NULL, however, a null value is being written into it. "
           + "You can set job configuration 'table.exec.sink.not-null-enforcer'='DROP' "
           + "to suppress this exception and drop such records silently.";
 
   private final String[] fieldNames;
-  private final boolean drop;
 
   public NativeConstraintEnforcer(String[] fieldNames) {
-    this(fieldNames, false);
+    this.fieldNames = fieldNames.clone();
   }
 
-  public NativeConstraintEnforcer(String[] fieldNames, boolean drop) {
-    this.fieldNames = fieldNames.clone();
-    this.drop = drop;
+  protected boolean dropsNullRows() {
+    return false;
   }
 
   @Override
@@ -38,7 +38,7 @@ public final class NativeConstraintEnforcer extends FlinkStreamOperator<ArrowBat
         break;
       }
     }
-    if (hasNulls && drop) {
+    if (hasNulls && dropsNullRows()) {
       dropNullRows(element);
       return;
     }

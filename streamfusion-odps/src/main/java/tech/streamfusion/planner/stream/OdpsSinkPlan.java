@@ -47,6 +47,7 @@ import tech.streamfusion.odps.OdpsTunnelPartitions;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeConstraintEnforcer;
+import tech.streamfusion.operator.NativeDropNullConstraintEnforcer;
 import tech.streamfusion.operator.OdpsLengthEnforcer;
 import tech.streamfusion.operator.OrderedKeyGroupReassembler;
 import tech.streamfusion.operator.SplitByKeyGroupOperator;
@@ -444,11 +445,15 @@ final class OdpsSinkPlan {
     int writers = parallelism == null ? input.getParallelism() : parallelism;
     if (writers <= 0) writers = environment.getParallelism();
     if (java.util.Arrays.stream(requiredFields).anyMatch(java.util.Objects::nonNull)) {
+      var enforcer =
+          dropNulls
+              ? new NativeDropNullConstraintEnforcer(requiredFields)
+              : new NativeConstraintEnforcer(requiredFields);
       input =
           new OneInputTransformation<>(
               input,
               "MaxCompute NOT NULL enforcer",
-              SimpleOperatorFactory.of(new NativeConstraintEnforcer(requiredFields, dropNulls)),
+              SimpleOperatorFactory.of(enforcer),
               ArrowBatchTypeInformation.INSTANCE,
               input.getParallelism(),
               false);

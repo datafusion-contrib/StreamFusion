@@ -13,6 +13,7 @@ import org.apache.flink.table.planner.plan.nodes.exec.utils.ExecNodeUtil;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
+import tech.streamfusion.operator.NativeBoundedProjectionCalcOperator;
 import tech.streamfusion.operator.NativeCalcOperator;
 import tech.streamfusion.operator.NativeUdf;
 
@@ -141,7 +142,11 @@ public class CommonCalcExecNode extends ExecNodeBase<ArrowBatch>
       int[] kinds, int[] payload, int[] childCounts, long[] longs, double[] doubles,
       String[] strings, int[] projectionRoots, int conditionRoot, String[] outputNames,
       NativeUdf.Binding udfBinding) {
+    if (dropRowKind) {
+      return new NativeBoundedProjectionCalcOperator(kinds, payload, childCounts, longs, doubles,
+          strings, projectionRoots, conditionRoot, outputNames, udfBinding);
+    }
     return new NativeCalcOperator(kinds, payload, childCounts, longs, doubles, strings,
-        projectionRoots, conditionRoot, outputNames, udfBinding, dropRowKind);
+        projectionRoots, conditionRoot, outputNames, udfBinding);
   }
 }
