@@ -218,6 +218,113 @@ For the 131,072-row prepared date-partition Calc, direct digit output and narrow
 offset arithmetic lowered the median from 30.43 ms to 19.78 ms. The matching checksums
 and timing boundaries are recorded with the [date-partition Calc benchmark](../benchmarks/native-sync-calc.md#direct-numeric-formatting-follow-up).
 
+## Integer bucket expressions
+
+The native compiler fuses INT expressions such as `(value / 15) * 15` into the
+existing integer round-to-multiple kernel. Flink's encoder wraps arithmetic
+results in primitive casts even when their native type is already INT. The
+matcher crosses only StreamFusion's own INT-to-INT result wrappers, after
+proving both the target and its input have that exact type. The surrounding
+result cast stays in place.
+
+Genuine narrowing, including BIGINT-to-INT and INT-to-TINYINT, keeps its original
+intermediate value. Zero divisors and unequal divisor/multiplier constants retain
+the unfused expression and its original error behavior. The fused path retains
+signed truncation, primitive overflow, NULLs, sliced arrays and empty batches.
+No input range assumption, SQL rewrite or configuration switch is required.
+
+The focused `calc_expressions` Criterion case `divide_multiply_planner` includes
+the production encoder's inner and outer result wrappers. Its input and output
+contracts match the existing unwrapped `divide_multiply_literal` control. This
+checks the path real planner programs use rather than assuming a hand-built
+unwrapped expression proves SQL fusion. Prepared-kernel results exclude JNI,
+row/Arrow boundaries, sources, sinks and complete-job throughput.
+
+A 2026-12-01 Linux x86-64 AVX2 release comparison on an Intel Xeon E5-2682 v4
+used Rust 1.94.0, `codegen-units=1`, mimalloc and the default RocksDB feature.
+The control is main `60c994099`; the candidate adds the identity-cast matcher.
+The PR additionally integrates `3d023c635`, whose changes are documentation and
+an unrelated VALUES SQL test. Both sides run the same updated benchmark harness.
+
+| INT rows | Previous µs (range) | Fused µs (range) | Previous / fused |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 8.749 (8.278–8.904) | 3.908 (3.877–3.931) | 2.24x |
+| 16,384 | 43.094 (42.903–43.121) | 30.341 (30.243–30.391) | 1.42x |
+
+Each row reports the median and range of three independent Criterion estimates,
+with one CPU, one-second warmup, two-second measurement and 20 samples per run.
+The order alternates old/new, new/old, old/new. Inputs are nullable signed INTs,
+including the integer limits; outputs are checked before measurement. Fixture
+preparation and compilation are outside timing. The production Calc allocates and
+returns its result inside the timed Rust path. Allocation probes fall from 61 to
+26 requests; requested bytes fall from 12,047 to 5,850 at 1,024 rows and from
+134,927 to 67,290 at 16,384 rows. Output value-buffer size and shared validity are
+unchanged. These probes describe allocation traffic, not peak RSS or an OOM guarantee.
+
+The existing [prepared date-partition driver](../benchmarks/native-sync-calc.md)
+also uses the real SQL encoder. With 131,072 rows, 1,024-row batches, no passthrough
+strings and varying timestamps, its native median is 61.707 ms before and 60.740 ms
+after (1.6% lower). Each native side has three alternating processes, five warmups
+and nine measurements per process. Stock Flink 1.18.1 on JDK 11.0.22 has a 328.764 ms
+median (324.060–4,653.593 ms). All trials have the same row count and checksum.
+This timer starts on prepared RowData in stock Java and prepared Arrow in Rust,
+consuming the same three output strings; it excludes perimeter JNI and transposes.
+
+A separate complete-job control runs the unchanged minute projection in
+`StringProjectionPipelineBenchmark` on 2,000,000 rows, parallelism one, a row source
+and blackhole row sink. Both transposes, planning, execution and output discard
+remain timed. Two fresh processes per engine run in reversed order with two warmups
+and five measured jobs each, on the same four-CPU container allocation:
+
+| Engine | Median seconds | Full measured range |
+| --- | ---: | ---: |
+| Stock Flink | 3.765 | 3.630–7.165 |
+| Previous native | 1.338 | 1.249–5.051 |
+| Fused native | 2.071 | 1.255–10.095 |
+
+The complete-job samples are noisy and startup-sensitive. The candidate's measured
+median is worse than the previous native control in this selection, although both
+native medians beat stock. These samples do **not** establish a complete-job speedup
+from the fusion or a connector TPS gain. Retain the unfavorable observations;
+[structured trials](../benchmarks/results/integer-bucket-fusion-2026-12-01.json)
+include every warmup and measured sample.
+
+One bounded repeat tests whether additional JVM/job warmup reduces that noise.
+It uses the same query, 2,000,000 rows, fresh processes, resource allocation and
+reversed engine order, with five warmups and nine measured jobs per process:
+
+| Engine | Median seconds | Full measured range |
+| --- | ---: | ---: |
+| Stock Flink | 3.521 | 3.468–3.645 |
+| Previous native | 1.249 | 1.188–1.345 |
+| Fused native | 1.248 | 1.173–1.325 |
+
+The native medians converge to approximately 1.248 seconds; the change has no
+material complete-job benefit in this warmed selection. Both native paths still
+beat stock. The repeat narrows this observation, not the retained unfavorable
+first selection, and does not establish deployment throughput or capacity.
+
+Reproduce the native comparison with release builds of separate before/after
+worktrees and the same benchmark addition:
+
+```bash
+cargo bench --manifest-path native/Cargo.toml -p streamfusion --features mimalloc \
+  --bench calc_expressions -- engine/minute_casts_and_arithmetic/divide_multiply_planner \
+  --warm-up-time 1 --measurement-time 2 --sample-size 20 --noplot
+```
+
+The recorded experiment reused each source-verified production release rlib and
+compiled the unchanged benchmark and date driver with the same release flags,
+linking their corresponding Arrow dependencies. This avoids recompiling the engine
+with extra benchmark dependency features. The Cargo command above is the ordinary
+portable entry point; keep its feature selection identical on both controls.
+Use `-Pbench,benchmarks,flink-1.18` for the Java drivers. Select `sync.mode=stock`
+and export `sync.export`, then run `native/target/release/examples/sync_date_partition`
+inside Rust. For the complete-job control use `string.projection.part=minute`,
+`string.projection.engine=flink/native` and the row/warmup/run counts above; select
+the previous worktree's library for the old native control. No benchmark belongs
+in the correctness CI gate.
+
 ## LOCATE
 
 The two-argument form reverses operands into DataFusion strpos. The three-argument Rust kernel follows DataFusion's batch ASCII detection, one reusable memmem::Finder for literal needles, and memmem searches for column needles. Constant needles/starts stay scalar, following Comet's contains pattern. Shared positioning code preserves Flink's empty-needle and signed-start rules; no JVM callback is added.

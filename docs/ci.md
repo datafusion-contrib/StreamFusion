@@ -2122,6 +2122,17 @@ temporary fixtures, and leaves normal JVM options unchanged outside each measure
 
 Recent failure diagnoses:
 
+- [CI 46645814367](https://github.com/liuyongvs/StreamFusion/actions/runs/46645814367):
+  standalone Maven tooling fixtures copied the precompiled profile without its managed
+  plugin versions, so Maven tried to discover a flatten-plugin version on a cold runner.
+  The fixtures now retain those versions and install generated owners into isolated
+  repositories. The HTTP transport probe primes its Help goal from the prepared repository
+  through a read-only file mirror before injecting failures into its loopback parent server;
+  both Resolver transports must still recover within one setup attempt and reuse the result offline.
+  The VALUES aggregate-over-UNION case also compared interleaving-dependent intermediate sums
+  from independent inputs. It now checks both materialized results against all three fixed
+  expected groups, including their counts and sums. Native admission, VALUES presence and
+  absence of fallback remain required; the other VALUES cases retain raw changelog comparisons.
 - [CI 42616136585](https://github.com/liuyongvs/StreamFusion/actions/runs/42616136585):
   the JSON UNION fallback Top-N fixture sorted only by a nullable value and compared raw
   changelog histories from independent executions. UNION input interleaving changes transient
