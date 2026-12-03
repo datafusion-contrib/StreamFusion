@@ -24,6 +24,45 @@ struct Bucket {
     disk_bytes: u64,
 }
 
+impl Bucket {
+    fn next_in_memory(&mut self) -> Result<Option<RecordBatch>> {
+        const TARGET_ROWS: usize = 1024;
+        const MAX_COALESCE_BYTES: usize = 1 << 20;
+
+        let Some(first) = self.batches.front() else {
+            return Ok(None);
+        };
+        let mut rows = first.num_rows();
+        let mut bytes = first.get_array_memory_size();
+        let mut batches = 1;
+
+        // Partition routing can leave dozens of small batches per writer. Combine the resident
+        // tail before exporting it, limiting the transient copy independently of the spill budget.
+        for next in self.batches.iter().skip(1) {
+            let next_bytes = next.get_array_memory_size();
+            if rows.saturating_add(next.num_rows()) > TARGET_ROWS
+                || bytes.saturating_add(next_bytes) > MAX_COALESCE_BYTES
+                || next.schema_ref() != first.schema_ref()
+            {
+                break;
+            }
+            rows += next.num_rows();
+            bytes += next_bytes;
+            batches += 1;
+        }
+
+        let batch = if batches == 1 {
+            self.batches.pop_front().unwrap()
+        } else {
+            let merged = concat_batches(first.schema_ref(), self.batches.iter().take(batches))?;
+            self.batches.drain(..batches);
+            merged
+        };
+        self.memory_bytes -= bytes;
+        Ok(Some(batch))
+    }
+}
+
 /// Local, disposable buffering. Checkpoints drain these batches into Paimon's committed files;
 /// recovery replays the source, never a local spill. Like Comet, DataFusion owns temporary files.
 struct AppendBuffer {
@@ -170,8 +209,7 @@ impl AppendBuffer {
             bucket.reader = None;
             bucket.disk_bytes -= bucket.spills.pop_front().unwrap().bytes;
         }
-        if let Some(batch) = bucket.batches.pop_front() {
-            bucket.memory_bytes -= batch.get_array_memory_size();
+        if let Some(batch) = bucket.next_in_memory()? {
             return Ok(Some(batch));
         }
         self.buckets.remove(&id);
@@ -365,6 +403,32 @@ mod tests {
         assert_eq!(buffer.next(2).unwrap().unwrap(), batch(0, 10));
         assert_eq!(buffer.next(2).unwrap().unwrap(), batch(10, 10));
         assert!(buffer.next(2).unwrap().is_none());
+    }
+
+    #[test]
+    fn coalesces_small_resident_batches_without_crossing_the_row_or_byte_limits() {
+        let mut buffer = buffer(0, 0);
+        buffer.push(1, batch(0, 500));
+        buffer.push(1, batch(500, 500));
+        buffer.push(1, batch(1000, 500));
+        assert_eq!(buffer.next(1).unwrap().unwrap(), batch(0, 1000));
+        assert!(buffer.bytes() > 0);
+        assert_eq!(buffer.next(1).unwrap().unwrap(), batch(1000, 500));
+        assert_eq!(buffer.bytes(), 0);
+
+        let wide = RecordBatch::try_from_iter(vec![(
+            "payload",
+            Arc::new(StringArray::from(vec!["a".repeat(600_000)])) as ArrayRef,
+        )])
+        .unwrap();
+        buffer.push(1, wide.clone());
+        buffer.push(1, wide.clone());
+        for _ in 0..2 {
+            let next = buffer.next(1).unwrap().unwrap();
+            assert!(Arc::ptr_eq(next.column(0), wide.column(0)));
+        }
+        assert!(buffer.next(1).unwrap().is_none());
+        assert_eq!(buffer.bytes(), 0);
     }
 
     #[test]

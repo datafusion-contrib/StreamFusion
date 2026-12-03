@@ -747,8 +747,10 @@ stream in Flink's task-local spilling directories. Spills support `spill-compres
 and `zstd` (the default), including `spill-compression.zstd-level` (default 1). LZO uses Paimon's
 Java compressor on 64 KiB IPC byte blocks and a native decoder, with reusable codec buffers;
 the data stays columnar and a whole spill need not fit in memory. These settings control
-temporary spill files; `file.compression` controls final data files. At a checkpoint the writer drains each
-bucket's spills and then its in-memory batches in arrival order, through the native Parquet encoder.
+temporary spill files. `file.compression` controls final data files. At a checkpoint the writer drains each
+bucket's spills and then its in-memory batches in arrival order through the native file encoder.
+Small, schema-matching batches in the in-memory tail are combined before crossing into the writer,
+with limits of 1,024 rows and 1 MiB of Arrow memory per combined batch.
 Only one bucket's encoder is open during this drain. Paimon still owns file metadata, compaction,
 checkpoint state, and commits. Local spills are temporary: drain and cancellation delete them;
 recovery uses checkpointed Paimon files and source replay.
