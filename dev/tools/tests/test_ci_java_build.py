@@ -13,6 +13,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from dev.tools.ci import java_build as build
+from dev.tools.tests import maven_fixtures
 
 
 class SharedJavaBuildTest(unittest.TestCase):
@@ -138,12 +139,7 @@ class SharedJavaBuildTest(unittest.TestCase):
 <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
 <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin>
 </plugins></build></project>''')
-            namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
-            parent = ET.parse(Path(__file__).resolve().parents[3] / "pom.xml")
-            profile = next(element for element in parent.findall("m:profiles/m:profile", namespace)
-                           if element.findtext("m:id", namespaces=namespace) == "ci-precompiled-java")
-            for element in profile.iter():
-                element.tag = element.tag.split("}")[-1]
+            profile = maven_fixtures.precompiled_profile()
             pom = (root / "pom.xml").read_text().replace(
                 "</project>", "<profiles>" + ET.tostring(profile, encoding="unicode") + "</profiles></project>")
             (root / "pom.xml").write_text(pom)
@@ -178,7 +174,8 @@ org.junit.jupiter.api.Assertions.assertFalse(Boolean.getBoolean("fixture.fail"))
 }''')
 
             def run(where, *options, success=True):
-                result = subprocess.run(["mvn", "-B", "-ntp", "-pl", "streamfusion-runtime", "-am", *options],
+                result = subprocess.run(["mvn", "-B", "-ntp", *maven_fixtures.arguments(temporary),
+                                         "-pl", "streamfusion-runtime", "-am", *options],
                                         cwd=where, text=True, capture_output=True, timeout=120)
                 self.assertEqual(success, result.returncode == 0, result.stdout + result.stderr)
                 return result

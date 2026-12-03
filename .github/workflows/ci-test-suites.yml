@@ -211,7 +211,8 @@ jobs:
           mvn -B -ntp -f dev/flink-suite/agent/pom.xml package
           SF_RUNTIME_TEST_MAVEN_SEED="$HOME/.m2/repository" \
             python3 -m unittest discover -s dev/flink-suite -p 'test_*.py'
-          python3 -m dev.tools.tests \
+          SF_RUNTIME_TEST_MAVEN_SEED="$HOME/.m2/repository" \
+            python3 -m dev.tools.tests \
             --exclude test_check_java_bytecode.py \
             --exclude test_module_source_ownership.py \
             --exclude test_paimon_host_classpath.py \

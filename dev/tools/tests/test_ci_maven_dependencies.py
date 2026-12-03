@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 from dev.tools.ci import maven_dependencies as PREPARE
+from dev.tools.tests import maven_fixtures
 
 
 class MavenDependenciesTest(unittest.TestCase):
@@ -289,12 +290,18 @@ class MavenDependenciesTest(unittest.TestCase):
             options = self.options()
             options.pom = root / "pom.xml"
             options.repository = root / "m2"
+            options.settings = maven_fixtures.settings(root)
             options.profile, options.projects, options.also_make = "", None, False
             options.model_only = True
+            group, artifact, release, _ = PREPARE.MODEL_GOAL.split(":")
+            help_plugin = (f'<build><plugins><plugin><groupId>{group}</groupId>'
+                           f'<artifactId>{artifact}</artifactId><version>{release}</version>'
+                           '</plugin></plugins></build>')
             options.pom.write_text('<project><modelVersion>4.0.0</modelVersion><groupId>test.transport</groupId>'
-                                   '<artifactId>probe</artifactId><version>1</version></project>')
+                                   '<artifactId>probe</artifactId><version>1</version>' + help_plugin + '</project>')
             # Populate only the fixed Help goal first; fault injection then needs no public downloads.
             self.assertEqual(0, PREPARE.resolve(options))
+            options.settings = ROOT / "dev/flink-suite/settings.xml"
             for transport in transports:
                 with self.subTest(transport=transport):
                     parent = ('<project><modelVersion>4.0.0</modelVersion><groupId>test.transport</groupId>'
@@ -336,7 +343,8 @@ class MavenDependenciesTest(unittest.TestCase):
                             '<project><modelVersion>4.0.0</modelVersion><parent><groupId>test.transport</groupId>'
                             f'<artifactId>parent</artifactId><version>{transport}</version><relativePath/></parent>'
                             '<artifactId>probe</artifactId><repositories><repository><id>central</id>'
-                            f'<url>http://127.0.0.1:{server.server_port}</url></repository></repositories></project>')
+                            f'<url>http://127.0.0.1:{server.server_port}</url></repository></repositories>'
+                            + help_plugin + '</project>')
                         transport_options = [*PREPARE.TRANSPORT_OPTIONS,
                                              "-Dmaven.resolver.transport=" + transport,
                                              "-Daether.connector.http.retryHandler.interval=1",
