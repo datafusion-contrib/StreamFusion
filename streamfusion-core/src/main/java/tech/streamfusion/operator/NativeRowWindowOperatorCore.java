@@ -11,9 +11,11 @@ import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.streaming.api.watermark.Watermark;
+import org.apache.flink.table.types.logical.LogicalTypeFamily;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.Native;
+import tech.streamfusion.arrow.ByteStringTransport;
 import tech.streamfusion.operator.window.stream.FlinkWindowMetrics;
 
 /**
@@ -106,7 +108,7 @@ public abstract class NativeRowWindowOperatorCore extends NativeWindowOperatorCo
       try (ArrowArray array = ArrowArray.wrap(arrayAddress);
           ArrowSchema schema = ArrowSchema.wrap(schemaAddress);
           VectorSchemaRoot flush = Data.importVectorSchemaRoot(allocator, array, schema, dictionaries)) {
-        emitFinalBatch(flush, keyTypes.length);
+        emitFinalBatch(flush, keyTypes);
       }
     });
   }
@@ -119,13 +121,21 @@ public abstract class NativeRowWindowOperatorCore extends NativeWindowOperatorCo
     }
   }
 
-  private void emitFinalBatch(VectorSchemaRoot flush, int keyCount) {
+  private void emitFinalBatch(VectorSchemaRoot flush, int[] keyTypes) {
+    int keyCount = keyTypes.length;
     int aggregates = aggregateCount();
     int n = flush.getRowCount();
     if (n == 0) {
       return;
     }
-    VectorSchemaRoot out = VectorSchemaRoot.create(runtimeOptions().arrowSchema(outputType), allocator);
+    var schema = runtimeOptions().arrowSchema(outputType);
+    int[] byteStringKeys =
+        java.util.stream.IntStream.range(0, keyCount)
+            .filter(key -> keyTypes[key] == KEY_BINARY
+                && outputType.getTypeAt(key).is(LogicalTypeFamily.CHARACTER_STRING))
+            .toArray();
+    if (byteStringKeys.length > 0) schema = ByteStringTransport.inputSchema(schema, byteStringKeys);
+    VectorSchemaRoot out = VectorSchemaRoot.create(schema, allocator);
     int properties = outputType.getFieldCount() - keyCount - aggregates;
     boolean transferBuffers = properties == 0;
     boolean emitted = false;

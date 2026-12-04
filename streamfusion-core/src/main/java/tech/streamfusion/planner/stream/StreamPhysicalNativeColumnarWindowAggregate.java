@@ -1,5 +1,6 @@
 package tech.streamfusion.planner.stream;
 
+import java.util.BitSet;
 import java.util.List;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelTraitSet;
@@ -12,6 +13,7 @@ import org.apache.flink.table.planner.utils.ShortcutUtils;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
+import tech.streamfusion.planner.common.WindowAggregateKind;
 
 /**
  * The columnar twin of {@link StreamPhysicalNativeWindowAggregate}: the same single-phase event-time
@@ -36,6 +38,7 @@ public class StreamPhysicalNativeColumnarWindowAggregate extends StreamPhysicalN
   private final boolean timestampLtz;
   private final int windowStartColumn;
   private final int windowEndColumn;
+  private int[] byteStringKeys = new int[0];
 
   public StreamPhysicalNativeColumnarWindowAggregate(
       RelOptCluster cluster,
@@ -107,6 +110,20 @@ public class StreamPhysicalNativeColumnarWindowAggregate extends StreamPhysicalN
     this.windowEndColumn = windowEndColumn;
   }
 
+  BitSet byteKeyOutputs(BitSet input) {
+    if (proctime || windowStartColumn >= 0) return null;
+    for (int i = 0; i < aggregateKinds.length; i++) {
+      if (aggregateKinds[i] != WindowAggregateKind.COUNT || valueColumns[i] >= 0) return null;
+    }
+    return ByteStringInputs.groupingKeyOutputs(input, keyColumns);
+  }
+
+  StreamPhysicalNativeColumnarWindowAggregate withByteStringKeys(RelNode input, BitSet keys) {
+    var updated = (StreamPhysicalNativeColumnarWindowAggregate) copy(getTraitSet(), List.of(input));
+    updated.byteStringKeys = keys.stream().toArray();
+    return updated;
+  }
+
   @Override
   public boolean acceptsCollectionRepresentation() {
     return CollectionValueIdentity.scalarAggregateInputs(
@@ -120,7 +137,7 @@ public class StreamPhysicalNativeColumnarWindowAggregate extends StreamPhysicalN
 
   @Override
   public RelNode copy(RelTraitSet traitSet, List<RelNode> inputs) {
-    return new StreamPhysicalNativeColumnarWindowAggregate(
+    var copy = new StreamPhysicalNativeColumnarWindowAggregate(
         getCluster(),
         traitSet,
         inputs.get(0),
@@ -138,6 +155,8 @@ public class StreamPhysicalNativeColumnarWindowAggregate extends StreamPhysicalN
         timestampLtz,
         windowStartColumn,
         windowEndColumn);
+    copy.byteStringKeys = byteStringKeys;
+    return copy;
   }
 
   @Override
@@ -160,6 +179,6 @@ public class StreamPhysicalNativeColumnarWindowAggregate extends StreamPhysicalN
         timestampLtz,
         FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), keyColumns),
         windowStartColumn,
-        windowEndColumn);
+        windowEndColumn).withByteStringKeys(byteStringKeys);
   }
 }

@@ -4,6 +4,7 @@ import java.util.List;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelTraitSet;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelWriter;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
@@ -68,6 +69,10 @@ public final class StreamPhysicalNativeTableFunction extends StreamPhysicalNativ
     this.left = left;
   }
 
+  String functionName() {
+    return invocation.getOperator().getName();
+  }
+
   boolean usesInternalStrings() {
     return ((BridgingSqlFunction) invocation.getOperator()).getDefinition()
         instanceof BuiltInFunctionDefinition;
@@ -87,6 +92,11 @@ public final class StreamPhysicalNativeTableFunction extends StreamPhysicalNativ
   @Override
   public boolean aliasesFunctionResults() {
     return returnsAliasedValues();
+  }
+
+  @Override
+  public RelWriter explainTerms(RelWriter writer) {
+    return super.explainTerms(writer).itemIf("jvmBuiltin", functionName(), usesInternalStrings());
   }
 
   @Override

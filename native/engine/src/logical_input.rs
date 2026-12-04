@@ -1,5 +1,13 @@
 use crate::*;
 
+pub(crate) fn is_byte_string(field: &Field) -> bool {
+    field.data_type() == &DataType::Binary
+        && field
+            .metadata()
+            .get("streamfusion.logical_string")
+            .is_some_and(|value| value == "1")
+}
+
 // Java collection vectors rename physical children at a network edge. SQL ROW names stay intact.
 pub(crate) fn canonical_list_labels(data_type: &DataType) -> DataType {
     match data_type {

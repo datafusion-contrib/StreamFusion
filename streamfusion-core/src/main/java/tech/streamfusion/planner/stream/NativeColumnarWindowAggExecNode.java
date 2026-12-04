@@ -46,6 +46,12 @@ public class NativeColumnarWindowAggExecNode extends ExecNodeBase<ArrowBatch>
   private int stateMaxParallelism = -1;
   private String stateSessionTimeZoneId;
   private long windowOffsetMillis;
+  private int[] byteStringKeys = new int[0];
+
+  NativeColumnarWindowAggExecNode withByteStringKeys(int[] columns) {
+    this.byteStringKeys = columns.clone();
+    return this;
+  }
 
   public NativeColumnarWindowAggExecNode withWindowOffset(long offsetMillis) {
     windowOffsetMillis = offsetMillis;
@@ -170,7 +176,7 @@ public class NativeColumnarWindowAggExecNode extends ExecNodeBase<ArrowBatch>
             valueColumns,
             filterColumns,
             keyColumns,
-            NativeWindowOperatorCore.keyTypes(outputType, keyColumns.length),
+            NativeWindowOperatorCore.keyTypes(outputType, keyColumns.length, byteStringKeys),
             valueTypes,
             aggregateKinds,
             timeZoneId,

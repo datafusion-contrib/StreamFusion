@@ -71,6 +71,10 @@ public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
     this.preserveInternalStrings = preserveInternalStrings;
   }
 
+  String functionName() {
+    return invocation.getOperator().getName();
+  }
+
   @Override
   @SuppressWarnings("unchecked")
   protected Transformation<ArrowBatch> translateToPlanInternal(

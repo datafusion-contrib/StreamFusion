@@ -3,6 +3,7 @@ package tech.streamfusion.planner.stream;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
+import java.util.function.Consumer;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.type.SqlTypeFamily;
@@ -19,12 +20,17 @@ import tech.streamfusion.planner.common.ScalarOp;
 final class ByteStringInputs {
   private ByteStringInputs() {}
 
-  static RelNode prepare(RelNode root, boolean finalOutput) {
+  static RelNode prepare(RelNode root, boolean finalOutput, Consumer<RelNode> builtinRejection) {
     // Keep the existing final-Calc route, including when its row producer guarantees UTF-8.
     RelNode direct = prepareFinalCalc(root, finalOutput);
-    if (!hasUnverifiedIngress(direct)) return direct;
-    Prepared prepared = prepareTree(root, finalOutput, finalOutput);
-    if (prepared == null || (!finalOutput && !prepared.byteStrings.isEmpty())) return root;
+    if (builtinRejection == null && !hasUnverifiedIngress(direct)) return direct;
+    Prepared prepared = prepareTree(root, finalOutput, finalOutput, false, builtinRejection);
+    if (prepared == null) return builtinRejection == null ? root : null;
+    if (!finalOutput && !prepared.byteStrings.isEmpty()) {
+      if (builtinRejection == null) return root;
+      builtinRejection.accept(root);
+      return null;
+    }
     return prepared.node;
   }
 
@@ -66,18 +72,17 @@ final class ByteStringInputs {
   }
 
   private static Prepared prepareTree(
-      RelNode node, boolean preserveOutputCaches, boolean exitsToRows) {
-    return prepareTree(node, preserveOutputCaches, exitsToRows, false);
-  }
-
-  private static Prepared prepareTree(
-      RelNode node, boolean preserveOutputCaches, boolean exitsToRows, boolean groupingExchange) {
+      RelNode node,
+      boolean preserveOutputCaches,
+      boolean exitsToRows,
+      boolean groupingExchange,
+      Consumer<RelNode> builtinRejection) {
     if (node instanceof StreamPhysicalRowDataToArrow) {
       var transpose = (StreamPhysicalRowDataToArrow) node;
       if (!transpose.needsUtf8Input() || HostStringInputs.guaranteesUtf8(transpose.getInput()))
         return new Prepared(node, new BitSet());
       BitSet columns = scalarStrings(transpose);
-      if (columns.isEmpty()) return null;
+      if (columns.isEmpty()) return decline(node, builtinRejection);
       transpose = transpose.withByteStringColumns(columns.stream().toArray());
       if (preserveOutputCaches && !transpose.preservesCollections()) {
         transpose = transpose.withStringCaches();
@@ -85,15 +90,19 @@ final class ByteStringInputs {
       return new Prepared(transpose, columns, transpose.preservesCollections());
     }
 
+    boolean builtin = node instanceof StreamPhysicalNativeTableFunction
+        && ((StreamPhysicalNativeTableFunction) node).usesInternalStrings();
     boolean union = node instanceof StreamPhysicalNativeUnion;
     boolean group = node instanceof StreamPhysicalNativeColumnarGroupAggregate;
+    boolean window = node instanceof StreamPhysicalNativeColumnarWindowAggregate
+        && builtinRejection != null;
     boolean exchange = groupingExchange && node instanceof StreamPhysicalNativeColumnarExchange;
     boolean forwardsSchema =
         union || exchange || node instanceof StreamPhysicalNativeWatermarkAssigner
             || node instanceof StreamPhysicalNativeMiniBatchAssigner
             || node instanceof StreamPhysicalNativeDropUpdateBefore;
     boolean preserveInputCaches =
-        node instanceof StreamPhysicalArrowToRowData
+        builtin || node instanceof StreamPhysicalArrowToRowData
             || (forwardsSchema && preserveOutputCaches)
             || node instanceof StreamPhysicalNativeCalc
                 && (((StreamPhysicalNativeCalc) node).requiresOriginalStringInputs()
@@ -106,21 +115,29 @@ final class ByteStringInputs {
     boolean represented = false;
     boolean inputExitsToRows = node instanceof StreamPhysicalArrowToRowData;
     for (RelNode input : node.getInputs()) {
-      Prepared prepared = prepareTree(input, preserveInputCaches, inputExitsToRows, group);
+      Prepared prepared =
+          prepareTree(input, preserveInputCaches, inputExitsToRows, group || window, builtinRejection);
       if (prepared == null) return null;
       inputs.add(prepared.node);
       changed |= prepared.node != input;
       if (union) {
         // Downstream operators may compile against the first batch's physical column types.
         if (prepared.representedStrings || output != null && !output.equals(prepared.byteStrings))
-          return null;
+          return decline(node, builtinRejection);
         // A stock union can serialize its inputs and clear Java caches. Only admit surviving
         // byte results here when their producing Calc created them without a cache.
         if (preserveOutputCaches
             && !prepared.byteStrings.isEmpty()
             && (!(input instanceof StreamPhysicalNativeCalc)
-                || ((StreamPhysicalNativeCalc) input).hasStringPassthrough())) return null;
+                || ((StreamPhysicalNativeCalc) input).hasStringPassthrough())) {
+          return decline(node, builtinRejection);
+        }
         output = prepared.byteStrings;
+        continue;
+      }
+      if (builtin) {
+        if (prepared.representedStrings) return decline(node, builtinRejection);
+        output = scalarStrings(node);
         continue;
       }
       if (prepared.byteStrings.isEmpty() || node instanceof StreamPhysicalArrowToRowData) continue;
@@ -131,44 +148,55 @@ final class ByteStringInputs {
         if (output == null) {
           // The generated evaluator must see the original bytes and any original Java cache.
           Prepared originalText = preserveInputCaches ? prepared
-              : prepareTree(input, true, inputExitsToRows);
+              : prepareTree(input, true, inputExitsToRows, false, builtinRejection);
           if (originalText == null) return null;
           output = new BitSet();
           var adaptive = calc.withAdaptiveText(originalText.node, originalText.byteStrings,
               originalText.representedStrings, output, exitsToRows);
-          return adaptive == null ? null : new Prepared(adaptive, output);
+          return adaptive == null ? decline(node, builtinRejection) : new Prepared(adaptive, output);
         }
       } else if (node instanceof StreamPhysicalNativeFilter) {
         var filter = (StreamPhysicalNativeFilter) node;
         output = prepared.representedStrings ? null : filter.byteStringOutputs(prepared.byteStrings);
         if (output == null) {
           Prepared originalText = preserveInputCaches ? prepared
-              : prepareTree(input, true, inputExitsToRows);
+              : prepareTree(input, true, inputExitsToRows, false, builtinRejection);
           if (originalText == null) return null;
           output = new BitSet();
           var adaptive = filter.withAdaptiveText(originalText.node, originalText.byteStrings,
               originalText.representedStrings, output, exitsToRows);
-          return adaptive == null ? null : new Prepared(adaptive, output);
+          return adaptive == null ? decline(node, builtinRejection) : new Prepared(adaptive, output);
         }
       } else if (group) {
-        if (prepared.representedStrings) return null;
+        if (prepared.representedStrings) return decline(node, builtinRejection);
         output =
             ((StreamPhysicalNativeColumnarGroupAggregate) node).byteKeyOutputs(prepared.byteStrings);
-        if (output == null) return null;
+        if (output == null) return decline(node, builtinRejection);
+      } else if (window) {
+        if (prepared.representedStrings) return decline(node, builtinRejection);
+        var aggregate = (StreamPhysicalNativeColumnarWindowAggregate) node;
+        output = aggregate.byteKeyOutputs(prepared.byteStrings);
+        if (output == null) return decline(node, builtinRejection);
+        return new Prepared(aggregate.withByteStringKeys(prepared.node, output), output);
       } else if (forwardsSchema) {
-        if (exchange && prepared.representedStrings) return null;
+        if (exchange && prepared.representedStrings) return decline(node, builtinRejection);
         output = prepared.byteStrings;
         represented = prepared.representedStrings;
       } else if (node instanceof ByteStringSink
           && ((ByteStringSink) node).supportsByteStrings(prepared.representedStrings)) {
         output = new BitSet();
       } else {
-        return null;
+        return decline(node, builtinRejection);
       }
     }
     BitSet byteStrings = output == null ? new BitSet() : output;
     return new Prepared(changed ? node.copy(node.getTraitSet(), inputs) : node, byteStrings,
         represented);
+  }
+
+  private static Prepared decline(RelNode node, Consumer<RelNode> builtinRejection) {
+    if (builtinRejection != null) builtinRejection.accept(node);
+    return null;
   }
 
   static boolean hasUnverifiedIngress(RelNode root) {
@@ -179,7 +207,7 @@ final class ByteStringInputs {
     return root.getInputs().stream().anyMatch(ByteStringInputs::hasUnverifiedIngress);
   }
 
-  private static BitSet scalarStrings(StreamPhysicalRowDataToArrow input) {
+  private static BitSet scalarStrings(RelNode input) {
     var columns = new BitSet();
     var fields = input.getRowType().getFieldList();
     for (int i = 0; i < fields.size(); i++) {
@@ -190,6 +218,19 @@ final class ByteStringInputs {
       if (SqlTypeFamily.CHARACTER.contains(type)) columns.set(i);
     }
     return columns;
+  }
+
+  static BitSet groupingKeyOutputs(BitSet input, int[] keyColumns) {
+    var remaining = (BitSet) input.clone();
+    var output = new BitSet();
+    for (int i = 0; i < keyColumns.length; i++) {
+      int column = keyColumns[i];
+      if (input.get(column)) {
+        output.set(i);
+        remaining.clear(column);
+      }
+    }
+    return remaining.isEmpty() ? output : null;
   }
 
   static BitSet outputs(

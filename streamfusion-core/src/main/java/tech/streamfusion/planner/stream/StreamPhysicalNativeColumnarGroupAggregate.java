@@ -70,16 +70,7 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
     for (int i = 0; i < aggregateKinds.length; i++) {
       if (aggregateKinds[i] != GroupAggregateKind.COUNT || valueColumns[i] >= 0) return null;
     }
-    BitSet remaining = (BitSet) input.clone();
-    BitSet output = new BitSet();
-    for (int i = 0; i < keyColumns.length; i++) {
-      int column = keyColumns[i];
-      if (input.get(column)) {
-        output.set(i);
-        remaining.clear(column);
-      }
-    }
-    return remaining.isEmpty() ? output : null;
+    return ByteStringInputs.groupingKeyOutputs(input, keyColumns);
   }
 
   boolean hasCollectionResults() {

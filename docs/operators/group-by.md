@@ -2711,7 +2711,9 @@ stops after two profiling/optimization passes; slower results use the accepted c
 ## Character grouping keys
 
 A single-phase streaming `COUNT(*)` can group byte-backed logical STRING keys, including
-`GROUP BY CONCAT(s, '!')` when `s` can contain malformed UTF-8. The native exchange and
+`GROUP BY CONCAT(s, '!')` when `s` can contain malformed UTF-8, and keys returned by a
+[verified built-in Correlate](unnest-correlate.md#synchronous-built-in-string-table-functions).
+The native exchange and
 aggregate hash the existing Flink BinaryRow key bytes. The aggregate emits the key as Arrow
 Binary tagged as logical STRING, so a byte-capable Calc or row sink receives the original bytes.
 The scope is limited to raw bytes in grouping keys and `COUNT(*)` aggregates. The

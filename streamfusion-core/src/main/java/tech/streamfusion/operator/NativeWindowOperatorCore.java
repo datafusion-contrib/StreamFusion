@@ -50,6 +50,8 @@ import tech.streamfusion.state.RocksDBNativeStateSupport;
  * wall-clock timestamps in the session zone, matching how the host renders event-time windows.
  */
 public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatefulOperator<OUT> {
+  private static final long serialVersionUID = -8327978377020572226L;
+
   private transient long canonicalInputWatermark;
 
   @Override
@@ -939,6 +941,12 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
    * lead the row in the host's order). Legacy native INT keys widen to int64; stock-bound INT keys
    * retain int32. The code records the type to read on input and emit on output.
    */
+  public static int[] keyTypes(RowType outputType, int keyCount, int[] byteStringKeys) {
+    int[] types = keyTypes(outputType, keyCount);
+    for (int column : byteStringKeys) types[column] = KEY_BINARY;
+    return types;
+  }
+
   public static int[] keyTypes(RowType outputType, int keyCount) {
     int[] types = new int[keyCount];
     for (int j = 0; j < keyCount; j++) {

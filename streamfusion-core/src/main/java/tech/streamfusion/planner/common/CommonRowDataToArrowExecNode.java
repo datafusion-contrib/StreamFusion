@@ -38,7 +38,7 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
   private final RowType sourceType;
   private final boolean preserveCollections;
   private final boolean jsonDocuments;
-  private final boolean preserveStringCaches;
+  private boolean preserveStringCaches;
   private byte[] arrowSchema;
   private boolean binaryRowKeys;
   private int[] binaryRowKeyColumns;
@@ -168,6 +168,10 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
     }
     arrowSchema = schema.serializeAsMessage();
     return arrowSchema;
+  }
+
+  public void preserveStringCaches() {
+    preserveStringCaches = true;
   }
 
   public CommonRowDataToArrowExecNode withBinaryRowKeys() {

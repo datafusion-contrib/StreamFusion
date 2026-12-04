@@ -242,12 +242,6 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
                   : "collection value representation requires a row sink");
       return root;
     }
-    if (BuiltinTableFunctionMatcher.crossesStringBoundary(substituted, finalOutput)) {
-      substitutions = previousSubstitutions;
-      rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
-      recordIslandFallback(root, "builtin table function StringData requires a final row output");
-      return root;
-    }
     if (CollectionValueIdentity.generatedCollectionCrossesBoundary(substituted, finalOutput)) {
       substitutions = previousSubstitutions;
       rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
@@ -285,7 +279,19 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
     // Pass 2 inserts a row↔columnar transpose at each perimeter edge (rowwise source/sink ↔
     // island).
     // Source sharing follows over every admitted root, after per-root fallbacks are settled.
-    RelNode transitioned = ByteStringInputs.prepare(insertTransitions(substituted), finalOutput);
+    var builtin = BuiltinTableFunctionMatcher.findBuiltin(substituted);
+    RelNode transitioned =
+        ByteStringInputs.prepare(
+            insertTransitions(substituted),
+            finalOutput,
+            builtin == null ? null : blocked ->
+                recordIslandFallback(root, "correlate: " + builtin.functionName()
+                    + " has no verified StringData transport at " + blocked.getRelTypeName()));
+    if (transitioned == null) {
+      substitutions = previousSubstitutions;
+      rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
+      return root;
+    }
     if (ByteStringInputs.hasUnverifiedIngress(transitioned)) {
       substitutions = previousSubstitutions;
       rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
@@ -950,7 +956,9 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
             || node instanceof StreamPhysicalNativeTableFunction
                 && ((StreamPhysicalNativeTableFunction) node).usesInternalStrings()
             || inheritedStringCaches
-                && (node instanceof StreamPhysicalNativeMiniBatchAssigner
+                && (node instanceof StreamPhysicalNativeFilter
+                    || node instanceof StreamPhysicalNativeCalc
+                    || node instanceof StreamPhysicalNativeMiniBatchAssigner
                     || node instanceof StreamPhysicalNativeDropUpdateBefore
                     || node instanceof StreamPhysicalNativeWatermarkAssigner);
     int preferredBatchRows =

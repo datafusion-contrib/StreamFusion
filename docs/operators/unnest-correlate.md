@@ -231,11 +231,20 @@ requires the table-function operator to consume input in every backend invocatio
 
 StreamFusion admits synchronous Flink `TABLE` built-ins with a runtime implementation that
 specializes to a `BuiltInTableFunction`. The verified streaming shape is INNER or LEFT with
-`ON TRUE`, scalar rows entering from a verified Flink row source, and one or more character column
-or literal arguments. Each argument and the single atomic CHAR/VARCHAR result must use Flink's
-internal `StringData` conversion after specialization. Results can reach a final row output,
-including folded column projections. An already columnar input, a downstream columnar consumer,
-other built-in conversions, composite results and Correlate predicates retain Flink fallback.
+`ON TRUE`, scalar rows and one or more character column or literal arguments. Each argument and
+the single atomic CHAR/VARCHAR result must use Flink's internal `StringData` conversion after
+specialization. Input can come from a row producer or from native filters and Calcs that forward
+string values and preserve their Java caches. For example, a `CHAR_LENGTH` predicate or a numeric
+projection can precede the Correlate.
+
+The result can feed a final row output, a byte-compatible Calc, or single-phase grouped
+`COUNT(*)` with the byte-backed strings used only as grouping keys. The same key contract applies
+to single-phase event-time fixed-window `COUNT(*)`. Grouping and window state use the original
+serialized key bytes, including malformed byte sequences. The result stays a SQL character type.
+Portable streaming plans can reload these supported Correlate shapes from Flink's stock JSON
+plan when the original module is installed. Other conversions, composite results, Correlate
+predicates and consumers that lack a byte-backed string contract use Flink's row path.
+Diagnostics name the affected built-in and the rejected signature or operator.
 
 Flink's generated code specializes the definition with the original call context and invokes the
 function on the JVM. The Arrow input retains Flink's cached Java strings, which can affect the
@@ -249,6 +258,9 @@ resolved schemas and typed rows for INNER fanout, LEFT padding, NULL and empty i
 sets, Unicode and duplicate results. The tests also check literal specialization, open and eval
 failures, lifecycle completion, ownership across input and output batches, and Java string ordering.
 Native execution assertions count rows consumed and emitted by the table-function operator itself.
+Composition tests also require consumed work in the grouped and windowed aggregates. They cover
+retractions, two checkpoint restores, controlled watermarks and late input, and verify that
+distinct malformed byte keys remain distinct even when their decoded text is the same.
 The JVM function inventory tracks remaining conversion and specialization contracts.
 [Issue #237](https://github.com/datafusion-contrib/StreamFusion/issues/237)
 
@@ -271,11 +283,34 @@ Run on JDK 17 with:
 
 ```sh
 SF_BENCHMARK=true mvn -Pbench,benchmarks -pl streamfusion-runtime -am test \
-  -Dtest=BuiltinTableFunctionBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
+  '-Dtest=BuiltinTableFunctionBenchmark#completeJobsRetainJvmFanoutAndBothTransposes' \
+  -Dsurefire.failIfNoSpecifiedTests=false \
   -Dboundary.rows=131072
 ```
 
 Use `-Pflink-1.18,bench,benchmarks` on JDK 11. Use `-Dboundary.rows=16384` for the smaller job.
+
+The composed `CHAR_LENGTH` filter and `BUILTIN_SPLIT` jobs, with and without grouped
+`COUNT(*)`, used the same complete-job boundary on Flink 2.2.1, JDK 17 and an Apple M4.
+The grouped job uses single-phase aggregation. Both Arrow workloads retain their JVM callback,
+and the tests require consumed Correlate or GroupAggregate work for the respective query.
+The prior-route trials use the table-function switch to reproduce the previous fallback
+with zero substitutions. Each pairing alternates engine order, discards two warmups per engine,
+and retains five samples per engine. Stock samples from both pairings are pooled.
+Values are seconds, shown as median (min–max). A separate 1,048,576-row JVM profile
+concentrated callback-path samples in `StringData` reconstruction and the function's own
+evaluation. The verified compositions are enabled by default with maintainer acceptance of the
+measured JVM callback cost.
+
+| SQL after the filter | Input rows | Stock Flink | Prior fallback | Columnar with JVM callback |
+| --- | ---: | ---: | ---: | ---: |
+| Split | 16,384 | 0.068 (0.059–0.074) | 0.064 (0.061–0.077) | 0.074 (0.066–0.081) |
+| Split and grouped count | 16,384 | 0.076 (0.068–0.081) | 0.076 (0.063–0.079) | 0.065 (0.065–0.073) |
+| Split | 131,072 | 0.084 (0.076–0.091) | 0.097 (0.082–0.105) | 0.120 (0.112–0.158) |
+| Split and grouped count | 131,072 | 0.113 (0.102–0.131) | 0.107 (0.102–0.135) | 0.121 (0.116–0.123) |
+
+To reproduce, select `BuiltinTableFunctionBenchmark#composedJobsRetainBothTransposes` in the
+command above. Use `-Dboundary.rows=16384` and `-Dboundary.rows=131072` to reproduce both sizes.
 
 ### Primitive table-function results (2026-10-24)
 
