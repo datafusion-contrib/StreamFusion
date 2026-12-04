@@ -1,3 +1,0 @@
-org.apache.flink.odps.sink.table.TunnelWriteSessionProviderImpl
-com.aliyun.odps.table.read.impl.TableReadSessionProviderImpl
-com.aliyun.odps.table.write.impl.TableWriteSessionProviderImpl
