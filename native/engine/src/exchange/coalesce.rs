@@ -59,7 +59,9 @@ impl Layout {
             };
             let field = schema.field(index);
             if field.data_type() != &DataType::Utf8 && !is_byte_string(field) {
-                return Err(invalid("string cache must accompany a logical STRING column"));
+                return Err(invalid(
+                    "string cache must accompany a logical STRING column",
+                ));
             }
         }
         Ok(layout)
@@ -350,11 +352,14 @@ mod tests {
         )
         .unwrap();
         let suffix = |field| {
-            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![second.clone()])
-                .unwrap()
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![second.clone()]).unwrap()
         };
         let output = coalesce_batches(&[with_cache.clone(), suffix(logical)]).unwrap();
-        let bytes = output.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        let bytes = output
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
         assert_eq!(bytes.value(0), &[0x80]);
         assert_eq!(bytes.value(1), &[0x81]);
         let cache = JavaStringCacheColumn::new(string_cache_column(&output, 0).unwrap());
