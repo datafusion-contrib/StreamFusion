@@ -29,7 +29,9 @@ import org.apache.flink.streaming.util.KeyedOneInputStreamOperatorTestHarness;
 import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.planner.delegation.PlannerBase;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNode;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeGraph;
@@ -42,10 +44,12 @@ import org.apache.flink.table.runtime.util.TimeWindowUtil;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.VarBinaryType;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.Native;
 import tech.streamfusion.NativePlannerTestEnvironment;
 import tech.streamfusion.arrow.ArrowConversion;
@@ -85,6 +89,14 @@ class CanonicalSharedWindowInteropTest {
       throws Exception {
     var plan = new StockPlan(shape, zoneId, keyless, countStar);
     assertContinuation(plan, persistent);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void rawCharacterKeysAndTimersSurviveStockSavepointHandoffs(boolean persistent)
+      throws Exception {
+    assertContinuation(
+        new StockPlan("CUMULATE", "UTC", false, true, false, 0, false, "STRING"), persistent);
   }
 
   static Stream<Arguments> distinctCases() {
@@ -412,7 +424,7 @@ class CanonicalSharedWindowInteropTest {
     final PlannerBase planner;
     final String json;
     final ZoneId zone;
-    final boolean cumulative, keyless, countStar, distinct, integerKey;
+    final boolean cumulative, keyless, countStar, distinct, integerKey, byteStringKey;
     final boolean session, processingTime, tumbling;
     final int[] kinds, averageOffsets;
     final boolean[] starValues;
@@ -468,10 +480,25 @@ class CanonicalSharedWindowInteropTest {
         boolean processingTime,
         boolean integerKey)
         throws Exception {
+      this(shape, zoneId, keyless, countStar, distinct, windowOffset, processingTime,
+          integerKey ? "INT" : "BIGINT");
+    }
+
+    StockPlan(
+        String shape,
+        String zoneId,
+        boolean keyless,
+        boolean countStar,
+        boolean distinct,
+        long windowOffset,
+        boolean processingTime,
+        String keySqlType)
+        throws Exception {
       org.junit.jupiter.api.Assumptions.assumeTrue(
           !shape.equals("SESSION") || tech.streamfusion.compat.CanonicalTestCompat.flink22(),
           "Released Flink 1.18 does not provide SESSION table functions");
-      this.integerKey = integerKey;
+      this.integerKey = keySqlType.equals("INT");
+      this.byteStringKey = keySqlType.equals("STRING");
       this.processingTime = processingTime;
       this.tumbling = shape.equals("TUMBLE");
       this.windowOffset = windowOffset;
@@ -488,15 +515,14 @@ class CanonicalSharedWindowInteropTest {
       table.getConfig().setLocalTimeZone(zone);
       table.executeSql(
           "CREATE TABLE input_table (k "
-              + (integerKey ? "INT" : "BIGINT")
-              + ", v BIGINT, "
+              + keySqlType + ", v BIGINT, "
               + (processingTime
                   ? "rt AS PROCTIME()"
                   : "rt TIMESTAMP_LTZ(3), WATERMARK FOR rt AS rt")
               + ") WITH ('connector'='datagen')");
       table.executeSql(
           "CREATE TABLE output_table ("
-              + (keyless ? "" : "k " + (integerKey ? "INT" : "BIGINT") + ", ")
+              + (keyless ? "" : "k " + keySqlType + ", ")
               + "n BIGINT, total BIGINT, mean BIGINT, ws TIMESTAMP(3), we TIMESTAMP(3)) "
               + "WITH ('connector'='blackhole')");
       json =
@@ -678,7 +704,7 @@ class CanonicalSharedWindowInteropTest {
             views,
             scalarFields,
             processingTime);
-      return new StockSlicingWindowStateContract(
+      var contract = new StockSlicingWindowStateContract(
           selector.getProducedType().toSerializer(),
           selector.getProducedType().toRowType(),
           accumulators,
@@ -692,6 +718,8 @@ class CanonicalSharedWindowInteropTest {
           scalarFields,
           null,
           processingTime);
+      if (byteStringKey) contract.setByteStringKeys(new int[] {0});
+      return contract;
     }
 
     List<String> memberships(CheckpointableKeyedStateBackend<RowData> backend) throws Exception {
@@ -750,7 +778,8 @@ class CanonicalSharedWindowInteropTest {
                   cumulative,
                   types,
                   kinds,
-                  keyless ? new int[0] : new int[] {0},
+                  keyless ? new int[0] : new int[] {
+                      byteStringKey ? NativeWindowOperatorCore.KEY_BINARY : 0},
                   keyless
                       ? new int[] {Native.STOCK_KEY_PROJECTION}
                       : new int[] {Native.STOCK_KEY_PROJECTION, -1},
@@ -797,7 +826,10 @@ class CanonicalSharedWindowInteropTest {
 
     void update(long handle, List<Input> rows) {
       var fields = new ArrayList<RowType.RowField>();
-      if (!keyless) fields.add(new RowType.RowField("key0", new BigIntType()));
+      if (!keyless) {
+        fields.add(new RowType.RowField("key0", byteStringKey
+            ? new VarBinaryType(VarBinaryType.MAX_LENGTH) : new BigIntType()));
+      }
       for (int i = 0; i < kinds.length; i++)
         fields.add(new RowType.RowField("value" + i, new BigIntType()));
       fields.add(new RowType.RowField("ts", new BigIntType(false)));
@@ -805,7 +837,11 @@ class CanonicalSharedWindowInteropTest {
       for (var row : rows) {
         var value = new GenericRowData(fields.size());
         int offset = 0;
-        if (!keyless) value.setField(offset++, row.key);
+        if (!keyless) {
+          Object key = byteStringKey && row.key != null
+              ? ((StringData) keyValue(row.key)).toBytes() : row.key;
+          value.setField(offset++, key);
+        }
         for (int i = 0; i < kinds.length; i++) {
           Object field = row.value;
           if (starValues[i]) field = 1L;
@@ -855,7 +891,7 @@ class CanonicalSharedWindowInteropTest {
             Data.importVectorSchemaRoot(
                 NativeAllocator.SHARED, array, schema, NativeAllocator.DICTIONARIES)) {
           var fields = new ArrayList<LogicalType>();
-          if (!keyless) fields.add(new BigIntType());
+          if (!keyless) fields.add(byteStringKey ? input.getTypeAt(input.getFieldIndex("k")) : new BigIntType());
           for (int i = 0; i < 2 + kinds.length; i++) fields.add(new BigIntType());
           var reader =
               ArrowConversion.createArrowReader(
@@ -904,11 +940,13 @@ class CanonicalSharedWindowInteropTest {
     Object keyValue(Long key) {
       if (key == null) return null;
       if (integerKey) return Integer.valueOf(Math.toIntExact(key));
+      if (byteStringKey) return BinaryStringData.fromBytes(new byte[] {(byte) (0x80 | (key & 63))});
       return key;
     }
 
     String keyText(RowData row) {
       if (row.isNullAt(0)) return "null";
+      if (byteStringKey) return Arrays.toString(row.getString(0).toBytes());
       return integerKey ? Integer.toString(row.getInt(0)) : Long.toString(row.getLong(0));
     }
 

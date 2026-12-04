@@ -1,4 +1,4 @@
-use crate::*;
+use crate::{logical_input::is_byte_string, *};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::physical_expr::utils::collect_columns;
 
@@ -519,14 +519,6 @@ impl CalcExpression {
         )
         .expect("failed to build output")
     }
-}
-
-fn is_byte_string(field: &Field) -> bool {
-    field.data_type() == &DataType::Binary
-        && field
-            .metadata()
-            .get("streamfusion.logical_string")
-            .is_some_and(|value| value == "1")
 }
 
 fn evaluate_projection(projection: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> ArrayRef {

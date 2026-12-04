@@ -15,8 +15,12 @@ final class GeneratedUnnestMatcher {
   private GeneratedUnnestMatcher() {}
 
   static boolean hasShape(StreamPhysicalCorrelate node) {
-    if (!(node.scan().getCall() instanceof RexCall)) return false;
-    String name = ((RexCall) node.scan().getCall()).getOperator().getName();
+    return node.scan().getCall() instanceof RexCall
+        && hasShape((RexCall) node.scan().getCall());
+  }
+
+  static boolean hasShape(RexCall call) {
+    String name = call.getOperator().getName();
     return name.equals("$UNNEST_ROWS$1") || name.equals("$UNNEST_ROWS_WITH_ORDINALITY$1");
   }
 

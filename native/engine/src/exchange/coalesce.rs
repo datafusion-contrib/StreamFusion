@@ -1,4 +1,4 @@
-use crate::*;
+use crate::{logical_input::is_byte_string, *};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatchOptions;
 
@@ -52,12 +52,14 @@ impl Layout {
                 layout.data.push(index);
             }
         }
+        let schema = batch.schema();
         for &logical in layout.caches.keys() {
             let Some(&index) = layout.data.get(logical) else {
                 return Err(invalid("string-cache index exceeds logical arity"));
             };
-            if batch.column(index).data_type() != &DataType::Utf8 {
-                return Err(invalid("string cache must accompany a UTF8 column"));
+            let field = schema.field(index);
+            if field.data_type() != &DataType::Utf8 && !is_byte_string(field) {
+                return Err(invalid("string cache must accompany a logical STRING column"));
             }
         }
         Ok(layout)
@@ -94,7 +96,9 @@ pub(crate) fn coalesce_batches(batches: &[RecordBatch]) -> Result<RecordBatch, A
         for (field, &index) in fields.iter_mut().zip(&layout.data) {
             let schema = batch.schema();
             let other = schema.field(index);
-            if field.data_type() != other.data_type() {
+            if field.data_type() != other.data_type()
+                || is_byte_string(field) != is_byte_string(other)
+            {
                 return Err(invalid("logical column types differ"));
             }
             if other.is_nullable() {
@@ -326,6 +330,37 @@ mod tests {
                 if reverse { &[2, 0] } else { &[0, 2] }
             );
         }
+    }
+
+    #[test]
+    fn byte_strings_keep_raw_values_and_optional_caches() {
+        let plain = Field::new("s", DataType::Binary, true);
+        let logical = plain
+            .clone()
+            .with_metadata([("streamfusion.logical_string".into(), "1".into())].into());
+        let first: ArrayRef = Arc::new(BinaryArray::from(vec![Some(&[0x80][..])]));
+        let second: ArrayRef = Arc::new(BinaryArray::from(vec![Some(&[0x81][..])]));
+        let cache = string_cache_array([Some(&[0xd800][..])]);
+        let with_cache = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                logical.clone(),
+                string_cache_field(0, cache.data_type().clone()),
+            ])),
+            vec![first, cache],
+        )
+        .unwrap();
+        let suffix = |field| {
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![second.clone()])
+                .unwrap()
+        };
+        let output = coalesce_batches(&[with_cache.clone(), suffix(logical)]).unwrap();
+        let bytes = output.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(bytes.value(0), &[0x80]);
+        assert_eq!(bytes.value(1), &[0x81]);
+        let cache = JavaStringCacheColumn::new(string_cache_column(&output, 0).unwrap());
+        assert_eq!(cache.value(0), Some(&[0xd800][..]));
+        assert_eq!(cache.value(1), None);
+        assert!(coalesce_batches(&[with_cache, suffix(plain)]).is_err());
     }
 
     #[test]

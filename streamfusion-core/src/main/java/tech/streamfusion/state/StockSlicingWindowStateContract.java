@@ -25,6 +25,7 @@ import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.Native;
 import tech.streamfusion.arrow.ArrowConversion;
+import tech.streamfusion.arrow.ByteStringTransport;
 import tech.streamfusion.operator.NativeAllocator;
 
 /** Released TVF/legacy fixed-window accumulators, timers and their watermark lifecycle. */
@@ -49,6 +50,7 @@ public final class StockSlicingWindowStateContract implements StockStateContract
   private final int scalarFields;
   private final WindowStart finalWindows;
   private final boolean processingTime;
+  private int[] byteStringKeys;
 
   @FunctionalInterface
   public interface WindowStart extends java.io.Serializable {
@@ -271,6 +273,17 @@ public final class StockSlicingWindowStateContract implements StockStateContract
       fields.add(new RowType.RowField("acc" + i, accumulators.getTypeAt(i)));
     bridgeType = new RowType(fields);
     timerBridgeType = new RowType(fields.subList(1, 2 + keyType.getFieldCount()));
+  }
+
+  public void setByteStringKeys(int[] keys) {
+    byteStringKeys = keys.clone();
+  }
+
+  private org.apache.arrow.vector.types.pojo.Schema byteStringSchema(RowType row, int keyOffset) {
+    if (byteStringKeys == null || byteStringKeys.length == 0) return null;
+    return ByteStringTransport.inputSchema(
+        ArrowConversion.toArrowSchema(row),
+        java.util.Arrays.stream(byteStringKeys).map(key -> key + keyOffset).toArray());
   }
 
   @Override
@@ -566,7 +579,8 @@ public final class StockSlicingWindowStateContract implements StockStateContract
                       .toArray(new org.apache.flink.table.types.logical.LogicalType[0])));
       var batch =
           new StockRowBatch(
-              bridgeType, (rows, array, schema) -> importBatch(rows, handle, array, schema));
+              bridgeType, false, byteStringSchema(bridgeType, 2),
+              (rows, array, schema) -> importBatch(rows, handle, array, schema));
       try (var entries = backend.<Object>getKeysAndNamespaces(STATE)) {
         var iterator = entries.iterator();
         while (iterator.hasNext()) {
@@ -596,7 +610,7 @@ public final class StockSlicingWindowStateContract implements StockStateContract
       if (shared) {
         var timers =
             new StockRowBatch(
-                timerBridgeType,
+                timerBridgeType, false, byteStringSchema(timerBridgeType, 1),
                 (a, schema) ->
                     Native.importSlicingWindowCanonical(
                         handle, keyType.getFieldCount(), true, a, schema));

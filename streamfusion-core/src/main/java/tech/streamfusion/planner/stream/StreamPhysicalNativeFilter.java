@@ -7,6 +7,7 @@ import org.apache.calcite.plan.RelTraitSet;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rex.RexProgram;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNode;
@@ -112,6 +113,10 @@ public class StreamPhysicalNativeFilter extends StreamPhysicalNativeSingleRel
     this.strings = strings;
     this.udfBinding = udfBinding;
     this.sourceCalc = sourceCalc;
+  }
+
+  RexProgram sourceProgram() {
+    return sourceCalc == null ? null : sourceCalc.getProgram();
   }
 
   BitSet byteStringOutputs(BitSet input) {

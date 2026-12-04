@@ -11,6 +11,7 @@ import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.logical.LogicalCalc;
 import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexProgram;
 import org.apache.calcite.sql.SqlKind;
@@ -38,8 +39,10 @@ import org.apache.flink.table.planner.plan.nodes.exec.*;
 import org.apache.flink.table.planner.plan.nodes.exec.spec.DynamicTableSourceSpec;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecCalc;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecChangelogNormalize;
+import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecCorrelate;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecDropUpdateBefore;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecExchange;
+import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecGroupAggregate;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecMiniBatchAssigner;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecSink;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecTableSourceScan;
@@ -56,6 +59,7 @@ import org.apache.flink.table.runtime.groupwindow.NamedWindowProperty;
 import org.apache.flink.table.runtime.groupwindow.RowtimeAttribute;
 import org.apache.flink.table.runtime.groupwindow.WindowEnd;
 import org.apache.flink.table.runtime.groupwindow.WindowStart;
+import org.apache.flink.table.runtime.operators.join.FlinkJoinType;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.*;
 import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
@@ -69,6 +73,7 @@ import tech.streamfusion.planner.ExpressionPlanning;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
 import tech.streamfusion.planner.HostStringInputs;
 import tech.streamfusion.planner.JsonStringIdentity;
+import tech.streamfusion.planner.JvmFunctionTypes;
 import tech.streamfusion.planner.NativeCalcExecNode;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.planner.NativePlannerExtensions;
@@ -100,8 +105,12 @@ final class StockCompiledPlanLowering {
   private final Map<ExecNode<?>, StockBinding> bindings = new IdentityHashMap<>();
   private final Set<Integer> stockOwners = new HashSet<>();
   private final Set<Integer> stringComparisonInputs = new HashSet<>();
+  private final Set<ExecNode<?>> byteStringIngress = Collections.newSetFromMap(new IdentityHashMap<>());
+  private final Map<ExecNode<?>, BitSet> byteStrings = new IdentityHashMap<>();
+  private final Map<ExecNode<?>, EncodedExpression> stringPreservingCalcs = new IdentityHashMap<>();
   private final ObjectReader reader;
   private final Set<ExecNode<?>> columnar = Collections.newSetFromMap(new IdentityHashMap<>());
+  private boolean hasCorrelate;
 
   StockCompiledPlanLowering(
       PlannerBase planner,
@@ -158,7 +167,9 @@ final class StockCompiledPlanLowering {
       for (JsonNode node : reader.readTree(json).path("nodes")) {
         int id = node.path("id").intValue();
         definitions.put(id, node);
-        if (node.path("type").asText().startsWith("stream-exec-calc")) {
+        String type = node.path("type").asText();
+        hasCorrelate |= type.startsWith("stream-exec-correlate");
+        if (type.startsWith("stream-exec-calc")) {
           RexNode[] projections =
               reader.forType(RexNode[].class).readValue(node.path("projection"));
           if (Arrays.stream(projections).anyMatch(JsonStringIdentity::containsSensitiveString))
@@ -193,6 +204,7 @@ final class StockCompiledPlanLowering {
 
   private boolean unverifiedStringIngress(ExecNode<?> node) throws IOException {
     return node instanceof RowDataToArrowExecNode
+        && !byteStringIngress.contains(node)
         && containsCharacter(node.getOutputType())
         && !guaranteesUtf8(node.getInputEdges().get(0).getSource());
   }
@@ -203,10 +215,8 @@ final class StockCompiledPlanLowering {
   }
 
   private boolean guaranteesUtf8(ExecNode<?> node) throws IOException {
-    if (!containsCharacter(node.getOutputType())
-        || node instanceof ArrowToRowDataExecNode
-        || node instanceof StreamExecValues)
-      return true;
+    if (!containsCharacter(node.getOutputType()) || node instanceof StreamExecValues) return true;
+    if (node instanceof ArrowToRowDataExecNode) return byteStringsAt(node).isEmpty();
     if (node instanceof StreamExecTableSourceScan) {
       var spec = ((StreamExecTableSourceScan) node).getTableSourceSpec();
       return HostStringInputs.guaranteesUtf8(
@@ -621,6 +631,7 @@ final class StockCompiledPlanLowering {
               || node instanceof NativeWindowJoinExecNode
               || node instanceof NativeCalcExecNode
               || node instanceof NativeFilterExecNode
+              || node instanceof NativeTableFunctionExecNode
               || node instanceof NativeMiniBatchAssignerExecNode
               || node instanceof NativeWatermarkAssignerExecNode
               || node instanceof NativeWindowTableFunctionExecNode)) return false;
@@ -923,7 +934,19 @@ final class StockCompiledPlanLowering {
           new ExecEdge(lower(edge.getSource()), node, edge.getShuffle(), edge.getExchangeMode()));
     node.setInputEdges(edges);
     ExecNode<?> result = node;
-    if (node instanceof StreamExecTableSourceScan)
+    if (!byteStrings.isEmpty()
+        && !(node instanceof StreamExecCalc
+            || node instanceof StreamExecGroupAggregate
+            || node instanceof StreamExecWindowAggregate)
+        && edges.stream().anyMatch(edge -> !byteStringsAt(edge.getSource()).isEmpty())) {
+      // The existing Arrow-to-row edge is lossless. An unverified native consumer must
+      // neither bypass that edge nor repartition the byte-backed fields as Utf8.
+      lowered.put(node, node);
+      return node;
+    }
+    if (node instanceof StreamExecCorrelate && NativeConfig.operatorEnabled("tableFunction"))
+      result = lowerBuiltinCorrelate((StreamExecCorrelate) node);
+    else if (node instanceof StreamExecTableSourceScan)
       result = lowerSource((StreamExecTableSourceScan) node);
     else if (node instanceof StreamExecSink) result = lowerSink(node);
     else if (node instanceof StreamExecCalc && NativeConfig.operatorEnabled("calc"))
@@ -1239,6 +1262,18 @@ final class StockCompiledPlanLowering {
       return windowFallback(
           stock, "aggregate requires an unbound approximate or data-view contract");
     var input = (local == null ? stock : local).getInputEdges().get(0).getSource();
+    var inputBytes = byteStringsAt(input);
+    int[] byteStringKeys = new int[0];
+    if (!inputBytes.isEmpty()) {
+      var byteKeys = ByteStringInputs.groupingKeyOutputs(inputBytes, keys);
+      if (byteKeys == null || local != null || session || legacy || processingTime
+          || !Arrays.stream(calls).allMatch(StockCompiledPlanLowering::countStar)) {
+        recordBuiltinConsumerFallback(
+            stock, "byte-backed values require single-phase event-time COUNT(*) grouping keys");
+        return stock;
+      }
+      byteStringKeys = byteKeys.stream().toArray();
+    }
     RowType inputType = (RowType) input.getOutputType();
     RowType outputType = (RowType) stock.getOutputType();
     int timeColumn =
@@ -1436,6 +1471,9 @@ final class StockCompiledPlanLowering {
                         width,
                         finalWindowStart,
                         processingTime);
+    if (byteStringKeys.length > 0) {
+      ((StockSlicingWindowStateContract) contract).setByteStringKeys(byteStringKeys);
+    }
     ExecNode<?> rows =
         input instanceof StreamExecExchange ? input.getInputEdges().get(0).getSource() : input;
     ExecNode<?> entry = arrowInput(rows, config, inputType, retracting);
@@ -1569,6 +1607,7 @@ final class StockCompiledPlanLowering {
       single.withStateMaxParallelism(maximumParallelism);
       single.withStateTimeZone(sessionTimeZoneId);
       single.withWindowOffset(offset == null ? 0 : offset.toMillis());
+      single.withByteStringKeys(byteStringKeys);
       aggregate = single;
     }
     connect(exchange, aggregate);
@@ -1578,6 +1617,11 @@ final class StockCompiledPlanLowering {
     var exit =
         new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
     connect(aggregate, exit);
+    if (byteStringKeys.length > 0) {
+      var outputBytes = new BitSet();
+      for (int key : byteStringKeys) outputBytes.set(key);
+      byteStrings.put(exit, outputBytes);
+    }
     return exit;
   }
 
@@ -2141,10 +2185,32 @@ final class StockCompiledPlanLowering {
   }
 
   private ExecNode<?> lowerGroupAggregate(ExecNode<?> stock) throws IOException {
+    var inputBytes = byteStringsAt(stock.getInputEdges().get(0).getSource());
+    if (!inputBytes.isEmpty()) {
+      var definition = definitions.get(stock.getId());
+      int[] keys = reader.forType(int[].class).readValue(definition.path("grouping"));
+      AggregateCall[] calls =
+          reader.forType(AggregateCall[].class).readValue(definition.path("aggCalls"));
+      var outputBytes = ByteStringInputs.groupingKeyOutputs(inputBytes, keys);
+      if (outputBytes == null || !Arrays.stream(calls).allMatch(StockCompiledPlanLowering::countStar)) {
+        recordBuiltinConsumerFallback(stock, "byte-backed values require COUNT(*) grouping keys");
+        return stock;
+      }
+      var owner = lowerArithmeticGroupAggregate(stock);
+      if (owner == stock) owner = lowerTypedGroupAggregate(stock);
+      if (owner != stock) byteStrings.put(owner, outputBytes);
+      else recordBuiltinConsumerFallback(stock, "released grouped COUNT(*) state is not bound");
+      return owner;
+    }
     var arithmetic = lowerArithmeticGroupAggregate(stock);
     if (arithmetic != stock) return arithmetic;
     var typed = lowerTypedGroupAggregate(stock);
     return typed == stock ? lowerJvmGroupAggregate(stock) : typed;
+  }
+
+  private static boolean countStar(AggregateCall call) {
+    return call.getAggregation().getKind() == SqlKind.COUNT
+        && call.getArgList().isEmpty() && !call.isDistinct() && !call.isApproximate();
   }
 
   private ExecNode<?> lowerJvmGroupAggregate(ExecNode<?> stock) throws IOException {
@@ -3964,8 +4030,111 @@ final class StockCompiledPlanLowering {
     return stock;
   }
 
+  private ExecNode<?> lowerBuiltinCorrelate(StreamExecCorrelate stock) throws IOException {
+    var call = (RexCall) releasedField(stock, "invocation");
+    if (!BuiltinTableFunctionMatcher.hasShape(call)) return stock;
+    var rows = stock.getInputEdges().get(0).getSource();
+    var inputType = (RowType) rows.getOutputType();
+    var outputType = (RowType) stock.getOutputType();
+    var join = (FlinkJoinType) releasedField(stock, "joinType");
+    var function = call.getOperator().getName();
+    var typeFactory = planner.getTypeFactory();
+    var outputRelType = typeFactory.createFieldTypeFromLogicalType(outputType);
+    if ((join != FlinkJoinType.INNER && join != FlinkJoinType.LEFT)
+        || releasedField(stock, "condition") != null
+        || outputType.getFieldCount() != inputType.getFieldCount() + 1
+        || !JvmFunctionTypes.scalarRow(typeFactory.createFieldTypeFromLogicalType(inputType))
+        || !JvmFunctionTypes.scalarRow(outputRelType)
+        || !BuiltinTableFunctionMatcher.matchesCall(
+            call,
+            outputRelType.getFieldList().get(inputType.getFieldCount()).getType(),
+            planner.getTableConfig(),
+            planner.getFlinkContext().getClassLoader())) {
+      recordFallback("correlate: " + function + " has no verified internal StringData signature");
+      return stock;
+    }
+    var config = new Configuration(planner.getTableConfig().getConfiguration());
+    FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
+    if (!(rows instanceof ArrowToRowDataExecNode) && !isBuiltinRowIngress(rows)) {
+      recordFallback("correlate: " + function + " has no verified StringData transport from "
+          + rows.getClass().getSimpleName());
+      return stock;
+    }
+    var entry = arrowInput(rows, config, inputType, true);
+    if (!preserveBuiltinInputStrings(entry)) {
+      recordFallback("correlate: " + function + " has no verified StringData transport from "
+          + entry.getClass().getSimpleName());
+      return stock;
+    }
+    var owner =
+        new NativeTableFunctionExecNode(
+            config, inputType, outputType, outputType,
+            java.util.stream.IntStream.range(0, outputType.getFieldCount()).toArray(),
+            false, call, null, join == FlinkJoinType.LEFT, false, true,
+            "NativeTableFunction(jvmBuiltin=[" + function + "])");
+    connect(entry, owner);
+    bindings.put(owner, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
+    columnar.add(owner);
+    var exit = new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
+    connect(owner, exit);
+    byteStrings.put(exit, characterColumns(outputType));
+    return exit;
+  }
+
+  private boolean preserveBuiltinInputStrings(ExecNode<?> producer) throws IOException {
+    var calcs = new ArrayList<ExecNode<?>>();
+    while (stringPreservingCalcs.containsKey(producer)) {
+      if (consumerCounts.getOrDefault(bindings.get(producer).originalId, 0) != 1) return false;
+      calcs.add(producer);
+      producer = producer.getInputEdges().get(0).getSource();
+    }
+    if (!(producer instanceof RowDataToArrowExecNode)) return false;
+    var leaf = producer.getInputEdges().get(0).getSource();
+    if (!isBuiltinRowIngress(leaf)) return false;
+    var entry = (RowDataToArrowExecNode) producer;
+    if (!guaranteesUtf8(leaf)) {
+      var input = characterColumns((RowType) producer.getOutputType());
+      var columns = input.stream().toArray();
+      for (int i = calcs.size() - 1; i >= 0; i--) {
+        var calc = calcs.get(i);
+        var encoded = stringPreservingCalcs.get(calc);
+        input = compiledCalcByteStrings(encoded, input, (RowType) calc.getOutputType());
+        if (input == null) return false;
+      }
+      entry.withByteStringColumns(columns);
+      byteStringIngress.add(entry);
+    }
+    entry.preserveStringCaches();
+    return true;
+  }
+
+  private static boolean isBuiltinRowIngress(ExecNode<?> node) {
+    return node instanceof StreamExecWatermarkAssigner || node.getInputEdges().isEmpty();
+  }
+
+  private static BitSet characterColumns(RowType type) {
+    var result = new BitSet();
+    for (int i = 0; i < type.getFieldCount(); i++) {
+      if (type.getTypeAt(i).is(LogicalTypeFamily.CHARACTER_STRING)) result.set(i);
+    }
+    return result;
+  }
+
+  private BitSet byteStringsAt(ExecNode<?> rows) {
+    while (rows instanceof StreamExecExchange) rows = rows.getInputEdges().get(0).getSource();
+    return byteStrings.getOrDefault(rows, new BitSet());
+  }
+
+  private BitSet compiledCalcByteStrings(EncodedExpression encoded, BitSet input, RowType output) {
+    return ByteStringInputs.outputs(
+        encoded.kinds(), encoded.payload(), encoded.childCounts(), encoded.longs(),
+        encoded.projectionRoots(), encoded.conditionRoot(), input,
+        planner.getTypeFactory().createFieldTypeFromLogicalType(output), new BitSet());
+  }
+
   private ExecNode<?> lowerCalc(StreamExecCalc stock) throws IOException {
     ExecNode<?> input = stock.getInputEdges().get(0).getSource();
+    var inputBytes = byteStringsAt(input);
     RowType inputType = (RowType) input.getOutputType();
     RowType outputType = (RowType) stock.getOutputType();
     // Collection representation and time-indicator materialization need their physical-plan
@@ -3973,7 +4142,8 @@ final class StockCompiledPlanLowering {
     if (Stream.concat(inputType.getChildren().stream(), outputType.getChildren().stream())
         .anyMatch(
             type ->
-                type.is(LogicalTypeFamily.CONSTRUCTED) || LogicalTypeChecks.isTimeAttribute(type)))
+                type.is(LogicalTypeFamily.CONSTRUCTED)
+                    || inputBytes.isEmpty() && LogicalTypeChecks.isTimeAttribute(type)))
       return stock;
     if (!RowDataArrowConverter.supports(inputType) || !RowDataArrowConverter.supports(outputType))
       return stock;
@@ -4006,6 +4176,13 @@ final class StockCompiledPlanLowering {
     for (var projection : projections) projection.accept(inputCheck);
     if (condition != null) condition.accept(inputCheck);
     if (!matchingInputs[0]) return stock;
+    if (!inputBytes.isEmpty()
+        && inputType.getChildren().stream().anyMatch(LogicalTypeChecks::isTimeAttribute)
+        && (condition != null
+            || Arrays.stream(projections)
+                .anyMatch(expr -> !(expr instanceof org.apache.calcite.rex.RexInputRef)))) {
+      return stock;
+    }
 
     var program =
         RexProgram.create(
@@ -4013,6 +4190,12 @@ final class StockCompiledPlanLowering {
     var calc = LogicalCalc.create(LogicalValues.createEmpty(cluster, inputRelType), program);
     var encoded = ExpressionPlanning.encodeCalc(calc);
     if (encoded == null || encoded.requiresCollectionRepresentation()) return stock;
+    var outputBytes = inputBytes.isEmpty()
+        ? inputBytes : compiledCalcByteStrings(encoded, inputBytes, outputType);
+    if (outputBytes == null) {
+      recordBuiltinConsumerFallback(stock, "Calc expression has no verified byte-backed input");
+      return stock;
+    }
     var specification = CalcSpec.check(inputRelType, outputType, encoded, false);
     if (!specification.isAccepted()) return stock;
     Configuration config = new Configuration(planner.getTableConfig().getConfiguration());
@@ -4024,9 +4207,12 @@ final class StockCompiledPlanLowering {
     bindings.put(nativeCalc, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
     functionExecutions.put(nativeCalc, PlannerDiagnostics.functionExecution("NativeCalc", encoded));
     columnar.add(nativeCalc);
+    if (hasCorrelate && BuiltinTableFunctionMatcher.preservesStringCaches(program))
+      stringPreservingCalcs.put(nativeCalc, encoded);
     var exit =
         new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
     connect(nativeCalc, exit);
+    if (!outputBytes.isEmpty()) byteStrings.put(exit, outputBytes);
     return exit;
   }
 
@@ -4548,6 +4734,23 @@ final class StockCompiledPlanLowering {
     } else columnarInput = arrowInput(source, config, type, changelog);
     connect(columnarInput, exchange);
     return exchange;
+  }
+
+  private void recordBuiltinConsumerFallback(ExecNode<?> consumer, String reason) {
+    var pending = new ArrayDeque<ExecNode<?>>();
+    consumer.getInputEdges().forEach(edge -> pending.add(edge.getSource()));
+    var visited = Collections.newSetFromMap(new IdentityHashMap<ExecNode<?>, Boolean>());
+    while (!pending.isEmpty()) {
+      var node = pending.removeFirst();
+      if (!visited.add(node)) continue;
+      if (node instanceof NativeTableFunctionExecNode) {
+        recordFallback("correlate: " + ((NativeTableFunctionExecNode) node).functionName()
+            + " at " + consumer.getClass().getSimpleName() + " requires a verified StringData contract: "
+            + reason);
+        return;
+      }
+      node.getInputEdges().forEach(edge -> pending.add(edge.getSource()));
+    }
   }
 
   private void recordFallback(String reason) {

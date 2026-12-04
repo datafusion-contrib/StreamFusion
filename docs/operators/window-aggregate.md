@@ -13,6 +13,12 @@ RocksDB key schema matches the live vectors before input, so restore can import 
 immediately. Sixteen ordinary-checkpoint controls cover TIMESTAMP/TIMESTAMP_LTZ at precision
 0/3/6/9, both stores, NULLs, negative epochs and extended-range values.
 
+Single-phase event-time fixed-window `COUNT(*)` can group logical STRING keys returned by
+[a verified built-in Correlate](unnest-correlate.md#synchronous-built-in-string-table-functions).
+The exchange and window store retain the raw key bytes, including NULLs and malformed encodings.
+Event-time firing, late-row handling and checkpoint restore follow the existing window state
+contract. This composition requires the byte-backed fields to be grouping keys.
+
 ## Stock canonical savepoint interoperability
 
 Fixed windows and sessions use a shared native persistent-state codec for scalar headers and
