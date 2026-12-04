@@ -62,6 +62,10 @@ public final class OdpsTunnelPartitions implements Serializable {
   }
 
   void group(VectorSchemaRoot root, Output output) throws IOException {
+    group(root, null, output);
+  }
+
+  void group(VectorSchemaRoot root, int[] payloadColumns, Output output) throws IOException {
     boolean retained = false;
     try {
       int rows = root.getRowCount();
@@ -92,7 +96,7 @@ public final class OdpsTunnelPartitions implements Serializable {
         output.accept(names.get(0), root);
       } else {
         OdpsArrowRoutes.split(
-            root,
+            payloadColumns == null ? root : payloadView(root, payloadColumns),
             destinations,
             (group, vectors) -> {
               try {
@@ -107,6 +111,13 @@ public final class OdpsTunnelPartitions implements Serializable {
     } finally {
       if (!retained) root.close();
     }
+  }
+
+  private static VectorSchemaRoot payloadView(VectorSchemaRoot root, int[] columns) {
+    var vectors = new ArrayList<FieldVector>(columns.length);
+    for (int column : columns) vectors.add(root.getVector(column));
+    // This view borrows the source vectors until split returns. The split owns its outputs.
+    return new VectorSchemaRoot(vectors);
   }
 
   private int routeRepeatedKeys(

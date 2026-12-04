@@ -336,6 +336,11 @@ SDK IPC serialization, compression and transport allocate their output buffers. 
 retains compatible arrays. Physical conversion and bucket gathering
 allocate only the vectors or outputs they change.
 
+The uncached Tunnel append writer resolves dynamic partition keys against the full incoming
+batch. When that batch spans several destinations, it gathers only the data columns the
+upload needs. The [partitioned log benchmark](../optimizations/odps-arrow-schema-binding.md#partitioned-log-append)
+measures the routing savings and the end-to-end cost of Tunnel commits.
+
 ## Emulator verification
 
 With Docker and JDK 17, `python3 bin/odps-suite.py` ports the pinned upstream emulator

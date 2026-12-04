@@ -36,6 +36,41 @@ import tech.streamfusion.arrow.ByteStringTransport;
 import tech.streamfusion.operator.RowDataArrowConverter;
 
 class OdpsArrowBuffersTest {
+  @Test
+  void tunnelExportBindsPayloadByOrdinalInBothFullAndProjectedBatches() throws Exception {
+    var type = RowType.of(
+        new LogicalType[] {new VarCharType(), new VarCharType(32), new VarCharType()},
+        new String[] {"ds", "content", "hh"});
+    var schema = new Schema(List.of(
+        Field.nullable("omitted", ArrowType.Utf8.INSTANCE),
+        Field.nullable("content", ArrowType.Utf8.INSTANCE)));
+    var wireSchema = flink.connector.odps.org.apache.arrow.vector.types.pojo.Schema.fromJSON(
+        schema.toJson());
+    try (var allocator = new RootAllocator();
+        var sdkAllocator = new flink.connector.odps.org.apache.arrow.memory.RootAllocator();
+        var template = flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot.create(
+            wireSchema, sdkAllocator)) {
+      var export = OdpsArrowBuffers.ExportPlan.forWholeRow(template, type, new int[] {1});
+      for (boolean projected : List.of(false, true)) {
+        var content = new VarCharVector("EXPR$1", allocator);
+        try (var root = projected
+            ? VectorSchemaRoot.of(content)
+            : VectorSchemaRoot.of(
+                new VarCharVector("EXPR$0", allocator), content, new VarCharVector("EXPR$2", allocator))) {
+          root.allocateNew();
+          content.setSafe(0, "保留的数据".getBytes(StandardCharsets.UTF_8));
+          root.setRowCount(1);
+          try (var batch = export.borrow(root)) {
+            assertTrue(batch.getVector(0).isNull(0));
+            assertEquals("保留的数据", batch.getVector(1).getObject(0).toString());
+          }
+        }
+      }
+      assertEquals(0, allocator.getAllocatedMemory());
+      assertEquals(0, sdkAllocator.getAllocatedMemory());
+    }
+  }
+
   @ParameterizedTest
   @CsvSource({"false,false", "true,false", "false,true", "true,true"})
   void rewrittenStringsKeepCodePointWidthsAndSliceOffsets(boolean byteString, boolean normalize)
