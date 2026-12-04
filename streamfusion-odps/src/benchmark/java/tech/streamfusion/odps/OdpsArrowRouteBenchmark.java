@@ -30,6 +30,7 @@ class OdpsArrowRouteBenchmark {
   private static final int ROWS_PER_DESTINATION = 1024;
   private static final int ROWS = DESTINATIONS * ROWS_PER_DESTINATION;
   private static final int BATCHES = 240;
+  private static final String LOG_VALUE = "日志-data".repeat(23);
 
   @Test
   void measureGroupedDestinations() {
@@ -84,6 +85,118 @@ class OdpsArrowRouteBenchmark {
           measurePartitions(router, repeated, 4, true, trial);
         }
       }
+    }
+  }
+
+  @Test
+  void measureTunnelLogPayloadRouting() throws IOException {
+    assertEquals("release", Path.of(System.getProperty("java.library.path")).getFileName().toString());
+    var type = RowType.of(
+        new LogicalType[] {
+          new VarCharType(), new BigIntType(), new VarCharType(), new VarCharType(), new VarCharType()
+        },
+        new String[] {"ds", "id", "content", "hh", "mm"});
+    var router = new OdpsTunnelPartitions(type, List.of("ds", "hh", "mm"), "", "missing");
+    int[] projection = {1, 2};
+    try (var allocator = NativeAllocator.SHARED.newChildAllocator(
+            "odps-log-route-bench", 0, Long.MAX_VALUE)) {
+      for (int partitions : List.of(4, 24)) {
+        try (var input = logBatch(allocator, partitions)) {
+          verifyLogRoute(router, input, partitions, projection);
+          for (int trial = -3; trial < 7; trial++) {
+            boolean projectFirst = Math.floorMod(trial, 2) == 0;
+            measureLogRoute(router, input, partitions, projectFirst ? projection : null, trial);
+            measureLogRoute(router, input, partitions, projectFirst ? null : projection, trial);
+          }
+        }
+      }
+    }
+  }
+
+  private static VectorSchemaRoot logBatch(BufferAllocator allocator, int partitions) {
+    var ds = new VarCharVector("ds", allocator);
+    var id = new BigIntVector("id", allocator);
+    var content = new VarCharVector("content", allocator);
+    var hh = new VarCharVector("hh", allocator);
+    var mm = new VarCharVector("mm", allocator);
+    var root = VectorSchemaRoot.of(ds, id, content, hh, mm);
+    try {
+      byte[] date = "20261129".getBytes(StandardCharsets.UTF_8);
+      byte[] value = LOG_VALUE.getBytes(StandardCharsets.UTF_8);
+      content.setInitialCapacity(ROWS, value.length);
+      root.allocateNew();
+      for (int row = 0; row < ROWS; row++) {
+        int key = row % partitions;
+        ds.setSafe(row, date);
+        id.setSafe(row, row);
+        if (row % 11 != 0) content.setSafe(row, value);
+        hh.setSafe(row, logHour(key).getBytes(StandardCharsets.UTF_8));
+        mm.setSafe(row, logMinute(key).getBytes(StandardCharsets.UTF_8));
+      }
+      root.setRowCount(ROWS);
+      return root;
+    } catch (Throwable failure) {
+      root.close();
+      throw failure;
+    }
+  }
+
+  private static String logHour(int key) {
+    return "0" + key / 4;
+  }
+
+  private static String logMinute(int key) {
+    return key % 4 == 0 ? "00" : Integer.toString(15 * (key % 4));
+  }
+
+  private static void verifyLogRoute(
+      OdpsTunnelPartitions router, VectorSchemaRoot input, int partitions, int[] projection)
+      throws IOException {
+    int[] destination = {0};
+    router.group(input.slice(0, ROWS), projection, (key, part) -> {
+      try (part) {
+        int partition = destination[0]++;
+        assertEquals("ds='20261129',hh='" + logHour(partition) + "',mm='"
+            + logMinute(partition) + "'", key);
+        assertEquals(List.of("id", "content"), part.getSchema().getFields().stream()
+            .map(org.apache.arrow.vector.types.pojo.Field::getName)
+            .collect(java.util.stream.Collectors.toList()));
+        var values = (VarCharVector) part.getVector("content");
+        var keys = (BigIntVector) part.getVector("id");
+        assertEquals((ROWS - 1 - partition) / partitions + 1, part.getRowCount());
+        for (int i = 0; i < part.getRowCount(); i++) {
+          int row = partition + i * partitions;
+          assertEquals(row, keys.get(i));
+          assertEquals(
+              row % 11 == 0 ? null : LOG_VALUE,
+              values.isNull(i) ? null : values.getObject(i).toString());
+        }
+      }
+    });
+    assertEquals(partitions, destination[0]);
+  }
+
+  private static void measureLogRoute(
+      OdpsTunnelPartitions router, VectorSchemaRoot source, int partitions, int[] projection, int trial)
+      throws IOException {
+    long[] count = {0};
+    OdpsTunnelPartitions.Output output = (name, part) -> {
+      try (part) {
+        count[0] += part.getRowCount();
+      }
+    };
+    var memory = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    long thread = Thread.currentThread().getId();
+    long before = memory.getThreadAllocatedBytes(thread);
+    long start = System.nanoTime();
+    for (int i = 0; i < BATCHES; i++) router.group(source.slice(0, ROWS), projection, output);
+    long elapsed = System.nanoTime() - start;
+    long allocated = memory.getThreadAllocatedBytes(thread) - before;
+    assertEquals((long) ROWS * BATCHES, count[0]);
+    if (trial >= 0) {
+      System.out.printf(Locale.ROOT, "odps-log-route,%s,%d,%d,%d,%.3f,%d%n",
+          projection == null ? "full" : "payload", partitions, trial, BATCHES, elapsed / 1e6,
+          allocated);
     }
   }
 

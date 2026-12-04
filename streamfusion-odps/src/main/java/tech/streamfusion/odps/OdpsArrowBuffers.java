@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -159,6 +160,8 @@ final class OdpsArrowBuffers {
     private final flink.connector.odps.org.apache.arrow.memory.BufferAllocator allocator;
     private final List<Field> wireFields;
     private final int[] positions;
+    private final int[] projectedPositions;
+    private final int projectedFieldCount;
     private final boolean[] normalize;
     private final RowType logicalType;
     private final String defaultPartition;
@@ -177,14 +180,21 @@ final class OdpsArrowBuffers {
           logicalType,
           normalizedPartitions,
           defaultPartition,
-          false);
+          false,
+          null);
     }
 
     static ExportPlan forWholeRow(
         flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot template, RowType type) {
+      return forWholeRow(template, type, null);
+    }
+
+    static ExportPlan forWholeRow(
+        flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot template, RowType type,
+        int[] projectedColumns) {
       return new ExportPlan(
           template.getSchema(), template.getVector(0).getAllocator(), type.getFieldNames(), type,
-          Set.of(), "", true);
+          Set.of(), "", true, projectedColumns);
     }
 
     private ExportPlan(
@@ -194,7 +204,8 @@ final class OdpsArrowBuffers {
         RowType logicalType,
         Set<String> normalizedPartitions,
         String defaultPartition,
-        boolean missingColumnsAsNull) {
+        boolean missingColumnsAsNull,
+        int[] projectedColumns) {
       this.layout = layout;
       this.allocator = allocator;
       this.defaultPartition = defaultPartition;
@@ -205,6 +216,8 @@ final class OdpsArrowBuffers {
         throw new java.io.UncheckedIOException("Reading the MaxCompute writer schema", failure);
       }
       positions = new int[wireFields.size()];
+      projectedPositions = projectedColumns == null ? null : new int[wireFields.size()];
+      projectedFieldCount = projectedColumns == null ? -1 : projectedColumns.length;
       normalize = new boolean[wireFields.size()];
       for (int i = 0; i < wireFields.size(); i++) {
         String name = wireFields.get(i).getName();
@@ -217,6 +230,10 @@ final class OdpsArrowBuffers {
           throw new IllegalArgumentException("MaxCompute writer requires input column " + name);
         }
         positions[i] = position < 0 ? NULL_COLUMN : position;
+        if (projectedPositions != null) {
+          int projected = Arrays.binarySearch(projectedColumns, position);
+          projectedPositions[i] = projected < 0 ? NULL_COLUMN : projected;
+        }
         normalize[i] = normalizedPartitions.contains(name);
       }
     }
@@ -240,6 +257,9 @@ final class OdpsArrowBuffers {
         throws IOException {
       var result =
           flink.connector.odps.org.apache.arrow.vector.VectorSchemaRoot.create(layout, allocator);
+      // NativeCalc can name the physical vectors after SQL expressions. Both layouts bind by ordinal.
+      int[] sourcePositions = source.getFieldVectors().size() == projectedFieldCount
+          ? projectedPositions : positions;
       try {
         for (int i = 0; i < positions.length; i++) {
           var output = result.getVector(i);
@@ -247,13 +267,14 @@ final class OdpsArrowBuffers {
             writeOperations(source, output);
             continue;
           }
-          if (positions[i] == NULL_COLUMN) {
+          int sourcePosition = sourcePositions[i];
+          if (sourcePosition == NULL_COLUMN) {
             // Arrow initializes the validity and offset buffers to zero.
             output.setInitialCapacity(source.getRowCount());
             output.allocateNew();
             continue;
           }
-          var vector = source.getVector(positions[i]);
+          var vector = source.getVector(sourcePosition);
           var type = logicalType == null ? null : logicalType.getTypeAt(positions[i]);
           if (!normalize[i]
               || !writeNormalizedPartition(

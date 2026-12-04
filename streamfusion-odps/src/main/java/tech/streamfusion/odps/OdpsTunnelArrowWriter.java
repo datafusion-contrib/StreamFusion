@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.IntStream;
 import org.apache.flink.odps.sink.common.AbstractWriteFunction;
 import org.apache.flink.odps.sink.common.AbstractWriteOperator;
 import org.apache.flink.odps.sink.common.AbstractWriteOperatorFactory;
@@ -95,6 +96,7 @@ public final class OdpsTunnelArrowWriter {
 
     private final boolean standalone;
     private final OdpsTunnelPartitions partitioning;
+    private final int[] payloadColumns;
     private final int maxBatchRows;
 
     private transient Map<String, PartitionBatches> partitions;
@@ -125,6 +127,13 @@ public final class OdpsTunnelArrowWriter {
               dataSchema.getPartitionKeys(),
               builder.getPartition(),
               builder.getConf().get(OdpsOptions.PARTITION_DEFAULT_VALUE));
+      var names = rowType.getFieldNames();
+      var columns = IntStream.range(0, names.size())
+          .filter(index -> !dataSchema.getPartitionKeys().contains(names.get(index)))
+          .toArray();
+      payloadColumns =
+          isDynamicPartition && !isGroupPartition && columns.length > 0 && columns.length < names.size()
+              ? columns : null;
     }
 
     @Override
@@ -166,7 +175,7 @@ public final class OdpsTunnelArrowWriter {
         }
         enqueue(key, root);
       } else {
-        partitioning.group(root, this::enqueue);
+        partitioning.group(root, payloadColumns, this::enqueue);
       }
     }
 
@@ -232,7 +241,8 @@ public final class OdpsTunnelArrowWriter {
               WriterOptions.newBuilder().withSettings(settings).build());
       odpsArrowWriterMap.put(key, writer);
       try (var template = writer.newElement()) {
-        batch.buffers = OdpsArrowBuffers.ExportPlan.forWholeRow(template, rowType);
+        batch.buffers = OdpsArrowBuffers.ExportPlan.forWholeRow(
+            template, rowType, payloadColumns);
       }
       odpsArrowWriterBlockNumber.put(key, block);
       return writer;

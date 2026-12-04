@@ -191,6 +191,70 @@ transpose samples. This measures a local emulator, including job startup and I/O
 Add `-Dodps.benchmark.partitions=16 -Dodps.benchmark.rows=8192` to the
 read/write benchmark command to reproduce the partitioned SQL workload.
 
+## Partitioned log append
+
+A synthetic SLS-style workload produces 256-byte log messages, assembles the optional host
+and path prefix, and derives `ds`, `hh`, and 15-minute `mm` partitions from Unix timestamps.
+The SQL benchmark compares Flink 1.18.1 and StreamFusion with blackhole and uncached
+coordinated Tunnel appends. Both Tunnel runs explicitly select Arrow output. Every job
+uses the same row-based source. StreamFusion runs the calculation and Tunnel writer on
+Arrow, with a final row conversion at the blackhole sink. Separate Tunnel download sessions
+check each committed row's ID, exact text, and partition outside the timed job.
+
+The Apple M4 and JDK 17 release-build run used 48,000 rows striped across 12 partitions,
+one writer, and an end-of-input commit against MaxCompute emulator 1.2.0. The benchmark
+warms up each route once and rotates execution order over three timed trials.
+
+| Engine and sink | Before, median rows/s (time range) | After, median rows/s (time range) |
+| --- | ---: | ---: |
+| Stock Flink, blackhole | 100,194 (0.463–0.507 s) | 103,846 (0.452–0.554 s) |
+| StreamFusion, blackhole | 106,110 (0.378–0.475 s) | 121,580 (0.394–0.488 s) |
+| Stock Flink, Tunnel Arrow | 6,028 (7.769–8.030 s) | 6,042 (7.865–8.219 s) |
+| StreamFusion, Tunnel Arrow | 6,067 (7.771–7.946 s) | 6,035 (7.757–8.114 s) |
+
+Separate Flight Recorder trials showed about seven seconds on the coordinator's commit
+wait in both engines. StreamFusion's writer also had 45 allocation samples under the
+partition routing call, including samples in the Arrow schema importer. The routing
+change reads the partition spec before splitting and hands only the upload payload to the
+split. An entire batch for one partition still goes to its writer directly. The export
+binding uses the corresponding ordinals for each layout, including when the physical
+vector names come from SQL expressions.
+
+The isolated routing benchmark ran 240 batches of 4,096 rows per trial, with three warmups
+and seven alternating measurements. Its input contains an ID, a 253-byte nullable UTF-8
+message, and three interleaved partition fields. The heap column measures thread-allocated
+Java memory. The routing benchmark includes Arrow ownership and cleanup.
+
+| Interleaved partitions | Full-row median (range) | Payload-only median (range) | JVM heap per trial, full / payload |
+| ---: | ---: | ---: | ---: |
+| 4 | 194.3 ms (192.7–198.9) | 178.2 ms (177.1–181.9) | 28.68 / 18.21 MiB |
+| 24 | 228.8 ms (227.4–237.5) | 198.1 ms (195.7–214.7) | 126.59 / 72.03 MiB |
+
+The 24-partition fixture routed 15% more rows per second and allocated 43% less Java heap.
+The whole-job timing ranges overlap. In a separate optimized JFR trial, routing allocation
+samples dropped from 45 to 25 while the coordinator again spent about seven seconds waiting
+for commit responses.
+
+The four-writer checkpointed pilots encountered two separate waits. With 24 partitions and
+a one-second checkpoint interval, the stock emulator requests hit its capacity limit.
+With four partitions, a 6,000-row native pilot timed out waiting for the final checkpoint
+commit acknowledgment after the emulator processed the partition commits. The baseline
+and optimized throughput comparisons use an end-of-input commit. Live-service throughput
+and production checkpoint timing remain unmeasured.
+
+Run with JDK 17 and a local emulator endpoint.
+
+```sh
+mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
+  -Dtest=OdpsLogSinkBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dsf.odps.log.benchmark=true -Demulator.endpoint=http://127.0.0.1:8080
+```
+
+Set `sf.odps.log.profiles` to an existing directory to record separate JFR trials.
+Select `sf.odps.log.mode=STOCK_RECORD` to run the released record writer as a control.
+For the routing benchmark, use `-Dtest=OdpsArrowRouteBenchmark#measureTunnelLogPayloadRouting`
+and `-Dodps.benchmark.routing=true` with the same Maven profiles.
+
 ## Contiguous destination slices
 
 The Tunnel partition router and primary-key bucket router number destination
