@@ -38,9 +38,10 @@ class PaimonAppendRoutingRecoveryTest {
   @TempDir Path directory;
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @ValueSource(ints = {0, 3, 24})
   @Timeout(120)
-  void localAppendRecoversCommittedRowsLikeStock(boolean partitioned) throws Exception {
+  void localAppendRecoversCommittedRowsLikeStock(int partitions) throws Exception {
+    int partitionValues = partitions == 0 ? 3 : partitions;
     List<List<String>> results = new ArrayList<>();
     for (boolean accelerated : new boolean[] {false, true}) {
       FAILED.set(false);
@@ -59,7 +60,7 @@ class PaimonAppendRoutingRecoveryTest {
       sql.useCatalog("p");
       sql.executeSql(
           "CREATE TABLE output_rows (id BIGINT, label STRING, pt STRING)"
-              + (partitioned ? " PARTITIONED BY (pt)" : "")
+              + (partitions > 0 ? " PARTITIONED BY (pt)" : "")
               + " WITH ('bucket'='-1', 'write-only'='true', 'file.format'='parquet')");
       var input =
           execution
@@ -67,7 +68,12 @@ class PaimonAppendRoutingRecoveryTest {
               .map(new FailAfterCheckpoint())
               .returns(Types.LONG)
               .filter(value -> value < ROWS)
-              .map(value -> Row.of(value, value % 7 == 0 ? null : "value" + value, "p" + value % 3))
+              .map(
+                  value ->
+                      Row.of(
+                          value,
+                          value % 7 == 0 ? null : "value" + value,
+                          "p" + value % partitionValues))
               .returns(
                   Types.ROW_NAMED(
                       new String[] {"id", "label", "pt"}, Types.LONG, Types.STRING, Types.STRING));
@@ -110,7 +116,7 @@ class PaimonAppendRoutingRecoveryTest {
     }
     List<String> expected = new ArrayList<>();
     for (long id = 0; id < ROWS; id++)
-      expected.add(id + ":" + (id % 7 == 0 ? null : "value" + id) + ":p" + id % 3);
+      expected.add(id + ":" + (id % 7 == 0 ? null : "value" + id) + ":p" + id % partitionValues);
     Collections.sort(expected);
     assertEquals(expected, results.get(0));
     assertEquals(expected, results.get(1));

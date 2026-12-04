@@ -22,7 +22,7 @@ includes source generation, Flink job startup, the SQL transformation, required 
 conversions and IPC, Parquet encoding, filesystem writes, and commits. Planning and
 verification occur outside the interval. Each trial checks the submitted graph, reads the
 committed data through Paimon's released reader, checks every ID and exact content and
-partition values, and verifies the writer in every Parquet footer. It reports native Calc
+partition values, and verifies the writer and codec in every Parquet footer. It reports native Calc
 use, the presence of the round-robin stage, committed snapshots, file count, Parquet
 bytes, elapsed time, and throughput.
 
@@ -45,6 +45,11 @@ The other knobs are `rows`, `parallelism`, `payloadBytes`, `payloadVariants`,
 deletes its temporary warehouse after each trial. Set `java.io.tmpdir` for the fork to
 place warehouse and Flink runtime files on the disk under test.
 
+Use `-Dsf.paimon.log.sink=BLACKHOLE` to execute the same projection into Flink's blackhole
+sink at the source parallelism. It reports execution time with zero files and snapshots.
+Paimon defaults to `-Dsf.paimon.log.compression=ZSTD`. Use `SNAPPY` to
+compare codecs with the same data, SQL, and job resources.
+
 For CPU, allocation, and wall-clock sampling with async-profiler on macOS, set the fork
 JVM argument below and run one engine per recording. The equivalent CPU event on Linux
 is `cpu`. Filter the output to Flink task threads to exclude planning and readback.
@@ -58,6 +63,72 @@ Copy the benchmark into the corresponding test source tree for revisions before 
 `benchmarks` profile existed. Build release libraries from each historical checkout, and
 run the same fixture and settings. A single-file planner overlay can additionally
 measure a routing change while holding the rest of the runtime constant.
+
+## Blackhole comparison
+
+The December 3, 2026 runs used upstream `3d465e3d2`, Flink 2.2.1, Paimon 2.1.0,
+and Temurin 17.0.17 on an Apple M4 running macOS 15.3.1. The JVM had a 3 GiB heap
+and six active processors. The release libraries used mimalloc with native RocksDB
+disabled. Each job used four source subtasks, four writers, 256-byte messages, and
+one-second checkpoints. Times include setup and execution from job submission.
+
+| Four million rows, four active partitions | Stock median s (range) | StreamFusion median s (range) |
+| --- | ---: | ---: |
+| Blackhole | 1.934 (1.878–1.956) | 0.989 (0.943–1.077) |
+| Paimon, Zstandard | 3.137 (3.011–3.170) | 1.690 (1.522–2.658) |
+
+Each median uses three measured jobs after warmup. Blackhole discards the projected
+rows. Paimon groups them by destination, encodes and writes about 774 MB of Parquet,
+and publishes snapshots. Parquet encoding appeared in 1,964 of 3,018 sampled task
+stacks (65%). Zstandard compression appeared in 770 of those task stacks (26%).
+These inclusive samples can overlap and describe sampled on-CPU work. Live SLS,
+DFS, and deployment-specific connectors were outside the measurement.
+
+## Many active partitions
+
+At 24 interleaved partitions, a writer crosses Paimon's default ten-writer threshold
+and buffers small Arrow batches. The updated native buffer combines compatible
+resident batches for a bucket before returning them to the file writer, up to
+1,024 rows and 1 MiB. The drain reads spilled rows first, followed by the resident
+rows in their arrival order. Four measured jobs per native variant ran in separate
+JVMs in previous, updated, updated, previous order, with one warmup and two
+measured jobs per JVM. The two native binaries differ only in coalescing.
+
+| Two million rows, 24 active partitions, Zstandard | Median s (range) | Median rows/s |
+| --- | ---: | ---: |
+| Stock Flink, three measured control jobs | 2.165 (2.144–2.171) | 923,709 |
+| StreamFusion before coalescing | 1.980 (1.952–2.051) | 1,009,953 |
+| StreamFusion with coalescing | 1.631 (1.546–1.682) | 1,226,222 |
+
+Coalescing raised throughput **21%** on the same native sink, which ran **1.33×**
+as fast as the stock control. In separate async-profiler runs over three jobs per
+variant, Arrow C Data import and export under the buffer drain appeared in 778 of
+5,510 task CPU samples before the change and 137 of 5,084 after it. Sample-weighted
+Java allocation at those boundaries fell from 3.18 GB to 0.17 GB. The allocation
+samples estimate bytes allocated over the jobs. File counts varied with checkpoint
+boundaries, and each measured job wrote 388–389 MB and passed exact readback.
+
+## Parquet compression
+
+A local experiment admitted Raw LZ4 through the native writer to test whether a
+cheaper codec improved the four-partition job. Its initial median was 1.366 s. In
+separate JVMs in Zstandard, Raw LZ4, Raw LZ4, Zstandard order, the ranges
+overlapped and the medians were 1.804 s for Zstandard and 1.824 s for Raw LZ4.
+Raw LZ4 produced 34% more Parquet bytes.
+
+| Four million rows, four active partitions, StreamFusion | Median s (range) | Median Parquet MB |
+| --- | ---: | ---: |
+| Zstandard, four jobs | 1.804 (1.692–2.768) | 774 |
+| Raw LZ4 experiment, four jobs | 1.824 (1.630–1.949) | 1,038 |
+| Snappy, two diagnostic jobs | 1.671 (1.666–1.676) | 1,052 |
+
+An additional diagnostic with 4,096-row input transposes and Zstandard had a
+median of 1.654 s across three jobs. The default 1,024-row transpose took 1.690 s
+with overlapping ranges. The larger transpose setting had no demonstrated
+whole-job gain in this run.
+
+The [December 3 trial data](results/paimon-log-sink-writer-20261203.csv) include
+warmups, profile runs, checkpoint counts, and file sizes.
 
 ## Historical routing regression
 

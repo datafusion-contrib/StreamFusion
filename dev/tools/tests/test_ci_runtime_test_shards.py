@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 from dev.tools.ci import runtime_test_shards as shards
 from dev.tools.ci import canonical_jobs as canonical
+from dev.tools.tests import maven_fixtures
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -270,7 +271,6 @@ class RuntimeTestShardsTest(unittest.TestCase):
         self.assertEqual(producers, shards.AUDIT_CLASSES)
 
     def test_real_maven_installed_owners_and_concurrent_lanes_retain_every_invocation(self):
-        parent = ET.parse(ROOT / "pom.xml")
         runtime = ET.parse(ROOT / "streamfusion-runtime/pom.xml")
         plugin = copy.deepcopy(next(p for p in runtime.findall("m:build/m:plugins/m:plugin", NS)
                                     if p.findtext("m:artifactId", namespaces=NS) == "maven-surefire-plugin"))
@@ -278,13 +278,11 @@ class RuntimeTestShardsTest(unittest.TestCase):
         config = plugin.find("m:configuration", NS)
         ET.SubElement(config, "forkCount").text = "${sf.testForks}"
         ET.SubElement(config, "reuseForks").text = "${sf.testReuseForks}"
-        precompiled = next(p for p in parent.findall("m:profiles/m:profile", NS)
-                           if p.findtext("m:id", namespaces=NS) == "ci-precompiled-java")
+        precompiled = maven_fixtures.precompiled_profile()
         group = "test.streamfusion.lanes." + uuid.uuid4().hex
-        installed = Path.home() / ".m2/repository" / group.replace(".", "/")
-        self.addCleanup(shutil.rmtree, installed, ignore_errors=True)
         with tempfile.TemporaryDirectory(prefix="canonical-lanes-") as directory:
             reactor = Path(directory)
+            installed = reactor / "m2" / group.replace(".", "/")
             owner, consumer = reactor / "owner", reactor / "streamfusion-runtime"
             owner.mkdir()
             consumer.mkdir()
@@ -359,8 +357,10 @@ void outside() throws Exception { Probe.record("outer"); }
                 (source / (name + ".java")).write_text("package tech.streamfusion; class "
                                                       + declaration + " { " + body + " }")
 
+            maven_arguments = maven_fixtures.arguments(reactor)
+
             def run(*options):
-                result = subprocess.run(["mvn", "-B", "-ntp", *options], cwd=reactor,
+                result = subprocess.run(["mvn", "-B", "-ntp", *maven_arguments, *options], cwd=reactor,
                                         capture_output=True, text=True, timeout=120)
                 self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
@@ -431,7 +431,7 @@ void outside() throws Exception { Probe.record("outer"); }
                         "inventory_sha256": "fixture", "classes": candidates,
                     }))
                     self.assertEqual(0, canonical.run(reactor, includes,
-                        "ci-precompiled-java", "2.2", 4, "-Xmx128m"))
+                        "ci-precompiled-java", "2.2", 4, "-Xmx128m", extra=maven_arguments))
                     self.assertEqual(baseline, reports())
                     self.assertEqual(expected_markers, {path.name for path in selected.iterdir()})
 

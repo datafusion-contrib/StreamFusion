@@ -89,6 +89,34 @@ class FlinkStringProjectionSqlHarnessTest {
         NATIVE_LENGTH.matcher(comparison.nativeRun().plan()).find(), comparison.nativeRun().plan());
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"(v / 15) * 15", "CAST(v / 15 AS TINYINT) * 15", "(v / 15) * 5"})
+  void integerBucketsKeepPrimitiveWidthsAndNulls(String expression) {
+    var comparison =
+        NativeFailureParity.run(
+            () ->
+                BuiltinFunctionParity.environment(
+                    DataTypes.ROW(
+                        DataTypes.FIELD("id", DataTypes.INT()),
+                        DataTypes.FIELD("v", DataTypes.INT())),
+                    java.util.List.of(
+                        Row.of(0, null),
+                        Row.of(1, Integer.MIN_VALUE),
+                        Row.of(2, Integer.MAX_VALUE),
+                        Row.of(3, -3000),
+                        Row.of(4, -31),
+                        Row.of(5, -1),
+                        Row.of(6, 0),
+                        Row.of(7, 31),
+                        Row.of(8, 3000))),
+            "SELECT id, " + expression + " FROM src");
+    comparison.assertSuccess(NativeFailureParity.Route.NATIVE);
+    assertTrue(
+        comparison.nativeRun().fallbackReasons().isEmpty(), comparison.nativeRun().toString());
+    assertTrue(
+        comparison.nativeRun().plan().contains("jvmFunctions=[]"), comparison.nativeRun().plan());
+  }
+
   public static final class ZeroLength extends ScalarFunction {
     public Integer eval(String value) {
       return value == null ? null : 0;

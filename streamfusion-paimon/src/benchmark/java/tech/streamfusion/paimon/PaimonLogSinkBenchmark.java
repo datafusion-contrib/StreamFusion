@@ -26,13 +26,14 @@ import org.apache.paimon.format.parquet.ParquetUtil;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
+import org.apache.paimon.shade.org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import tech.streamfusion.compat.ListCollectors;
 import tech.streamfusion.planner.NativePlanner;
 
-/** Streaming SQL log projection into a write-only, bucket-unaware Paimon table. */
+/** Streaming SQL log projection into Paimon or a blackhole throughput control. */
 @EnabledIfSystemProperty(named = "sf.paimon.log.benchmark", matches = "true")
 class PaimonLogSinkBenchmark {
   private static final int ROWS = Integer.getInteger("sf.paimon.log.rows", 2_000_000);
@@ -45,13 +46,18 @@ class PaimonLogSinkBenchmark {
   private static final int CHECKPOINT_MS = Integer.getInteger("sf.paimon.log.checkpointMs", 1000);
   private static final int WARMUP = Integer.getInteger("sf.paimon.log.warmup", 1);
   private static final int RUNS = Integer.getInteger("sf.paimon.log.runs", 3);
+  private static final Sink SINK =
+      Sink.valueOf(System.getProperty("sf.paimon.log.sink", Sink.PAIMON.name()));
+  private static final CompressionCodecName COMPRESSION =
+      CompressionCodecName.valueOf(
+          System.getProperty("sf.paimon.log.compression", "ZSTD").toUpperCase(Locale.ROOT));
   private static final ZoneId ZONE = ZoneId.of("UTC");
   private static final long BASE = Instant.parse("2026-11-29T23:30:00Z").getEpochSecond();
   private static final DateTimeFormatter PARTITION_FORMAT =
       DateTimeFormatter.ofPattern("uuuuMMddHHmm", Locale.ROOT).withZone(ZoneOffset.UTC);
   private static final String[] PAYLOADS = payloads();
   private static final String INSERT =
-      "INSERT INTO p.`default`.logs SELECT CASE WHEN hostname IS NULL OR "
+      "INSERT INTO %s SELECT CASE WHEN hostname IS NULL OR "
           + "CHAR_LENGTH(TRIM(BOTH ' ' FROM hostname)) = 0 OR path IS NULL OR "
           + "CHAR_LENGTH(TRIM(BOTH ' ' FROM path)) = 0 THEN content "
           + "ELSE CONCAT(hostname, ',', path, ',', content) END, "
@@ -62,6 +68,17 @@ class PaimonLogSinkBenchmark {
   private enum Engine {
     STOCK,
     NATIVE
+  }
+
+  private enum Sink {
+    PAIMON("p.`default`.logs"),
+    BLACKHOLE("logs");
+
+    private final String table;
+
+    Sink(String table) {
+      this.table = table;
+    }
   }
 
   @Test
@@ -120,32 +137,43 @@ class PaimonLogSinkBenchmark {
     sql.executeSql(
         "CREATE TEMPORARY VIEW log_source AS SELECT *, "
             + "FROM_UNIXTIME(log_timestamp, 'yyyyMMddHHmm') AS timestampvar FROM log_rows");
-    sql.executeSql("CREATE CATALOG p WITH ('type'='paimon', 'warehouse'='" + output.toUri() + "')");
-    sql.executeSql(
-        "CREATE TABLE p.`default`.logs (content VARCHAR, ds VARCHAR, hh VARCHAR, mm VARCHAR) "
-            + "PARTITIONED BY (ds, hh, mm) WITH ('bucket'='-1', 'file.format'='parquet', "
-            + "'sink.parallelism'='"
-            + WRITERS
-            + "', 'changelog-producer'='none', "
-            + "'partition.expiration-strategy'='update-time', 'partition.expiration-time'='6h', "
-            + "'write-only'='true')");
+    String createTable =
+        "CREATE TABLE " + SINK.table + " (content VARCHAR, ds VARCHAR, hh VARCHAR, mm VARCHAR) ";
+    if (SINK == Sink.PAIMON) {
+      sql.executeSql("CREATE CATALOG p WITH ('type'='paimon', 'warehouse'='" + output.toUri() + "')");
+      sql.executeSql(
+          createTable
+              + "PARTITIONED BY (ds, hh, mm) WITH ('bucket'='-1', 'file.format'='parquet', "
+              + "'sink.parallelism'='"
+              + WRITERS
+              + "', 'changelog-producer'='none', "
+              + "'file.compression'='"
+              + COMPRESSION
+              + "', "
+              + "'partition.expiration-strategy'='update-time', 'partition.expiration-time'='6h', "
+              + "'write-only'='true')");
+    } else {
+      sql.executeSql(createTable + "WITH ('connector'='blackhole')");
+    }
     boolean accelerated = engine == Engine.NATIVE;
     var scan = accelerated ? NativePlanner.install(sql) : null;
-    sql.createStatementSet().addInsertSql(INSERT).attachAsDataStream();
+    sql.createStatementSet()
+        .addInsertSql(String.format(Locale.ROOT, INSERT, SINK.table))
+        .attachAsDataStream();
     var graph = env.getStreamGraph();
     var operators =
         graph.getStreamNodes().stream()
             .map(node -> node.getOperatorName())
             .collect(ListCollectors.toList());
     assertEquals(
-        accelerated,
+        accelerated && SINK == Sink.PAIMON,
         operators.stream().anyMatch(name -> name.startsWith("NativeSink(")),
         () -> operators + (scan == null ? "" : "\n" + scan.explainSummary()));
     boolean nativeCalc = operators.stream().anyMatch(name -> name.startsWith("NativeCalc("));
     assertEquals(accelerated, nativeCalc, operators.toString());
     boolean roundRobin = operators.contains("native-paimon-round-robin-route");
     if (trial == -WARMUP) {
-      System.out.printf("PAIMON_LOG_PLAN engine=%s operators=%s%n", engine, operators);
+      System.out.printf("PAIMON_LOG_PLAN engine=%s sink=%s operators=%s%n", engine, SINK, operators);
       if (scan != null) System.out.println(scan.explainSummary());
     }
     System.out.printf("PAIMON_LOG_START engine=%s trial=%d%n", engine, trial);
@@ -168,6 +196,11 @@ class PaimonLogSinkBenchmark {
         engine,
         trial,
         seconds);
+
+    if (SINK == Sink.BLACKHOLE) {
+      report(engine, trial, seconds, 0, 0, 0, nativeCalc, roundRobin);
+      return;
+    }
 
     output = output.resolve("default.db").resolve("logs");
     var io = LocalFileIO.create();
@@ -215,34 +248,61 @@ class PaimonLogSinkBenchmark {
                 io, new org.apache.paimon.fs.Path(file.toUri()), bytes, new Options())) {
           String writer = reader.getFooter().getFileMetaData().getCreatedBy();
           assertEquals(accelerated, writer.contains("parquet-rs"), writer);
+          for (var block : reader.getFooter().getBlocks()) {
+            for (var column : block.getColumns()) {
+              assertEquals(COMPRESSION, column.getCodec());
+            }
+          }
         }
         files++;
         fileBytes += bytes;
       }
     }
     assertTrue(files > 0);
+    report(
+        engine,
+        trial,
+        seconds,
+        table.snapshotManager().latestSnapshotId(),
+        files,
+        fileBytes,
+        nativeCalc,
+        roundRobin);
+  }
+
+  private static void report(
+      Engine engine,
+      int trial,
+      double seconds,
+      long snapshots,
+      long files,
+      long fileBytes,
+      boolean nativeCalc,
+      boolean roundRobin) {
     System.out.printf(
         Locale.ROOT,
         "PAIMON_LOG_RESULT engine=%s trial=%d rows=%d parallelism=%d writers=%d partitions=%d"
             + " payload_bytes=%d payload_variants=%d checkpoint_ms=%d seconds=%.6f"
             + " rows_per_second=%.0f snapshots=%d files=%d bytes=%d native_calc=%s"
-            + " round_robin=%s%n",
+            + " round_robin=%s sink=%s compression=%s%n",
         engine,
         trial,
         ROWS,
         PARALLELISM,
-        WRITERS,
+        SINK == Sink.PAIMON ? WRITERS : PARALLELISM,
         PARTITIONS,
         PAYLOAD_BYTES,
         PAYLOAD_VARIANTS,
         CHECKPOINT_MS,
         seconds,
         ROWS / seconds,
-        table.snapshotManager().latestSnapshotId(),
+        snapshots,
         files,
         fileBytes,
         nativeCalc,
-        roundRobin);
+        roundRobin,
+        SINK,
+        SINK == Sink.PAIMON ? COMPRESSION : "-");
   }
 
   private static String hostname(long id) {

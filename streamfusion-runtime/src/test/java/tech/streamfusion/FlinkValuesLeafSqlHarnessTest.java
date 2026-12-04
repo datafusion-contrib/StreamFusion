@@ -10,6 +10,7 @@ import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import tech.streamfusion.runtime.common.NativeParity;
 
 /**
  * A constant {@code VALUES} relation has no native operator, but as an input-less leaf it stays on
@@ -36,7 +37,8 @@ class FlinkValuesLeafSqlHarnessTest {
                 + " GROUP BY k"),
         Arguments.of(
             "group by over join",
-            "SELECT c.name, COUNT(*) AS n FROM test_input s JOIN " + COUNTRIES
+            "SELECT c.name, COUNT(*) AS n FROM test_input s JOIN "
+                + COUNTRIES
                 + " ON s.id = c.code GROUP BY c.name"),
         Arguments.of(
             "calc directly over values",
@@ -44,8 +46,7 @@ class FlinkValuesLeafSqlHarnessTest {
                 + " (VALUES (100, 'A'), (101, 'B'), (102, 'Z')) AS t(id, k) WHERE id > 100)"
                 + " GROUP BY k"),
         Arguments.of(
-            "values only",
-            "SELECT code, UPPER(name) FROM " + COUNTRIES + " WHERE code > 1"),
+            "values only", "SELECT code, UPPER(name) FROM " + COUNTRIES + " WHERE code > 1"),
         Arguments.of(
             "widened decimal literals",
             "SELECT s.id, t.amount FROM test_input s JOIN"
@@ -83,9 +84,28 @@ class FlinkValuesLeafSqlHarnessTest {
         NativeFailureParity.run(
             () -> PortableSqlFixtures.environment(RuntimeExecutionMode.STREAMING, Map.of()), sql);
 
-    runs.assertSuccess(NativeFailureParity.Route.NATIVE);
-    assertTrue(
-        runs.nativeRun().operatorTypes().contains("StreamPhysicalValues"), runs::toString);
+    if (name.equals("group by over union all")) {
+      // Independent UNION inputs may interleave differently, changing intermediate sums.
+      var expected =
+          Map.of(
+              List.of("A", 4L, 127L), 1L,
+              List.of("B", 2L, 8L), 1L,
+              List.of("Z", 1L, 5L), 1L);
+      for (var outcome : List.of(runs.host(), runs.nativeRun())) {
+        assertEquals(null, outcome.failure(), runs::toString);
+        for (int end = 1; end <= outcome.rows().size(); end++) {
+          assertTrue(
+              NativeParity.collapsedChangelog(outcome.rows().subList(0, end)).values().stream()
+                  .allMatch(count -> count > 0),
+              runs::toString);
+        }
+        assertEquals(expected, NativeParity.collapsedChangelog(outcome.rows()), runs::toString);
+      }
+      assertEquals(NativeFailureParity.Route.NATIVE, runs.nativeRun().route(), runs::toString);
+    } else {
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+    }
+    assertTrue(runs.nativeRun().operatorTypes().contains("StreamPhysicalValues"), runs::toString);
     assertEquals(List.of(), runs.nativeRun().fallbackReasons(), runs::toString);
   }
 }

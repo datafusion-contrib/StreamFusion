@@ -1,6 +1,5 @@
 """Execute both format providers and retain a failed format without suppressing the other."""
 
-import copy
 from contextlib import redirect_stderr
 import io
 import os
@@ -12,6 +11,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from dev.tools.ci import lake_tests as lake
+from dev.tools.tests import maven_fixtures
 
 
 class LakeTestsTest(unittest.TestCase):
@@ -25,12 +25,7 @@ class LakeTestsTest(unittest.TestCase):
 <artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin><plugin>
 <groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version>
 </plugin></plugins></build></project>'''
-        ns = {"m": "http://maven.apache.org/POM/4.0.0"}
-        parent = ET.parse(Path(__file__).resolve().parents[3] / "pom.xml")
-        profile = copy.deepcopy(next(p for p in parent.findall("m:profiles/m:profile", ns)
-                                     if p.findtext("m:id", namespaces=ns) == "ci-precompiled-java"))
-        for item in profile.iter():
-            item.tag = item.tag.split("}")[-1]
+        profile = maven_fixtures.precompiled_profile()
         (root / "pom.xml").write_text(pom.replace("</project>", "<profiles>" + ET.tostring(profile, encoding="unicode") + "</profiles></project>"))
         module = root / "streamfusion-paimon"
         source = module / "src/test/java"
@@ -56,7 +51,8 @@ org.junit.jupiter.api.Assertions.assertNotEquals(System.getenv("FAIL_FORMAT"), f
                 logs = []
 
                 def maven(command, **kwargs):
-                    result = real_run(command, capture_output=True, text=True, **kwargs)
+                    result = real_run([command[0], *maven_fixtures.arguments(root), *command[1:]],
+                                      capture_output=True, text=True, **kwargs)
                     logs.append(result.stdout + result.stderr)
                     return result
 

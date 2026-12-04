@@ -6,6 +6,12 @@ as compressed IPC streams, then drains one bucket at a time through its native P
 Finishing and retaining existing data files at the transition also avoids decoding and rewriting
 them. The Java connector still owns the surrounding commit and compaction lifecycle.
 
+When partition routing leaves many small batches for a bucket, the drain combines its resident
+tail into batches of up to 1,024 rows and 1 MiB of Arrow memory. This amortizes Arrow C Data export,
+import, and format-writer calls across the rows in a destination. The drain preserves arrival
+order and keeps a batch's original buffers when it cannot combine it with a neighbour. See the
+[partitioned log-sink comparison](../benchmarks/paimon-log-sink.md#many-active-partitions).
+
 This targets tasks with many active table-partition/bucket writers. The existing Kafka Nexmark
 Paimon sink diagnostic uses unpartitioned tables, so it does not exercise the default threshold
 of 10 writers. Its published numbers are unchanged.
