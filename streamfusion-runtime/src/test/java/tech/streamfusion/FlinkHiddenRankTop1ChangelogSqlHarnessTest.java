@@ -55,12 +55,14 @@ class FlinkHiddenRankTop1ChangelogSqlHarnessTest {
   @MethodSource("queries")
   void hiddenRankChangelogMatchesFlinkEventForEvent(String name, String sql) throws Exception {
     assertTrue(NativePlanner.explain(environment(), sql).contains("NativeColumnarTopN"), name);
-    NativeParity.assertOrderedKindedParity(FlinkHiddenRankTop1ChangelogSqlHarnessTest::environment, sql);
+    NativeParity.assertOrderedKindedParity(
+        FlinkHiddenRankTop1ChangelogSqlHarnessTest::environment, sql);
   }
 
   @Test
   void winnerReplacementIsAnUpdatePair() {
-    var runs = NativeFailureParity.run(FlinkHiddenRankTop1ChangelogSqlHarnessTest::environment, ISSUE_QUERY);
+    var runs =
+        NativeFailureParity.run(FlinkHiddenRankTop1ChangelogSqlHarnessTest::environment, ISSUE_QUERY);
 
     runs.assertSuccess(NativeFailureParity.Route.NATIVE);
     assertEquals(
@@ -85,9 +87,12 @@ class FlinkHiddenRankTop1ChangelogSqlHarnessTest {
         "SELECT k, v FROM (SELECT k, v,"
             + " ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS rn FROM recovery_input)"
             + " WHERE rn = 1";
-    try (var recovery = new PortableSqlRecovery(backend)) {
-      NativeParity.assertChangelogParity(recovery, sql);
-      recovery.verify();
+    try (var recovery = new PortableSqlRecovery(backend).withExecutionMetrics()) {
+      var runs = NativeFailureParity.runRecovery(recovery::uninterrupted, recovery, sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(runs.host().rows(), runs.nativeRun().rows(), runs::toString);
+      recovery.verifyRepeatedRecovery();
+      RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeColumnarTopN");
     }
   }
 
