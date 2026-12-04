@@ -50,6 +50,8 @@ import tech.streamfusion.state.RocksDBNativeStateSupport;
  * wall-clock timestamps in the session zone, matching how the host renders event-time windows.
  */
 public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatefulOperator<OUT> {
+  private static final long serialVersionUID = -8327978377020572226L;
+
   private transient long canonicalInputWatermark;
 
   @Override
