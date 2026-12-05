@@ -31,7 +31,7 @@ class StreamFusionPlannerLoaderTest {
   @TempDir Path directory;
 
   @ParameterizedTest
-  @ValueSource(strings = {"streamfusion-json", "streamfusion-odps"})
+  @ValueSource(strings = {"streamfusion-json", "streamfusion-maxcompute"})
   void acceptsARenamedMatchingExtensionAndRejectsAnUnmarkedLegacyExtension(String extension)
       throws Exception {
     Path renamed = directory.resolve("renamed.jar");
@@ -72,7 +72,9 @@ class StreamFusionPlannerLoaderTest {
 
   @ParameterizedTest
   @ValueSource(
-      strings = {"streamfusion-core", "streamfusion-json", "streamfusion-paimon", "streamfusion-odps"})
+      strings = {
+        "streamfusion-core", "streamfusion-json", "streamfusion-paimon", "streamfusion-maxcompute"
+      })
   void rejectsMixedInstalledPayloadsBeforeCreatingThePlanner(String module) throws Exception {
     // A renamed JAR must retain its identity, including modules loaded by Flink's host classloader.
     Path jar = directory.resolve("renamed.jar");

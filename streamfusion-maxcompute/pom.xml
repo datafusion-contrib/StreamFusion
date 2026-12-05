@@ -8,7 +8,7 @@
     <artifactId>StreamFusion</artifactId>
     <version>${revision}</version>
   </parent>
-  <artifactId>streamfusion-odps${streamfusion.artifact.suffix}</artifactId>
+  <artifactId>streamfusion-maxcompute${streamfusion.artifact.suffix}</artifactId>
   <name>StreamFusion MaxCompute</name>
   <properties>
     <odps.connector.version>1.0.3-1.18</odps.connector.version>

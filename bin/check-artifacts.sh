@@ -48,7 +48,7 @@ if [ "$flink_line" = 2.2 ]; then
   modules="$modules delta iceberg doris"
   native_modules="$native_modules iceberg"
 elif [ "$with_odps" = true ]; then
-  modules="$modules odps"
+  modules="$modules maxcompute"
 fi
 entries=$(mktemp)
 native_entries=$(mktemp)
@@ -174,10 +174,10 @@ fi
 
 odps_version=""
 if [ "$with_odps" = true ]; then
-  odps_jar="$repo_root/streamfusion-odps/target/streamfusion-odps${artifact_suffix}-$version.jar"
-  odps_version=$(cd "$repo_root" && mvn -Pflink-1.18,odps -pl streamfusion-odps \
+  odps_jar="$repo_root/streamfusion-maxcompute/target/streamfusion-maxcompute${artifact_suffix}-$version.jar"
+  odps_version=$(cd "$repo_root" && mvn -Pflink-1.18,odps -pl streamfusion-maxcompute \
     -q -DforceStdout help:evaluate -Dexpression=odps.connector.version)
-  odps_connector="$repo_root/streamfusion-odps/target/deployment/flink-connector-maxcompute-$odps_version-shaded.jar"
+  odps_connector="$repo_root/streamfusion-maxcompute/target/deployment/flink-connector-maxcompute-$odps_version-shaded.jar"
   if [ ! -f "$odps_connector" ]; then
     echo "missing MaxCompute artifact: $odps_connector" >&2
     exit 1
@@ -192,19 +192,19 @@ if [ "$with_odps" = true ]; then
     echo "the MaxCompute connector is missing its Flink SQL factory" >&2
     exit 1
   fi
-  assert_no_native_payload "$odps_jar" streamfusion-odps
+  assert_no_native_payload "$odps_jar" streamfusion-maxcompute
   if jar tf "$odps_jar" | grep -Eq '^(com/aliyun|flink/connector/odps|org/apache/flink/odps)/|[.]jar$'; then
-    echo "streamfusion-odps must use Flink's separately installed MaxCompute connector" >&2
+    echo "streamfusion-maxcompute must use Flink's separately installed MaxCompute connector" >&2
     exit 1
   fi
   provider=tech.streamfusion.planner.stream.OdpsPlannerExtension
   if ! unzip -p "$odps_jar" META-INF/services/tech.streamfusion.planner.NativePlannerExtension \
       | grep -Fxq "$provider"; then
-    echo "streamfusion-odps is missing its planner extension registration" >&2
+    echo "streamfusion-maxcompute is missing its planner extension registration" >&2
     exit 1
   fi
   if ! jar tf "$odps_jar" | grep -Fxq 'tech/streamfusion/planner/stream/OdpsPlannerExtension.class'; then
-    echo "streamfusion-odps is missing its planner extension class" >&2
+    echo "streamfusion-maxcompute is missing its planner extension class" >&2
     exit 1
   fi
 fi
@@ -260,7 +260,7 @@ for module in [*modules.split(), "runtime", "loader"]:
             dep = dependencies.get(("org.apache.arrow", artifact))
             if dep is None or (value(dep, "scope") or "compile") != scope:
                 raise SystemExit(f"{path}: missing inherited {artifact} dependency in {scope} scope")
-    if module == "odps":
+    if module == "maxcompute":
         connector = dependencies.get(("com.aliyun.odps", "flink-connector-maxcompute"))
         if connector is None or (
             value(connector, "scope"), value(connector, "classifier"), value(connector, "version")

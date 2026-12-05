@@ -68,7 +68,7 @@ public class PlannerModule {
           "streamfusion-avro-confluent-registry",
           "streamfusion-protobuf",
           "streamfusion-parquet",
-          "streamfusion-odps");
+          "streamfusion-maxcompute");
   private static final String STREAMFUSION_PLANNER_FACTORY =
       "tech.streamfusion.planner.StreamFusionPlannerFactory";
 

@@ -181,7 +181,7 @@ The MOR writer does not require the separate Rust MOR reader or a Hudi native DS
 See [Hudi](connectors/hudi.md).
 
 MaxCompute on Flink 1.18.1 and JDK 17 uses the optional
-`streamfusion-odps-flink1.18` adapter and the published
+`streamfusion-maxcompute-flink1.18` adapter and the published
 `flink-connector-maxcompute-1.0.3-1.18-shaded.jar`. Install both with the matching loader
 and core in Flink's `lib` directory. The adapter uses core's native library.
 [MaxCompute installation and coverage](connectors/odps.md)
