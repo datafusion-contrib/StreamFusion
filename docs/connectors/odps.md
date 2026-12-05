@@ -1,10 +1,10 @@
 # Alibaba MaxCompute (ODPS)
 
-**Status:** Experimental. The `streamfusion-odps-flink1.18` adapter targets Flink 1.18.1
-and JDK 17. The reactor builds a separate shaded MaxCompute connector from the pinned
-Flink 1.18.1 port, including the released Java Storage SDK `0.61.2-public`.
-The pinned revision and removal criteria are in `vendor/maxcompute-flink-1.18/UPSTREAM.md`.
-[Upstream Flink 1.18 port](https://github.com/aliyun/maxcompute-connector-for-apache-flink/pull/17)
+The experimental `streamfusion-odps-flink1.18` adapter targets Flink 1.18.1
+and JDK 17. Maven resolves the published MaxCompute connector
+`com.aliyun.odps:flink-connector-maxcompute:1.0.3-1.18:shaded`, which bundles
+the MaxCompute Java SDK `0.62.0-public`.
+[MaxCompute connector release](https://github.com/aliyun/maxcompute-connector-for-apache-flink/releases/tag/v1.0.3)
 
 Bounded file-cached Tunnel writes acknowledge each committed partition session
 to the writers that submitted it. End-of-input events account for peers
@@ -17,7 +17,7 @@ Build the standalone adapter with `mvn -Pflink-1.18,odps -pl streamfusion-odps -
 or include it in an optimized Flink 1.18 archive.
 [Archive build instructions](../deployment.md#experimental-flink-118-artifacts)
 
-Install the adapter, `maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar` and matching StreamFusion
+Install the adapter, `flink-connector-maxcompute-1.0.3-1.18-shaded.jar` and matching StreamFusion
 loader and core in Flink's `lib` directory. Keep one MaxCompute connector JAR in that
 directory. The adapter uses the shaded SDK classes in the connector JAR and the native
 library in core.
@@ -404,8 +404,8 @@ Stock Flink and StreamFusion both passed 210, with identical invocation identiti
 failures. Each passed all 24 concurrent-writer cases, 12 recovery cases and 84 injected
 write-fault cases. Two `EmulatorYieldMitigationITCase` invocations and two
 `EmulatorYieldRecoveryITCase` invocations timed out while waiting for an upload-session
-acknowledgment through the released DataStream record writer. The released artifact
-predates the [upstream mailbox mitigation](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/26ee09e).
+acknowledgment through the DataStream record writer in the earlier artifact under
+test. That build predates the [upstream mailbox mitigation](https://github.com/aliyun/maxcompute-connector-for-apache-flink/commit/26ee09e).
 The native run at `37767f61a` recorded 278 native MaxCompute source nodes and 171 native
 sink nodes in successful submitted jobs. The harness retains the original assertions
 and returns failure for this matrix.

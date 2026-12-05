@@ -36,17 +36,24 @@ class PackageReleaseTest(unittest.TestCase):
                         (target / artifact).write_text(module)
                         if module != "odps" or with_odps:
                             artifacts.append(artifact)
+                    odps_version = "1.0.3-1.18"
                     if line == "1.18":
-                        vendor = root / "vendor/maxcompute-flink-1.18/target"
-                        vendor.mkdir(parents=True)
-                        artifact = "maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar"
-                        (vendor / artifact).write_text("vendor")
+                        deployment = root / "streamfusion-odps/target/deployment"
+                        deployment.mkdir()
+                        artifact = f"flink-connector-maxcompute-{odps_version}-shaded.jar"
+                        (deployment / artifact).write_text("released")
+                        (deployment / "flink-connector-maxcompute-1.0.2-1.18-shaded.jar").write_text("older")
                         if with_odps:
                             artifacts.append(artifact)
                     mock_bin = Path(tmp) / "mock-bin"
                     mock_bin.mkdir()
                     mvn = mock_bin / "mvn"
-                    mvn.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
+                    mvn.write_text(f"""#!/bin/sh
+case " $* " in
+  *" -Dexpression=odps.connector.version "*) printf '%s\\n' '{odps_version}' ;;
+  *) printf '%s\\n' '{version}' ;;
+esac
+""")
                     mvn.chmod(0o755)
                     env = dict(os.environ, PATH=str(mock_bin) + os.pathsep + os.environ["PATH"])
                     destination = Path("output with spaces")

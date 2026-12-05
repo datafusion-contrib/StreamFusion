@@ -57,7 +57,9 @@ for suffix in $modules; do
   cp "$repo_root/streamfusion-$suffix/target/streamfusion-$suffix${artifact_suffix}-$version.jar" "$bundle_dir/"
 done
 if [ "$with_odps" = true ]; then
-  cp "$repo_root/vendor/maxcompute-flink-1.18/target/maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar" "$bundle_dir/"
+  odps_version=$(cd "$repo_root" && mvn -Pflink-1.18,odps -pl streamfusion-odps \
+    -q -DforceStdout help:evaluate -Dexpression=odps.connector.version)
+  cp "$repo_root/streamfusion-odps/target/deployment/flink-connector-maxcompute-$odps_version-shaded.jar" "$bundle_dir/"
 fi
 
 archive=$output_dir/$bundle_name-bin.tar.gz

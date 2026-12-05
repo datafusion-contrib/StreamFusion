@@ -334,7 +334,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
     Class<?> connector = OdpsDynamicTableSource.class;
     var origin = connector.getProtectionDomain().getCodeSource();
     var metadata = connector.getResource(
-        "/META-INF/maven/tech.streamfusion.vendor/maxcompute-connector/pom.properties");
+        "/META-INF/maven/com.aliyun.odps/flink-connector-maxcompute/pom.properties");
     if (origin == null || metadata == null) return false;
     try {
       var connection = metadata.openConnection();
@@ -344,7 +344,7 @@ public final class OdpsPlannerExtension implements NativePlannerExtension {
       try (var input = jar.getInputStream()) {
         var properties = new Properties();
         properties.load(input);
-        return "1.0.1-1.18-streamfusion".equals(properties.getProperty("version"));
+        return "1.0.3-1.18".equals(properties.getProperty("version"));
       }
     } catch (IOException unavailable) {
       return false;
