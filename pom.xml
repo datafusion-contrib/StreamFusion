@@ -661,10 +661,7 @@
         </profile>
         <profile>
             <id>odps</id>
-            <modules>
-                <module>vendor/maxcompute-flink-1.18</module>
-                <module>streamfusion-odps</module>
-            </modules>
+            <modules><module>streamfusion-odps</module></modules>
         </profile>
         <profile>
             <id>flink-1.18</id>

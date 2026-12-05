@@ -11,7 +11,7 @@
   <artifactId>streamfusion-odps${streamfusion.artifact.suffix}</artifactId>
   <name>StreamFusion MaxCompute</name>
   <properties>
-    <odps.connector.version>1.0.1-1.18-streamfusion</odps.connector.version>
+    <odps.connector.version>1.0.3-1.18</odps.connector.version>
     <native.test.resource.skip>true</native.test.resource.skip>
     <odps.test.workdir>${project.basedir}</odps.test.workdir>
     <odps.test.reports>${project.build.directory}/surefire-reports</odps.test.reports>
@@ -37,8 +37,8 @@
       <scope>provided</scope>
     </dependency>
     <dependency>
-      <groupId>tech.streamfusion.vendor</groupId>
-      <artifactId>maxcompute-connector</artifactId>
+      <groupId>com.aliyun.odps</groupId>
+      <artifactId>flink-connector-maxcompute</artifactId>
       <version>${odps.connector.version}</version>
       <classifier>shaded</classifier>
       <scope>provided</scope>
@@ -85,6 +85,25 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.8.1</version>
+        <executions>
+          <execution>
+            <id>stage-maxcompute-connector</id>
+            <phase>prepare-package</phase>
+            <goals><goal>copy-dependencies</goal></goals>
+            <configuration>
+              <includeGroupIds>com.aliyun.odps</includeGroupIds>
+              <includeArtifactIds>flink-connector-maxcompute</includeArtifactIds>
+              <includeClassifiers>shaded</includeClassifiers>
+              <excludeTransitive>true</excludeTransitive>
+              <outputDirectory>${project.build.directory}/deployment</outputDirectory>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

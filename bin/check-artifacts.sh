@@ -172,15 +172,18 @@ elif [ -f "$repo_root/streamfusion-delta/target/streamfusion-delta${artifact_suf
   exit 1
 fi
 
+odps_version=""
 if [ "$with_odps" = true ]; then
   odps_jar="$repo_root/streamfusion-odps/target/streamfusion-odps${artifact_suffix}-$version.jar"
-  odps_connector="$repo_root/vendor/maxcompute-flink-1.18/target/maxcompute-connector-1.0.1-1.18-streamfusion-shaded.jar"
+  odps_version=$(cd "$repo_root" && mvn -Pflink-1.18,odps -pl streamfusion-odps \
+    -q -DforceStdout help:evaluate -Dexpression=odps.connector.version)
+  odps_connector="$repo_root/streamfusion-odps/target/deployment/flink-connector-maxcompute-$odps_version-shaded.jar"
   if [ ! -f "$odps_connector" ]; then
     echo "missing MaxCompute artifact: $odps_connector" >&2
     exit 1
   fi
-  if ! unzip -p "$odps_connector" META-INF/maven/tech.streamfusion.vendor/maxcompute-connector/pom.properties \
-      | grep -Fxq 'version=1.0.1-1.18-streamfusion'; then
+  if ! unzip -p "$odps_connector" META-INF/maven/com.aliyun.odps/flink-connector-maxcompute/pom.properties \
+      | grep -Fxq "version=$odps_version"; then
     echo "unexpected MaxCompute connector version in $odps_connector" >&2
     exit 1
   fi
@@ -231,12 +234,12 @@ if jar tf "$confluent_jar" | grep -q 'libstreamfusion_avro'; then
   exit 1
 fi
 
-python3 - "$repo_root" "$version" "$flink_line" "$artifact_suffix" "$modules" <<'PYTHON'
+python3 - "$repo_root" "$version" "$flink_line" "$artifact_suffix" "$modules" "$odps_version" <<'PYTHON'
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-root, version, line, suffix, modules = sys.argv[1:]
+root, version, line, suffix, modules, odps_version = sys.argv[1:]
 namespace = {"p": "http://maven.apache.org/POM/4.0.0"}
 for module in [*modules.split(), "runtime", "loader"]:
     path = Path(root) / f"streamfusion-{module}" / ".flattened-pom.xml"
@@ -258,9 +261,11 @@ for module in [*modules.split(), "runtime", "loader"]:
             if dep is None or (value(dep, "scope") or "compile") != scope:
                 raise SystemExit(f"{path}: missing inherited {artifact} dependency in {scope} scope")
     if module == "odps":
-        vendor = dependencies.get(("tech.streamfusion.vendor", "maxcompute-connector"))
-        if vendor is None or (value(vendor, "scope"), value(vendor, "classifier")) != ("provided", "shaded"):
-            raise SystemExit(f"{path}: MaxCompute connector must be a provided, shaded dependency")
+        connector = dependencies.get(("com.aliyun.odps", "flink-connector-maxcompute"))
+        if connector is None or (
+            value(connector, "scope"), value(connector, "classifier"), value(connector, "version")
+        ) != ("provided", "shaded", odps_version):
+            raise SystemExit(f"{path}: the packaged MaxCompute connector must be a provided, shaded dependency")
     if module == "core":
         optional = {"flink-connector-kafka", "flink-json", "flink-csv", "flink-avro", "flink-orc", "kafka-clients", "hadoop-common"}
         for (group, artifact), dep in dependencies.items():
