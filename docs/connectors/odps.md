@@ -1,6 +1,6 @@
 # Alibaba MaxCompute (ODPS)
 
-The experimental `streamfusion-odps-flink1.18` adapter targets Flink 1.18.1
+The experimental `streamfusion-maxcompute-flink1.18` adapter targets Flink 1.18.1
 and JDK 17. Maven resolves the published MaxCompute connector
 `com.aliyun.odps:flink-connector-maxcompute:1.0.3-1.18:shaded`, which bundles
 the MaxCompute Java SDK `0.62.0-public`.
@@ -13,14 +13,15 @@ Commit retries reopen the original session and reuse its block list. If the
 connector opens a replacement session, it waits for replay from every writer
 that submitted the original one.
 
-Build the standalone adapter with `mvn -Pflink-1.18,odps -pl streamfusion-odps -am package -DskipTests`
+Build the standalone adapter with `mvn -Pflink-1.18,odps -pl streamfusion-maxcompute -am package -DskipTests`
 or include it in an optimized Flink 1.18 archive.
 [Archive build instructions](../deployment.md#experimental-flink-118-artifacts)
 
 Install the adapter, `flink-connector-maxcompute-1.0.3-1.18-shaded.jar` and matching StreamFusion
 loader and core in Flink's `lib` directory. Keep one MaxCompute connector JAR in that
-directory. The adapter uses the shaded SDK classes in the connector JAR and the native
-library in core.
+directory. When upgrading, replace the previous `streamfusion-odps-flink1.18`
+adapter JAR with `streamfusion-maxcompute-flink1.18`. The adapter uses the shaded SDK
+classes in the connector JAR and the native library in core.
 Enable StreamFusion as usual and continue using `'connector' = 'maxcompute'` or the
 MaxCompute catalog in SQL.
 `-Dstreamfusion.odps.enabled=false` selects stock MaxCompute source and sink perimeters.
@@ -528,13 +529,13 @@ The Flink SQL configuration carries the credential provider class name.
 The provider reads the credential values from the environment.
 
 ```sh
-mvn -Pflink-1.18,odps,bench -pl streamfusion-odps -am test \
+mvn -Pflink-1.18,odps,bench -pl streamfusion-maxcompute -am test \
   -Dtest=OdpsLiveSqlIT -Dsurefire.failIfNoSpecifiedTests=false \
   -Dmaxcompute.e2e.allow-write=true
 ```
 
 The full run reports 16 invocations in
-`streamfusion-odps/target/surefire-reports/TEST-tech.streamfusion.odps.OdpsLiveSqlIT.xml`.
+`streamfusion-maxcompute/target/surefire-reports/TEST-tech.streamfusion.odps.OdpsLiveSqlIT.xml`.
 For an append-first run, use `-Dtest=OdpsLiveSqlIT#projectedAppendRoundTrip` for its four
 stock/native Storage and Tunnel cases. Record the tested commit and invocation outcomes
 when sharing results from the test project.

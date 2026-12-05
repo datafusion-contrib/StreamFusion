@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-TARGET = ROOT / "streamfusion-odps" / "target"
+TARGET = ROOT / "streamfusion-maxcompute" / "target"
 UPSTREAM = "59ad14262f7461a1f2e6e9474c872d63d293ca91"
 # The 214 JUnit leaves of UPSTREAM, including parameter names and multiplicity.
 INVOCATION_FINGERPRINT = "13f79aa0481874692526743c44efcdd82a22df8908903ee6eb068f38ac913098"
@@ -266,7 +266,7 @@ def run_adapter_suite(base, path, image):
 def run_suite(build_native, classes, modes, image, include_adapter):
     profiles = "flink-1.18,odps,odps-upstream" if modes else "flink-1.18,odps"
     base = [
-        "mvn", "-B", "-ntp", f"-P{profiles}", "-pl", "streamfusion-odps", "-am",
+        "mvn", "-B", "-ntp", f"-P{profiles}", "-pl", "streamfusion-maxcompute", "-am",
         "test", "-Dsurefire.failIfNoSpecifiedTests=false", "-Dsf.testForks=1",
     ]
     if not build_native:

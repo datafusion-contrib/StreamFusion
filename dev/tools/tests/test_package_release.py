@@ -26,7 +26,7 @@ class PackageReleaseTest(unittest.TestCase):
                     if line == "2.2":
                         modules.extend(["delta", "iceberg", "doris"])
                     else:
-                        modules.extend(["hudi", "odps"])
+                        modules.extend(["hudi", "maxcompute"])
                     artifacts = []
                     for module in modules:
                         target = root / f"streamfusion-{module}/target"
@@ -34,11 +34,11 @@ class PackageReleaseTest(unittest.TestCase):
                         classifier = "-runtime" if module == "core" else ""
                         artifact = f"streamfusion-{module}{suffix}-{version}{classifier}.jar"
                         (target / artifact).write_text(module)
-                        if module != "odps" or with_odps:
+                        if module != "maxcompute" or with_odps:
                             artifacts.append(artifact)
                     odps_version = "1.0.3-1.18"
                     if line == "1.18":
-                        deployment = root / "streamfusion-odps/target/deployment"
+                        deployment = root / "streamfusion-maxcompute/target/deployment"
                         deployment.mkdir()
                         artifact = f"flink-connector-maxcompute-{odps_version}-shaded.jar"
                         (deployment / artifact).write_text("released")

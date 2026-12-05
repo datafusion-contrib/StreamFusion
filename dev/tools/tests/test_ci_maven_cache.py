@@ -70,7 +70,7 @@ class MavenCacheTest(unittest.TestCase):
     def test_maxcompute_graph_caches_the_released_shaded_classifier(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            graph = root / 'streamfusion-odps/target/ci-maven-graph.json'
+            graph = root / 'streamfusion-maxcompute/target/ci-maven-graph.json'
             repository = root / 'm2'
             connector = {
                 'groupId': 'com.aliyun.odps',
@@ -88,7 +88,7 @@ class MavenCacheTest(unittest.TestCase):
                 if '--graph' in command:
                     graph.parent.mkdir(parents=True)
                     graph.write_text(json.dumps({
-                        'groupId': 'tech.streamfusion', 'artifactId': 'streamfusion-odps',
+                        'groupId': 'tech.streamfusion', 'artifactId': 'streamfusion-maxcompute',
                         'version': '1', 'type': 'jar', 'children': [connector]}))
                 else:
                     artifact.parent.mkdir(parents=True)

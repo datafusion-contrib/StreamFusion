@@ -30,7 +30,7 @@ if [ "$with_odps" = true ]; then
     echo "--with-odps requires --flink-line 1.18" >&2
     exit 64
   fi
-  modules="$modules odps"
+  modules="$modules maxcompute"
   bundle_suffix=-with-odps
 fi
 
@@ -57,9 +57,9 @@ for suffix in $modules; do
   cp "$repo_root/streamfusion-$suffix/target/streamfusion-$suffix${artifact_suffix}-$version.jar" "$bundle_dir/"
 done
 if [ "$with_odps" = true ]; then
-  odps_version=$(cd "$repo_root" && mvn -Pflink-1.18,odps -pl streamfusion-odps \
+  odps_version=$(cd "$repo_root" && mvn -Pflink-1.18,odps -pl streamfusion-maxcompute \
     -q -DforceStdout help:evaluate -Dexpression=odps.connector.version)
-  cp "$repo_root/streamfusion-odps/target/deployment/flink-connector-maxcompute-$odps_version-shaded.jar" "$bundle_dir/"
+  cp "$repo_root/streamfusion-maxcompute/target/deployment/flink-connector-maxcompute-$odps_version-shaded.jar" "$bundle_dir/"
 fi
 
 archive=$output_dir/$bundle_name-bin.tar.gz

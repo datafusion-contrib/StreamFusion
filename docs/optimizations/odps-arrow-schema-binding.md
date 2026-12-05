@@ -40,7 +40,7 @@ Run the benchmark locally using a fresh loopback emulator from the connector's
 [verification setup](../connectors/odps.md#emulator-verification).
 
 ```sh
-mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
+mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-maxcompute -am test \
   -Dtest=OdpsReadWriteBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
   -Demulator.endpoint=http://127.0.0.1:8080
 ```
@@ -245,7 +245,7 @@ and production checkpoint timing remain unmeasured.
 Run with JDK 17 and a local emulator endpoint.
 
 ```sh
-mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
+mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-maxcompute -am test \
   -Dtest=OdpsLogSinkBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
   -Dsf.odps.log.benchmark=true -Demulator.endpoint=http://127.0.0.1:8080
 ```
@@ -280,7 +280,7 @@ JFR recorded 108 JVM allocation samples on the gather stack and 14 on the
 slice stack. These measurements cover routing and destination-batch teardown.
 
 ```sh
-mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-odps -am test \
+mvn -Pflink-1.18,odps,bench,benchmarks -pl streamfusion-maxcompute -am test \
   -Dtest=OdpsArrowRouteBenchmark -Dodps.benchmark.routing=true \
   -Dsurefire.failIfNoSpecifiedTests=false
 ```
