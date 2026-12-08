@@ -1,6 +1,6 @@
 # Connectors
 
-[Alibaba MaxCompute](odps.md) has an experimental Java Arrow source and Storage API sink
+[Alibaba MaxCompute](maxcompute.md) has an experimental Java Arrow source and Storage API sink
 for Flink 1.18.1.
 
 [Apache Doris](doris.md) has an optional experimental adapter for Flight/Thrift Arrow reads, including experimental incremental scans,

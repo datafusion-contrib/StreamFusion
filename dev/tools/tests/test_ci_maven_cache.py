@@ -96,7 +96,7 @@ class MavenCacheTest(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0)
 
             with patch.object(cache, 'ROOT', root), patch.object(cache.subprocess, 'run', run):
-                cache.complete_graph(repository, ['--profile', 'flink-1.18,odps', '--also-make'])
+                cache.complete_graph(repository, ['--profile', 'flink-1.18,maxcompute', '--also-make'])
             self.assertEqual(2, len(calls))
             self.assertIn('--no-transitive', calls[1])
             self.assertEqual(

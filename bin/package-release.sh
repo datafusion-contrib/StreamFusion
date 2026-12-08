@@ -3,15 +3,15 @@
 set -eu
 
 flink_line=2.2
-with_odps=false
+with_maxcompute=false
 output_dir=
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --with-odps) with_odps=true; shift ;;
+    --with-maxcompute) with_maxcompute=true; shift ;;
     --flink-line)
       if [ "$#" -lt 2 ]; then echo "--flink-line requires 2.2 or 1.18" >&2; exit 64; fi
       flink_line=$2; shift 2 ;;
-    --*) echo "usage: $0 [--flink-line 2.2|1.18] [--with-odps] [output-directory]" >&2; exit 64 ;;
+    --*) echo "usage: $0 [--flink-line 2.2|1.18] [--with-maxcompute] [output-directory]" >&2; exit 64 ;;
     *)
       if [ -n "$output_dir" ]; then echo "only one output directory is allowed" >&2; exit 64; fi
       output_dir=$1; shift ;;
@@ -25,13 +25,13 @@ case "$flink_line" in
   1.18) artifact_suffix=-flink1.18; modules="$modules hudi"; set -- -Pflink-1.18 ;;
   *) echo "unsupported Flink line: $flink_line" >&2; exit 64 ;;
 esac
-if [ "$with_odps" = true ]; then
+if [ "$with_maxcompute" = true ]; then
   if [ "$flink_line" != 1.18 ]; then
-    echo "--with-odps requires --flink-line 1.18" >&2
+    echo "--with-maxcompute requires --flink-line 1.18" >&2
     exit 64
   fi
   modules="$modules maxcompute"
-  bundle_suffix=-with-odps
+  bundle_suffix=-with-maxcompute
 fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -56,10 +56,10 @@ cp "$repo_root/streamfusion-core/target/streamfusion-core${artifact_suffix}-$ver
 for suffix in $modules; do
   cp "$repo_root/streamfusion-$suffix/target/streamfusion-$suffix${artifact_suffix}-$version.jar" "$bundle_dir/"
 done
-if [ "$with_odps" = true ]; then
-  odps_version=$(cd "$repo_root" && mvn -Pflink-1.18,odps -pl streamfusion-maxcompute \
-    -q -DforceStdout help:evaluate -Dexpression=odps.connector.version)
-  cp "$repo_root/streamfusion-maxcompute/target/deployment/flink-connector-maxcompute-$odps_version-shaded.jar" "$bundle_dir/"
+if [ "$with_maxcompute" = true ]; then
+  maxcompute_version=$(cd "$repo_root" && mvn -Pflink-1.18,maxcompute -pl streamfusion-maxcompute \
+    -q -DforceStdout help:evaluate -Dexpression=maxcompute.connector.version)
+  cp "$repo_root/streamfusion-maxcompute/target/deployment/flink-connector-maxcompute-$maxcompute_version-shaded.jar" "$bundle_dir/"
 fi
 
 archive=$output_dir/$bundle_name-bin.tar.gz

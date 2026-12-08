@@ -660,7 +660,7 @@
             <modules><module>streamfusion-doris</module></modules>
         </profile>
         <profile>
-            <id>odps</id>
+            <id>maxcompute</id>
             <modules><module>streamfusion-maxcompute</module></modules>
         </profile>
         <profile>

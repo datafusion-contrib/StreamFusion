@@ -184,7 +184,9 @@ MaxCompute on Flink 1.18.1 and JDK 17 uses the optional
 `streamfusion-maxcompute-flink1.18` adapter and the published
 `flink-connector-maxcompute-1.0.3-1.18-shaded.jar`. Install both with the matching loader
 and core in Flink's `lib` directory. The adapter uses core's native library.
-[MaxCompute installation and coverage](connectors/odps.md)
+[MaxCompute installation and coverage](connectors/maxcompute.md)
+Its build profiles, release flags and runtime switches use `maxcompute`; `odps` settings
+are reserved for independent integrations and are not MaxCompute aliases.
 
 ## Bare metal
 
@@ -308,12 +310,12 @@ including off-heap sizing for Arrow batches and native operator state.
 Use JDK 17 and opt in to include the MaxCompute adapter in an optimized archive for the current host.
 
 ```sh
-bin/build-release.sh --host-only --flink-line 1.18 --with-odps
-bin/check-artifacts.sh --host-only --flink-line 1.18 --with-odps
-bin/package-release.sh --flink-line 1.18 --with-odps
+bin/build-release.sh --host-only --flink-line 1.18 --with-maxcompute
+bin/check-artifacts.sh --host-only --flink-line 1.18 --with-maxcompute
+bin/package-release.sh --flink-line 1.18 --with-maxcompute
 ```
 
-The `-with-odps-bin.tar.gz` archive contains the StreamFusion adapter and the shaded
+The `-with-maxcompute-bin.tar.gz` archive contains the StreamFusion adapter and the shaded
 Flink 1.18.1 connector as separate JARs. Install them with the matching StreamFusion payloads.
 
 Image CI applies these checks and archives the Flink 1.18 Linux x86-64 build.

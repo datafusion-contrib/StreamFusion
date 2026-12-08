@@ -121,7 +121,8 @@ class StreamFusionPlannerLoaderTest {
             "Iceberg",
             "Doris",
             "Hudi",
-            "Odps")) {
+            "Odps",
+            "MaxCompute")) {
       assertMissing(
           plannerClassLoader, "tech.streamfusion.planner." + connector + "PlannerExtension");
       assertMissing(
