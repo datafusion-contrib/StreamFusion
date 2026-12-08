@@ -79,7 +79,7 @@ The glibc and TLS commands retain their positional archive arguments. They are n
 | `canonical-savepoints.sh` | Run selected released canonical savepoint compatibility checks |
 | `delta-legacy-audit.sh` | Audit the legacy Delta connector using pinned public source and released dependencies |
 | `doris-suite.sh`, `hudi-suite.py`, `iceberg-suite.sh`, `paimon1-suite.sh`, `paimon-compaction-suite.py` | Connector-specific released correctness suites; require their documented JVM/native/service inputs and can prepare dependencies |
-| `odps-suite.py` | Runs the pinned MaxCompute emulator correctness suites on Flink 1.18.1. Uses Maven and Docker and checks stock and native test outcomes. |
+| `maxcompute-suite.py` | Runs the pinned MaxCompute emulator correctness suites on Flink 1.18.1. Uses Maven and Docker and checks stock and native test outcomes. |
 
 Read the [CI guide](ci.md) before qualification and the [upstream-suite guide](upstream-flink-suite.md)
 before preparing source suites. `flink-suite.sh` sources four ordered phases in the same shell:

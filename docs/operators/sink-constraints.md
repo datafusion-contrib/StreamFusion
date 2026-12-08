@@ -16,7 +16,7 @@ Connector planning still derives required fields from the physical target schema
 formats, types, changelog modes and options independently. No row-to-Arrow conversion is inserted
 just to reach this operator.
 
-[MaxCompute](../connectors/odps.md) uses the shared enforcer for ERROR and its DROP
+[MaxCompute](../connectors/maxcompute.md) uses the shared enforcer for ERROR and its DROP
 variant for filtering. The ERROR operator retains its serialized descriptor. DROP checks
 the required validity bitmaps and gathers surviving positions in each Arrow vector.
 Fully valid batches pass through unchanged. Row kinds and routing metadata follow the same mask.

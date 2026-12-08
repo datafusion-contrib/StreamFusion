@@ -4,15 +4,15 @@ set -eu
 
 host_only=false
 flink_line=2.2
-with_odps=false
+with_maxcompute=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --host-only) host_only=true; shift ;;
-    --with-odps) with_odps=true; shift ;;
+    --with-maxcompute) with_maxcompute=true; shift ;;
     --flink-line)
       if [ "$#" -lt 2 ]; then echo "--flink-line requires 2.2 or 1.18" >&2; exit 64; fi
       flink_line=$2; shift 2 ;;
-    *) echo "usage: $0 [--host-only] [--flink-line 2.2|1.18] [--with-odps]" >&2; exit 64 ;;
+    *) echo "usage: $0 [--host-only] [--flink-line 2.2|1.18] [--with-maxcompute]" >&2; exit 64 ;;
   esac
 done
 artifact_suffix=""
@@ -21,8 +21,8 @@ case "$flink_line" in
   1.18) artifact_suffix=-flink1.18; set -- -Pflink-1.18 ;;
   *) echo "unsupported Flink line: $flink_line" >&2; exit 64 ;;
 esac
-if [ "$with_odps" = true ] && [ "$flink_line" != 1.18 ]; then
-  echo "--with-odps requires --flink-line 1.18" >&2
+if [ "$with_maxcompute" = true ] && [ "$flink_line" != 1.18 ]; then
+  echo "--with-maxcompute requires --flink-line 1.18" >&2
   exit 64
 fi
 
@@ -47,7 +47,7 @@ native_modules="kafka fluss json csv raw avro protobuf parquet orc paimon"
 if [ "$flink_line" = 2.2 ]; then
   modules="$modules delta iceberg doris"
   native_modules="$native_modules iceberg"
-elif [ "$with_odps" = true ]; then
+elif [ "$with_maxcompute" = true ]; then
   modules="$modules maxcompute"
 fi
 entries=$(mktemp)
@@ -144,7 +144,7 @@ core_main_jar="$repo_root/streamfusion-core/target/streamfusion-core${artifact_s
 assert_flink_identity "$core_main_jar" "streamfusion-core${artifact_suffix}"
 assert_native_payload "$core_main_jar" streamfusion-core libstreamfusion ""
 assert_native_payload "$core_jar" streamfusion-core libstreamfusion ""
-if jar tf "$core_jar" | grep -Eq '^tech/streamfusion/(kafka|fluss|parquet|orc|delta|paimon|iceberg|doris|odps|format/(json|csv|raw|avro|avroconfluent|protobuf))/'; then
+if jar tf "$core_jar" | grep -Eq '^tech/streamfusion/(kafka|fluss|parquet|orc|delta|paimon|iceberg|doris|odps|maxcompute|format/(json|csv|raw|avro|avroconfluent|protobuf))/'; then
   echo "streamfusion-core contains optional connector or format classes" >&2
   exit 1
 fi
@@ -172,38 +172,38 @@ elif [ -f "$repo_root/streamfusion-delta/target/streamfusion-delta${artifact_suf
   exit 1
 fi
 
-odps_version=""
-if [ "$with_odps" = true ]; then
-  odps_jar="$repo_root/streamfusion-maxcompute/target/streamfusion-maxcompute${artifact_suffix}-$version.jar"
-  odps_version=$(cd "$repo_root" && mvn -Pflink-1.18,odps -pl streamfusion-maxcompute \
-    -q -DforceStdout help:evaluate -Dexpression=odps.connector.version)
-  odps_connector="$repo_root/streamfusion-maxcompute/target/deployment/flink-connector-maxcompute-$odps_version-shaded.jar"
-  if [ ! -f "$odps_connector" ]; then
-    echo "missing MaxCompute artifact: $odps_connector" >&2
+maxcompute_version=""
+if [ "$with_maxcompute" = true ]; then
+  maxcompute_jar="$repo_root/streamfusion-maxcompute/target/streamfusion-maxcompute${artifact_suffix}-$version.jar"
+  maxcompute_version=$(cd "$repo_root" && mvn -Pflink-1.18,maxcompute -pl streamfusion-maxcompute \
+    -q -DforceStdout help:evaluate -Dexpression=maxcompute.connector.version)
+  maxcompute_connector="$repo_root/streamfusion-maxcompute/target/deployment/flink-connector-maxcompute-$maxcompute_version-shaded.jar"
+  if [ ! -f "$maxcompute_connector" ]; then
+    echo "missing MaxCompute artifact: $maxcompute_connector" >&2
     exit 1
   fi
-  if ! unzip -p "$odps_connector" META-INF/maven/com.aliyun.odps/flink-connector-maxcompute/pom.properties \
-      | grep -Fxq "version=$odps_version"; then
-    echo "unexpected MaxCompute connector version in $odps_connector" >&2
+  if ! unzip -p "$maxcompute_connector" META-INF/maven/com.aliyun.odps/flink-connector-maxcompute/pom.properties \
+      | grep -Fxq "version=$maxcompute_version"; then
+    echo "unexpected MaxCompute connector version in $maxcompute_connector" >&2
     exit 1
   fi
-  if ! unzip -p "$odps_connector" META-INF/services/org.apache.flink.table.factories.Factory \
+  if ! unzip -p "$maxcompute_connector" META-INF/services/org.apache.flink.table.factories.Factory \
       | grep -Fxq 'org.apache.flink.odps.table.factories.OdpsDynamicTableFactory'; then
     echo "the MaxCompute connector is missing its Flink SQL factory" >&2
     exit 1
   fi
-  assert_no_native_payload "$odps_jar" streamfusion-maxcompute
-  if jar tf "$odps_jar" | grep -Eq '^(com/aliyun|flink/connector/odps|org/apache/flink/odps)/|[.]jar$'; then
+  assert_no_native_payload "$maxcompute_jar" streamfusion-maxcompute
+  if jar tf "$maxcompute_jar" | grep -Eq '^(com/aliyun|flink/connector/odps|org/apache/flink/odps)/|[.]jar$'; then
     echo "streamfusion-maxcompute must use Flink's separately installed MaxCompute connector" >&2
     exit 1
   fi
-  provider=tech.streamfusion.planner.stream.OdpsPlannerExtension
-  if ! unzip -p "$odps_jar" META-INF/services/tech.streamfusion.planner.NativePlannerExtension \
+  provider=tech.streamfusion.planner.stream.MaxComputePlannerExtension
+  if ! unzip -p "$maxcompute_jar" META-INF/services/tech.streamfusion.planner.NativePlannerExtension \
       | grep -Fxq "$provider"; then
     echo "streamfusion-maxcompute is missing its planner extension registration" >&2
     exit 1
   fi
-  if ! jar tf "$odps_jar" | grep -Fxq 'tech/streamfusion/planner/stream/OdpsPlannerExtension.class'; then
+  if ! jar tf "$maxcompute_jar" | grep -Fxq 'tech/streamfusion/planner/stream/MaxComputePlannerExtension.class'; then
     echo "streamfusion-maxcompute is missing its planner extension class" >&2
     exit 1
   fi
@@ -234,12 +234,12 @@ if jar tf "$confluent_jar" | grep -q 'libstreamfusion_avro'; then
   exit 1
 fi
 
-python3 - "$repo_root" "$version" "$flink_line" "$artifact_suffix" "$modules" "$odps_version" <<'PYTHON'
+python3 - "$repo_root" "$version" "$flink_line" "$artifact_suffix" "$modules" "$maxcompute_version" <<'PYTHON'
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-root, version, line, suffix, modules, odps_version = sys.argv[1:]
+root, version, line, suffix, modules, maxcompute_version = sys.argv[1:]
 namespace = {"p": "http://maven.apache.org/POM/4.0.0"}
 for module in [*modules.split(), "runtime", "loader"]:
     path = Path(root) / f"streamfusion-{module}" / ".flattened-pom.xml"
@@ -264,7 +264,7 @@ for module in [*modules.split(), "runtime", "loader"]:
         connector = dependencies.get(("com.aliyun.odps", "flink-connector-maxcompute"))
         if connector is None or (
             value(connector, "scope"), value(connector, "classifier"), value(connector, "version")
-        ) != ("provided", "shaded", odps_version):
+        ) != ("provided", "shaded", maxcompute_version):
             raise SystemExit(f"{path}: the packaged MaxCompute connector must be a provided, shaded dependency")
     if module == "core":
         optional = {"flink-connector-kafka", "flink-json", "flink-csv", "flink-avro", "flink-orc", "kafka-clients", "hadoop-common"}

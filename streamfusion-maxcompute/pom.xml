@@ -11,10 +11,10 @@
   <artifactId>streamfusion-maxcompute${streamfusion.artifact.suffix}</artifactId>
   <name>StreamFusion MaxCompute</name>
   <properties>
-    <odps.connector.version>1.0.3-1.18</odps.connector.version>
+    <maxcompute.connector.version>1.0.3-1.18</maxcompute.connector.version>
     <native.test.resource.skip>true</native.test.resource.skip>
-    <odps.test.workdir>${project.basedir}</odps.test.workdir>
-    <odps.test.reports>${project.build.directory}/surefire-reports</odps.test.reports>
+    <maxcompute.test.workdir>${project.basedir}</maxcompute.test.workdir>
+    <maxcompute.test.reports>${project.build.directory}/surefire-reports</maxcompute.test.reports>
   </properties>
   <dependencies>
     <dependency>
@@ -39,7 +39,7 @@
     <dependency>
       <groupId>com.aliyun.odps</groupId>
       <artifactId>flink-connector-maxcompute</artifactId>
-      <version>${odps.connector.version}</version>
+      <version>${maxcompute.connector.version}</version>
       <classifier>shaded</classifier>
       <scope>provided</scope>
       <exclusions>
@@ -109,15 +109,15 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <configuration>
-          <reportsDirectory>${odps.test.reports}</reportsDirectory>
-          <workingDirectory>${odps.test.workdir}</workingDirectory>
+          <reportsDirectory>${maxcompute.test.reports}</reportsDirectory>
+          <workingDirectory>${maxcompute.test.workdir}</workingDirectory>
         </configuration>
       </plugin>
     </plugins>
   </build>
   <profiles>
     <profile>
-      <id>odps-upstream</id>
+      <id>maxcompute-upstream</id>
       <dependencies>
         <dependency>
           <groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>
@@ -132,7 +132,7 @@
         <plugin>
           <groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId>
           <executions><execution>
-            <id>odps-upstream-test-sources</id><phase>generate-test-sources</phase>
+            <id>maxcompute-upstream-test-sources</id><phase>generate-test-sources</phase>
             <goals><goal>add-test-source</goal></goals>
             <configuration><sources>
               <source>${project.build.directory}/upstream-test-sources</source>

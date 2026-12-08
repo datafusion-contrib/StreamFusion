@@ -82,27 +82,35 @@ for index, arg in enumerate(args):
                     self.assertEqual(12 if line == "2.2" else 11, len(staged))
                     self.assertEqual(line == "2.2", any("iceberg" in path.name for path in staged))
                     args = json.loads((root / "maven.json").read_text())
-                    self.assertNotIn("odps", next(arg for arg in args if arg.startswith("-P"))[2:].split(","))
+                    self.assertNotIn("maxcompute", next(arg for arg in args if arg.startswith("-P"))[2:].split(","))
 
-    def test_odps_opt_in_selects_only_the_java_adapter(self):
+    def test_maxcompute_opt_in_selects_only_the_java_adapter(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            result, repository, calls = self.run_build(root, "1.18", "Linux", "--host-only", "--with-odps")
+            result, repository, calls = self.run_build(root, "1.18", "Linux", "--host-only", "--with-maxcompute")
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual(1, len(calls))
             self.assert_packages(calls, "1.18")
             args = json.loads((root / "maven.json").read_text())
-            self.assertIn("odps", next(arg for arg in args if arg.startswith("-P"))[2:].split(","))
-            self.assertFalse(list((repository / "native/target/universal").rglob("*odps*")))
+            self.assertIn("maxcompute", next(arg for arg in args if arg.startswith("-P"))[2:].split(","))
+            self.assertFalse(list((repository / "native/target/universal").rglob("*maxcompute*")))
 
-    def test_odps_opt_in_rejects_flink_22_before_compiling(self):
+    def test_maxcompute_opt_in_rejects_flink_22_before_compiling(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            result, _, calls = self.run_build(root, "2.2", "Linux", "--host-only", "--with-odps")
+            result, _, calls = self.run_build(root, "2.2", "Linux", "--host-only", "--with-maxcompute")
             self.assertEqual(64, result.returncode)
-            self.assertIn("--with-odps requires --flink-line 1.18", result.stderr)
+            self.assertIn("--with-maxcompute requires --flink-line 1.18", result.stderr)
             self.assertEqual([], calls)
             self.assertFalse((root / "maven.json").exists())
+
+    def test_odps_flag_does_not_select_maxcompute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, repository, calls = self.run_build(
+                Path(directory), "1.18", "Linux", "--host-only", "--with-odps")
+            self.assertEqual(64, result.returncode)
+            self.assertEqual([], calls)
+            self.assertFalse((repository / "maven.json").exists())
 
     def test_universal_builds_once_per_darwin_target(self):
         for line in ("2.2", "1.18"):

@@ -680,7 +680,7 @@ jobs:
           name: test-native-${{ github.sha }}
           path: native/target/debug
       - name: Run the MaxCompute emulator suite
-        run: python3 bin/odps-suite.py --reuse-native --mode ${{ matrix.mode }}
+        run: python3 bin/maxcompute-suite.py --reuse-native --mode ${{ matrix.mode }}
 
   image-integration:
     needs: maven-dependencies
@@ -730,7 +730,7 @@ jobs:
           FLINK_LINE: ${{ matrix.line }}
         run: |
           set --
-          if [ "$FLINK_LINE" = 1.18 ]; then set -- --with-odps; fi
+          if [ "$FLINK_LINE" = 1.18 ]; then set -- --with-maxcompute; fi
           bin/build-release.sh --host-only --flink-line "$FLINK_LINE" "$@"
           bin/check-artifacts.sh --host-only --flink-line "$FLINK_LINE" "$@"
           bin/build-flink-image.sh --flink-line "$FLINK_LINE" --tag streamfusion-flink:image-it --load --skip-release-build
@@ -770,7 +770,7 @@ jobs:
 
       - name: Package qualified Flink 1.18 payloads
         if: matrix.line == '1.18'
-        run: bin/package-release.sh --flink-line 1.18 --with-odps
+        run: bin/package-release.sh --flink-line 1.18 --with-maxcompute
 
       - name: Execute the packaged loader and mixed-line identity tests
         if: matrix.line == '1.18'

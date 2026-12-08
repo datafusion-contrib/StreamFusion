@@ -11,9 +11,9 @@ import unittest
 class PackageReleaseTest(unittest.TestCase):
     def test_output_paths_and_qualified_artifacts(self):
         script = (Path(__file__).resolve().parents[3] / "bin/package-release.sh")
-        for line, with_odps in (("2.2", False), ("1.18", False), ("1.18", True)):
+        for line, with_maxcompute in (("2.2", False), ("1.18", False), ("1.18", True)):
             for relative in (True, False):
-                with self.subTest(line=line, relative=relative, with_odps=with_odps), tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(line=line, relative=relative, with_maxcompute=with_maxcompute), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp) / "repository"
                     (root / "bin").mkdir(parents=True)
                     shutil.copy2(script, root / "bin/package-release.sh")
@@ -34,23 +34,23 @@ class PackageReleaseTest(unittest.TestCase):
                         classifier = "-runtime" if module == "core" else ""
                         artifact = f"streamfusion-{module}{suffix}-{version}{classifier}.jar"
                         (target / artifact).write_text(module)
-                        if module != "maxcompute" or with_odps:
+                        if module != "maxcompute" or with_maxcompute:
                             artifacts.append(artifact)
-                    odps_version = "1.0.3-1.18"
+                    maxcompute_version = "1.0.3-1.18"
                     if line == "1.18":
                         deployment = root / "streamfusion-maxcompute/target/deployment"
                         deployment.mkdir()
-                        artifact = f"flink-connector-maxcompute-{odps_version}-shaded.jar"
+                        artifact = f"flink-connector-maxcompute-{maxcompute_version}-shaded.jar"
                         (deployment / artifact).write_text("released")
                         (deployment / "flink-connector-maxcompute-1.0.2-1.18-shaded.jar").write_text("older")
-                        if with_odps:
+                        if with_maxcompute:
                             artifacts.append(artifact)
                     mock_bin = Path(tmp) / "mock-bin"
                     mock_bin.mkdir()
                     mvn = mock_bin / "mvn"
                     mvn.write_text(f"""#!/bin/sh
 case " $* " in
-  *" -Dexpression=odps.connector.version "*) printf '%s\\n' '{odps_version}' ;;
+  *" -Dexpression=maxcompute.connector.version "*) printf '%s\\n' '{maxcompute_version}' ;;
   *) printf '%s\\n' '{version}' ;;
 esac
 """)
@@ -59,13 +59,13 @@ esac
                     destination = Path("output with spaces")
                     if not relative:
                         destination = Path(tmp) / destination
-                    options = ["--with-odps"] if with_odps else []
+                    options = ["--with-maxcompute"] if with_maxcompute else []
                     result = subprocess.run(
                         [str(root / "bin/package-release.sh"), "--flink-line", line, *options, str(destination)],
                         cwd=tmp, env=env, text=True, capture_output=True,
                     )
                     self.assertEqual(0, result.returncode, result.stderr)
-                    bundle_suffix = "-with-odps" if with_odps else ""
+                    bundle_suffix = "-with-maxcompute" if with_maxcompute else ""
                     bundle = f"streamfusion{suffix}-{version}{bundle_suffix}"
                     archive = Path(tmp) / destination / f"{bundle}-bin.tar.gz"
                     self.assertEqual(archive.resolve(), Path(result.stdout.strip()).resolve())

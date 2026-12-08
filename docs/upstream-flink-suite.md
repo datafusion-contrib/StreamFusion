@@ -964,13 +964,13 @@ Explicit `FLINK_SUITE_TEST` selectors keep their requested grouping for diagnosi
 
 ## MaxCompute emulator tests
 
-`bin/odps-suite.py` runs the pinned upstream MaxCompute tests in stock and
+`bin/maxcompute-suite.py` runs the pinned upstream MaxCompute tests in stock and
 StreamFusion Flink 1.18.1 and compares their invocation identities. The
 upstream native run loads the planner agent and records the submitted
 job graphs. The adapter tests run against their own emulator process
 without the agent so each SQL comparison can select the stock or native
 planner explicitly. The gate checks the adapter reports independently for
-missing suites, failures, and skips. See [MaxCompute verification](connectors/odps.md#emulator-verification).
+missing suites, failures, and skips. See [MaxCompute verification](connectors/maxcompute.md#emulator-verification).
 
 ## Paimon compaction fixtures
 
