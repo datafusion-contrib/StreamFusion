@@ -95,7 +95,7 @@ def prepare_sources():
     return sorted(name[:-5] for name in sources if name.endswith("ITCase.java"))
 
 
-def read_invocations(path, classes, report_prefix="org.apache.flink.maxcompute.test.emulator"):
+def read_invocations(path, classes, report_prefix=PACKAGE.replace("/", ".")):
     counts = Counter()
     failed = []
     for report in sorted(path.glob(f"TEST-{report_prefix}.*.xml")):

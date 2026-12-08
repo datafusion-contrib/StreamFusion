@@ -393,7 +393,9 @@ measures the routing savings and the end-to-end cost of Tunnel commits.
 With Docker and JDK 17, `python3 bin/maxcompute-suite.py` ports the pinned upstream emulator
 integration test sources by rewriting shaded SDK imports. It checks all 214 pinned JUnit
 invocation identities in both stock Flink and StreamFusion and records native MaxCompute
-nodes in successful jobs.
+nodes in successful jobs. Upstream test classes and their Surefire reports retain
+the vendor's `org.apache.flink.odps.test.emulator` package. Report discovery uses
+that same package; only StreamFusion-owned adapter reports use MaxCompute class names.
 The MaxCompute merge gate runs the stock upstream suite, native upstream suite,
 and adapter suite in separate Flink 1.18.1 and JDK 17 jobs. Each upstream job
 checks the same pinned invocation fingerprint. The native job also checks the
