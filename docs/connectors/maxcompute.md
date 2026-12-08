@@ -56,7 +56,11 @@ remain those of the published connector. They must not be rewritten or translate
 from another connector's options. SDK fields accessed by the adapter keep their vendor names.
 
 The self-owned classes and SPI registration no longer collide with an independent
-`OdpsPlannerExtension` or `tech.streamfusion.odps.OdpsArrowSource`.
+`OdpsPlannerExtension` or `tech.streamfusion.odps.OdpsArrowSource`. A synthetic
+independent provider verifies discovery of both namespaces in one classloader and
+survival of the other provider when MaxCompute dependencies are absent. Operator
+checks keep source and sink controls independent while ODPS settings are disabled.
+This is not qualification of a third-party ODPS implementation.
 
 File-cache snapshot metadata written before this migration names
 `tech.streamfusion.odps.OdpsCachedArrowWriter$CacheSerializerSnapshot`. Only this
