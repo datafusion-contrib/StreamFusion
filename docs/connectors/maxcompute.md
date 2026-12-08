@@ -67,6 +67,9 @@ File-cache snapshot metadata written before this migration names
 legacy snapshot reader remains at its old name. It restores the current cache serializer;
 new snapshots use `tech.streamfusion.maxcompute.MaxComputeCacheSerializerSnapshot`.
 The snapshot payload, Arrow cache encoding and state descriptors are unchanged.
+Frozen pre-migration metadata is checked for compatible restoration and byte-identical
+re-encoding. A nonempty cache payload containing positive, NULL and negative BIGINT
+values is read with the restored legacy serializer and written with unchanged Arrow framing.
 This does not make states from independent ODPS implementations interchangeable.
 Operator descriptions and execution-node type names now identify MaxCompute; deployments
 using a custom UID format containing `<type>` must account for that renamed type during migration.
