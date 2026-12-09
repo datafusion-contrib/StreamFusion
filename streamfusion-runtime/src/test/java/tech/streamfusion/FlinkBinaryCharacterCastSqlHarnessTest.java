@@ -124,16 +124,24 @@ class FlinkBinaryCharacterCastSqlHarnessTest {
             + "CAST(CAST(b AS VARCHAR(1)) AS STRING), "
             + "CASE WHEN id > 3 THEN CAST(b AS CHAR(3)) ELSE 'x' END FROM src "
             + "WHERE CAST(b AS VARCHAR(1)) <> '?'");
-    NativeParity.assertFallback(() -> environment(false),
-        "SELECT CAST(b AS VARCHAR(1)) FROM src UNION ALL SELECT CAST(b AS VARCHAR(1)) FROM src");
+  }
+
+  @Test
+  void narrowBinaryCastsCompareOriginalUtf16AndCrossSerializedFinalUnion() throws Exception {
+    BuiltinFunctionParity.assertParity(() -> environment(false),
+        "SELECT id, CAST(b AS VARCHAR(1)) = '?', TRY_CAST(b AS CHAR(2)) <> 'a ', "
+            + "'😀' = TRY_CAST(b AS VARCHAR(2)) FROM src");
+    for (boolean legacy : List.of(false, true)) {
+      BuiltinFunctionParity.assertParity(() -> environment(legacy),
+          "SELECT id, CAST(b AS VARCHAR(1)) FROM src WHERE MOD(id, 2) = 0 UNION ALL "
+              + "SELECT id, TRY_CAST(b AS STRING) FROM src WHERE MOD(id, 2) = 1");
+    }
   }
 
   @Test
   void stringResultsDoNotLoseTheirJavaRepresentationAcrossOrderingBoundaries() throws Exception {
     NativeParity.assertFallback(() -> environment(false),
         "SELECT MIN(CAST(b AS STRING)) FROM src");
-    NativeParity.assertFallback(() -> environment(false),
-        "SELECT CAST(b AS STRING) FROM src UNION ALL SELECT CAST(b AS STRING) FROM src");
     // The released optimizer can delay a cast until after Top-N; then no decoded value crosses it.
     NativeParity.assertChangelogParity(() -> environment(false),
         "SELECT CAST(b AS STRING) AS s FROM src ORDER BY s LIMIT 3");

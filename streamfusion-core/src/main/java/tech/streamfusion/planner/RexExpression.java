@@ -35,6 +35,7 @@ import org.apache.calcite.sql.SqlSyntax;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalCalc;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalDataStreamScan;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalTableSourceScan;
@@ -358,11 +359,17 @@ final class RexExpression implements EncodedExpression {
     if (javaJsonInput) {
       if (encoder.rowFusion || !encoder.jvmFunctionCalls.isEmpty())
         return Admission.declined("JSON string identity requires native scalar evaluation");
-      for (int root : encoder.projectionRoots) {
-        if (encoder.writer.kind(root) == KIND_CALL && encoder.writer.payloadAt(root) == ScalarOp.JSON_VALUE)
+      RexProgram program = calc.getProgram();
+      for (int i = 0; i < encoder.projectionRoots.size(); i++) {
+        int root = encoder.projectionRoots.get(i);
+        RexNode expression = program.expandLocalRef(program.getProjectList().get(i));
+        if (encoder.writer.kind(root) == KIND_CALL
+            && encoder.writer.payloadAt(root) == ScalarOp.JSON_VALUE
+            && JsonStringIdentity.jsonValueWithColumnInput(expression)) {
           encoder.writer.rewritePayload(root, ScalarOp.JSON_VALUE_JAVA_INPUT);
+          encoder.preserveCollections = true;
+        }
       }
-      encoder.preserveCollections = true;
     }
     return Admission.accepted(encoder);
   }
@@ -663,7 +670,7 @@ final class RexExpression implements EncodedExpression {
         continue;
       int root = projectionRoots.get(i);
       int kind = writer.kind(root);
-      if (kind == KIND_INPUT_REF
+      if (kind == KIND_INPUT_REF || variableBinaryProjections.contains(i)
           || kind == KIND_BINARY_CAST && writer.payloadAt(root) < 0
           || kind == KIND_BINARY_ELT && writer.payloadAt(root) > 0) continue;
       return true;
@@ -690,18 +697,28 @@ final class RexExpression implements EncodedExpression {
     var input = calc.getInput();
     encoder.javaStringInputs = HostStringInputs.areJavaBacked(input);
     // The streaming transpose can carry the original bytes and Java caches from a row scan.
+    var stringSource = forwardingStringSource(input);
     encoder.byteBackedTrimInputs =
         calc instanceof org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalCalc
-            && input instanceof org.apache.calcite.rel.core.TableScan
-            && !(input instanceof ColumnarOutput)
-            && !HostStringInputs.guaranteesUtf8(input);
+            && stringSource instanceof org.apache.calcite.rel.core.TableScan
+            && !(stringSource instanceof ColumnarOutput)
+            && !HostStringInputs.guaranteesUtf8(stringSource);
     encoder.pairwiseStringComparisons = usesPairwiseStringComparison(calc);
     encoder.aliasedFunctionInput = JvmFunctionConversions.aliasedProducer(calc.getInput());
     return encoder;
   }
 
+  private static org.apache.calcite.rel.RelNode forwardingStringSource(
+      org.apache.calcite.rel.RelNode node) {
+    while (node instanceof ColumnarOutput
+        && ((ColumnarOutput) node).forwardsStringRepresentation()) {
+      node = node.getInput(0);
+    }
+    return node;
+  }
+
   static boolean usesPairwiseStringComparison(Calc calc) {
-    var input = calc.getInput();
+    var input = forwardingStringSource(calc.getInput());
     if (!(input instanceof StreamPhysicalTableSourceScan
         || input instanceof StreamPhysicalDataStreamScan)) {
       return false;
@@ -736,7 +753,8 @@ final class RexExpression implements EncodedExpression {
       usage.hasComparison = true;
       if (comparison != ScalarOp.EQUAL && comparison != ScalarOp.NOT_EQUAL) {
         for (RexNode operand : call.getOperands()) {
-          usage.orderingInputs.set(((RexInputRef) operand).getIndex());
+          if (operand instanceof RexInputRef)
+            usage.orderingInputs.set(((RexInputRef) operand).getIndex());
         }
       }
       return true;
@@ -768,9 +786,11 @@ final class RexExpression implements EncodedExpression {
   }
 
   private static int inputStringComparison(RexCall call) {
-    if (call.getOperands().size() != 2
-        || call.getOperands().stream()
-            .anyMatch(a -> !(a instanceof RexInputRef) || !isCharacter(a))) return -1;
+    var operands = call.getOperands();
+    if (operands.size() != 2 || operands.stream().noneMatch(RexInputRef.class::isInstance)
+        || operands.stream().anyMatch(a -> !isCharacter(a)
+            || !(a instanceof RexInputRef || JsonStringIdentity.isNonNullCharacterLiteral(a)
+                && !JsonStringIdentity.containsSensitiveString(a)))) return -1;
     var operator = call.getOperator();
     if (operator == SqlStdOperatorTable.LESS_THAN) return ScalarOp.LESS_THAN;
     if (operator == SqlStdOperatorTable.LESS_THAN_OR_EQUAL) return ScalarOp.LESS_OR_EQUAL;
@@ -842,14 +862,16 @@ final class RexExpression implements EncodedExpression {
       jvmExecutionReason = "multiple binary UDF calls require whole-Calc JVM evaluation";
       return emitRowCalc(calc);
     }
-    if (containsRuntimeCharset(program)) {
+    boolean directCharset = calc instanceof StreamPhysicalCalc && standaloneCharset(program);
+    if (!directCharset && containsRuntimeCharset(program)) {
       jvmExecutionReason = "runtime charset resolution requires whole-Calc JVM evaluation";
       return emitRowCalc(calc);
     }
-    if (program.getProjectList().stream()
-            .anyMatch(ref -> LegacyBinaryResults.containsEncode(program.expandLocalRef(ref)))
-        || program.getCondition() != null
-            && LegacyBinaryResults.containsEncode(program.expandLocalRef(program.getCondition()))) {
+    if (!directCharset
+        && (program.getProjectList().stream()
+                .anyMatch(ref -> LegacyBinaryResults.containsEncode(program.expandLocalRef(ref)))
+            || program.getCondition() != null
+                && LegacyBinaryResults.containsEncode(program.expandLocalRef(program.getCondition())))) {
       jvmExecutionReason = "legacy binary results require whole-Calc JVM evaluation";
       return emitRowCalc(calc);
     }
@@ -908,9 +930,53 @@ final class RexExpression implements EncodedExpression {
         || type.getSqlTypeName() == SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
   }
 
+  private static boolean standaloneCharset(RexProgram program) {
+    if (program.getCondition() != null) {
+      RexNode predicate = program.expandLocalRef(program.getCondition());
+      if (containsRuntimeCharset(predicate) || LegacyBinaryResults.containsEncode(predicate))
+        return false;
+    }
+    boolean found = false;
+    for (var project : program.getProjectList()) {
+      RexNode expression = program.expandLocalRef(project);
+      if (expression instanceof RexCall && certifiedCharset((RexCall) expression) > 0) {
+        if (found) return false;
+        found = true;
+      } else if (!(expression instanceof RexInputRef || expression instanceof RexLiteral)) {
+        return false;
+      }
+    }
+    return found;
+  }
+
+  private static int certifiedCharset(RexCall call) {
+    boolean decode = call.getOperator() == FlinkSqlOperatorTable.DECODE;
+    if (!decode && call.getOperator() != FlinkSqlOperatorTable.ENCODE) return 0;
+    var args = call.getOperands();
+    if (args.size() != 2
+        || args.stream().anyMatch(arg -> !(arg instanceof RexInputRef || arg instanceof RexLiteral))
+        || !isCharacter(args.get(1))
+        || !(decode
+            ? SqlTypeFamily.BINARY.contains(args.get(0).getType())
+            : isCharacter(args.get(0)))) return 0;
+    if (args.get(1) instanceof RexLiteral) {
+      String name = ((RexLiteral) args.get(1)).getValueAs(String.class);
+      if (name == null) return 0;
+      try {
+        String canonical = java.nio.charset.Charset.forName(name).name();
+        if (!(canonical.equals("GBK") || canonical.equals("windows-1252"))
+            && (decode || call.getType().getSqlTypeName() != SqlTypeName.BINARY)) return 0;
+      } catch (IllegalArgumentException unsupported) {
+        return 0;
+      }
+    }
+    if (!decode) return CertifiedOp.ENCODE_CHARSET;
+    return REPLACE_REVERSED_UTF16_BOM
+        ? CertifiedOp.DECODE_CHARSET_LEGACY_BOM : CertifiedOp.DECODE_CHARSET;
+  }
+
   private static boolean containsRuntimeCharset(RexProgram program) {
-    // The charset kernel only admits literal names. Runtime names need generated JDK
-    // resolution and the complete program's binary/string representation checks.
+    // Composed runtime charsets need the generated program's representation checks.
     return program.getCondition() != null
             && containsRuntimeCharset(program.expandLocalRef(program.getCondition()))
         || program.getProjectList().stream()
@@ -1866,6 +1932,16 @@ final class RexExpression implements EncodedExpression {
         && call.getOperands().stream().allMatch(NumericExpressionSemantics::nativePrimitiveAsciiResult)) {
       return emitPrimitiveStringExtremum(call, primitiveStringExtremum);
     }
+    if (call == projectionRoot && JsonStringIdentity.widensSerializedUnionString(call)) {
+      RexNode input = call.getOperands().get(0);
+      projectionRoot = input;
+      try {
+        return emit(input);
+      } finally {
+        projectionRoot = call;
+      }
+    }
+    if (hasBoundedBinaryLiteralComparison(call)) return emitBoundedBinaryLiteralComparison(call);
     boolean primitivePrintfComparison = nativePrimitivePrintfComparison(call);
     if (call.getOperands().stream()
         .anyMatch(
@@ -2165,6 +2241,14 @@ final class RexExpression implements EncodedExpression {
         if (!emit(integerText == null ? operand : integerText)) return false;
       }
       return true;
+    }
+    int charset = call == projectionRoot ? certifiedCharset(call) : 0;
+    if (charset > 0) {
+      if (charset == CertifiedOp.ENCODE_CHARSET
+          && call.getType().getSqlTypeName() == SqlTypeName.BINARY) {
+        variableBinaryProjections.add(projectionRoots.size() - 1);
+      }
+      return emitCertifiedBuiltin(call, charset);
     }
     int certifiedBuiltin = certifiedBuiltin(call);
     if (certifiedBuiltin != 0) return emitCertifiedBuiltin(call, certifiedBuiltin);
@@ -5059,7 +5143,8 @@ final class RexExpression implements EncodedExpression {
       RexNode operand = operands.get(i);
       codes[i] = hostCastTypeCode(operand.getType());
       if (codes[i] < 0) return emitHostExpression(call, fusion != null, false);
-      if ((fusion != null || trim || hiveTrimInput != null)
+      if ((fusion != null || trim || hiveTrimInput != null
+              || operation >= CertifiedOp.ENCODE_CHARSET && operation <= CertifiedOp.DECODE_CHARSET_LEGACY_BOM)
           && codes[i] == tech.streamfusion.operator.NativeUdf.TYPE_STRING) {
         codes[i] = tech.streamfusion.operator.NativeUdf.TYPE_INTERNAL;
       }
@@ -5924,6 +6009,34 @@ final class RexExpression implements EncodedExpression {
 
   private boolean modernBoundedBinaryCharacterCast(RexCall call) {
     return ScalarCastRules.modernBoundedBinaryCharacterCast(call, legacyCastBehaviour);
+  }
+
+  private boolean hasBoundedBinaryLiteralComparison(RexCall call) {
+    if (call.getKind() != SqlKind.EQUALS && call.getKind() != SqlKind.NOT_EQUALS) return false;
+    var args = call.getOperands();
+    if (args.size() != 2) return false;
+    RexNode literal = args.get(0) instanceof RexLiteral ? args.get(0) : args.get(1);
+    RexNode cast = literal == args.get(0) ? args.get(1) : args.get(0);
+    return JsonStringIdentity.isNonNullCharacterLiteral(literal)
+        && !JsonStringIdentity.containsSensitiveString(literal)
+        && cast instanceof RexCall
+        && ScalarCastRules.modernBoundedBinaryCharacterCast((RexCall) cast, legacyCastBehaviour)
+        && ((RexCall) cast).getOperands().get(0) instanceof RexInputRef;
+  }
+
+  private boolean emitBoundedBinaryLiteralComparison(RexCall call) {
+    var args = call.getOperands();
+    boolean literalFirst = args.get(0) instanceof RexLiteral;
+    RexCall cast = (RexCall) args.get(literalFirst ? 1 : 0);
+    int length = cast.getType().getPrecision();
+    add(KIND_CALL, ScalarOp.BINARY_CHARACTER_EQUALITY, 4);
+    if (!emit(cast.getOperands().get(0))) return false;
+    add(KIND_LIT_INT, writer.longCount(), 0);
+    writer.appendLong(cast.getType().getSqlTypeName() == SqlTypeName.CHAR ? -length : length);
+    if (!emit(args.get(literalFirst ? 0 : 1))) return false;
+    add(KIND_LIT_BOOL, writer.longCount(), 0);
+    writer.appendLong(call.getKind() == SqlKind.NOT_EQUALS ? 1 : 0);
+    return true;
   }
 
   private boolean containsModernBoundedBinaryCharacterCast(RexNode node) {

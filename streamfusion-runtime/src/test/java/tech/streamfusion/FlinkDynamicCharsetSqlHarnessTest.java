@@ -14,6 +14,21 @@ import tech.streamfusion.runtime.common.NativeParity;
 
 class FlinkDynamicCharsetSqlHarnessTest {
   @Test
+  void nativeLiteralAndRuntimeCharsetsMatchBothReleasedLines() throws Exception {
+    java.util.function.Supplier<TableEnvironment> inputs = () -> environment(List.of(
+        Row.of(0, "中文", new byte[] {(byte) 0xd6, (byte) 0xd0}, "cP936"),
+        Row.of(1, "été", new byte[] {(byte) 0x80, (byte) 0xe9}, "Cp1252"),
+        Row.of(2, "🙂", new byte[] {(byte) 0xff, (byte) 0xfe, 0x41, 0}, "Unicode"),
+        Row.of(3, String.valueOf((char) 0), new byte[] {(byte) 0xed, (byte) 0xa0, (byte) 0x80}, "Utf8"),
+        Row.of(4, null, new byte[] {}, null),
+        Row.of(5, "", null, "ASCII")));
+    for (String expression : List.of("ENCODE(s,c)", "DECODE(b,c)",
+        "ENCODE(s,'GBK')", "DECODE(b,'windows-1252')")) {
+      BuiltinFunctionParity.assertParity(inputs, "SELECT n, " + expression + " FROM src");
+    }
+  }
+
+  @Test
   void runtimeEncodeUsesJdkCharsetsAliasesAndNulls() throws Exception {
     String sql = "SELECT ENCODE(s,c) FROM src";
     BuiltinFunctionParity.assertParity(FlinkDynamicCharsetSqlHarnessTest::samples, sql);

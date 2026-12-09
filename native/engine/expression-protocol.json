@@ -1096,6 +1096,10 @@
     {
       "name": "JSON_QUERY",
       "code": 254
+    },
+    {
+      "name": "BINARY_CHARACTER_EQUALITY",
+      "code": 255
     }
   ],
   "groupAggregateKinds": [
@@ -1422,6 +1426,18 @@
     {
       "name": "HIVE_TRIM_EMPTY",
       "code": 16
+    },
+    {
+      "name": "ENCODE_CHARSET",
+      "code": 17
+    },
+    {
+      "name": "DECODE_CHARSET",
+      "code": 18
+    },
+    {
+      "name": "DECODE_CHARSET_LEGACY_BOM",
+      "code": 19
     },
     {
       "name": "LPAD_EQUAL",

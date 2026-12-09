@@ -5,7 +5,11 @@ import static org.apache.flink.table.api.DataTypes.*;
 import java.nio.charset.StandardCharsets;
 import java.util.Formatter;
 import java.util.Locale;
+import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
+import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
@@ -17,8 +21,10 @@ import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.utils.DateTimeUtils;
 import org.apache.flink.table.utils.DateTimeUtils.TimeUnitRange;
+import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import tech.streamfusion.planner.NativePlanner;
 
 /** Prepared BinaryRowData control for the Rust certified_scalars driver. */
 @EnabledIfEnvironmentVariable(named = "SF_BENCHMARK", matches = "true")
@@ -73,6 +79,115 @@ class CertifiedScalarBenchmark {
             }
           }
         }
+      }
+    }
+  }
+
+  @Test
+  void preparedExtendedTextFunctions() throws Exception {
+    int count = Integer.getInteger("certified.rows", 131072);
+    int bytes = Integer.getInteger("certified.bytes", 264);
+    int warmups = Integer.getInteger("certified.warmups", 3);
+    int runs = Integer.getInteger("certified.runs", 5);
+    int urlCardinality = Integer.getInteger("certified.urlCardinality", 1);
+    String payload = " abC def_09 ".repeat(bytes / 12 + 1).substring(0, bytes);
+    var type = (RowType) ROW(FIELD("u", STRING()), FIELD("s", STRING()),
+        FIELD("b", BYTES()), FIELD("c", STRING())).getLogicalType();
+    var serializer = new RowDataSerializer(type);
+    var rows = new RowData[1024];
+    var samples = new String[] {"中文", "été €", "中🙂", "中🙂"};
+    var charsets = new String[] {"CP936", "windows-1252", "UTF-16LE", "UTF-8"};
+    for (int i = 0; i < rows.length; i++) {
+      String url = "url:HTTPS://[2001:db8::1]/" + payload + "/中/" + i % urlCardinality;
+      String value = samples[i % 4].repeat(bytes / 8 + 1) + i;
+      String charset = charsets[i % 4];
+      rows[i] = serializer.toBinaryRow(GenericRowData.of(StringData.fromString(url),
+          StringData.fromString(value), value.getBytes(charset), StringData.fromString(charset)))
+          .copy();
+    }
+    for (String query : new String[] {"PARSE_URL_EXTENDED", "ENCODE_RUNTIME", "DECODE_RUNTIME"}) {
+      for (int trial = 0; trial < warmups + runs; trial++) {
+        long checksum = 0;
+        long timer = System.nanoTime();
+        for (int i = 0; i < count; i++) {
+          RowData row = rows[i % rows.length];
+          switch (query) {
+            case "PARSE_URL_EXTENDED":
+              checksum += hash(SqlFunctionUtils.parseUrl(row.getString(0).toString(), "PATH"));
+              break;
+            case "ENCODE_RUNTIME":
+              checksum += hash(row.getString(1).toString().getBytes(row.getString(3).toString()));
+              break;
+            case "DECODE_RUNTIME":
+              checksum += hash(new String(row.getBinary(2), row.getString(3).toString()));
+              break;
+            default:
+              throw new AssertionError(query);
+          }
+        }
+        consumed = checksum;
+        System.out.printf(Locale.ROOT, "%s,flink,%d,%d,%d,%s,%.9f,%d,%d%n",
+            query, bytes, count, trial, trial < warmups, (System.nanoTime() - timer) / 1e9,
+            checksum, urlCardinality);
+      }
+    }
+  }
+
+  @Test
+  void jsonUnionCompleteJob() throws Exception {
+    String document = "CASE MOD(id, 5) "
+        + "WHEN 0 THEN '{\"v\":\"plain\"}' WHEN 1 THEN '{\"v\":\"\\uD800\"}' "
+        + "WHEN 2 THEN '{\"v\":\"?\"}' WHEN 3 THEN '{\"v\":\"😀\"}' END";
+    String projection = "SELECT id, JSON_VALUE(" + document + ", '$.v') FROM inputs ";
+    String sql = "INSERT INTO out_rows " + projection + "WHERE MOD(id, 2) = 0 "
+        + "UNION ALL " + projection + "WHERE MOD(id, 2) = 1";
+    completeTextJob("JSON_UNION_JOB", sql, true, (env, table) ->
+        table.createTemporaryView("inputs", env.fromSequence(0, jobRows() - 1)
+            .map(Row::of).returns(Types.ROW_NAMED(new String[] {"id"}, Types.LONG))));
+  }
+
+  @Test
+  void extendedUrlCompleteJob() throws Exception {
+    String prefix = "url:HTTPS://[2001:db8::1]/" + " abC def_09 ".repeat(22) + "/中/";
+    completeTextJob("PARSE_URL_JOB",
+        "INSERT INTO out_rows SELECT id, PARSE_URL(u, 'PATH') FROM inputs", false,
+        (env, table) -> table.createTemporaryView("inputs",
+            env.fromSequence(0, jobRows() - 1)
+                .map(id -> Row.of(id, prefix + id % 1024))
+                .returns(Types.ROW_NAMED(new String[] {"id", "u"}, Types.LONG, Types.STRING))));
+  }
+
+  private static long jobRows() {
+    return Long.getLong("certified.rows", 500_000L);
+  }
+
+  private static void completeTextJob(
+      String benchmark,
+      String sql,
+      boolean previousFallback,
+      BiConsumer<StreamExecutionEnvironment, StreamTableEnvironment> setup)
+      throws Exception {
+    int warmups = Integer.getInteger("certified.warmups", 2);
+    int runs = Integer.getInteger("certified.runs", 5);
+    boolean previous = Boolean.getBoolean("certified.previous");
+    for (int trial = 0; trial < warmups + runs; trial++) {
+      for (int turn = 0; turn < (previous ? 1 : 2); turn++) {
+        boolean useNative = previous || (trial + turn) % 2 == 1;
+        var env = StreamExecutionEnvironment.getExecutionEnvironment();
+        env.setParallelism(1);
+        var tables = StreamTableEnvironment.create(env);
+        setup.accept(env, tables);
+        tables.executeSql("CREATE TABLE out_rows (id BIGINT, v STRING) WITH ('connector'='blackhole')");
+        var scan = useNative ? NativePlanner.install(tables) : null;
+        long start = System.nanoTime();
+        tables.executeSql(sql).await();
+        double seconds = (System.nanoTime() - start) / 1e9;
+        if (scan != null && (scan.substitutions() > 0) == (previous && previousFallback)) {
+          throw new IllegalStateException(scan.explainSummary());
+        }
+        System.out.printf(Locale.ROOT, "%s,%s,%d,%d,%s,%.9f%n", benchmark,
+            previous ? "previous" : useNative ? "native" : "flink", jobRows(),
+            trial, trial < warmups, seconds);
       }
     }
   }
@@ -198,9 +313,12 @@ class CertifiedScalarBenchmark {
 
   private static long hash(String value) {
     if (value == null) return -1;
+    return hash(value.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static long hash(byte[] value) {
     long hash = 0;
-    for (byte b : value.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-      hash = hash * 31 + (b & 255);
+    for (byte b : value) hash = hash * 31 + (b & 255);
     return hash;
   }
 }

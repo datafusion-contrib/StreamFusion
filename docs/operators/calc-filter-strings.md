@@ -237,9 +237,11 @@ the existing Java/serialized string-order gate.
 
 ## String ordering {#string-ordering}
 
-Streaming Calc supports built-in `=` and `<>` between two direct scalar string fields from
-a row source. The same kernel supports `<`, `<=`, `>` and `>=` when both operands also feed
-the Calc's byte-based `CHAR_LENGTH`, `CHARACTER_LENGTH` or `POSITION` work. Standalone ordering
+Streaming Calc supports built-in `=` and `<>` between direct scalar STRING fields or between
+a field and a well-formed non-NULL character literal. The same kernel supports `<`, `<=`,
+`>` and `>=` when the input fields also feed the Calc's byte-based `CHAR_LENGTH`,
+`CHARACTER_LENGTH` or `POSITION` work. Native watermark and mini-batch assigners can forward
+the original bytes and Java cache to these comparisons. Standalone ordering
 stays in Flink because its own row-to-Arrow conversion can outweigh the kernel gain.
 The input boundary retains the original bytes and any cached Java string.
 Flink compares UTF-16 code units when both values have
@@ -254,7 +256,8 @@ consumes the original bytes without requiring UTF-8 validation. `EXPLAIN` shows
 
 The planner requires a Calc whose other expressions preserve its input caches. A text operation
 or user function in the same Calc can populate a cache before a comparison, so such Calcs
-retain their existing evaluation rules. Comparison operands involving casts, literals or
+retain their existing evaluation rules. Comparison operands involving casts,
+unpaired UTF-16 literal units or
 computed text, comparisons downstream of other relational operators, compiled-plan ingress,
 and Top-N retain their existing rules. One established native path compares qualified primitive
 ASCII PRINTF results and ASCII/NULL character literals, with at least one formatter.
@@ -735,7 +738,8 @@ The two-argument `LTRIM` and `RTRIM` forms share this handling.
 The SQL `TRIM([BOTH | LEADING | TRAILING] [characters] FROM s)` forms are native with
 a literal trim set, including Unicode, empty and NULL sets. The default set is the ASCII
 space, not all whitespace. These forms reuse BTRIM/LTRIM/RTRIM's character-set kernels.
-Runtime trim sets use the same source admission as BTRIM, including streaming byte-backed inputs.
+Runtime trim sets use the same source admission as BTRIM, including streaming byte-backed inputs
+forwarded by a native watermark or mini-batch assigner.
 Direct input/literal operands use a Rust batch kernel with an ASCII fast path. For valid Unicode
 source values, the kernel walks character boundaries and tests membership against the trim set's
 original bytes. For each row, a cached trim set selects the space-only rule only when its Java
@@ -792,13 +796,13 @@ the STRING representation gate.
 
 ### PARSE_URL {#parse_url}
 
-Direct input/literal calls use a certified Rust path for ASCII hierarchical `http://`
-and `https://` URLs with a nonempty ordinary host, optional user info and numeric port.
-Raw case, dot segments, percent escapes, `+`, absent/empty components and the first literal
-query-key occurrence are preserved. Components and query keys can vary per row. Keys containing
-`&`, IPv6, other protocols, whitespace, unusual authorities and non-ASCII batches retain Java URL
-parsing. No URL normalization or query decoding is substituted. Composed generated consumers
-retain their existing exact route.
+Direct input and literal calls use a Rust batch parser for verified HTTP, HTTPS, FTP and file
+URLs, including bracketed IPv6 hosts, empty authorities, Unicode path and query text, and
+Java's optional `url:` prefix and outer whitespace handling. The parser retains the original
+case of host/path text, dot segments, percent escapes, `+`, absent and empty components,
+and the first literal query-key match. Part names and query keys can vary per row.
+Other protocols, ambiguous or malformed authorities, and Java strings whose caches differ
+from their UTF-8 bytes retain Java evaluation. Composed generated calls retain their existing route.
 
 ### PRINT {#print}
 
@@ -917,24 +921,19 @@ The JDK rule is selected on the JobManager during planning, so the JobManager an
 
 ### ENCODE {#encode}
 
-Character input and a literal UTF-8, US-ASCII, ISO-8859-1, UTF-16, UTF-16BE, or UTF-16LE
-charset (including JDK aliases). Returns BYTES, preserves NULL, and replaces unmappable
-characters with `?` in ASCII/Latin-1. UTF-16 emits a big-endian BOM for non-empty strings;
-UTF-16BE/LE emit no BOM. Empty strings produce empty bytes in all six charsets.
-On Flink 2.2, other literal charsets fall back. A runtime character expression for the charset runs through
-Flink's generated evaluator in the native Calc's batch JVM bridge. It uses the TaskManager
-JDK's charset implementations and aliases, including non-UTF charsets, without a Rust
-charset-name approximation. Runtime charset kernels are not independently encoded: the complete
-Calc uses the generated program and its binary/string representation checks, including consumers
-of charsets that produce isolated UTF-16 surrogates. On Flink 2.2, Calcs using only the six verified literal
-charsets retain their Rust kernels. NULL arguments return NULL; illegal or unsupported runtime names
-raise Flink's `UnsupportedEncodingException` only when the expression is evaluated. Flink 1.18
-declares direct ENCODE results as BINARY(1); its generated Calc carries the complete bytes as
-Arrow Binary at final projections (see [legacy representation](calc-filter-temporal.md#legacy-encode-result-representation)).
+Verified direct projections accept literal or per-row charset names. The Rust batch route covers
+UTF-8, US-ASCII, ISO-8859-1, UTF-16, UTF-16BE, UTF-16LE, and verified GBK and Windows-1252 mappings
+under their supported JDK aliases. ASCII and Latin-1 replace unmappable code points with `?`.
+UTF-16 adds a big-endian BOM to nonempty strings. UTF-16BE and UTF-16LE emit no BOM.
+Unverified extended mappings, unmappable GBK/Windows-1252 inputs, and unverified charset names
+use Flink's generated evaluator. Illegal or unsupported names raise the released Flink exception
+when evaluated. NULL inputs return NULL. Flink 1.18 declares the result as BINARY(1), and direct
+projections carry all produced bytes using Arrow Binary.
+See [legacy ENCODE representation](calc-filter-temporal.md#legacy-encode-result-representation).
 
 ### DECODE {#decode}
 
-Binary input and the same six literal charsets as ENCODE. UTF-8 uses the JDK's replacement
+Binary input and the same literal and runtime charset families as ENCODE. UTF-8 uses the JDK's replacement
 grouping for malformed sequences; ASCII replaces each non-ASCII byte; Latin-1 maps all bytes.
 UTF-16 detects and consumes an initial BOM, defaulting to big-endian without one. UTF-16BE/LE
 use their fixed byte order and retain the BOM as a character. Malformed surrogate pairs and
@@ -942,11 +941,11 @@ odd trailing bytes follow JDK UnicodeDecoder grouping, including consuming a hig
 and a following non-low code unit together. The planner probes the runtime UTF-16 decoder and
 encodes its U+FFFE rule: JDK 11 replaces this code unit with U+FFFD, while JDK 17 preserves it.
 This does not change initial BOM detection or fixed-endian U+FEFF preservation. JobManagers
-and TaskManagers must use the same decoding rules. NULL stays NULL. Other literal charsets fall back.
+and TaskManagers must use the same decoding rules. NULL stays NULL.
 
-Runtime charset expressions use the same generated evaluator as ENCODE, preserving JDK
-replacement grouping, aliases and runtime errors. CASE branches, NULL arguments and rows removed
-by a filter retain Flink's evaluation behavior. Charsets such as CESU-8 can produce isolated
+Malformed or unverified extended byte sequences and other supported JDK charset names use
+Flink's generated evaluator. CASE branches, NULL arguments and rows removed by a filter retain
+Flink's evaluation behavior. Charsets such as CESU-8 can produce isolated
 UTF-16 surrogates: comparisons, LIKE and other consumers remain fused with DECODE before Arrow
 conversion. A potentially sensitive string crossing another operator retains the existing
 string-identity fallback; direct final projections and consumers within the Calc are supported.
@@ -965,15 +964,13 @@ runtime source, row sink and both row/Arrow transposes remain in the measured pa
 | ENCODE | 1.438 | 2.821 | 0.510x |
 | DECODE | 1.212 | 2.013 | 0.602x |
 
-Both standalone expressions are slower through the batch JVM bridge. This path adds semantic
-coverage and keeps an otherwise supported pipeline inside a native island; it is not a charset
-conversion speedup. The six literal-charset Rust kernels remain available.
+These historical standalone expressions used the batch JVM bridge and ran slower than Flink.
 
 Generated expressions now bypass per-row reflection while invoking the same Flink evaluator.
 The [bridge optimization measurements](../optimizations/udf-columnar-upcall.md#direct-generated-expression-dispatch)
 show a larger isolated dispatch benefit, a modest dynamic ENCODE whole-job improvement and no
-material DECODE improvement. These expressions still execute on the JVM, with unchanged charset,
-surrogate, NULL and exception behavior; native Calc admission is not a Rust charset implementation.
+material DECODE improvement for the bridge. The current Rust batch path and its measurements
+are covered in the [certified scalar benchmark record](../benchmarks/native-certified-scalars.md).
 
 ```sh
 SF_BENCHMARK=true mvn test -Pbench -pl streamfusion-runtime -am \
@@ -1443,7 +1440,8 @@ unpaired surrogates receive the same treatment. These expressions run inside col
 but their fused scalar computation runs on the JVM. Only the final result enters Arrow.
 
 Direct JSON string projections retain the Rust kernel. Direct character JSON_VALUE projections
-with a column input may also feed final UNION ALL forwarding into a row sink. Native parsing
+with a column input or verified CASE over literal documents can feed UNION ALL forwarding into
+a row sink. Native parsing
 retains the original input Java cache, including raw surrogate member names, then produces
 ordinary UTF-8 to match Flink's serialized fan-in edge. A sink-side UTF-16 capture verifies this
 boundary separately from result collection. See [Union](union.md#final-json_value-projections)

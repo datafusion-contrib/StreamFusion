@@ -166,6 +166,9 @@ pub(crate) mod certified_op {
     pub(crate) const LTRIM: i64 = 14;
     pub(crate) const RTRIM: i64 = 15;
     pub(crate) const HIVE_TRIM_EMPTY: i64 = 16;
+    pub(crate) const ENCODE_CHARSET: i64 = 17;
+    pub(crate) const DECODE_CHARSET: i64 = 18;
+    pub(crate) const DECODE_CHARSET_LEGACY_BOM: i64 = 19;
     pub(crate) const LPAD_EQUAL: i64 = 20;
     pub(crate) const RPAD_EQUAL: i64 = 21;
     pub(crate) const OVERLAY_EQUAL: i64 = 22;
@@ -390,6 +393,7 @@ pub(crate) mod scalar_op {
     pub(crate) const DECIMAL_EPOCH_SECONDS: i64 = 252;
     pub(crate) const JSON_ARRAY: i64 = 253;
     pub(crate) const JSON_QUERY: i64 = 254;
+    pub(crate) const BINARY_CHARACTER_EQUALITY: i64 = 255;
 }
 
 #[allow(dead_code)]

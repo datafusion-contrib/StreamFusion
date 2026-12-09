@@ -1,6 +1,6 @@
 //! Prepared Arrow inputs; production certificate, computation and output consumption stay timed.
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Int32Array, Int64Array, StringArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Int32Array, Int64Array, StringArray,
 };
 use arrow::datatypes::{DataType, Field};
 use datafusion::common::config::ConfigOptions;
@@ -32,6 +32,38 @@ fn main() {
             format!("{url}/{}", i % url_cardinality)
         }
     }))) as ArrayRef;
+    let extended_urls = Arc::new(StringArray::from_iter_values((0..1024).map(|i| {
+        format!(
+            "url:HTTPS://[2001:db8::1]/{payload}/中/{}",
+            i % url_cardinality
+        )
+    }))) as ArrayRef;
+    let mut charset_values = Vec::new();
+    let mut charset_names = Vec::new();
+    let mut charset_bytes = Vec::new();
+    for i in 0..1024 {
+        let (sample, name) = match i % 4 {
+            0 => ("中文", "CP936"),
+            1 => ("été €", "windows-1252"),
+            2 => ("中🙂", "UTF-16LE"),
+            _ => ("中🙂", "UTF-8"),
+        };
+        let value = sample.repeat(bytes / 8 + 1) + &i.to_string();
+        let encoded = match i % 4 {
+            0 => encoding_rs::GBK.encode(&value).0.into_owned(),
+            1 => encoding_rs::WINDOWS_1252.encode(&value).0.into_owned(),
+            2 => value.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            _ => value.as_bytes().to_vec(),
+        };
+        charset_values.push(value);
+        charset_names.push(name);
+        charset_bytes.push(encoded);
+    }
+    let values = Arc::new(StringArray::from_iter_values(&charset_values)) as ArrayRef;
+    let names = Arc::new(StringArray::from_iter_values(charset_names)) as ArrayRef;
+    let encoded = Arc::new(BinaryArray::from_iter_values(
+        charset_bytes.iter().map(Vec::as_slice),
+    )) as ArrayRef;
     let numbers = Arc::new(Int64Array::from_iter_values((0..1024).map(|i| i - 512))) as ArrayRef;
     let dates = Arc::new(Date32Array::from_iter_values((0..1024).map(|i| 10957 + i))) as ArrayRef;
     let timestamps = Arc::new(timestamp_array((0..1024).map(|i| {
@@ -58,6 +90,19 @@ fn main() {
             DataType::Boolean,
         ),
         ("PARSE_URL", 9, vec![urls, constant("PATH")], DataType::Utf8),
+        (
+            "PARSE_URL_EXTENDED",
+            9,
+            vec![extended_urls, constant("PATH")],
+            DataType::Utf8,
+        ),
+        (
+            "ENCODE_RUNTIME",
+            17,
+            vec![values, names.clone()],
+            DataType::Binary,
+        ),
+        ("DECODE_RUNTIME", 18, vec![encoded, names], DataType::Utf8),
         (
             "PRINTF",
             10,
@@ -126,6 +171,14 @@ fn main() {
                         checksum = checksum.wrapping_add(value.map_or(-1, |s| {
                             s.bytes()
                                 .fold(0_i64, |h, b| h.wrapping_mul(31).wrapping_add(i64::from(b)))
+                        }));
+                    }
+                } else if let Some(values) = output.as_any().downcast_ref::<BinaryArray>() {
+                    for value in values.iter() {
+                        checksum = checksum.wrapping_add(value.map_or(-1, |bytes| {
+                            bytes
+                                .iter()
+                                .fold(0_i64, |h, &b| h.wrapping_mul(31).wrapping_add(i64::from(b)))
                         }));
                     }
                 } else if let Some(values) = output.as_any().downcast_ref::<Int32Array>() {

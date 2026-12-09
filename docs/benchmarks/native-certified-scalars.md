@@ -132,3 +132,78 @@ SF_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench \
 Remaining Java-only pattern syntax, unverified protocols/Formatter conversions, recurring-DST
 LTZ extraction, composed interval rewrites and other remaining temporal boundaries stay tracked
 by issues #495, #496, #497 and #504. These measurements do not close those broad items.
+
+## Extended URL parsing and runtime charsets (2026-12-09)
+
+Apple M4, macOS 15.3.1 arm64, Adoptium JDK 17.0.17, Flink 2.2.1, and release Rust with
+mimalloc. The prepared test processes 131,072 rows using 1,024-row inputs, three warmups,
+and five timed trials. Stock reads prebuilt BinaryRowData and Rust reads prebuilt Arrow
+arrays. The timers include operation and result consumption. The URL fixture uses 1,024
+distinct IPv6 URLs with Unicode paths and a Java `url:` prefix. Charset names cycle through
+CP936, Windows-1252, UTF-16LE, and UTF-8 with representable Unicode text. Payload width is
+the driver setting, since byte length varies by encoding. Every stock and native result
+checksum matched.
+
+| Function | Payload setting | Stock ms, median [min, max] | Native ms, median [min, max] | Stock/native |
+| --- | ---: | ---: | ---: | ---: |
+| PARSE_URL | 64 | 42.584 [41.458, 46.558] | 18.113 [17.483, 18.296] | 2.35x |
+| PARSE_URL | 264 | 99.265 [96.474, 102.652] | 33.269 [33.205, 33.311] | 2.98x |
+| Runtime ENCODE | 64 | 30.790 [30.083, 34.930] | 9.420 [9.408, 9.451] | 3.27x |
+| Runtime ENCODE | 264 | 70.673 [69.729, 71.670] | 34.142 [33.658, 34.252] | 2.07x |
+| Runtime DECODE | 64 | 24.726 [24.575, 25.879] | 11.223 [11.210, 11.244] | 2.20x |
+| Runtime DECODE | 264 | 72.330 [71.841, 72.382] | 40.632 [39.543, 40.886] | 1.78x |
+
+The initial runtime ENCODE kernel took 83.022 and 308.161 ms at the two widths. The
+lookup table used by the released GBK codec's fast encoding feature and a reused output
+buffer eliminated the per-character mapping search and per-row encoded allocation.
+The original slower measurements were from the candidate before that optimization.
+
+```sh
+cargo build --locked --manifest-path native/Cargo.toml -p streamfusion \
+  --release --features mimalloc --example certified_scalars
+native/target/release/examples/certified_scalars 131072 3 5 264 1024
+SF_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench,benchmarks \
+  '-Dtest=CertifiedScalarBenchmark#preparedExtendedTextFunctions' \
+  -Dsurefire.failIfNoSpecifiedTests=false -Dcertified.rows=131072 -Dcertified.bytes=264 \
+  -Dcertified.warmups=3 -Dcertified.runs=5 -Dcertified.urlCardinality=1024
+```
+
+### Complete-job comparison
+
+These Flink 2.2.1 jobs use 500,000 rows, a row source, a blackhole sink, parallelism one,
+and the full native transpose and JVM bridge costs where applicable. The JSON query
+uses two UNION branches with CASE-selected literal documents, including isolated
+surrogates, a literal question mark and NULLs. The URL job uses 1,024 distinct IPv6 URLs
+with Unicode paths. The charset jobs use a 264-byte ASCII payload, NULLs every seventh row,
+and per-row UTF-8, UTF-16LE, and Windows-1252 names. That charset fixture differs from
+the prepared mixed Unicode and GBK fixture above.
+
+Stock and candidate alternate execution order after two warmups. The previous release
+build runs in a separate process from canonical `eb41eb6fc`. The previous JSON query
+executes complete Flink fallback. Its URL and charset jobs retain the generated JVM
+evaluator inside native Calc. Five measured trials per job retain planning and runtime
+startup. Native library SHA-256 values are
+`b435ec49edda55855cc1b74a85dd68555fedc54e7dc1dd51ac77978234e37004` for the candidate
+and `5ba181f5df117a2c6d0f80efb3834ac98e8c45d49a596b7781c205b3164f9903` for the
+previous build.
+
+| Query | Stock seconds, median [min, max] | Previous seconds, median [min, max] | Native seconds, median [min, max] |
+| --- | ---: | ---: | ---: |
+| JSON_VALUE through UNION ALL | 0.251 [0.241, 0.268] | 0.242 [0.234, 0.245] | 0.158 [0.146, 0.165] |
+| PARSE_URL on Unicode IPv6 URLs | 0.452 [0.446, 0.458] | 0.633 [0.621, 0.635] | 0.450 [0.446, 0.458] |
+| Runtime ENCODE | 0.316 [0.311, 0.319] | 0.304 [0.289, 0.308] | 0.320 [0.315, 0.380] |
+| Runtime DECODE | 0.407 [0.403, 0.412] | 0.303 [0.293, 0.306] | 0.276 [0.266, 0.276] |
+
+The URL job ran close to stock and faster than the preceding implementation. Runtime
+ENCODE's complete-job median was slightly slower than both controls. The full jobs
+retain source, sink and transpose work.
+
+```sh
+SF_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench,benchmarks \
+  '-Dtest=CertifiedScalarBenchmark#jsonUnionCompleteJob+extendedUrlCompleteJob,ScalarFunctionBenchmark#individualFunctions' \
+  -Dsurefire.failIfNoSpecifiedTests=false -Dscalar.functions=ENCODE_DYNAMIC,DECODE_DYNAMIC \
+  -Dscalar.rows=500000 -Dscalar.bytes=264 -Dscalar.nullEvery=7 -Dscalar.warmup=2 -Dscalar.runs=5
+```
+
+For the previous control, run the same benchmark methods against the preceding production
+tree and release library with `-Dcertified.previous=true -Dscalar.engine=native`.

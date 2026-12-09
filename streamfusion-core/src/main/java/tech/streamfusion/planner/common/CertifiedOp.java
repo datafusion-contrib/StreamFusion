@@ -20,6 +20,9 @@ public final class CertifiedOp {
   public static final int LTRIM = 14;
   public static final int RTRIM = 15;
   public static final int HIVE_TRIM_EMPTY = 16;
+  public static final int ENCODE_CHARSET = 17;
+  public static final int DECODE_CHARSET = 18;
+  public static final int DECODE_CHARSET_LEGACY_BOM = 19;
   public static final int LPAD_EQUAL = 20;
   public static final int RPAD_EQUAL = 21;
   public static final int OVERLAY_EQUAL = 22;

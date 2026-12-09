@@ -49,30 +49,37 @@ pub(super) fn encode(input: &ArrayRef, charset: Charset) -> Result<ArrayRef> {
 }
 
 fn encode_utf16(input: &arrow::array::StringArray, charset: Charset) -> Result<ArrayRef> {
-    use std::io::Write;
-
     let mut output = BinaryBuilder::with_capacity(input.len(), input.values().len());
     for value in input {
         let Some(value) = value else {
             output.append_null();
             continue;
         };
-        // The JDK writes a big-endian BOM only for non-empty UTF-16 strings.
-        if matches!(charset, Charset::Utf16) && !value.is_empty() {
-            output.write_all(&[0xfe, 0xff])?;
-        }
-        for unit in value.encode_utf16() {
-            let bytes = if matches!(charset, Charset::Utf16Le) {
-                unit.to_le_bytes()
-            } else {
-                unit.to_be_bytes()
-            };
-            output.write_all(&bytes)?;
-        }
+        write_utf16(value, charset, &mut output)?;
         super::check_string_capacity(output.values_slice().len(), 0)?;
         output.append_value([]);
     }
     Ok(Arc::new(output.finish()))
+}
+
+pub(super) fn write_utf16(
+    value: &str,
+    charset: Charset,
+    output: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    // The JDK writes a big-endian BOM only for non-empty UTF-16 strings.
+    if matches!(charset, Charset::Utf16) && !value.is_empty() {
+        output.write_all(&[0xfe, 0xff])?;
+    }
+    for unit in value.encode_utf16() {
+        let bytes = if matches!(charset, Charset::Utf16Le) {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        };
+        output.write_all(&bytes)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

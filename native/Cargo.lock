@@ -5360,6 +5360,7 @@ dependencies = [
  "chrono-tz",
  "criterion",
  "datafusion",
+ "encoding_rs",
  "futures",
  "itoa",
  "jni",

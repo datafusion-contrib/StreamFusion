@@ -25,6 +25,21 @@ class FlinkParseUrlSqlHarnessTest {
         "SELECT PARSE_URL(u,p,k) FROM src WHERE n = 99");
   }
 
+  @Test
+  void standardHandlersKeepIpv6UnicodeAndUnnormalizedQueryKeys() throws Exception {
+    String query = "SELECT PARSE_URL(u,p,k), PARSE_URL(u,p), PARSE_URL(u,'FILE'), "
+        + "PARSE_URL(u,'AUTHORITY'), PARSE_URL(u,'PROTOCOL') FROM src";
+    BuiltinFunctionParity.assertParity(() -> rows(List.of(
+        Row.of(" url:HTTP://[::ffff:192.0.2.1]:+17/a/../字 ?a&b=x+y&a&b=second#ref ", "QUERY", "a&b", 0),
+        Row.of("https://[fe80::1%25eth0]/p%2?q=", "HOST", null, 1),
+        Row.of("ftp://user:password@EXAMPLE.com:21/x", "USERINFO", "", 2),
+        Row.of("file:///a?=empty", "QUERY", "", 3),
+        Row.of("file:////a", "AUTHORITY", "x", 4),
+        Row.of("http:opaque?鍵=值", "QUERY", "鍵", 5),
+        Row.of("https://host:", "AUTHORITY", "x", 6),
+        Row.of(null, "HOST", "q", 7))), query);
+  }
+
   private TableEnvironment environment() {
     String url = "http://user:pw@EXAMPLE.com:80/a/../b?q=a%2Bb+c&q=second#fragment";
     List<Row> rows = new ArrayList<>();
@@ -34,7 +49,11 @@ class FlinkParseUrlSqlHarnessTest {
         Row.of(url, null, "q", 3), Row.of(null, "HOST", "q", 4),
         Row.of("not a url", "HOST", "q", 5), Row.of("http://example.org", "PATH", "q", 6),
         Row.of("http://example.org/?q=&a.b=1", "QUERY", "a.b", 7)));
+    return rows(rows);
+  }
+
+  private static TableEnvironment rows(List<Row> values) {
     return BuiltinFunctionParity.environment(ROW(FIELD("u", STRING()), FIELD("p", STRING()),
-        FIELD("k", STRING()), FIELD("n", INT())), rows);
+        FIELD("k", STRING()), FIELD("n", INT())), values);
   }
 }

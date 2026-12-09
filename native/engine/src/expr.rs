@@ -377,11 +377,52 @@ pub(crate) fn build_expr(
             let left = *cursor;
             let right = left + 1;
             assert_eq!(child_counts[node], 2, "STRING comparison arity");
-            assert!(kinds[left..=right]
-                .iter()
-                .all(|&code| ExpressionKind::from_code(code) == Some(ExpressionKind::InputRef)));
             *cursor += 2;
-            let operands = [payload[left] as usize, payload[right] as usize];
+            let op = payload[node];
+            let lhs = ExpressionKind::from_code(kinds[left]);
+            let rhs = ExpressionKind::from_code(kinds[right]);
+            let operand = |index: usize| payload[index] as usize;
+            if let (Some(ExpressionKind::InputRef), Some(ExpressionKind::LitString))
+            | (Some(ExpressionKind::LitString), Some(ExpressionKind::InputRef)) = (lhs, rhs)
+            {
+                let literal_left = lhs == Some(ExpressionKind::LitString);
+                let (input, literal) = if literal_left {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+                let mut columns = vec![operand(input)];
+                columns.extend(expression_string_cache_position(schema, operand(input)));
+                let types = columns
+                    .iter()
+                    .map(|&i| schema.field(i).data_type().clone())
+                    .collect();
+                let args = columns
+                    .into_iter()
+                    .map(|index| {
+                        datafusion::prelude::Expr::Column(
+                            datafusion::common::Column::new_unqualified(schema.field(index).name()),
+                        )
+                    })
+                    .collect();
+                return crate::flink_functions::string_comparison::literal_function(
+                    op,
+                    types,
+                    strings[operand(literal)]
+                        .as_deref()
+                        .expect("verified non-null STRING literal"),
+                    literal_left,
+                )
+                .call(args);
+            }
+            assert_eq!(
+                (lhs, rhs),
+                (
+                    Some(ExpressionKind::InputRef),
+                    Some(ExpressionKind::InputRef)
+                )
+            );
+            let operands = [operand(left), operand(right)];
             let mut columns = operands.to_vec();
             if let [Some(left), Some(right)] =
                 operands.map(|index| expression_string_cache_position(schema, index))
@@ -2958,7 +2999,10 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
         };
         let mut string_caches = Vec::new();
         if let Some((operation, count)) = self.certified_builtin {
-            if (1..=15).contains(&operation) {
+            if (certified_op::REGEXP..=certified_op::RTRIM).contains(&operation)
+                || (certified_op::ENCODE_CHARSET..=certified_op::DECODE_CHARSET_LEGACY_BOM)
+                    .contains(&operation)
+            {
                 if let Some(output) = crate::flink_functions::certified::evaluate(
                     operation,
                     &arrays[..count],
@@ -3886,9 +3930,11 @@ mod certified_builtin_tests {
             (3, 0, "[0-9]+", "123"),
             (6, 0, "[0-9]+", "123"),
             (9, 0, "PATH", "/abc123"),
+            (9, 0, "PATH", "/中"),
             (10, 0, "123", "n=123"),
         ] {
             let source = match operation {
+                9 if expected == "/中" => " URL:HTTPS://[::1]:17/中?x=1 ",
                 9 => "http://host/abc123",
                 10 => "n=%s",
                 _ => "abc123",
@@ -3915,6 +3961,70 @@ mod certified_builtin_tests {
                 result.column(0).as_ref(),
                 &StringArray::from(vec![Some(expected), None])
             );
+        }
+    }
+
+    #[test]
+    fn compiled_runtime_charset_certificates_need_no_jvm_callback() {
+        use arrow::array::BinaryArray;
+        let payloads = BinaryArray::from_iter([
+            Some(&[0xd6, 0xd0][..]),
+            Some(&[0x80, 0xe9][..]),
+            Some(&[0xff, 0xfe, 0x41, 0][..]),
+            None,
+        ]);
+        let names = Arc::new(StringArray::from(vec![
+            "CP936", "cp1252", "Unicode", "invalid",
+        ]));
+        let inputs = [
+            (
+                certified_op::ENCODE_CHARSET,
+                14,
+                Arc::new(StringArray::from(vec![
+                    Some("中"),
+                    Some("€é"),
+                    Some("A"),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(BinaryArray::from_iter([
+                    Some(&[0xd6, 0xd0][..]),
+                    Some(&[0x80, 0xe9][..]),
+                    Some(&[0xfe, 0xff, 0, 0x41][..]),
+                    None,
+                ])) as ArrayRef,
+            ),
+            (
+                certified_op::DECODE_CHARSET,
+                0,
+                Arc::new(payloads) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some("中"),
+                    Some("€é"),
+                    Some("A"),
+                    None,
+                ])) as ArrayRef,
+            ),
+        ];
+        for (operation, code, values, expected) in inputs {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("value", values.data_type().clone(), true),
+                Field::new("charset", DataType::Utf8, true),
+            ]));
+            let batch = RecordBatch::try_new(schema, vec![values, names.clone()]).unwrap();
+            let mut calc = CalcExpression {
+                kinds: vec![44, 0, 0],
+                payload: vec![0, 0, 1],
+                child_counts: vec![2, 0, 0],
+                longs: vec![999, code, operation],
+                doubles: vec![],
+                strings: vec![],
+                projection_roots: vec![0],
+                condition_root: -1,
+                output_names: vec!["v".into()],
+                compiled: None,
+            };
+            assert_eq!(calc.evaluate(batch.clone()).column(0), &expected);
+            assert_eq!(calc.evaluate(batch.slice(0, 0)).num_rows(), 0);
         }
     }
 

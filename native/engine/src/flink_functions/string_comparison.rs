@@ -1,6 +1,6 @@
 use crate::expression_protocol::scalar_op;
 use arrow::array::{
-    builder::BooleanBufferBuilder, Array, ArrayRef, BinaryArray, BooleanArray, StringArray,
+    builder::BooleanBufferBuilder, Array, ArrayRef, BinaryArray, BooleanArray, Scalar, StringArray,
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::kernels::cmp;
@@ -30,6 +30,84 @@ pub(crate) fn function(op: i64, types: Vec<DataType>) -> ScalarUDF {
             vec![],
         )),
     )
+}
+
+pub(crate) fn literal_function(
+    op: i64,
+    types: Vec<DataType>,
+    literal: &str,
+    literal_left: bool,
+) -> ScalarUDF {
+    let op = if literal_left {
+        match op {
+            scalar_op::LESS_THAN => scalar_op::GREATER_THAN,
+            scalar_op::LESS_OR_EQUAL => scalar_op::GREATER_OR_EQUAL,
+            scalar_op::GREATER_THAN => scalar_op::LESS_THAN,
+            scalar_op::GREATER_OR_EQUAL => scalar_op::LESS_OR_EQUAL,
+            _ => op,
+        }
+    } else {
+        op
+    };
+    let units = literal.encode_utf16().collect::<Vec<_>>();
+    let literal_bytes = literal.as_bytes().to_vec();
+    let literal = Scalar::new(BinaryArray::from_iter_values([&literal_bytes[..]]));
+    datafusion::logical_expr::create_udf(
+        &format!("flink_literal_string_comparison_{op}"),
+        types,
+        DataType::Boolean,
+        Volatility::Immutable,
+        Arc::new(datafusion::functions::utils::make_scalar_function(
+            move |args: &[ArrayRef]| compare_literal(op, args, &literal, &literal_bytes, &units),
+            vec![],
+        )),
+    )
+}
+
+fn compare_literal(
+    op: i64,
+    args: &[ArrayRef],
+    literal: &Scalar<BinaryArray>,
+    literal_bytes: &[u8],
+    units: &[u16],
+) -> Result<ArrayRef> {
+    let input = bytes(&args[0])?;
+    if args
+        .get(1)
+        .is_none_or(|cache| cache.null_count() == cache.len())
+    {
+        let result = match op {
+            scalar_op::GREATER_THAN => cmp::gt(&input, literal),
+            scalar_op::GREATER_OR_EQUAL => cmp::gt_eq(&input, literal),
+            scalar_op::LESS_THAN => cmp::lt(&input, literal),
+            scalar_op::LESS_OR_EQUAL => cmp::lt_eq(&input, literal),
+            scalar_op::EQUAL => cmp::eq(&input, literal),
+            scalar_op::NOT_EQUAL => cmp::neq(&input, literal),
+            _ => unreachable!(),
+        }?;
+        return Ok(Arc::new(result));
+    }
+    let cache = JavaStringCacheColumn::new(&args[1]);
+    let mut result = BooleanBufferBuilder::new(input.len());
+    for row in 0..input.len() {
+        let order = cache.value(row).map_or_else(
+            || input.value(row).cmp(literal_bytes),
+            |value| utf16_cmp(value, units),
+        );
+        result.append(match op {
+            scalar_op::GREATER_THAN => order.is_gt(),
+            scalar_op::GREATER_OR_EQUAL => order.is_ge(),
+            scalar_op::LESS_THAN => order.is_lt(),
+            scalar_op::LESS_OR_EQUAL => order.is_le(),
+            scalar_op::EQUAL => order.is_eq(),
+            scalar_op::NOT_EQUAL => order.is_ne(),
+            _ => unreachable!(),
+        });
+    }
+    Ok(Arc::new(BooleanArray::new(
+        result.finish(),
+        input.nulls().cloned(),
+    )))
 }
 
 fn bytes(value: &ArrayRef) -> Result<BinaryArray> {

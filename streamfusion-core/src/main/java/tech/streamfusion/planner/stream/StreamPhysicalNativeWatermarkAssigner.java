@@ -70,6 +70,11 @@ public class StreamPhysicalNativeWatermarkAssigner extends StreamPhysicalNativeS
   }
 
   @Override
+  public boolean forwardsStringRepresentation() {
+    return true;
+  }
+
+  @Override
   public RelNode copy(RelTraitSet traitSet, List<RelNode> inputs) {
     return new StreamPhysicalNativeWatermarkAssigner(
         getCluster(),

@@ -30,7 +30,8 @@ column, or a potentially cached string forwarded to the row exit, retains Flink 
 ## Final JSON_VALUE projections
 
 Direct character JSON_VALUE projections can feed a final UNION ALL and row sink when the JSON
-argument is an input column and the existing native path/default-policy rules admit the call.
+argument is an input column or a CASE over literal documents and the existing native
+path/default-policy rules admit the call.
 Multiple JSON_VALUE outputs, nested unions and ordinary STRING branches are covered. A producing
 JSON Calc may also project non-character values that do not consume character inputs, or typed
 NULLs. Other character outputs, additional consumers of character inputs in its projections or
@@ -42,6 +43,8 @@ an isolated surrogate becomes `?` before the row sink observes it; preserving th
 through Arrow IPC would change the sink's observed value. The tests capture code units inside
 a row sink, before result collection can hide a mismatch. Fused scalar consumers still retain
 original UTF-16 inside their generated expression as described in [Calc](calc-filter.md#json_value).
+Direct binary-to-character CAST and TRY_CAST use the same serialized boundary. An implicit
+VARCHAR widening in a UNION branch keeps the bounded cast's result before serialization.
 
 At the entry transpose, a parse-only document marker allows redundant caches to be omitted:
 valid lazy Java strings encode losslessly, and materialized ASCII strings must match their bytes
@@ -49,8 +52,10 @@ exactly. Malformed UTF-16 and mismatched caches retain their original units. Thi
 is distinct in the planner's reuse digest, and does not change general string or collection handling.
 
 A non-final optimizer block, a consumer above the union, JSON_QUERY, composed character
-results, or a native columnar sink retains the identity fallback. This is a narrow final-output
-admission, not general JSON STRING support for grouping, joining or sorting.
+results, or a native columnar sink retains the identity fallback. Stock Flink can distinguish
+surrogate keys from a literal `?` during grouping even when their final sink encodings match.
+Grouping, joining and sorting retain Flink's evaluation. See
+[#239](https://github.com/datafusion-contrib/StreamFusion/issues/239) for the wider SQL/JSON scope.
 
 ## Fallback
 

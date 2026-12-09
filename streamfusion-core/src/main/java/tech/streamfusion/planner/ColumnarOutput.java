@@ -11,4 +11,9 @@ public interface ColumnarOutput {
   default boolean requiresColumnarConsumer() {
     return false;
   }
+
+  /** Whether this single-input producer forwards the input's string bytes and caches as-is. */
+  default boolean forwardsStringRepresentation() {
+    return false;
+  }
 }
