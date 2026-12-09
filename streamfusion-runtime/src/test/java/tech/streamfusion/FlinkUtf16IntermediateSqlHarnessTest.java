@@ -104,11 +104,11 @@ class FlinkUtf16IntermediateSqlHarnessTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"LPAD(s, 1, 'x')", "RPAD(s, 1, 'x')", "OVERLAY(s PLACING 'X' FROM 1 FOR 1)"})
-  void unrepresentedIntermediatesCrossingOperatorsRetainExplicitFallback(String value)
+  void unrepresentedIntermediatesFeedingNonCountAggregatesRetainExplicitFallback(String value)
       throws Exception {
     NativeParity.assertFallbackReasonContains(
         () -> inputs(12),
-        "SELECT " + value + ", COUNT(*) FROM inputs GROUP BY " + value,
+        "SELECT " + value + ", SUM(id) FROM inputs GROUP BY " + value,
         "string identity requires a final projection");
   }
 
