@@ -661,6 +661,12 @@ including planners created before an invocation starts. A preserved planner else
 same test cannot classify an ordinary planner's job. Batch jobs retain their batch route; an
 explicitly preserved streaming plan takes precedence over scan-only classification.
 
+The inventory records completed generated Flink Calc evaluations as `generated_calc_rows`
+on the owning job. Unmatched and unattributed callbacks remain visible separately.
+These counts distinguish JVM evaluator work inside a columnar operator from a native
+kernel witness. A registered evaluator or a batch callback that declines evaluation
+contributes no rows.
+
 For direct summary calls, use `--sql-inventory <directory> --flink-line 2.2` (or `1.18`).
 Add repeatable `--require-runtime-route-prefix <class#method-prefix>` options to declare the
 scope that must have classified runtime evidence. Every matching parameterized case must be
@@ -975,6 +981,12 @@ planner explicitly. The gate checks the adapter reports independently for
 missing suites, failures, and skips. See [MaxCompute verification](connectors/maxcompute.md#emulator-verification).
 
 ## Paimon compaction fixtures
+
+For the released `TableWriteTest.testLookupDeleteWithPrimaryKeyOnly` fixture, the suite agent
+waits for the writer-owned compaction executor after Paimon requests its shutdown. This keeps
+late asynchronous file removal out of JUnit's temporary-directory walk. Both stock and native
+fixture modes use the same wait. The released writer's close failure, any wait failure, and
+the original result assertions remain blocking.
 
 The modern maintenance corpus includes **152 unchanged compaction invocations** from the canonical released
 Paimon **2.1.0** test JARs on Flink **2.2.1**. This is a separate maintenance corpus, covering core

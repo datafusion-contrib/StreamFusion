@@ -64,6 +64,7 @@ public final class SqlInventory {
     System.out.println(MARKER + active.id);
     FINISHED_JOBS.addAll(active.jobs.keySet());
     FINISHED_JOBS.addAll(active.workByJob.keySet());
+    FINISHED_JOBS.addAll(active.generatedRowsByJob.keySet());
     FINISHED_JOBS.addAll(active.applicationStatuses.keySet());
     OPERATORS.values().removeIf(binding -> binding.scope() == active);
     active = null;
@@ -75,6 +76,12 @@ public final class SqlInventory {
 
   public static synchronized String activeTestSource() {
     return active == null ? "" : active.data.get("source").toString();
+  }
+
+  static synchronized boolean activeTestIs(String className, String methodName) {
+    if (active == null) return false;
+    String suffix = "/[class:" + className + "]/[method:" + methodName + "()]";
+    return active.data.get("junit_id").toString().endsWith(suffix);
   }
 
   public static synchronized Object compactionScope() {
@@ -204,6 +211,15 @@ public final class SqlInventory {
           if (scope.jobs.containsKey(job)) scope.jobs.get(job).put("native_work", work);
           else scope.unmatchedJobs.put(job, work);
         });
+    Map<String, Long> unmatchedGeneratedRows = new java.util.TreeMap<>();
+    scope.generatedRowsByJob.forEach(
+        (job, rows) -> {
+          Map<String, Object> observation = scope.jobs.get(job);
+          if (observation == null) unmatchedGeneratedRows.put(job, rows);
+          else observation.put("generated_calc_rows", rows);
+        });
+    scope.data.put("unmatched_generated_calc_rows", unmatchedGeneratedRows);
+    scope.data.put("unattributed_generated_calc_rows", scope.unattributedGeneratedRows);
     scope.jobStatuses.forEach(
         (job, status) -> {
           if (!status.isDone()) return;
@@ -249,10 +265,18 @@ public final class SqlInventory {
   }
 
   public static synchronized void opened(Object operator) {
+    bindWork(operator, operator);
+  }
+
+  public static synchronized void openedEvaluator(Object evaluator, Object context) {
+    bindWork(evaluator, context);
+  }
+
+  private static void bindWork(Object owner, Object metricSource) {
     if (active == null) return;
     String job = null;
     try {
-      Object group = call(operator, "getMetricGroup");
+      Object group = call(metricSource, "getMetricGroup");
       Object id = ((Map<?, ?>) call(group, "getAllVariables")).get("<job_id>");
       if (id != null) job = id.toString();
     } catch (ReflectiveOperationException | RuntimeException unavailable) {
@@ -260,7 +284,7 @@ public final class SqlInventory {
       // visible, but never invent a job association from the currently active invocation.
     }
     if (job != null && FINISHED_JOBS.contains(job)) return;
-    OPERATORS.putIfAbsent(operator, new OperatorBinding(active, job));
+    OPERATORS.putIfAbsent(owner, new OperatorBinding(active, job));
   }
 
   public static synchronized boolean tracked(Object operator) {
@@ -278,6 +302,13 @@ public final class SqlInventory {
             ? active.unattributedWork
             : active.workByJob.computeIfAbsent(job, unused -> new java.util.TreeMap<>());
     work.merge(name, (long) rows, Long::sum);
+  }
+
+  public static synchronized void generatedCalcCompleted(Object evaluator, int rows) {
+    if (rows <= 0 || !tracked(evaluator)) return;
+    String job = OPERATORS.get(evaluator).job();
+    if (job == null) active.unattributedGeneratedRows += rows;
+    else active.generatedRowsByJob.merge(job, (long) rows, Long::sum);
   }
 
   public static synchronized void contract(String recordId, String test, String variant) {
@@ -587,6 +618,8 @@ public final class SqlInventory {
     final Map<String, Long> nativeWork = new java.util.TreeMap<>();
     final Map<String, Long> unattributedWork = new java.util.TreeMap<>();
     final Map<String, Map<String, Long>> workByJob = new java.util.TreeMap<>();
+    final Map<String, Long> generatedRowsByJob = new java.util.TreeMap<>();
+    long unattributedGeneratedRows;
     final Map<String, Map<String, Long>> unmatchedJobs = new java.util.TreeMap<>();
     final List<Object> contracts = new ArrayList<>();
     final Map<String, Map<String, Object>> jobs = new LinkedHashMap<>();

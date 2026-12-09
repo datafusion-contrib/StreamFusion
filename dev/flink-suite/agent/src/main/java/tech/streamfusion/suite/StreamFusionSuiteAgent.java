@@ -354,6 +354,16 @@ public final class StreamFusionSuiteAgent {
                     ? builder.visit(
                         Advice.to(RequireCanonicalRestoreExecution.class).on(named("testRestore")))
                     : builder)
+        .type(named("tech.streamfusion.planner.FlinkExpressionFunction"))
+        .transform(
+            (builder, type, classLoader, module, protectionDomain) ->
+                System.getProperty("streamfusion.flink-suite.sql-inventory") == null
+                    ? builder
+                    : builder
+                        .visit(Advice.to(BindGeneratedCalc.class).on(named("open")))
+                        .visit(Advice.to(RecordGeneratedCalcRow.class)
+                            .on(namedOneOf("eval", "evalColumns", "evalRow")))
+                        .visit(Advice.to(RecordGeneratedCalcBatch.class).on(named("tryEvalBatch"))))
         .type(named("tech.streamfusion.operator.AdaptiveTextCalcOperator"))
         .transform(
             (builder, type, classLoader, module, protectionDomain) ->
@@ -507,8 +517,10 @@ public final class StreamFusionSuiteAgent {
         .type(named("org.apache.paimon.operation.AbstractFileStoreWrite"))
         .transform(
             (builder, type, classLoader, module, protectionDomain) ->
-                builder.visit(
-                    Advice.to(InstallPaimonCompactionBucket.class).on(named("getWriterWrapper"))))
+                builder
+                    .visit(Advice.to(InstallPaimonCompactionBucket.class).on(named("getWriterWrapper")))
+                    .visit(Advice.to(AwaitPaimonWriterCompaction.class)
+                        .on(named("close").and(takesArguments(0)))))
         .type(
             namedOneOf(
                 "org.apache.paimon.append.AppendCompactTask",
@@ -698,6 +710,13 @@ public final class StreamFusionSuiteAgent {
         @Advice.Return Object container)
         throws Exception {
       PaimonCompactionFixtures.bucket(write, partition, bucket, container);
+    }
+  }
+
+  public static final class AwaitPaimonWriterCompaction {
+    @Advice.OnMethodExit(onThrowable = Throwable.class)
+    static void exit(@Advice.This Object writer, @Advice.Thrown Throwable failure) throws Exception {
+      PaimonCompactionFixtures.writerClosed(writer, failure);
     }
   }
 
@@ -999,6 +1018,28 @@ public final class StreamFusionSuiteAgent {
     @Advice.OnMethodExit
     static void exit(@Advice.Argument(0) String reason) {
       NativeExecution.fallback(reason);
+    }
+  }
+
+  public static final class BindGeneratedCalc {
+    @Advice.OnMethodExit
+    static void exit(@Advice.This Object evaluator, @Advice.Argument(0) Object context) {
+      SqlInventory.openedEvaluator(evaluator, context);
+    }
+  }
+
+  public static final class RecordGeneratedCalcRow {
+    @Advice.OnMethodExit
+    static void exit(@Advice.This Object evaluator) {
+      SqlInventory.generatedCalcCompleted(evaluator, 1);
+    }
+  }
+
+  public static final class RecordGeneratedCalcBatch {
+    @Advice.OnMethodExit
+    static void exit(
+        @Advice.This Object evaluator, @Advice.Argument(2) int rows, @Advice.Return boolean ran) {
+      if (ran) SqlInventory.generatedCalcCompleted(evaluator, rows);
     }
   }
 
