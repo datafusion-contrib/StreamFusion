@@ -43,6 +43,11 @@ public class StreamPhysicalNativeMiniBatchAssigner extends StreamPhysicalNativeS
   }
 
   @Override
+  public boolean forwardsStringRepresentation() {
+    return true;
+  }
+
+  @Override
   public RelNode copy(RelTraitSet traitSet, List<RelNode> inputs) {
     return new StreamPhysicalNativeMiniBatchAssigner(
         getCluster(), traitSet, inputs.get(0), outputRowType, intervalMs, rowTime);

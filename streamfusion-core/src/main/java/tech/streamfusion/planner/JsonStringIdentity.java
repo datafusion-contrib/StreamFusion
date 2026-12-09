@@ -13,6 +13,7 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalCalc;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
@@ -25,9 +26,7 @@ public final class JsonStringIdentity {
   private JsonStringIdentity() {}
 
   public static boolean containsSensitiveString(RexNode expression) {
-    if (expression instanceof RexLiteral
-        && !((RexLiteral) expression).isNull()
-        && SqlTypeFamily.CHARACTER.contains(((RexLiteral) expression).getType())) {
+    if (isNonNullCharacterLiteral(expression)) {
       RexLiteral literal = ((RexLiteral) expression);
 
       return containsUnpairedSurrogate(literal.getValueAs(String.class));
@@ -71,6 +70,15 @@ public final class JsonStringIdentity {
         || call.getOperands().stream().anyMatch(JsonStringIdentity::containsRepresentedCase);
   }
 
+  static boolean isNonNullCharacterLiteral(RexNode expression) {
+    if (!(expression instanceof RexLiteral)) return false;
+    RexLiteral literal = (RexLiteral) expression;
+    // SEARCH carries a SARG literal whose relational type is the searched column's type.
+    return !literal.isNull()
+        && SqlTypeFamily.CHARACTER.contains(literal.getType())
+        && literal.getTypeName().getFamily() == SqlTypeFamily.CHARACTER;
+  }
+
   static boolean containsUnpairedSurrogate(String value) {
     for (int i = 0; i < value.length(); i++) {
       char unit = value.charAt(i);
@@ -88,13 +96,16 @@ public final class JsonStringIdentity {
       return containsDecodedBinaryCast(((RexFieldAccess) expression).getReferenceExpr());
     if (!(expression instanceof RexCall)) return false;
     var call = (RexCall) expression;
-    boolean decoded = (call.getKind() == SqlKind.CAST
-            || call.getOperator()
-                == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.TRY_CAST)
+    return decodedBinaryCast(call)
+        || call.getOperands().stream().anyMatch(JsonStringIdentity::containsDecodedBinaryCast);
+  }
+
+  private static boolean decodedBinaryCast(RexCall call) {
+    return (call.getKind() == SqlKind.CAST
+            || call.getOperator() == FlinkSqlOperatorTable.TRY_CAST)
         && SqlTypeFamily.CHARACTER.contains(call.getType())
         && call.getOperands().size() == 1
         && SqlTypeFamily.BINARY.contains(call.getOperands().get(0).getType());
-    return decoded || call.getOperands().stream().anyMatch(JsonStringIdentity::containsDecodedBinaryCast);
   }
 
   static boolean crossesOperatorBoundary(RelNode root, boolean finalOutput) {
@@ -122,14 +133,14 @@ public final class JsonStringIdentity {
             && (containsSensitiveString(expression)
                 || containsRepresentedCase(expression)
                 || containsDecodedBinaryCast(expression))) {
-          if (!forwarding || !preservableJsonValue(expression)) return false;
+          if (!forwarding || !serializedUnionString(expression)) return false;
           calcs.add(node);
         }
       }
       if (calcs.contains(node)) {
         for (var projection : program.getProjectList()) {
           RexNode expression = program.expandLocalRef(projection);
-          if (preservableJsonValue(expression)
+          if (serializedUnionString(expression)
               || expression instanceof RexLiteral && ((RexLiteral) expression).isNull()) continue;
           if (containsCharacter(expression.getType()) || hasCharacterInput(expression)) return false;
         }
@@ -153,14 +164,60 @@ public final class JsonStringIdentity {
         && ((RexCall) expression).getOperands().stream().anyMatch(JsonStringIdentity::hasCharacterInput);
   }
 
-  private static boolean preservableJsonValue(RexNode expression) {
+  private static boolean serializedUnionString(RexNode expression) {
+    expression = unwrapWideningVarchar(expression);
     if (!(expression instanceof RexCall)
         || !SqlTypeFamily.CHARACTER.contains(expression.getType())) return false;
     var call = (RexCall) expression;
-    return call.getOperator().getName().equals("JSON_VALUE")
-        && call.getOperands().get(0) instanceof RexInputRef
+    if (decodedBinaryCast(call)) {
+      RexNode operand = call.getOperands().get(0);
+      return operand instanceof RexInputRef || operand instanceof RexLiteral;
+    }
+    return characterJsonValue(call)
+        && (call.getOperands().get(0) instanceof RexInputRef
+            || literalJsonDocument(call.getOperands().get(0)))
         && call.getOperands().stream().noneMatch(operand -> operand instanceof RexLiteral
             && containsSensitiveString(operand));
+  }
+
+  static boolean widensSerializedUnionString(RexCall call) {
+    RexNode source = unwrapWideningVarchar(call);
+    return source != call && serializedUnionString(source);
+  }
+
+  private static RexNode unwrapWideningVarchar(RexNode expression) {
+    while (expression instanceof RexCall && expression.getKind() == SqlKind.CAST) {
+      RexNode input = ((RexCall) expression).getOperands().get(0);
+      if (expression.getType().getSqlTypeName() != SqlTypeName.VARCHAR
+          || input.getType().getSqlTypeName() != SqlTypeName.VARCHAR
+          || input.getType().getPrecision() > expression.getType().getPrecision()) break;
+      expression = input;
+    }
+    return expression;
+  }
+
+  private static boolean literalJsonDocument(RexNode expression) {
+    if (expression instanceof RexLiteral) return !containsSensitiveString(expression);
+    if (!(expression instanceof RexCall) || expression.getKind() != SqlKind.CASE) return false;
+    var operands = ((RexCall) expression).getOperands();
+    for (int i = 0; i < operands.size() - 1; i += 2) {
+      if (hasCharacterInput(operands.get(i)) || !literalJsonDocument(operands.get(i + 1)))
+        return false;
+    }
+    return literalJsonDocument(operands.get(operands.size() - 1));
+  }
+
+  static boolean jsonValueWithColumnInput(RexNode expression) {
+    expression = unwrapWideningVarchar(expression);
+    return expression instanceof RexCall
+        && characterJsonValue((RexCall) expression)
+        && ((RexCall) expression).getOperands().get(0) instanceof RexInputRef;
+  }
+
+  private static boolean characterJsonValue(RexCall call) {
+    return SqlTypeFamily.CHARACTER.contains(call.getType())
+        && call.getOperator().getName().equals("JSON_VALUE")
+        && tech.streamfusion.compat.FlinkCompat.scalarFunction(call.getOperator()) == null;
   }
 
   static boolean containsBinaryString(RexNode expression) {

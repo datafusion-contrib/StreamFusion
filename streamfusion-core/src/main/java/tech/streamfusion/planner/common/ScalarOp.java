@@ -215,4 +215,5 @@ public final class ScalarOp {
   public static final int DECIMAL_EPOCH_SECONDS = 252;
   public static final int JSON_ARRAY = 253;
   public static final int JSON_QUERY = 254;
+  public static final int BINARY_CHARACTER_EQUALITY = 255;
 }

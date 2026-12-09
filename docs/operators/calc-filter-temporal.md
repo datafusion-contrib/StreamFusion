@@ -110,12 +110,11 @@ Arrow batch, to preserve that release's decimal spelling. See
 ### Legacy ENCODE result representation {#legacy-encode-result-representation}
 
 On Flink 1.18, SQL `ENCODE` reports `BINARY(1)` despite returning variable-length bytes.
-The shared generated Calc evaluator keeps its original expressions and external schema, but
-uses Arrow Binary for affected scalar output columns. This preserves charset resolution,
-nulls, byte arrays, casts and row/projection evaluation order without changing ordinary fixed
-BINARY columns. Final projections and fused scalar consumers accelerate; an affected fixed-width
-result crossing into another operator or a native sink falls back before execution. Casting the
-result to BYTES establishes a normal variable-length boundary.
+Verified direct projections use the [native charset kernel](calc-filter-strings.md#encode).
+The generated Flink evaluator handles other compositions and batches outside its verified scope.
+Both use Arrow Binary for affected scalar columns and retain the SQL schema and complete bytes.
+A declared fixed-width result crossing into another operator or a native sink falls back before
+execution. Casting the result to BYTES establishes a normal variable-length boundary.
 
 
 ## Flink 1.18 mixed timestamp comparison compatibility {#flink-118-mixed-timestamp-comparison-compatibility}

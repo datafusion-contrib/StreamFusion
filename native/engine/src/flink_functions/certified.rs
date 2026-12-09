@@ -7,6 +7,7 @@ use arrow::datatypes::DataType;
 use std::sync::Arc;
 use streamfusion_bridge::string_cache::JavaStringCacheColumn;
 
+mod charsets;
 mod patterns;
 mod printf;
 pub(crate) mod trim;
@@ -47,6 +48,19 @@ pub(crate) fn evaluate(
     if (certified_op::TRIM..=certified_op::RTRIM).contains(&operation) {
         return trim::evaluate(operation, arrays, caches, target);
     }
+    if operation == certified_op::PARSE_URL
+        || (certified_op::ENCODE_CHARSET..=certified_op::DECODE_CHARSET_LEGACY_BOM)
+            .contains(&operation)
+    {
+        if !utf16_cache_matches(arrays, caches) {
+            return None;
+        }
+        return match operation {
+            certified_op::PARSE_URL => url::evaluate(arrays),
+            certified_op::ENCODE_CHARSET => charsets::encode(arrays),
+            _ => charsets::decode(arrays, operation == certified_op::DECODE_CHARSET_LEGACY_BOM),
+        };
+    }
     for (index, input) in arrays.iter().enumerate() {
         if let Some(strings) = input.as_any().downcast_ref::<StringArray>() {
             let cache = caches
@@ -70,10 +84,31 @@ pub(crate) fn evaluate(
         certified_op::REGEXP..=certified_op::SIMILAR => {
             patterns::evaluate(operation, arrays, target)
         }
-        certified_op::PARSE_URL => url::evaluate(arrays),
         certified_op::PRINTF => printf::evaluate(arrays),
         _ => None,
     }
+}
+
+fn utf16_cache_matches(arrays: &[ArrayRef], caches: &[ArrayRef]) -> bool {
+    arrays.iter().zip(caches).all(|(input, cache)| {
+        if cache.data_type() == &DataType::Null {
+            return true;
+        }
+        let Some(strings) = input.as_any().downcast_ref::<StringArray>() else {
+            return false;
+        };
+        let cache = JavaStringCacheColumn::new(cache);
+        strings.iter().enumerate().all(|(row, value)| {
+            let (Some(value), Some(units)) = (value, cache.value(row)) else {
+                return true;
+            };
+            if value.is_ascii() {
+                ascii_cache_matches(value.as_bytes(), units)
+            } else {
+                value.encode_utf16().eq(units.iter().copied())
+            }
+        })
+    })
 }
 
 fn ascii_cache_matches(bytes: &[u8], units: &[u16]) -> bool {

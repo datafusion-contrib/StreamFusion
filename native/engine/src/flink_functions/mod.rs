@@ -360,6 +360,7 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
         scalar_op::TRUNCATE_INTEGER => integral_round::function(true),
         scalar_op::FROM_BASE64 => from_base64::function(),
         scalar_op::BINARY_CHARACTER => binary_character::function(),
+        scalar_op::BINARY_CHARACTER_EQUALITY => binary_character::equality(),
         scalar_op::UNNEST_EPOCH_SECONDS => {
             unnest_temporal::function(unnest_temporal::Operation::EpochSeconds)
         }

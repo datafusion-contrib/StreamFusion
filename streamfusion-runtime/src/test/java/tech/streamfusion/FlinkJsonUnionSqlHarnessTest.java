@@ -95,6 +95,31 @@ class FlinkJsonUnionSqlHarnessTest {
   }
 
   @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void runtimeCaseConstructedDocumentsMatchSerializedStrings(boolean chaining) throws Exception {
+    check(runtimeCaseUnion(), 2, true, chaining);
+  }
+
+  @Test
+  void runtimeCaseUnionWithASingleRowInOneBranch() throws Exception {
+    String projection = "SELECT id, JSON_VALUE(CASE "
+        + "WHEN id = 1 THEN '{\"v\":\"a\"}' WHEN id = 2 THEN '{\"v\":\"b\"}' "
+        + "ELSE '{\"v\":\"c\"}' END, '$.v') AS v FROM src ";
+    check(projection + "WHERE id <> 3 UNION ALL " + projection + "WHERE id = 3", 2, true, true);
+  }
+
+  private static String runtimeCaseUnion() {
+    List<String> documents =
+        List.of(DOCUMENTS[0], DOCUMENTS[1], DOCUMENTS[3], DOCUMENTS[2], DOCUMENTS[8]);
+    var document = new StringBuilder("CASE MOD(id, " + documents.size() + ")");
+    for (int i = 0; i < documents.size(); i++)
+      document.append(" WHEN ").append(i).append(" THEN '").append(documents.get(i)).append("'");
+    String projection = "SELECT id, JSON_VALUE(" + document + " END, '$.v') AS v FROM src ";
+    return projection + "WHERE MOD(id, 2) = 0 UNION ALL "
+        + projection + "WHERE MOD(id, 2) = 1";
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {
     "SELECT id, v, v = '?', v LIKE '?', CASE WHEN v = '?' THEN 'question' ELSE v END FROM (%s)",
     "SELECT v, COUNT(*) FROM (%s) GROUP BY v",
@@ -161,8 +186,9 @@ class FlinkJsonUnionSqlHarnessTest {
   }
 
   @ParameterizedTest
-  @ValueSource(ints = {1, 3})
-  void jsonUnionSurvivesTwoCheckpointRestores(int parallelism) throws Exception {
+  @CsvSource({"1,false", "3,false", "3,true"})
+  void jsonUnionSurvivesTwoCheckpointRestores(int parallelism, boolean computedDocument)
+      throws Exception {
     List<Row> input = new ArrayList<>();
     for (int i = 0; i < 64; i++) input.add(Row.of(i, DOCUMENTS[i % DOCUMENTS.length]));
     try (var recovery = new PortableSqlRecovery("hashmap", input,
@@ -175,7 +201,8 @@ class FlinkJsonUnionSqlHarnessTest {
         return table;
       };
       var comparison = NativeFailureParity.runRecovery(
-          () -> setup.apply(recovery.uninterrupted()), () -> setup.apply(recovery.get()), UNION);
+          () -> setup.apply(recovery.uninterrupted()), () -> setup.apply(recovery.get()),
+          computedDocument ? runtimeCaseUnion() : UNION);
       comparison.assertSuccess(NativeFailureParity.Route.NATIVE);
       assertEquals(64, comparison.host().rows().size());
       assertEquals(comparison.host().resultTypes(), comparison.nativeRun().resultTypes());

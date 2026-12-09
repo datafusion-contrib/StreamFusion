@@ -81,6 +81,13 @@ class FlinkPairwiseStringComparisonSqlHarnessTest {
   }
 
   @Test
+  void literalComparisonUsesJavaCacheOnlyForCachedInputRows() throws Exception {
+    String sql =
+        "SELECT id, s < '\ue000', '\ue000' < s, s = '?', s <> '😀', CHAR_LENGTH(s) = 1 FROM src";
+    assertEquals(run(sql, false), run(sql, true));
+  }
+
+  @Test
   void standaloneOrderingKeepsTheRowPlan() throws Exception {
     try (var metrics = new RecoveryExecutionMetrics()) {
       var table = source(metrics);

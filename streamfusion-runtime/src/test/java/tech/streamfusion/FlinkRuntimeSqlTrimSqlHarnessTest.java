@@ -53,6 +53,42 @@ class FlinkRuntimeSqlTrimSqlHarnessTest {
   }
 
   @Test
+  void runtimeTrimAfterNativeWatermarksRetainsRawStrings() throws Exception {
+    String sql = "SELECT rt, TRIM(BOTH c FROM s) FROM src";
+    BuiltinFunctionParity.assertParity(FlinkRuntimeSqlTrimSqlHarnessTest::binaryWatermarks, sql);
+    var table = binaryWatermarks();
+    var scan = NativePlanner.install(table);
+    String plan = table.explainSql(sql);
+    assertTrue(plan.contains("NativeWatermarkAssigner"), plan);
+    assertTrue(plan.contains("NativeCalc"), () -> plan + scan.fallbackReasons());
+    assertFalse(plan.contains("byteBackedFlinkEval"), plan);
+  }
+
+  private static TableEnvironment binaryWatermarks() {
+    var env = org.apache.flink.streaming.api.environment.StreamExecutionEnvironment
+        .getExecutionEnvironment();
+    env.setParallelism(1);
+    var table = StreamTableEnvironment.create(env);
+    var type = ROW(FIELD("s", STRING()), FIELD("c", STRING()), FIELD("rt", TIMESTAMP(3)));
+    var rowType = (org.apache.flink.table.types.logical.RowType) type.getLogicalType();
+    var source = tech.streamfusion.compat.FlinkTestSources.fromData(env,
+        List.<org.apache.flink.table.data.RowData>of(
+            org.apache.flink.table.data.GenericRowData.of(
+                org.apache.flink.table.data.binary.BinaryStringData.fromBytes(
+                    new byte[] {'a', (byte) 0xff, 'b'}),
+                org.apache.flink.table.data.binary.BinaryStringData.fromBytes(new byte[] {'a', 'b'}),
+                org.apache.flink.table.data.TimestampData.fromEpochMillis(1234)),
+            org.apache.flink.table.data.GenericRowData.of(
+                org.apache.flink.table.data.StringData.fromString("ab中ba"),
+                org.apache.flink.table.data.StringData.fromString("ab"),
+                org.apache.flink.table.data.TimestampData.fromEpochMillis(4321))),
+        org.apache.flink.table.runtime.typeutils.InternalTypeInfo.of(rowType));
+    table.createTemporaryView("src", source,
+        Schema.newBuilder().fromRowDataType(type).watermark("rt", "rt - INTERVAL '1' SECOND").build());
+    return table;
+  }
+
+  @Test
   void asciiRuntimeInputConsumesNativeBatchesWithoutFallback() throws Exception {
     var rows = new ArrayList<Row>();
     var expected = new ArrayList<Row>();

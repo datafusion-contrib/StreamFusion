@@ -61,7 +61,7 @@ pub(super) fn decode(
     Ok(Arc::new(output.finish()))
 }
 
-fn append_utf16(
+pub(super) fn append_utf16(
     mut bytes: &[u8],
     charset: Charset,
     replace_reversed_bom: bool,

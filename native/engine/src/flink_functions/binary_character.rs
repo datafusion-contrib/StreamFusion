@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, StringArray};
+use arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, StringArray};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::DataType;
 use datafusion::common::{exec_err, Result, ScalarValue};
@@ -13,6 +13,7 @@ use super::lpad::Utf16Prefix;
 
 pub(super) fn function() -> ScalarUDF {
     ScalarUDF::new_from_impl(BinaryCharacter {
+        compare: false,
         signature: Signature::one_of(
             vec![TypeSignature::Any(1), TypeSignature::Any(2)],
             Volatility::Immutable,
@@ -20,14 +21,26 @@ pub(super) fn function() -> ScalarUDF {
     })
 }
 
+pub(super) fn equality() -> ScalarUDF {
+    ScalarUDF::new_from_impl(BinaryCharacter {
+        compare: true,
+        signature: Signature::any(4, Volatility::Immutable),
+    })
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct BinaryCharacter {
+    compare: bool,
     signature: Signature,
 }
 
 impl ScalarUDFImpl for BinaryCharacter {
     fn name(&self) -> &str {
-        "flink_binary_to_string"
+        if self.compare {
+            "flink_binary_character_equality"
+        } else {
+            "flink_binary_to_string"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -39,6 +52,11 @@ impl ScalarUDFImpl for BinaryCharacter {
             [DataType::Binary | DataType::FixedSizeBinary(_)]
             | [DataType::Binary | DataType::FixedSizeBinary(_), DataType::Int32] => {
                 Ok(DataType::Utf8)
+            }
+            [DataType::Binary | DataType::FixedSizeBinary(_), DataType::Int32, DataType::Utf8, DataType::Boolean]
+                if self.compare =>
+            {
+                Ok(DataType::Boolean)
             }
             _ => exec_err!("Binary to STRING expects one binary argument and an optional length"),
         }
@@ -55,9 +73,53 @@ impl ScalarUDFImpl for BinaryCharacter {
             }
             Some(_) => return exec_err!("Binary to CHAR/VARCHAR requires a literal length"),
         };
+        if self.compare {
+            let (
+                Some(length),
+                Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(expected)))),
+                Some(ColumnarValue::Scalar(ScalarValue::Boolean(Some(negated)))),
+            ) = (length, args.args.get(2), args.args.get(3))
+            else {
+                return exec_err!(
+                    "Binary character equality requires literal length, text, and comparison"
+                );
+            };
+            let expected = expected.clone();
+            let negated = *negated;
+            return datafusion::functions::utils::make_scalar_function(
+                move |sources| compare_bounded(sources, length, &expected, negated),
+                vec![],
+            )(&args.args[..1]);
+        }
         let decode = make_bounded(length);
         datafusion::functions::utils::make_scalar_function(decode, vec![])(&args.args[..1])
     }
+}
+
+fn compare_bounded(
+    args: &[ArrayRef],
+    length: i32,
+    expected: &str,
+    negated: bool,
+) -> Result<ArrayRef> {
+    let decoded = cast(args)?;
+    let decoded = decoded.as_any().downcast_ref::<StringArray>().unwrap();
+    let limit = length.unsigned_abs() as usize;
+    let pad = length < 0;
+    Ok(Arc::new(BooleanArray::from_iter(decoded.iter().map(
+        |value| {
+            value.map(|value| {
+                let prefix = Utf16Prefix::new(value, limit);
+                // A well-formed SQL literal cannot equal a truncated high surrogate.
+                let equal = !prefix.split_surrogate
+                    && expected.strip_prefix(prefix.text).is_some_and(|remaining| {
+                        let spaces = if pad { limit - prefix.units } else { 0 };
+                        remaining.len() == spaces && remaining.bytes().all(|b| b == b' ')
+                    });
+                equal ^ negated
+            })
+        },
+    ))))
 }
 
 fn make_bounded(length: Option<i32>) -> impl Fn(&[ArrayRef]) -> Result<ArrayRef> {
@@ -146,25 +208,32 @@ fn cast(args: &[ArrayRef]) -> Result<ArrayRef> {
     let [input] = args else {
         return exec_err!("Binary to STRING expects one binary argument");
     };
-    let binary;
-    let input = if let Some(fixed) = input.as_any().downcast_ref::<FixedSizeBinaryArray>() {
-        if fixed.values().len() > i32::MAX as usize {
-            return exec_err!("Binary to STRING exceeds Arrow offset capacity");
-        }
-        // Preserve the actual sliced bytes and padding without Arrow's fixed-to-variable copy.
-        binary = Arc::new(BinaryArray::new(
-            OffsetBuffer::from_lengths(std::iter::repeat_n(
-                fixed.value_length() as usize,
-                fixed.len(),
-            )),
-            fixed.values().clone(),
-            fixed.nulls().cloned(),
-        )) as ArrayRef;
-        &binary
-    } else {
-        input
+    if input.as_any().is::<BinaryArray>() {
+        return super::decode::decode(input, super::charset::Charset::Utf8, false);
+    }
+    let binary = Arc::new(binary_view(input)?) as ArrayRef;
+    super::decode::decode(&binary, super::charset::Charset::Utf8, false)
+}
+
+pub(super) fn binary_view(input: &ArrayRef) -> Result<BinaryArray> {
+    if let Some(binary) = input.as_any().downcast_ref::<BinaryArray>() {
+        return Ok(binary.clone());
+    }
+    let Some(fixed) = input.as_any().downcast_ref::<FixedSizeBinaryArray>() else {
+        return exec_err!("Expected BINARY or VARBINARY");
     };
-    super::decode::decode(input, super::charset::Charset::Utf8, false)
+    if fixed.values().len() > i32::MAX as usize {
+        return exec_err!("Binary to STRING exceeds Arrow offset capacity");
+    }
+    // Preserve the actual sliced bytes and padding without Arrow's fixed-to-variable copy.
+    Ok(BinaryArray::new(
+        OffsetBuffer::from_lengths(std::iter::repeat_n(
+            fixed.value_length() as usize,
+            fixed.len(),
+        )),
+        fixed.values().clone(),
+        fixed.nulls().cloned(),
+    ))
 }
 
 #[cfg(test)]
