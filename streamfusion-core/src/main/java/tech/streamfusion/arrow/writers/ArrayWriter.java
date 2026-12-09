@@ -21,9 +21,13 @@ package tech.streamfusion.arrow.writers;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.table.data.ArrayData;
+import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.binary.BinaryArrayData;
+import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.runtime.typeutils.ArrayDataSerializer;
 import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.LogicalTypeFamily;
 import org.apache.flink.util.Preconditions;
 import tech.streamfusion.arrow.NestedRepresentation;
 
@@ -44,11 +48,30 @@ public abstract class ArrayWriter<T> extends ArrowFieldWriter<T> {
 
     private final ArrowFieldWriter<ArrayData> elementWriter;
     private ArrayDataSerializer normalizer;
+    private boolean representedStrings;
 
     public ArrayWriter<T> preserveArrayCopySemantics(LogicalType elementType) {
-        if (NestedRepresentation.contains(getValueVector().getField()))
+        if (NestedRepresentation.contains(getValueVector().getField())) {
             normalizer = new ArrayDataSerializer(elementType);
+            representedStrings = elementType.is(LogicalTypeFamily.CHARACTER_STRING);
+        }
         return this;
+    }
+
+    private static boolean prepareStringArray(ArrayData array) {
+        if (array.getClass() == BinaryArrayData.class) return true;
+        if (array.getClass() != GenericArrayData.class) return false;
+        GenericArrayData generic = (GenericArrayData) array;
+        if (generic.isPrimitiveArray()) return false;
+        // Copying a generic Flink array materializes each StringData's binary section.
+        // Do that in the same order. The Arrow writers own their output bytes and cache units,
+        // so copying the materialized wrappers and arrays first adds no isolation.
+        for (Object value : generic.toObjectArray()) {
+            if (value == null) continue;
+            if (!(value instanceof BinaryStringData)) return false;
+            ((BinaryStringData) value).ensureMaterialized();
+        }
+        return true;
     }
 
     private ArrayWriter(ListVector listVector, ArrowFieldWriter<ArrayData> elementWriter) {
@@ -65,7 +88,9 @@ public abstract class ArrayWriter<T> extends ArrowFieldWriter<T> {
         if (!isNullAt(in, ordinal)) {
             ((ListVector) getValueVector()).startNewValue(getCount());
             ArrayData array = readArray(in, ordinal);
-            if (normalizer != null) array = normalizer.copy(array);
+            if (normalizer != null && !(representedStrings && prepareStringArray(array))) {
+                array = normalizer.copy(array);
+            }
             if (elementWriter instanceof IntWriter.IntWriterForArray && array.size() > 1) {
                 IntWriter.IntWriterForArray integers = ((IntWriter.IntWriterForArray) elementWriter);
 
