@@ -57,9 +57,6 @@ impl ScalarUDFImpl for IntegralRound {
 
 fn invoke(args: &[ColumnarValue], truncate: bool) -> Result<ColumnarValue> {
     if let [input, ColumnarValue::Array(position)] = args {
-        if truncate && !matches!(input.data_type(), DataType::Int32 | DataType::Int64) {
-            return exec_err!("Integer TRUNCATE requires INT or BIGINT input");
-        }
         let input = input.clone().into_array(position.len())?;
         return positioned_array(&input, position, truncate).map(ColumnarValue::Array);
     }
@@ -95,9 +92,16 @@ fn invoke(args: &[ColumnarValue], truncate: bool) -> Result<ColumnarValue> {
     }
 }
 
-fn positioned_array(input: &ArrayRef, position: &ArrayRef, truncate: bool) -> Result<ArrayRef> {
+pub(super) fn positioned_array(
+    input: &ArrayRef,
+    position: &ArrayRef,
+    truncate: bool,
+) -> Result<ArrayRef> {
     if input.len() != position.len() {
         return exec_err!("Integer rounding inputs must have equal lengths");
+    }
+    if truncate && !matches!(input.data_type(), DataType::Int32 | DataType::Int64) {
+        return exec_err!("Integer TRUNCATE requires INT or BIGINT input");
     }
     let position = as_primitive_array::<Int32Type>(position)?;
     macro_rules! integer {

@@ -1474,6 +1474,14 @@
     {
       "name": "OVERLAY_REPLACE",
       "code": 28
+    },
+    {
+      "name": "ROUND_INTEGER",
+      "code": 29
+    },
+    {
+      "name": "TRUNCATE_INTEGER",
+      "code": 30
     }
   ]
 }

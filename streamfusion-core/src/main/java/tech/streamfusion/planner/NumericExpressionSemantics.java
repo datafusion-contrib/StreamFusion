@@ -114,6 +114,10 @@ final class NumericExpressionSemantics {
   }
 
   static int nativePrintf(RexCall call) {
+    return nativePrintf(call, false);
+  }
+
+  static int nativePrintf(RexCall call, boolean allowUnicode) {
     if (!(call.getOperator()
         instanceof org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction)) return 0;
     var definition =
@@ -138,11 +142,16 @@ final class NumericExpressionSemantics {
         hasBoolean = true;
       } else if (nativeIntegerTextProducer(operand) != null) {
         stringArguments[i - 1] = true;
+      } else if (operand.getType().getSqlTypeName() == SqlTypeName.DECIMAL
+          && (operand instanceof RexInputRef || operand instanceof RexLiteral)) {
+        // Flink passes DecimalData to Formatter. It accepts the same text and boolean
+        // conversions as a non-null String and rejects numeric conversions.
+        stringArguments[i - 1] = true;
       } else if (!SqlTypeFamily.INTEGER.contains(operand.getType())
           || !nativeIntegralRoundingOperand(operand)) return 0;
     }
     String pattern = format.getValueAs(String.class);
-    return IntegerPrintfFormat.supports(pattern, booleanArguments, stringArguments)
+    return IntegerPrintfFormat.supports(pattern, booleanArguments, stringArguments, allowUnicode)
         ? (hasBoolean ? ScalarOp.PRINTF_BOOLEAN_ARGUMENTS : ScalarOp.PRINTF_INTEGER)
         : 0;
   }
@@ -409,11 +418,7 @@ final class NumericExpressionSemantics {
   }
 
   static boolean nativeIntegralRoundingPosition(RexCall call) {
-    if (call.getOperands().size() != 2
-        || !SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
-        || call.getType().getSqlTypeName() != call.getOperands().get(0).getType().getSqlTypeName()
-        || call.getOperands().get(1).getType().getSqlTypeName() != SqlTypeName.INTEGER
-        || !nativeIntegralRoundingOperand(call.getOperands().get(0))) return false;
+    if (!integralRoundingArguments(call)) return false;
     RexNode position = call.getOperands().get(1);
     if (nativeBoundedIntegralPosition(position)) return true;
     IntegralPositionRange range = integralPositionRange(position);
@@ -421,6 +426,22 @@ final class NumericExpressionSemantics {
         call.getOperator() == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.TRUNCATE;
     // Flink returns its original decimal as soon as the position reaches the input scale.
     return range != null && (range.isNullOnly() || range.lower >= -38 && (truncate || range.upper <= 38));
+  }
+
+  static boolean certifiedIntegralRoundingPosition(RexCall call) {
+    return integralRoundingArguments(call)
+        && call.getOperands().get(1) instanceof RexInputRef
+        && (call.getOperator() != org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.TRUNCATE
+            || call.getType().getSqlTypeName() == SqlTypeName.INTEGER
+            || call.getType().getSqlTypeName() == SqlTypeName.BIGINT);
+  }
+
+  private static boolean integralRoundingArguments(RexCall call) {
+    return call.getOperands().size() == 2
+        && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
+        && call.getType().getSqlTypeName() == call.getOperands().get(0).getType().getSqlTypeName()
+        && call.getOperands().get(1).getType().getSqlTypeName() == SqlTypeName.INTEGER
+        && nativeIntegralRoundingOperand(call.getOperands().get(0));
   }
 
   static boolean nativeBoundedIntegralPosition(RexNode node) {

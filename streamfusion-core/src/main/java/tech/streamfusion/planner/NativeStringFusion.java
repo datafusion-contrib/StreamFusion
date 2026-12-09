@@ -109,6 +109,27 @@ final class NativeStringFusion {
     return -1;
   }
 
+  static boolean asciiPaddingOrOverlay(RexCall call) {
+    if (!RexExpression.isRepresentedString(call)) return false;
+    var args = call.getOperands();
+    switch (representedEdit(call)) {
+      case ScalarOp.LPAD:
+      case ScalarOp.RPAD:
+        return asciiLiteral(args.get(0)) && asciiLiteral(args.get(2));
+      case ScalarOp.OVERLAY:
+        return asciiLiteral(args.get(0)) && asciiLiteral(args.get(1));
+      default:
+        return false;
+    }
+  }
+
+  private static boolean asciiLiteral(RexNode expression) {
+    return stringLiteral(expression)
+        && (((RexLiteral) expression).isNull()
+            || ((RexLiteral) expression).getValueAs(String.class).chars()
+                .allMatch(unit -> unit <= 127));
+  }
+
   static boolean textOperand(RexNode node) {
     return SqlTypeFamily.CHARACTER.contains(node.getType())
         && (leaf(node) || RexExpression.isRepresentedString(node) || byteTextResult(node));

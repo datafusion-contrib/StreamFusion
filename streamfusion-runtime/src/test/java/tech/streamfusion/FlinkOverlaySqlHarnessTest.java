@@ -1,6 +1,8 @@
 package tech.streamfusion;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
 import java.util.ArrayList;
@@ -90,6 +92,72 @@ class FlinkOverlaySqlHarnessTest {
           return tables;
         },
         "SELECT id, OVERLAY(s PLACING t FROM p FOR n), OVERLAY(s PLACING t FROM p) FROM overlays");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"LPAD('abc', p, '?')", "RPAD('abc', p, '?')",
+      "OVERLAY('abc' PLACING '?' FROM p FOR 1)"})
+  void asciiEditsCanBeNativeGroupingKeys(String expression) throws Exception {
+    String sql = "SELECT v, COUNT(*) FROM (SELECT " + expression + " AS v FROM src) GROUP BY v";
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(() -> {
+        var env = metrics.environment(new org.apache.flink.configuration.Configuration(), 1, 0);
+        var table = StreamTableEnvironment.create(env);
+        table.getConfig().set("table.optimizer.agg-phase-strategy", "ONE_PHASE");
+        table.getConfig().set("streamfusion.transpose.batchRows", "3");
+        var rows = java.util.Arrays.asList(Row.of(1), Row.of(0), Row.of(2), Row.of(5),
+            Row.of(5), Row.of(-1), Row.of((Object) null), Row.of(2));
+        table.createTemporaryView("src", fromData(env, rows,
+            Types.ROW_NAMED(new String[] {"p"}, Types.INT)));
+        return table;
+      }, sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(runs.host().resultTypes(), runs.nativeRun().resultTypes());
+      assertTrue(runs.nativeRun().plan().contains("NativeColumnarGroupAggregate"),
+          runs.nativeRun().plan());
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarGroupAggregate");
+    }
+  }
+
+  @Test
+  void asciiEditsCompareWithRuntimeStringsAndFeedRuntimeReplacement() throws Exception {
+    String sql = "SELECT id, LPAD('x', n, '?') = target, "
+        + "target <> OVERLAY('ab' PLACING '?' FROM n FOR 1),"
+        + " REPLACE(RPAD('x', n, '?'), needle, replacement) FROM src";
+    var type = DataTypes.ROW(DataTypes.FIELD("id", DataTypes.INT()), DataTypes.FIELD("n", DataTypes.INT()),
+        DataTypes.FIELD("target", DataTypes.STRING()), DataTypes.FIELD("needle", DataTypes.STRING()),
+        DataTypes.FIELD("replacement", DataTypes.STRING()));
+    var rows = List.of(
+        Row.of(0, 2, "?x", "?", ""),
+        Row.of(1, 3, "😀", "", "中"),
+        Row.of(2, 1, "x", "x", "😀"),
+        Row.of(3, null, "", "", ""),
+        Row.of(4, 1, null, null, ""),
+        Row.of(5, 2, "a?", "x?", null),
+        Row.of(6, 2, "?x", "x?", "你好"));
+    BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows), sql);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"LPAD(s, 1, 'x')", "RPAD(s, 1, 'x')",
+      "OVERLAY(s PLACING 'X' FROM 1 FOR 1)"})
+  void terminalCountsGroupStringsAtTheSerializedKeyBoundary(String edit) throws Exception {
+    String sql = "SELECT " + edit + " AS v, COUNT(*) FROM src GROUP BY " + edit;
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(() -> {
+        var env = metrics.environment(new org.apache.flink.configuration.Configuration(), 1, 0);
+        var table = StreamTableEnvironment.create(env);
+        table.getConfig().set("streamfusion.transpose.batchRows", "3");
+        var rows = List.of(Row.of("😀"), Row.of("?"), Row.of("X?"), Row.of(""),
+            Row.of((Object) null), Row.of("😀"), Row.of("中"));
+        table.createTemporaryView("src", fromData(env, rows, Types.ROW_NAMED(
+            new String[] {"s"}, Types.STRING)));
+        return table;
+      }, sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarGroupAggregate");
+    }
   }
 
   private static void parity(String sql) throws Exception {

@@ -1133,7 +1133,7 @@ pub(crate) fn accumulators_bytes(accumulators: &[Box<dyn Accumulator>]) -> usize
 /// are folded before any is read. Accumulators persist across calls (UNBOUNDED PRECEDING). Emits one
 /// value per input row, in input order, so the caller can zip it back onto the passed-through columns.
 /// One non-null value of the OVER value column, in the column's type.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Num {
     Timestamp(streamfusion_bridge::timestamp::TimestampValue),
     I64(i64),
@@ -1192,6 +1192,7 @@ impl ValueColumn<'_> {
 /// fixed per aggregator, so each variant pairs a kind with that type. See divergences/11.
 #[derive(Debug, Clone)]
 pub(crate) enum RunningAgg {
+    OverLag(Box<OverLag>),
     OverStringValue {
         value: Option<Arc<str>>,
         java_utf16: Option<Arc<[u16]>>,
@@ -1315,8 +1316,91 @@ pub(crate) enum RunningAgg {
     },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct OverLag {
+    history: std::collections::VecDeque<Option<Num>>,
+    offset: usize,
+    has_default: bool,
+    current: Option<Num>,
+    value_type: DataType,
+}
+
+impl OverLag {
+    pub(crate) fn advance(&mut self, input: Option<Num>, default: Option<Num>) {
+        if self.offset == 0 {
+            self.current = input;
+            return;
+        }
+        self.current = if self.history.len() == self.offset {
+            self.history.pop_front().flatten()
+        } else {
+            default
+        };
+        self.history.push_back(input);
+    }
+
+    pub(crate) fn state_types(&self) -> Vec<DataType> {
+        let mut types = vec![self.value_type.clone(); self.offset.max(1)];
+        if self.has_default {
+            types.push(DataType::Int64);
+        }
+        types
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<ScalarValue> {
+        let leading_nulls = self.offset.max(1) - self.history.len();
+        let mut state = std::iter::repeat_n(None, leading_nulls)
+            .chain(self.history.iter().copied())
+            .map(|value| num_to_scalar(&self.value_type, value))
+            .collect::<Vec<_>>();
+        if self.has_default {
+            state.push(ScalarValue::Int64(Some(self.history.len() as i64)));
+        }
+        state
+    }
+
+    pub(crate) fn restore(&mut self, scalars: &[ScalarValue]) {
+        self.history.clear();
+        let length = if self.has_default {
+            let ScalarValue::Int64(Some(length)) = scalars[self.offset.max(1)] else {
+                unreachable!("LAG history length");
+            };
+            length as usize
+        } else {
+            self.offset
+        };
+        self.history.extend(
+            scalars[self.offset - length..self.offset]
+                .iter()
+                .map(num_from_scalar),
+        );
+        self.current = None;
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.history.capacity() * std::mem::size_of::<Option<Num>>()
+    }
+
+    pub(crate) fn timestamp(&self) -> Option<streamfusion_bridge::timestamp::TimestampValue> {
+        match self.current {
+            Some(Num::Timestamp(value)) => Some(value),
+            None => None,
+            _ => unreachable!("timestamp LAG result"),
+        }
+    }
+}
+
 impl RunningAgg {
     pub(crate) fn new_over(kind: i64, value_type: &DataType) -> Self {
+        if let Some((offset, default_column)) = crate::over_agg::lag_arguments(kind) {
+            return Self::OverLag(Box::new(OverLag {
+                history: std::collections::VecDeque::new(),
+                offset,
+                has_default: default_column.is_some(),
+                current: None,
+                value_type: value_type.clone(),
+            }));
+        }
         if matches!(
             kind,
             group_aggregate_kind::MIN
@@ -1713,6 +1797,7 @@ impl RunningAgg {
     pub(crate) fn emit(&self) -> ScalarValue {
         use RunningAgg::*;
         match self {
+            OverLag(lag) => num_to_scalar(&lag.value_type, lag.current),
             OverStringValue { value, .. } => ScalarValue::Utf8(value.as_deref().map(str::to_owned)),
             OverTimestampValue { value, .. } => {
                 ScalarValue::Struct(Arc::new(streamfusion_bridge::timestamp::timestamp_array([
@@ -1804,6 +1889,7 @@ impl RunningAgg {
     pub(crate) fn result_type(&self) -> DataType {
         use RunningAgg::*;
         match self {
+            OverLag(lag) => lag.value_type.clone(),
             OverStringValue { .. } => DataType::Utf8,
             OverTimestampValue { .. } => streamfusion_bridge::timestamp::timestamp_type(),
             OverI32Value { data_type, .. } => data_type.clone(),

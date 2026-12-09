@@ -563,11 +563,17 @@ The builtin-only Rust matcher declines:
   constant preceding offset or UNBOUNDED PRECEDING).
 - A bounded-RANGE frame over a proctime order.
 
-## Parity, not gaps
+`LAG` over signed integers, floating point, DECIMAL, BOOLEAN, DATE, TIME and
+TIMESTAMP/TIMESTAMP_LTZ uses the unbounded frame chosen by the streaming planner.
+The implicit offset is one. Literal offsets 0 through 64 also run natively with
+an omitted or NULL default or a default with the same resolved value type.
+Checkpoints retain the offset's input history, including NULLs, and its initial
+length when a default column is present. Dynamic and larger offsets, character/
+collection inputs and stock-compatible LAG savepoint projection use Flink's route.
+[Issue #512](https://github.com/datafusion-contrib/StreamFusion/issues/512)
 
-Flink itself rejects or single-groups these in streaming, so not running them natively matches Flink
-rather than falling short of it: more than one window group, decimal-valued frame offsets, `FOLLOWING`
-frames, non-time or descending order, and `LAG`/`LEAD`.
+Flink's streaming plan restrictions still apply to multiple window groups, decimal-valued
+frame offsets, `FOLLOWING` frames, non-time or descending order, and `LEAD`.
 
 ## Idle-state TTL
 

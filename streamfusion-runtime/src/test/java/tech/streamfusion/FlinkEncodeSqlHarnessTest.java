@@ -1,5 +1,7 @@
 package tech.streamfusion;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import org.junit.jupiter.api.Test;
 import tech.streamfusion.runtime.common.NativeParity;
 
@@ -45,6 +47,15 @@ class FlinkEncodeSqlHarnessTest {
     assertEncodingParity(
         TextTimeFunctionTestInputs::parameters,
         "SELECT id, ENCODE(s, CASE WHEN n > 0 THEN 'UTF-8' ELSE 'ASCII' END) FROM inputs");
+  }
+
+  @Test
+  void terminalUnionKeepsTheReleasedEncodeWidth() throws Exception {
+    String sql = "SELECT id, ENCODE(s, 'UTF-8') AS b FROM encodings WHERE MOD(id, 2) = 0"
+        + " UNION ALL SELECT id, ENCODE(s, 'UTF-8') FROM encodings WHERE MOD(id, 2) = 1";
+    var runs = NativeFailureParity.run(StringFunctionTestInputs::encodings, sql);
+    runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+    assertTrue(runs.nativeRun().plan().contains("NativeUnion"), runs.nativeRun().plan());
   }
 
   private static void assertEncodingParity(

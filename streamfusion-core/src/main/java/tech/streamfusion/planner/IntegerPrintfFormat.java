@@ -6,7 +6,7 @@ import java.util.IllegalFormatException;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/** Literal formats whose output depends only on verified primitive formatting and ASCII. */
+/** Literal formats whose conversions depend only on verified primitive formatting. */
 final class IntegerPrintfFormat {
   private static final Pattern CONVERSION =
       Pattern.compile("%(?:([0-9]+)\\$)?([-0+ <]*)([0-9]+)?(?:\\.([0-9]+))?([sSdxXobBhH])");
@@ -14,20 +14,27 @@ final class IntegerPrintfFormat {
   private IntegerPrintfFormat() {}
 
   static boolean supports(String format, int arguments) {
-    return supports(format, arguments, null, null);
+    return supports(format, arguments, null, null, false);
   }
 
   static boolean supports(String format, boolean[] booleanArguments) {
-    return supports(format, booleanArguments.length, booleanArguments, null);
+    return supports(format, booleanArguments.length, booleanArguments, null, false);
   }
 
   static boolean supports(String format, boolean[] booleanArguments, boolean[] stringArguments) {
-    return supports(format, booleanArguments.length, booleanArguments, stringArguments);
+    return supports(format, booleanArguments, stringArguments, false);
+  }
+
+  static boolean supports(String format, boolean[] booleanArguments, boolean[] stringArguments,
+      boolean allowUnicode) {
+    return supports(format, booleanArguments.length, booleanArguments, stringArguments, allowUnicode);
   }
 
   private static boolean supports(String format, int arguments, boolean[] booleanArguments,
-      boolean[] stringArguments) {
-    if (format.length() > 512 || format.chars().anyMatch(c -> c > 127)) return false;
+      boolean[] stringArguments, boolean allowUnicode) {
+    if (format.length() > 512
+        || (allowUnicode ? JsonStringIdentity.containsUnpairedSurrogate(format)
+            : format.chars().anyMatch(c -> c > 127))) return false;
     boolean containsStrings = false;
     if (stringArguments != null) {
       for (boolean stringArgument : stringArguments) containsStrings |= stringArgument;

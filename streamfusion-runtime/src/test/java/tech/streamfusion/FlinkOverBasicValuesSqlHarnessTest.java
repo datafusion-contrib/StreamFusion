@@ -18,6 +18,7 @@ import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.runtime.typeutils.ExternalTypeInfo;
 import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -76,6 +77,47 @@ class FlinkOverBasicValuesSqlHarnessTest {
       assertEquals(runs.host().resultTypes(), runs.nativeRun().resultTypes());
       assertTrue(runs.nativeRun().plan().contains("NativeOverAggregate"), runs.nativeRun().plan());
       RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeOverAggregate");
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"rt,true", "pt,true", "rt,false"})
+  void lagConsumesEveryRowIncludingNulls(String order, boolean keyed) throws Exception {
+    String sql = "SELECT id,k,LAG(k) OVER w,LAG(d) OVER w,LAG(id) OVER w FROM src "
+        + "WINDOW w AS (" + (keyed ? "PARTITION BY k " : "") + "ORDER BY " + order + ")";
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(() -> environment(metrics), sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(49, runs.nativeRun().rows().size());
+      assertTrue(runs.nativeRun().plan().contains("NativeOverAggregate"), runs.nativeRun().plan());
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeOverAggregate");
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"rt,true", "pt,true", "rt,false"})
+  void lagSupportsZeroAndMultipleRowsWithNullableNumericAndTemporalArguments(
+      String order, boolean keyed) throws Exception {
+    String sql = "SELECT id,LAG(k, 0) OVER w,LAG(d, 3, CAST(NULL AS DECIMAL(12, 2))) OVER w,"
+        + "LAG(t, 2) OVER w,LAG(lv, 3) OVER w,LAG(k, 2, k) OVER w,LAG(id, 2, id) OVER w FROM src "
+        + "WINDOW w AS (" + (keyed ? "PARTITION BY k " : "") + "ORDER BY " + order + ")";
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(() -> environment(metrics), sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(runs.host().resultTypes(), runs.nativeRun().resultTypes());
+      assertEquals(49, runs.nativeRun().rows().size());
+      assertTrue(runs.nativeRun().plan().contains("NativeOverAggregate"), runs.nativeRun().plan());
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeOverAggregate");
+    }
+  }
+
+  @Test
+  void lagRetainsReleasedValidationForNegativeOffsets() throws Exception {
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(() -> environment(metrics),
+          "SELECT LAG(k, -1) OVER (PARTITION BY k ORDER BY rt) FROM src");
+      runs.assertFailure(org.apache.flink.table.api.TableException.class,
+          "Offset(-1)", runs.host().phase(), NativeFailureParity.Route.FALLBACK);
     }
   }
 
@@ -231,7 +273,8 @@ class FlinkOverBasicValuesSqlHarnessTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"0,false", "1,false", "2,false", "3,false", "0,true", "1,true", "2,true", "3,true"})
+  @CsvSource({"0,false", "1,false", "2,false", "3,false", "4,false",
+      "0,true", "1,true", "2,true", "3,true", "4,true"})
   void mixedTypedOverRecoversAfterRepeatedCompletedCheckpoints(int frame, boolean rocks)
       throws Exception {
     var rows =
@@ -282,7 +325,10 @@ class FlinkOverBasicValuesSqlHarnessTest {
         new PortableSqlRecovery(backend, rows, info, schema, false, 4, 8)
             .withExecutionMetrics()
             .withWatermarks(java.util.Map.of(3, 1000L, 6, 1400L, 9, 1800L, 12, 5000L))) {
-      String query =
+      String query = frame == bounds.length
+          ? "SELECT id, k, LAG(d, 2) OVER w, LAG(t, 3, t) OVER w, LAG(lv) OVER w FROM"
+              + " recovery_input WINDOW w AS (PARTITION BY k ORDER BY rt)"
+          :
           "SELECT id, k, SUM(d) OVER w, AVG(d) OVER w, MIN(s) OVER w, MAX(s) OVER w, FIRST_VALUE(s)"
               + " OVER w, LAST_VALUE(s) OVER w, MIN(t) OVER w, MAX(lv) OVER w, COUNT(d) OVER w FROM"
               + " recovery_input WINDOW w AS (PARTITION BY k ORDER BY rt "

@@ -85,7 +85,7 @@ fn parse_format<'a>(
     primitive: bool,
     mut append: impl FnMut(FormatPart<'a>) -> Option<()>,
 ) -> Option<()> {
-    if !pattern.is_ascii() {
+    if !primitive && !pattern.is_ascii() {
         return None;
     }
     let bytes = pattern.as_bytes();
@@ -268,7 +268,7 @@ impl FormatPart<'_> {
                             },
                         );
                     } else if let Some(values) = arg.as_any().downcast_ref::<Decimal128Array>() {
-                        *value = decimal_text(values.value(row), values.scale())?;
+                        append_decimal_text(values.value(row), values.scale(), value)?;
                     } else {
                         return None;
                     }
@@ -285,11 +285,15 @@ impl FormatPart<'_> {
                     }
                     value.push_str(digits.format(number));
                 }
-                // Formatter treats any non-NULL boxed integer, including zero, as true.
+                // Formatter treats a non-NULL number or DecimalData, including zero, as true.
                 b'b' | b'B'
                     if matches!(
                         arg.data_type(),
-                        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+                        DataType::Int8
+                            | DataType::Int16
+                            | DataType::Int32
+                            | DataType::Int64
+                            | DataType::Decimal128(_, _)
                     ) =>
                 {
                     value.push_str("true");
@@ -389,22 +393,29 @@ impl FormatPart<'_> {
     }
 }
 
-fn decimal_text(value: i128, scale: i8) -> Option<String> {
+fn append_decimal_text(value: i128, scale: i8, text: &mut String) -> Option<()> {
     if !(0..=38).contains(&scale) {
         return None;
     }
     let scale = scale as usize;
-    let mut digits = value.unsigned_abs().to_string();
-    if digits.len() <= scale {
-        digits.insert_str(0, &"0".repeat(scale + 1 - digits.len()));
-    }
-    if scale != 0 {
-        digits.insert(digits.len() - scale, '.');
-    }
     if value < 0 {
-        digits.insert(0, '-');
+        text.push('-');
     }
-    Some(digits)
+    let mut buffer = itoa::Buffer::new();
+    let digits = buffer.format(value.unsigned_abs());
+    if scale == 0 {
+        text.push_str(digits);
+    } else if digits.len() <= scale {
+        text.push_str("0.");
+        text.extend(std::iter::repeat_n('0', scale - digits.len()));
+        text.push_str(digits);
+    } else {
+        let (integer, fraction) = digits.split_at(digits.len() - scale);
+        text.push_str(integer);
+        text.push('.');
+        text.push_str(fraction);
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -527,6 +538,10 @@ mod tests {
 
     #[test]
     fn decimal_string_preserves_plain_notation_and_scale() {
+        let decimal_text = |value, scale| {
+            let mut text = String::new();
+            append_decimal_text(value, scale, &mut text).map(|()| text)
+        };
         assert_eq!(decimal_text(12345, 3).as_deref(), Some("12.345"));
         assert_eq!(decimal_text(-1, 3).as_deref(), Some("-0.001"));
         assert_eq!(decimal_text(12345000, 6).as_deref(), Some("12.345000"));
