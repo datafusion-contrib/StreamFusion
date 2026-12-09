@@ -819,8 +819,11 @@ On Flink 2.2, ASCII literal formats of at most 512 characters have a JVM-free pa
 all arguments are verified integer inputs/literals, arithmetic, lossless widening or
 admitted integer rounding trees, or BOOLEAN inputs/literals and verified logical/integer-comparison
 trees. Integer and BOOLEAN arguments may be mixed. Supported conversions are `%s`/`%S`, `%d`, `%x`/`%X`,
-`%o`, `%b`/`%B` and `%%`, including argument indices/reuse, alignment, sign/zero padding and string
-precision. Width and precision are bounded at 256. The planner checks the running JDK's
+`%o`, `%b`/`%B`, `%h`/`%H` for boxed integer and BOOLEAN values, and `%%`, including argument
+indices/reuse, alignment, sign/zero padding and string precision. Width and precision are bounded
+at 256. The `%n` conversion uses the native formatter when the running JDK reports LF as its
+line separator. Calls with elided STRING arguments and a hash conversion keep Flink's formatter
+to preserve the original object's hash. The planner checks the running JDK's
 flags/indexing and argument-type rules during planning with `Locale.US`; data rows execute only the Arrow formatter.
 Explicit index zero retains its preceding route because JDK 11 accepts it while JDK 17 rejects it.
 NULL arguments retain their formatted `null`/`NULL` text, including precision and padding.
@@ -859,8 +862,8 @@ The [BOOLEAN/mixed-integer qualification](../benchmarks/scalar-functions.md#bool
 retains the slower shared-loop prototypes, final old-native integer and certified DECIMAL controls,
 allocation diagnostics and complete jobs with both transposes.
 
-This path borrows the literal format and reuses row/conversion buffers, appending each
-result to Arrow directly. It binds no JVM evaluator. Dynamic/non-ASCII formats, unverified
+This path parses the literal once per batch and reuses row/conversion buffers, appending
+each result to Arrow directly. It binds no JVM evaluator. Dynamic/non-ASCII formats, unverified
 STRING/DECIMAL/other arguments, other conversions, larger widths/precision and unverified
 producers retain their existing paths. Direct built-in CHAR_LENGTH and CHARACTER_LENGTH over
 this verified primitive formatter also bind no JVM evaluator: its ASCII result has identical

@@ -150,7 +150,7 @@ mod tests {
         )
         .is_err());
         assert!(evaluate(
-            vec![ColumnarValue::Scalar(ScalarValue::Utf8(Some("%n".into()))),],
+            vec![ColumnarValue::Scalar(ScalarValue::Utf8(Some("%2n".into()))),],
             1
         )
         .is_err());

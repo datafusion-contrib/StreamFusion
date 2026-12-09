@@ -10,16 +10,22 @@ class IntegerPrintfFormatTest {
   @Test
   void exactIntegerFormatsRespectIndexingAndQualificationBounds() {
     for (String format : List.of("", "%%", "%d/%s/%1$x", "%+020d:%2$-12.3S:%1$08X",
-        "%1$d/%<x/%s", "%b/%1$B/%.0b/%2$8.2B", "%-8.3b", "%256d", "%.256s",
+        "%1$d/%<x/%s", "%b/%1$B/%.0b/%2$8.2B", "%-8.3b", "%256d", "%.256s", "%1$-12.4H/%<h",
         "a".repeat(512))) {
       assertTrue(IntegerPrintfFormat.supports(format, 2), format);
     }
     assertTrue(IntegerPrintfFormat.supports("%%", 0));
+    assertTrue(IntegerPrintfFormat.supports("%%n", 0));
+    if (System.lineSeparator().equals("\n")) {
+      assertTrue(IntegerPrintfFormat.supports("%n%1$d", 1));
+    } else {
+      assertFalse(IntegerPrintfFormat.supports("%n%1$d", 1));
+    }
   }
 
   @Test
   void invalidFlagsTypesAndUnboundedFormatsRetainTheirPreviousRoute() {
-    for (String format : List.of("%n", "%f", "%c", "%+b", "%0b", "%#B", "%#x", "%257d", "%.257s",
+    for (String format : List.of("%2n", "%f", "%c", "%+b", "%0b", "%#B", "%#x", "%257d", "%.257s",
         "%+s", "%--12d", "%0d", "%+ d", "%1$<s", "%<s", "%0$d", "%3$d",
         "%2147483648$d", "%2147483648d", "%", "a".repeat(513), "\u00e9%s")) {
       assertFalse(IntegerPrintfFormat.supports(format, 2), format);
@@ -46,7 +52,7 @@ class IntegerPrintfFormatTest {
     for (String format : List.of("%s/%d", "%1$12.3S/%1$b/%2$08x", "%2$s/%<d/%s")) {
       assertTrue(IntegerPrintfFormat.supports(format, bool, text), format);
     }
-    for (String format : List.of("%1$d", "%1$x", "%1$o", "%1$s/%<d", "%0$s")) {
+    for (String format : List.of("%1$d", "%1$x", "%1$o", "%1$s/%<d", "%1$h", "%0$s")) {
       assertFalse(IntegerPrintfFormat.supports(format, bool, text), format);
     }
     assertTrue(IntegerPrintfFormat.supports("%1$s/%2$b/%1$B",
