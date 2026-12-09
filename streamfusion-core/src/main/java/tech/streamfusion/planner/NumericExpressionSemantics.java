@@ -417,7 +417,10 @@ final class NumericExpressionSemantics {
     RexNode position = call.getOperands().get(1);
     if (nativeBoundedIntegralPosition(position)) return true;
     IntegralPositionRange range = integralPositionRange(position);
-    return range != null && (range.isNullOnly() || range.lower >= -38 && range.upper <= 38);
+    boolean truncate =
+        call.getOperator() == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.TRUNCATE;
+    // Flink returns its original decimal as soon as the position reaches the input scale.
+    return range != null && (range.isNullOnly() || range.lower >= -38 && (truncate || range.upper <= 38));
   }
 
   static boolean nativeBoundedIntegralPosition(RexNode node) {

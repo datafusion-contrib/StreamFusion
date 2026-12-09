@@ -66,8 +66,8 @@ fn invoke(args: &[ColumnarValue], truncate: bool) -> Result<ColumnarValue> {
     let [input, ColumnarValue::Scalar(ScalarValue::Int32(position))] = args else {
         return exec_err!("Integer rounding requires an integer and an INT position");
     };
-    if position.is_some_and(|p| !(-38..=38).contains(&p)) {
-        return exec_err!("Integer rounding position is outside the verified -38..38 range");
+    if position.is_some_and(|p| !verified_position(p, truncate)) {
+        return exec_err!("Integer rounding position is outside the verified range");
     }
     if truncate && !matches!(input.data_type(), DataType::Int32 | DataType::Int64) {
         return exec_err!("Integer TRUNCATE requires INT or BIGINT input");
@@ -110,10 +110,8 @@ fn positioned_array(input: &ArrayRef, position: &ArrayRef, truncate: bool) -> Re
                     continue;
                 }
                 let digits = position.value(row);
-                if !(-38..=38).contains(&digits) {
-                    return exec_err!(
-                        "Integer rounding position is outside the verified -38..38 range"
-                    );
+                if !verified_position(digits, truncate) {
+                    return exec_err!("Integer rounding position is outside the verified range");
                 }
                 values.push(Some(
                     positioned_round(input.value(row) as i64, digits, truncate) as $native,
@@ -129,6 +127,10 @@ fn positioned_array(input: &ArrayRef, position: &ArrayRef, truncate: bool) -> Re
         DataType::Int64 => integer!(Int64Type, i64),
         other => return exec_err!("Unsupported integer ROUND input {other}"),
     })
+}
+
+fn verified_position(position: i32, truncate: bool) -> bool {
+    position >= -38 && (truncate || position <= 38)
 }
 
 fn positioned_round(value: i64, position: i32, truncate: bool) -> i64 {

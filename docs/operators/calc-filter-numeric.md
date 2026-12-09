@@ -918,8 +918,10 @@ INT/BIGINT TRUNCATE also accepts positions conservatively bounded through built-
 GREATEST/LEAST and CASE, for example `TRUNCATE(value, GREATEST(-38, LEAST(position, 38)))`.
 It reuses ROUND's interval/totality proof and existing extrema/selection kernels; the
 rounding kernel retains its toward-zero branch. NULL-only branches and independent value/
-position NULLs preserve their existing behavior. One-sided/unbounded/out-of-range positions,
-failing/unverified producers and same-name catalog functions keep their preceding routes.
+position NULLs preserve their existing behavior. The upper bound can extend to
+`INT_MAX` as long as the position is proven to be at least -38. Positive positions
+preserve the integral value. Positions with an unverified lower bound, failing
+producers, and same-name catalog functions keep their preceding routes.
 Direct TINYINT/SMALLINT signatures retain their released failure. The
 [clamped TRUNCATE qualification](../benchmarks/scalar-functions.md#integer-truncate-with-clamped-runtime-positions)
 uses its own actual preceding encoder, stock/native measurements and complete-job controls.
