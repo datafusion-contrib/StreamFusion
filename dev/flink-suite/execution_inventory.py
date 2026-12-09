@@ -6,6 +6,20 @@ import execution_routes
 import sql_inventory
 
 
+def validate_generated_calc_rows(row, jobs):
+    unattributed = row['unattributed_generated_calc_rows']
+    unmatched = row['unmatched_generated_calc_rows']
+    if type(unattributed) is not int or unattributed < 0 or not isinstance(unmatched, dict):
+        raise ValueError('Invalid generated Calc row observations')
+    if any(not isinstance(job, str) or not job or job in jobs
+           or type(rows) is not int or rows <= 0 for job, rows in unmatched.items()):
+        raise ValueError('Invalid unmatched generated Calc row observations')
+    counts = (result['generated_calc_rows'] for result in jobs.values()
+              if 'generated_calc_rows' in result)
+    if any(type(rows) is not int or rows <= 0 for rows in counts):
+        raise ValueError('Invalid job-generated Calc row observations')
+
+
 def attach(audit: dict, reports: Path, inventory: Path, line: str) -> None:
     rows = sql_inventory.collect(reports, inventory, line)
     cases = {(case['report'], case['case_index']): case for case in audit['testcases']}
@@ -24,6 +38,7 @@ def attach(audit: dict, reports: Path, inventory: Path, line: str) -> None:
                 or result.get('status') not in ('SUBMITTED', 'SUCCEEDED', 'RESULT_FAILED', 'UNAVAILABLE')
                 for job, result in jobs.items())):
             raise ValueError(f"{case['test']}: invalid job-result observations")
+        validate_generated_calc_rows(row, jobs or {})
         work = row['native_work']
         links = row['execution_contracts']
         if row['outcome'] == 'skipped' and not row['invocation_id']:
@@ -64,6 +79,8 @@ def attach(audit: dict, reports: Path, inventory: Path, line: str) -> None:
                     unattributed_native_work=row.get('unattributed_native_work'),
                     unmatched_native_jobs=row.get('unmatched_native_jobs'),
                     unmatched_job_results=row.get('unmatched_job_results'),
+                    unmatched_generated_calc_rows=row['unmatched_generated_calc_rows'],
+                    unattributed_generated_calc_rows=row['unattributed_generated_calc_rows'],
                     runtime_fallback_reasons={
                         job: execution_routes.linked_fallback_reasons(row, result)
                         for job, result in (row.get('jobs') or {}).items()
