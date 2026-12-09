@@ -32,6 +32,17 @@ class FlinkFixedBinarySqlHarnessTest {
         () -> strings(true), sql, "legacy binary variable bytes");
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void finalUnionForwardsVariableAndFixedBinaryBatches(boolean legacy) throws Exception {
+    String sql = "SELECT id, CAST(s AS BINARY(4)) AS b FROM src WHERE id < 3"
+        + " UNION ALL SELECT id, TRY_CAST(s AS BINARY(4)) FROM src WHERE id >= 3";
+    var runs = NativeFailureParity.run(() -> strings(legacy), sql);
+    runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+    org.junit.jupiter.api.Assertions.assertTrue(
+        runs.nativeRun().plan().contains("NativeUnion"), runs.nativeRun().plan());
+  }
+
   @Test
   void singleResultAndLiteralKeepTheirDeclaredWidth() throws Exception {
     BuiltinFunctionParity.assertParity(

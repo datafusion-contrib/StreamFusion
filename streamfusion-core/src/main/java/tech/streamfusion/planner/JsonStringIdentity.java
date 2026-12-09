@@ -173,6 +173,13 @@ public final class JsonStringIdentity {
       RexNode operand = call.getOperands().get(0);
       return operand instanceof RexInputRef || operand instanceof RexLiteral;
     }
+    int edit = NativeStringFusion.representedEdit(call);
+    if ((edit == tech.streamfusion.planner.common.ScalarOp.LPAD
+            || edit == tech.streamfusion.planner.common.ScalarOp.RPAD
+            || edit == tech.streamfusion.planner.common.ScalarOp.OVERLAY)
+        && RexExpression.isRepresentedString(call)) {
+      return true;
+    }
     return characterJsonValue(call)
         && (call.getOperands().get(0) instanceof RexInputRef
             || literalJsonDocument(call.getOperands().get(0)))

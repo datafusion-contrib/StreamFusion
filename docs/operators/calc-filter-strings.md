@@ -1852,8 +1852,10 @@ unit remains distinct from a literal `?` until the result is encoded.
 Qualified chains of `LPAD`, `RPAD`, `OVERLAY`, `UPPER`, `LOWER`, and `REPLACE`
 carry the Java UTF-16 alongside the Arrow bytes within native Calc. A later edit
 can join surrogate halves before encoding. `CHAR_LENGTH` traverses the resulting
-bytes as Flink does. Other consumers and intermediate relational boundaries
-remain subject to the STRING representation gate.
+bytes as Flink does. Verified padding and overlay projections can forward through a
+final `UNION ALL` into a row sink, where Flink serializes the UTF-16 result.
+Stateful consumers and native columnar sinks remain subject to the STRING
+representation gate.
 [Issue #519](https://github.com/datafusion-contrib/StreamFusion/issues/519) tracks those boundaries.
 
 ### RPAD {#rpad}

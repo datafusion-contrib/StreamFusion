@@ -1,6 +1,7 @@
 package tech.streamfusion.planner;
 
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Union;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -51,11 +52,12 @@ public final class LegacyBinaryResults {
   }
 
   public static boolean crossesBoundary(RelNode node, boolean finalOutput) {
-    for (RelNode input : node.getInputs()) {
-      if (projects(input) && !(node instanceof StreamPhysicalSink)) return true;
-      if (crossesBoundary(input, true)) return true;
-    }
-    return projects(node) && !finalOutput;
+    if (projects(node) && !finalOutput) return true;
+    // A terminal UNION ALL forwards the actual Arrow batch. The row sink reads variable and
+    // fixed binary vectors at their stored width; interior operators can assume a fixed width.
+    boolean forwarded = node instanceof StreamPhysicalSink
+        || finalOutput && node instanceof Union && ((Union) node).all;
+    return node.getInputs().stream().anyMatch(input -> crossesBoundary(input, forwarded));
   }
 
   public static boolean reachesSink(RelNode node) {

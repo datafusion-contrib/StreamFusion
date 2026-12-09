@@ -514,9 +514,10 @@ retain their signature gates.
 
 Legacy casts leave the input byte length unchanged even when the SQL result declares
 BINARY(n). Their final projections use the existing variable-binary representation, as
-Flink 1.18 ENCODE does. Fused scalar consumers and row sinks preserve all bytes; a legacy
-fixed-width result crossing another operator boundary or entering a native columnar sink
-falls back before execution. The reported reason starts with `legacy binary variable bytes`.
+Flink 1.18 ENCODE does. Fused scalar consumers and row sinks preserve all bytes.
+A final `UNION ALL` forwards the physical batches and their actual byte lengths to a row sink.
+A stateful boundary or a native columnar sink retains the explicit
+`legacy binary variable bytes` fallback.
 
 Runtime-source tests cover widths 1/2/4/16, NULLs, zero padding, truncation, non-text bytes,
 typed literals, ELT selection, short-circuiting, and 5,003-row inputs. Bridge tests cover
