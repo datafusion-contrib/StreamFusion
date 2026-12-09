@@ -602,8 +602,10 @@ with the JDK diagnostics, including signed-byte hexadecimal values. Complete gro
 released SIMD decoder; the last group and invalid-input diagnostics follow Flink's rules.
 
 Decoded STRING values may contain arbitrary bytes. Final scalar STRING projections therefore
-travel as Arrow Binary and are read as Flink StringData without UTF-8 normalization. Consumers such as
-comparison, length, casts and re-encoding fuse in Flink before Arrow export. Sensitive STRING
+travel as Arrow Binary and are read as Flink StringData without UTF-8 normalization. Direct
+`CHAR_LENGTH`, `TO_BASE64`, casts to `BYTES`, and equality or inequality against another decode or
+a verified STRING literal consume the Binary result natively. Byte comparison here follows Flink's
+freshly decoded STRING representation. Other consumers retain generated evaluation. Sensitive STRING
 results crossing another relational operator, feeding a native columnar sink, or contained in
 whole-Calc complex outputs retain fallback rather than exposing invalid Arrow Utf8. Row sinks
 can consume the final decoded bytes through the Arrow-to-RowData transpose. Unselected branches

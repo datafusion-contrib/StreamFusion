@@ -1659,13 +1659,9 @@ final class RexExpression implements EncodedExpression {
       if (type == SqlTypeName.CHAR
           || type == SqlTypeName.VARCHAR
           || type == SqlTypeName.VARBINARY) {
-        if (type == SqlTypeName.VARBINARY) {
-          add(KIND_LIT_BINARY, writer.longCount(), 0);
-          writer.appendLong(-1L);
-        } else {
-          add(KIND_LIT_STRING, writer.stringCount(), 0);
-          writer.appendString(null);
-        }
+        if (type == SqlTypeName.VARBINARY) return emitBinaryLiteral(null);
+        add(KIND_LIT_STRING, writer.stringCount(), 0);
+        writer.appendString(null);
         return true;
       }
       if (type == SqlTypeName.NULL) {
@@ -1753,13 +1749,7 @@ final class RexExpression implements EncodedExpression {
           if (value == null) {
             return false;
           }
-          byte[] bytes = value.getBytes();
-          add(KIND_LIT_BINARY, writer.longCount(), 0);
-          writer.appendLong((long) bytes.length);
-          for (byte item : bytes) {
-            writer.appendLong((long) (item & 0xff));
-          }
-          return true;
+          return emitBinaryLiteral(value.getBytes());
         }
       case BOOLEAN:
         {
@@ -1774,6 +1764,15 @@ final class RexExpression implements EncodedExpression {
       default:
         return reject("unsupported literal type: " + type);
     }
+  }
+
+  private boolean emitBinaryLiteral(byte[] bytes) {
+    add(KIND_LIT_BINARY, writer.longCount(), 0);
+    writer.appendLong(bytes == null ? -1L : bytes.length);
+    if (bytes != null) {
+      for (byte item : bytes) writer.appendLong((long) (item & 0xff));
+    }
+    return true;
   }
 
   private boolean emitCollectionOperand(RexNode node) {
@@ -1940,6 +1939,39 @@ final class RexExpression implements EncodedExpression {
       } finally {
         projectionRoot = call;
       }
+    }
+    var decodedOperands = call.getOperands();
+    if (decodedOperands.size() == 1 && isBase64Decode(decodedOperands.get(0))) {
+      RexCall decoder = (RexCall) decodedOperands.get(0);
+      var operator = call.getOperator();
+      if (operator == FlinkSqlOperatorTable.CHAR_LENGTH
+          || operator == FlinkSqlOperatorTable.CHARACTER_LENGTH) {
+        add(KIND_CALL, ScalarOp.CHAR_LENGTH, 1);
+        return emitBase64Bytes(decoder);
+      }
+      if (operator == FlinkSqlOperatorTable.TO_BASE64) {
+        add(KIND_CALL, ScalarOp.TO_BASE64_BINARY, 1);
+        return emitBase64Bytes(decoder);
+      }
+      if ((call.getKind() == SqlKind.CAST || operator == FlinkSqlOperatorTable.TRY_CAST)
+          && call.getType().getSqlTypeName() == SqlTypeName.VARBINARY
+          && call.getType().getPrecision()
+              == org.apache.flink.table.types.logical.VarBinaryType.MAX_LENGTH) {
+        // A cast to BYTES reads the same byte array, including malformed UTF-8.
+        return emitBase64Bytes(decoder);
+      }
+    }
+    if (isBase64ByteComparison(call)) {
+      add(KIND_CALL, call.getKind() == SqlKind.EQUALS ? ScalarOp.EQUAL : ScalarOp.NOT_EQUAL, 2);
+      for (RexNode operand : decodedOperands) {
+        if (isBase64Decode(operand)) {
+          if (!emitBase64Bytes((RexCall) operand)) return false;
+        } else {
+          String value = ((RexLiteral) operand).getValueAs(String.class);
+          emitBinaryLiteral(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+      }
+      return true;
     }
     if (hasBoundedBinaryLiteralComparison(call)) return emitBoundedBinaryLiteralComparison(call);
     boolean primitivePrintfComparison = nativePrimitivePrintfComparison(call);
@@ -3841,6 +3873,27 @@ final class RexExpression implements EncodedExpression {
   private void emitString(String value) {
     add(KIND_LIT_STRING, writer.stringCount(), 0);
     writer.appendString(value);
+  }
+
+  private static boolean isBase64Decode(RexNode operand) {
+    return operand instanceof RexCall && nativeFromBase64((RexCall) operand);
+  }
+
+  private static boolean isBase64ByteComparison(RexCall call) {
+    if (call.getOperator() != SqlStdOperatorTable.EQUALS
+        && call.getOperator() != SqlStdOperatorTable.NOT_EQUALS) return false;
+    var operands = call.getOperands();
+    return operands.size() == 2
+        && operands.stream().anyMatch(RexExpression::isBase64Decode)
+        && operands.stream().allMatch(operand -> isBase64Decode(operand)
+            || JsonStringIdentity.isNonNullCharacterLiteral(operand)
+                && !JsonStringIdentity.containsUnpairedSurrogate(
+                    ((RexLiteral) operand).getValueAs(String.class)));
+  }
+
+  private boolean emitBase64Bytes(RexCall decoder) {
+    nativeFunctionCalls.add("FROM_BASE64");
+    return emitBuiltinCall(decoder, ScalarOp.FROM_BASE64);
   }
 
   private boolean emitBuiltinCall(RexCall call, int op) {

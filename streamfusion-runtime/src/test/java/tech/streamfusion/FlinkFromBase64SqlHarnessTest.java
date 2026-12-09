@@ -196,19 +196,34 @@ class FlinkFromBase64SqlHarnessTest {
   }
 
   @Test
-  void sensitiveConsumersRetainTheExactGeneratedRoute() throws Exception {
+  void directConsumersPreserveDecodedBytesWithoutGeneratedEvaluation() throws Exception {
     String sql =
-        "SELECT FROM_BASE64(v)='?', CHAR_LENGTH(FROM_BASE64(v)),"
+        "SELECT FROM_BASE64(v)='?', 'a'<>FROM_BASE64(v), CHAR_LENGTH(FROM_BASE64(v)),"
             + " TO_BASE64(FROM_BASE64(v)), CAST(FROM_BASE64(v) AS BYTES) FROM src";
-    var table = source(List.of("/w==", "7aCA", "AA==", "YQ==", "", "NULL"));
-    var scan = NativePlanner.install(table);
-    table.explainSql(sql);
-    assertTrue(
-        scan.functionExecutions().stream()
-            .anyMatch(route -> route.contains("jvm=[") && !route.contains("jvm=[]")),
-        scan.functionExecutions().toString());
-    BuiltinFunctionParity.assertParity(
-        () -> source(List.of("/w==", "7aCA", "AA==", "YQ==", "", "NULL")), sql);
+    var values = List.of("/w==", "7aCA", "AA==", "8J+YgA==", "wA==", "YQ==", "Pw==", "", "NULL");
+    BuiltinFunctionParity.assertParity(() -> source(values), sql);
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var env = metrics.environment(new org.apache.flink.configuration.Configuration(), 1, 0);
+      var table = StreamTableEnvironment.create(env);
+      var type = ROW(FIELD("v", STRING()));
+      var rows = new ArrayList<Row>();
+      for (String value : values) rows.add(Row.of(value.equals("NULL") ? null : value));
+      table.createTemporaryView(
+          "src",
+          tech.streamfusion.compat.FlinkTestSources.fromData(
+              env, rows, ExternalTypeInfo.<Row>of(type)),
+          Schema.newBuilder().fromRowDataType(type).build());
+      var scan = NativePlanner.install(table);
+      try (var results = table.executeSql(sql).collect()) {
+        results.forEachRemaining(ignored -> {});
+      }
+      assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
+      assertTrue(
+          scan.functionExecutions().stream()
+              .anyMatch(route -> route.contains("FROM_BASE64") && route.contains("jvm=[]")),
+          scan.functionExecutions().toString());
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
+    }
   }
 
   private static TableEnvironment source(List<String> values) {
