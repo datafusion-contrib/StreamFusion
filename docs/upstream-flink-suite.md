@@ -609,9 +609,10 @@ or streaming-only native operators in batch graphs. An invocation containing suc
 a failure keeps this failure route even if another job succeeds; any unresolved
 job still makes the invocation unclassified. Successful native jobs continue to
 require positive work for every native operator.
-The agent observes `JobResult` before
-its conversion to an execution result, preserving the authoritative outcome even after an archived
-job's status lookup becomes unavailable. Results join by job ID, including those observed before
+The agent observes `JobResult` before its conversion to an execution result. This preserves the
+outcome if an archived job's status lookup becomes unavailable. A successful application result
+confirms the submitted job completed even when the observer's separate client future is still
+pending. Results join by job ID, including those observed before
 submission returns. Repeated outcomes are deduplicated; conflicting outcomes, a successful result
 paired with a failed application status, or contradictory terminal job statuses stay unclassified.
 Unmatched results remain in `unmatched_job_results` through inventory loading and the exact

@@ -200,14 +200,17 @@ def job_route(result, row=None):
     if len(applications) > 1:
         return 'unclassified'
     failed_result = applications == ['FAILED']
+    successful_result = applications == ['SUCCEEDED']
+    result_status = result['status']
     job_status = result.get('job_status')
-    confirmed_failure = (result['status'] == 'RESULT_FAILED'
+    confirmed_failure = (result_status == 'RESULT_FAILED'
                          and (not applications or failed_result)
                          and ((job_status == 'FAILED' and not result.get('job_status_error'))
                               or (failed_result and job_status not in
                                   ('FINISHED', 'CANCELED', 'SUSPENDED'))))
-    if not confirmed_failure and (result['status'] != 'SUCCEEDED'
-                                 or (applications and applications != ['SUCCEEDED'])
+    confirmed_success = ((result_status == 'SUCCEEDED' and (not applications or successful_result))
+                         or (result_status == 'SUBMITTED' and successful_result))
+    if not confirmed_failure and (not confirmed_success
                                  or job_status in ('FAILED', 'CANCELED', 'SUSPENDED')):
         return 'unclassified'
     if not isinstance(graph, dict):
