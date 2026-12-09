@@ -1860,10 +1860,12 @@ carry the Java UTF-16 alongside the Arrow bytes within native Calc. A later edit
 can join surrogate halves before encoding. `CHAR_LENGTH` traverses the resulting
 bytes as Flink does. Verified padding and overlay projections can forward through a
 final `UNION ALL` into a row sink, where Flink serializes the UTF-16 result.
-Padding and overlay with ASCII literal text can compare against a runtime string
-or cross a grouping boundary. Their runtime width or position cannot create an
-isolated surrogate. Edits over arbitrary STRING inputs and native columnar sinks
-remain subject to the STRING representation gate.
+Padding and overlay with ASCII literal text can compare against a runtime string.
+Their runtime width or position cannot create an isolated surrogate. A terminal
+single-phase `COUNT(*)` can group verified edits over runtime STRINGs because
+Flink's binary row key serializer observes their encoded bytes. Other stateful
+consumers of sensitive edits and native columnar sinks use the STRING representation
+gate.
 [Issue #519](https://github.com/datafusion-contrib/StreamFusion/issues/519) tracks those boundaries.
 
 ### RPAD {#rpad}

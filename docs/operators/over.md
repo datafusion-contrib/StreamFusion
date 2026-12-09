@@ -570,6 +570,8 @@ an omitted or NULL default or a default with the same resolved value type.
 Checkpoints retain the offset's input history, including NULLs, and its initial
 length when a default column is present. Dynamic and larger offsets, character/
 collection inputs and stock-compatible LAG savepoint projection use Flink's route.
+A declared NOT NULL result over a nullable value also uses the released evaluator
+to preserve its nullability handling.
 [Issue #512](https://github.com/datafusion-contrib/StreamFusion/issues/512)
 
 Flink's streaming plan restrictions still apply to multiple window groups, decimal-valued
