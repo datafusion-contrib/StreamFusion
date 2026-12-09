@@ -10,6 +10,8 @@ import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexFieldAccess;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexProgram;
+import org.apache.calcite.rex.RexUtil;
+import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import tech.streamfusion.operator.EncodedPredicate;
 import tech.streamfusion.planner.common.Admission;
 import tech.streamfusion.planner.common.CertifiedOp;
@@ -83,6 +85,13 @@ public final class ExpressionPlanning {
 
   public static EncodedExpression encodeByteBackedHostCalc(Calc calc) {
     return RexExpression.encodeHostCalc(calc, "unverified UTF-8 text input", true);
+  }
+
+  public static boolean containsPrint(RexProgram program) {
+    return program.getExprList().stream().anyMatch(expression -> {
+      RexCall call = RexUtil.findOperatorCall(FlinkSqlOperatorTable.PRINT, expression);
+      return call != null && call.getOperator() == FlinkSqlOperatorTable.PRINT;
+    });
   }
 
   public static boolean containsRuntimeTrim(RexProgram program) {

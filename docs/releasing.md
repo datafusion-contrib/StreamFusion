@@ -9,9 +9,13 @@ Releases are immutable: prepare and verify a version in a commit before creating
 
 Every runtime payload carries `StreamFusion-Module` and `StreamFusion-Flink-Line` manifest entries.
 `bin/check-artifacts.sh` verifies them against the artifact name and the selected build line, in
-addition to checking native payload boundaries. The loader also validates the line at startup, so
-release all modules from the same build; an unmarked older payload cannot be mixed into a newly
-built installation. The current release target remains Flink 2.2.
+addition to checking native payload boundaries. It verifies optional modules' Java classes and SPI
+files against their module inputs and checks that each sources attachment contains the exact
+Java paths and bytes for the selected Flink line. This includes Iceberg and Doris on Flink 2.2,
+Hudi on Flink 1.18, and MaxCompute when included. The check also verifies the merged service
+registrations in the development runtime JAR. The loader validates the line at startup. Install
+modules from the same build so their payload identities agree. The current release target remains
+Flink 2.2.
 
 ## One-time GitHub setup
 

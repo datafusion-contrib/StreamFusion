@@ -963,9 +963,10 @@ enables columnar composition with downstream consumers; it is not a standalone t
   window tests require nonempty work from both native local and global stages. SQL parity
   also covers multiple distinct arguments, mixed exact aggregates, NULL-only groups, result
   types and RowKinds. The operator-format audit also admits the verified attached
-  `ONE_PHASE` layouts; typed regressions compare both phases. Other split layouts remain
-  subject to the individual aggregate and partial-layout gates, tracked in
-  [#166](https://github.com/datafusion-contrib/StreamFusion/issues/166).
+  `ONE_PHASE` layouts. Repeated checkpoint tests cover TUMBLE, HOP and CUMULATE on the memory
+  and RocksDB backends in both phases with duplicate values, NULL-only groups, mixed aggregates
+  and late input. Other physical layouts remain subject to the individual aggregate and
+  partial-layout gates.
 
 A **zero-aggregate grouping-only window** (`GROUP BY key + window`, no aggregate function)
 is a windowed distinct, emitting one row per `(key, window)`. It supports insert-only input

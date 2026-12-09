@@ -234,12 +234,11 @@ verify the retained file view. These checks establish correctness, not a through
 
 ## User scalar functions {#user-scalar-functions}
 
-Table API plans that retain an `AS` wrapper around a scalar expression currently fall back with
-`Calc: unsupported function/operator: AS`. This includes upstream constructor-state, inline and
-non-static object UDF projection fixtures; ordinary SQL aliases that the planner removes are
-unaffected. The execution audit pins both these host routes and the native routes for rich UDF
-job parameters, combined functions and code-generation splitting. Alias admission remains part
-of the [coverage backlog](https://github.com/datafusion-contrib/StreamFusion/issues/110).
+Table API plans can retain an `AS` wrapper around an admitted scalar expression when the alias
+preserves the expression's type. The upstream execution audit requires native Calc work for
+constructor-state, inline and non-static scalar UDF projections, rich UDF job parameters, combined
+functions and code-generation splitting. The [current SQL coverage backlog](https://github.com/datafusion-contrib/StreamFusion/issues/239)
+links the focused issues for remaining gaps.
 
 Flink 1.18's deprecated `registerFunction` scalar wrapper is admitted alongside the modern
 function definition. Both use the same signature and specialization gates,

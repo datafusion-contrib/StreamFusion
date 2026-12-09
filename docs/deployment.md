@@ -79,8 +79,10 @@ available to the parity baselines.
 core, Kafka, file-format and serialization-format artifacts and owns the shared Java test corpus;
 it does not emit another copy of their production classes. Optional Fluss, Delta and Paimon tests
 can consume the shared runtime test harness without making that assembly depend on those connectors.
-The reactor therefore stays acyclic. Install the deployable core and optional modules in Flink;
-the runtime test assembly is not a deployment artifact.
+The development runtime JAR merges service registrations from its bundled module dependencies.
+The same registrations are discovered directly from the owning modules on the reactor classpath.
+Install the deployable core and optional modules in Flink. The development runtime JAR is for
+development and integration testing.
 
 The corpus lives in `streamfusion-runtime/src/test`, including internal unit tests, cross-module
 SQL/recovery tests, shared fixtures and benchmark programs. Root `src/test` is no longer a shared

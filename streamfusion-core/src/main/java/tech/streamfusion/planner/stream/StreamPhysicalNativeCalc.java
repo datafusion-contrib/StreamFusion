@@ -273,7 +273,8 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
   }
 
   boolean requiresOriginalStringInputs() {
-    return ExpressionPlanning.requiresOriginalStringInputs(kinds, payload, longs);
+    return (sourceProgram != null && ExpressionPlanning.containsPrint(sourceProgram))
+        || ExpressionPlanning.requiresOriginalStringInputs(kinds, payload, longs);
   }
 
   boolean usesPairwiseStringComparison() {
