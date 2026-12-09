@@ -453,9 +453,9 @@ scalar admission. SQL parity tests cover integer boundaries, Unicode and embedde
 the negative minimum string hash, precision-38 decimals with several scales, NULLs,
 filters, and timestamps outside Arrow's nanosecond epoch range.
 
-Supporting this scalar removes the HASH_CODE Calc blocker in split-distinct plans.
-The remaining window layouts still fall back and are tracked in
-[#166](https://github.com/datafusion-contrib/StreamFusion/issues/166).
+Flink's split-distinct window rewrite uses this kernel to assign distinct buckets. See
+[window aggregation](window-aggregate.md#matcher-declines) for the verified layouts and remaining
+aggregate admission rules.
 
 Release/mimalloc benchmark on Apple Silicon/JDK 17, parallelism 1, 2,000,000
 runtime rows, NULL every seventh row, two warmups and five interleaved measured
@@ -799,6 +799,15 @@ query-key occurrence are preserved. Components and query keys can vary per row. 
 `&`, IPv6, other protocols, whitespace, unusual authorities and non-ASCII batches retain Java URL
 parsing. No URL normalization or query decoding is substituted. Composed generated consumers
 retain their existing exact route.
+
+### PRINT {#print}
+
+An admitted streaming native Calc runs Flink's `PRINT(label, value)` debug function through
+Flink's generated JVM evaluator on both released lines. It returns the original value and keeps
+Flink's worker log and stdout output. The evaluator runs the filter and projections together in
+each task's row order. Each evaluated call prints once, and filtered rows and unevaluated branches
+print nothing. Character results crossing another relational operator use the existing STRING
+representation guard.
 
 ### PRINTF {#printf}
 

@@ -338,6 +338,10 @@ Existing bookmarks remain valid. Follow a section to its topic page.
 
 [PARSE_URL](calc-filter-strings.md#parse_url)
 
+<a id="print"></a>
+
+[PRINT](calc-filter-strings.md#print)
+
 <a id="printf"></a>
 
 [PRINTF](calc-filter-strings.md#printf)

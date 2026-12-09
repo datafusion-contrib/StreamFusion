@@ -13,6 +13,7 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalCalc;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 
@@ -46,6 +47,7 @@ public final class JsonStringIdentity {
             || call.getOperator().getName().equals("JSON_QUERY")
             || call.getOperator().getName().equals("JSON_UNQUOTE")
             || call.getOperator().getName().equals("PRINTF")
+            || call.getOperator() == FlinkSqlOperatorTable.PRINT
             || call.getOperator().getName().equals("LPAD")
             || call.getOperator().getName().equals("RPAD")
             || call.getOperator().getName().equals("OVERLAY")

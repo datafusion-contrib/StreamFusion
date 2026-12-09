@@ -35,6 +35,7 @@ import org.apache.calcite.sql.SqlSyntax;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalCalc;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalDataStreamScan;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalTableSourceScan;
 import tech.streamfusion.compat.FlinkCompat;
@@ -819,6 +820,10 @@ final class RexExpression implements EncodedExpression {
   private boolean emitCalc(Calc calc) {
     calcProjection = true;
     RexProgram program = calc.getProgram();
+    if (calc instanceof StreamPhysicalCalc && ExpressionPlanning.containsPrint(program)) {
+      jvmExecutionReason = "PRINT requires Flink's row-major evaluation";
+      return emitRowCalc(calc);
+    }
     skipMapKeyCaches = program.getCondition() == null
         && program.getProjectList().stream().map(program::expandLocalRef)
             .allMatch(RexExpression::readsOnlyMapValues);

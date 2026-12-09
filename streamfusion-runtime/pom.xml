@@ -84,11 +84,6 @@
     <!-- Integration tests consume the deployable modules without duplicating their production classes. -->
     <build>
         <resources combine.self="override">
-            <!-- The all-in-one development/test assembly exposes every optional planner provider.
-                 Deployable artifacts carry only their own provider file. -->
-            <resource>
-                <directory>${project.basedir}/src/main/resources</directory>
-            </resource>
             <resource>
                 <directory>${native.resource.directory}</directory>
                 <targetPath>tech/streamfusion/native</targetPath>
@@ -202,6 +197,16 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>attach-runtime-payload</id>
+                        <configuration>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>
