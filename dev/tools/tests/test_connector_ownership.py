@@ -1,6 +1,5 @@
 """Reject missing, leaked and wrong-version classes in real ZIP artifacts."""
 
-import importlib.util
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,13 +7,9 @@ import unittest
 import warnings
 import zipfile
 
+from dev.tools.checks import connector_ownership
+
 BIN = Path(__file__).resolve().parents[3] / "bin"
-
-SPEC = importlib.util.spec_from_file_location(
-    "connector_ownership", BIN / "check-connector-ownership.py")
-CHECKER = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CHECKER)
-
 
 class ConnectorOwnershipTest(unittest.TestCase):
     def test_assembly_keeps_every_bundled_module_service(self):
@@ -52,9 +47,9 @@ class ConnectorOwnershipTest(unittest.TestCase):
                             jar.writestr(entry, content)
                     if error:
                         with self.assertRaisesRegex(ValueError, error):
-                            CHECKER.check_assembly_services(modules, artifact)
+                            connector_ownership.check_assembly_services(modules, artifact)
                     else:
-                        self.assertEqual(4, CHECKER.check_assembly_services(modules, artifact))
+                        self.assertEqual(4, connector_ownership.check_assembly_services(modules, artifact))
 
     def test_manifest_identity_keeps_the_module_source_directory(self):
         script = (BIN / "check-artifacts.sh").read_text()
@@ -122,9 +117,9 @@ class ConnectorOwnershipTest(unittest.TestCase):
                             jar.writestr(entry, content)
                     if error:
                         with self.assertRaisesRegex(ValueError, error):
-                            CHECKER.check(module, artifact, "2.2")
+                            connector_ownership.check(module, artifact, "2.2")
                     else:
-                        self.assertEqual(2, CHECKER.check(module, artifact, "2.2"))
+                        self.assertEqual(2, connector_ownership.check(module, artifact, "2.2"))
 
     def test_conflicting_version_source_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -134,7 +129,7 @@ class ConnectorOwnershipTest(unittest.TestCase):
                 source.parent.mkdir(parents=True)
                 source.write_text("package probe; public class Sink {}")
             with self.assertRaisesRegex(ValueError, "duplicate production source"):
-                CHECKER.check(module, module / "unused.jar", "1.18")
+                connector_ownership.check(module, module / "unused.jar", "1.18")
 
     def test_source_attachment_ownership_contents_and_payloads(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -148,7 +143,7 @@ class ConnectorOwnershipTest(unittest.TestCase):
                 common = "probe/Sink.java"
                 adapter = f"probe/{host}.java"
                 valid = {entry: source.read_bytes()
-                         for entry, source in CHECKER.source_files(module, line).items()}
+                         for entry, source in connector_ownership.source_files(module, line).items()}
                 cases = [
                     (valid, None),
                     ({k: v for k, v in valid.items() if k != common}, "missing sources"),
@@ -169,11 +164,11 @@ class ConnectorOwnershipTest(unittest.TestCase):
                                 jar.writestr(entry, content)
                         if error:
                             with self.assertRaisesRegex(ValueError, error):
-                                CHECKER.check_sources(module, artifact, line)
+                                connector_ownership.check_sources(module, artifact, line)
                         else:
-                            self.assertEqual(2, CHECKER.check_sources(module, artifact, line))
+                            self.assertEqual(2, connector_ownership.check_sources(module, artifact, line))
                 with self.assertRaises(FileNotFoundError):
-                    CHECKER.check_sources(module, module / "absent-sources.jar", line)
+                    connector_ownership.check_sources(module, module / "absent-sources.jar", line)
 
     def test_source_attachment_rejects_duplicate_entries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -192,7 +187,7 @@ class ConnectorOwnershipTest(unittest.TestCase):
                                 jar.writestr(duplicate, b"")
                             jar.writestr(duplicate, b"")
                     with self.assertRaisesRegex(ValueError, "duplicate ZIP entries"):
-                        CHECKER.check_sources(module, artifact, "2.2")
+                        connector_ownership.check_sources(module, artifact, "2.2")
 
 
 if __name__ == "__main__":

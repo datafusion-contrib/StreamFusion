@@ -723,7 +723,7 @@ jobs:
           mvn --version
           python3 dev/tools/tests/test_paimon_host_classpath.py
           python3 dev/tools/tests/test_module_source_ownership.py
-          python3 dev/tools/tests/test_connector_ownership.py
+          python3 -m dev.tools.tests.test_connector_ownership
 
       # Host-only is still a production Linux/x86_64 release (including mimalloc); cross-platform
       # manifest assembly is covered by the release builder, but does not belong on this smoke path.
