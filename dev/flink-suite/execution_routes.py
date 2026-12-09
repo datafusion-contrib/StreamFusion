@@ -77,6 +77,7 @@ NATIVE_OPERATORS = {
         'NativeColumnarJvmGroupOperator', 'NativeColumnarJvmLocalGroupOperator',
         'NativeColumnarJvmGlobalGroupOperator', 'NativeColumnarJvmOverOperator',
         'NativeColumnarTableFunctionOperator', 'NativeColumnarBuiltinTableFunctionOperator',
+        'NativeOverAggregateOperator', 'NativeColumnarUnnestOperator',
         'NativeColumnarUpdatingJoinOperator', 'NativeColumnarTopNOperator',
         'NativeColumnarGlobalWindowAggregateOperator')
 } | set(OPERATOR_WORK_KINDS)

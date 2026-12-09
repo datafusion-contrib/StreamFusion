@@ -183,6 +183,8 @@ The agent records the JVM aggregate and table-function operators after successfu
 consumption, using the same consumed-row recorder as the other columnar operators.
 The synchronous built-in string variant also requires completed Arrow-batch work from its own
 operator class for runtime-route classification.
+Native builtin OVER and columnar UNNEST are also recognized when the submitted graph
+names the operator and the completed job reports its own positive input work.
 
 The unchanged Table API `OverAggregateITCase` methods containing admitted scalar JVM
 aggregates require consumed `NativeColumnarJvmOverOperator` input. Constants, shared

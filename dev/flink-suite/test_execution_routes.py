@@ -80,6 +80,15 @@ class RuntimeRoutesTest(unittest.TestCase):
                 self.assertEqual('unclassified', self.classify(
                     {'job': self.job(classes, {'NativeCalcOperator': 3})}))
 
+    def test_over_and_unnest_require_their_own_completed_work(self):
+        for operator in ('NativeOverAggregateOperator', 'NativeColumnarUnnestOperator'):
+            classes = [self.SOURCE, self.CALC, 'tech.streamfusion.operator.' + operator, self.SINK]
+            with self.subTest(operator=operator):
+                calc = {'NativeCalcOperator': 3}
+                self.assertEqual('unclassified', self.classify({'job': self.job(classes, calc)}))
+                self.assertEqual('native', self.classify(
+                    {'job': self.job(classes, dict(calc, **{operator: 4}))}))
+
     def test_event_time_source_helper_remains_visible_in_the_jvm_over_route(self):
         name = 'NativeColumnarJvmOverOperator'
         classes = [self.SOURCE,
