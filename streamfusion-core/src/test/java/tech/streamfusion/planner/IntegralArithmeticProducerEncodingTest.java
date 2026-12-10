@@ -15,7 +15,7 @@ import org.junit.jupiter.api.Test;
 
 class IntegralArithmeticProducerEncodingTest {
   @Test
-  void absAdmitsOnlyRecursivelyVerifiedWrappingIntegerArithmetic() {
+  void absAdmitsWrappingArithmeticAndNonzeroLiteralDivision() {
     assertVerifiedArithmetic(FlinkSqlOperatorTable.ABS);
   }
 
@@ -79,13 +79,24 @@ class IntegralArithmeticProducerEncodingTest {
           }
         }
       }
+      var zero = rex.makeExactLiteral(BigDecimal.ZERO, type);
       for (var operator : List.of(FlinkSqlOperatorTable.DIVIDE, FlinkSqlOperatorTable.MOD)) {
-        var unsafe = rex.makeCall(type, operator, List.of(input, one));
-        var sum = rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, unsafe));
-        var call = rex.makeCall(type, function, List.of(sum));
-        var encoded = RexExpression.encodeProjections(List.of(call), List.of("v"));
-        assertNotNull(encoded);
-        assertTrue(encoded.jvmFunctionCalls().contains(function.getName()), call.toString());
+        for (var divisor : List.of(one, zero, input)) {
+          var arithmetic = rex.makeCall(type, operator, List.of(input, divisor));
+          var sum = rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, arithmetic));
+          var call = rex.makeCall(type, function, List.of(sum));
+          var encoded = RexExpression.encodeProjections(List.of(call), List.of("v"));
+          assertNotNull(encoded);
+          boolean nativeDivision = function == FlinkSqlOperatorTable.ABS
+              && operator == FlinkSqlOperatorTable.DIVIDE && divisor == one
+              && (name == SqlTypeName.INTEGER || name == SqlTypeName.BIGINT);
+          if (nativeDivision) {
+            assertTrue(encoded.jvmFunctionCalls().isEmpty(), call.toString());
+            assertTrue(encoded.nativeFunctionCalls().contains(function.getName()), call.toString());
+          } else {
+            assertTrue(encoded.jvmFunctionCalls().contains(function.getName()), call.toString());
+          }
+        }
       }
     }
   }
