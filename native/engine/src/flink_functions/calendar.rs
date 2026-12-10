@@ -29,9 +29,102 @@ pub(crate) fn function(field: Field) -> ScalarUDF {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+struct OffsetHistory {
+    initial: i64,
+    transitions: Vec<(i64, i64)>,
+}
+
+impl OffsetHistory {
+    fn decode(encoded: &str) -> Result<Self> {
+        let (initial, transitions) = super::from_unixtime::decode_offsets(encoded)?;
+        Ok(Self {
+            initial,
+            transitions,
+        })
+    }
+
+    fn offset(&self, millis: i64) -> i64 {
+        let index = self.transitions.partition_point(|(at, _)| *at <= millis);
+        index
+            .checked_sub(1)
+            .map_or(self.initial, |index| self.transitions[index].1)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct CalendarOffsets {
+    history: OffsetHistory,
+    recurring: Option<RecurringOffsets>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RecurringOffsets {
+    start: i64,
+    length: i64,
+    tail_start: i64,
+    tail: OffsetHistory,
+}
+
+impl CalendarOffsets {
+    pub(super) fn decode(encoded: &str) -> Result<Self> {
+        let invalid = || {
+            datafusion::common::DataFusionError::Plan("invalid recurring time-zone offsets".into())
+        };
+        let Some((history, suffix)) = encoded.split_once('~') else {
+            return Ok(Self {
+                history: OffsetHistory::decode(encoded)?,
+                recurring: None,
+            });
+        };
+        let history = OffsetHistory::decode(history)?;
+        let (cycle, tail) = suffix.split_once('~').ok_or_else(invalid)?;
+        let (start, length) = cycle.split_once(':').ok_or_else(invalid)?;
+        let (tail_start, tail) = tail.split_once(':').ok_or_else(invalid)?;
+        let start = start.parse::<i64>().map_err(|_| invalid())?;
+        let length = length.parse::<i64>().map_err(|_| invalid())?;
+        let tail_start = tail_start.parse::<i64>().map_err(|_| invalid())?;
+        let tail = OffsetHistory::decode(tail)?;
+        let end = start.checked_add(length).ok_or_else(invalid)?;
+        if start <= 0
+            || length <= 0
+            || tail_start < end
+            || history
+                .transitions
+                .last()
+                .is_some_and(|(millis, _)| *millis >= end)
+            || tail
+                .transitions
+                .first()
+                .is_some_and(|(millis, _)| *millis <= tail_start)
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            history,
+            recurring: Some(RecurringOffsets {
+                start,
+                length,
+                tail_start,
+                tail,
+            }),
+        })
+    }
+
+    pub(super) fn offset(&self, millis: i64) -> i64 {
+        match &self.recurring {
+            Some(cycle) if millis >= cycle.tail_start => cycle.tail.offset(millis),
+            Some(cycle) if millis >= cycle.start => self
+                .history
+                .offset(cycle.start + (millis - cycle.start) % cycle.length),
+            _ => self.history.offset(millis),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct CalendarField {
     field: Field,
-    offsets: Option<(i64, Vec<(i64, i64)>)>,
+    offsets: Option<CalendarOffsets>,
     signature: Signature,
 }
 
@@ -54,7 +147,7 @@ pub(crate) fn zoned(encoded: &str) -> Result<ScalarUDF> {
     };
     Ok(ScalarUDF::new_from_impl(CalendarField {
         field,
-        offsets: Some(super::from_unixtime::decode_offsets(history)?),
+        offsets: Some(CalendarOffsets::decode(history)?),
         signature: Signature::any(1, Volatility::Immutable),
     }))
 }
@@ -99,14 +192,7 @@ impl ScalarUDFImpl for CalendarField {
                     // Flink divides epoch milliseconds towards zero when extracting calendar fields.
                     // A timestamp just before 1970-01-01 therefore uses that day's calendar fields.
                     super::map_timestamp_millis(input, |value| {
-                        let offset = self.offsets.as_ref().map_or(0, |(initial, transitions)| {
-                            let index = transitions.partition_point(|(millis, _)| *millis <= value);
-                            if index == 0 {
-                                *initial
-                            } else {
-                                transitions[index - 1].1
-                            }
-                        });
+                        let offset = self.offsets.as_ref().map_or(0, |zone| zone.offset(value));
                         extract_millis(value.wrapping_add(offset), self.field)
                     })?
                 } else if input.data_type() == &DataType::Time32(TimeUnit::Millisecond) {
@@ -158,7 +244,18 @@ fn extract_millis(millis: i64, field: Field) -> i64 {
     }
 }
 
-pub(super) fn round_date(days: i32, year_unit: bool, ceiling: bool) -> i32 {
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+pub(super) enum RoundUnit {
+    Week,
+    Month,
+    Quarter,
+    Year,
+    Decade,
+    Century,
+    Millennium,
+}
+
+pub(super) fn round_date(days: i32, unit: RoundUnit, ceiling: bool) -> i32 {
     let julian = days.wrapping_add(2_440_588);
     let (b, c) = if julian > 2_299_160 {
         let a = julian.wrapping_add(32_044);
@@ -179,18 +276,51 @@ pub(super) fn round_date(days: i32, year_unit: bool, ceiling: bool) -> i32 {
         .wrapping_add(d)
         .wrapping_sub(4800)
         .wrapping_add(m / 10);
-    if year_unit {
-        if ceiling && (month > 1 || day > 1) {
-            year = year.wrapping_add(1);
+    match unit {
+        RoundUnit::Week => {
+            let dow = julian.wrapping_add(1).rem_euclid(7);
+            let offset = if ceiling && dow > 0 { dow - 7 } else { dow };
+            return unix_date(year, month, day).wrapping_sub(offset);
         }
-        month = 1;
-    } else if ceiling && day > 1 {
-        month = month.wrapping_add(1);
+        RoundUnit::Month => {
+            if ceiling && day > 1 {
+                month = month.wrapping_add(1);
+            }
+        }
+        RoundUnit::Quarter => {
+            let quarter = month.wrapping_add(2) / 3 + i32::from(ceiling && (month > 1 || day > 1));
+            month = quarter * 3 - 2;
+        }
+        RoundUnit::Year => {
+            if ceiling && (month > 1 || day > 1) {
+                year = year.wrapping_add(1);
+            }
+            month = 1;
+        }
+        RoundUnit::Decade => {
+            year = (year / 10 + i32::from(ceiling)).wrapping_mul(10);
+            month = 1;
+        }
+        RoundUnit::Century => {
+            year = (year.wrapping_add(99) / 100).wrapping_mul(100);
+            year = year.wrapping_add(if ceiling { 1 } else { -99 });
+            month = 1;
+        }
+        RoundUnit::Millennium => {
+            year = (year.wrapping_add(999) / 1000).wrapping_mul(1000);
+            year = year.wrapping_add(if ceiling { 1 } else { -999 });
+            month = 1;
+        }
     }
+    unix_date(year, month, 1)
+}
+
+fn unix_date(year: i32, month: i32, day: i32) -> i32 {
     let a = (14 - i64::from(month)) / 12;
     let y = i64::from(year) + 4800 - a;
     let m = i64::from(month) + 12 * a - 3;
-    let julian = (1 + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045) as i32;
+    let julian =
+        (i64::from(day) + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045) as i32;
     julian.wrapping_sub(2_440_588)
 }
 

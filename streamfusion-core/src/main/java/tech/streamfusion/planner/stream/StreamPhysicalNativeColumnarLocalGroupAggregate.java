@@ -29,6 +29,7 @@ public class StreamPhysicalNativeColumnarLocalGroupAggregate extends StreamPhysi
   private final int[] auxiliaryColumns;
   private final int[] keyColumns;
   private final int[] distinctViewSources;
+  private boolean stockMiniBatchOrder;
 
   public StreamPhysicalNativeColumnarLocalGroupAggregate(
       RelOptCluster cluster,
@@ -99,8 +100,18 @@ public class StreamPhysicalNativeColumnarLocalGroupAggregate extends StreamPhysi
     return false;
   }
 
+  StreamPhysicalNativeColumnarLocalGroupAggregate withStockMiniBatchOrder() {
+    var copy = copy(getTraitSet(), getInputs());
+    return copy.withStockMiniBatchOrder(true);
+  }
+
+  private StreamPhysicalNativeColumnarLocalGroupAggregate withStockMiniBatchOrder(boolean enabled) {
+    stockMiniBatchOrder = enabled;
+    return this;
+  }
+
   @Override
-  public RelNode copy(RelTraitSet traitSet, List<RelNode> inputs) {
+  public StreamPhysicalNativeColumnarLocalGroupAggregate copy(RelTraitSet traitSet, List<RelNode> inputs) {
     return new StreamPhysicalNativeColumnarLocalGroupAggregate(
         getCluster(),
         traitSet,
@@ -112,7 +123,7 @@ public class StreamPhysicalNativeColumnarLocalGroupAggregate extends StreamPhysi
         filterColumns,
         keyColumns,
         distinctViewSources,
-        auxiliaryColumns);
+        auxiliaryColumns).withStockMiniBatchOrder(stockMiniBatchOrder);
   }
 
   @Override
@@ -129,6 +140,6 @@ public class StreamPhysicalNativeColumnarLocalGroupAggregate extends StreamPhysi
         keyColumns,
         distinctViewSources,
         FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), keyColumns),
-        auxiliaryColumns);
+        auxiliaryColumns).withStockMiniBatchOrder(stockMiniBatchOrder);
   }
 }

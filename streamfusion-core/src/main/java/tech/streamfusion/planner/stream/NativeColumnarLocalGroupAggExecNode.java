@@ -32,6 +32,7 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
   private final int[] distinctViewSources;
   private final int[] keyTimestampPrecisions;
   private boolean stockAppendDistinct;
+  private boolean stockMiniBatchOrder;
 
   public NativeColumnarLocalGroupAggExecNode(
       ReadableConfig tableConfig,
@@ -110,6 +111,7 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
             miniBatchSize,
             auxiliaryColumns);
     if (stockAppendDistinct) operator.withStockAppendDistinct();
+    if (stockMiniBatchOrder) operator.withStockMiniBatchOrder();
     Transformation<ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,
@@ -119,6 +121,11 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
             input.getParallelism(),
             false);
     return transformation;
+  }
+
+  NativeColumnarLocalGroupAggExecNode withStockMiniBatchOrder(boolean enabled) {
+    stockMiniBatchOrder = enabled;
+    return this;
   }
 
   public NativeColumnarLocalGroupAggExecNode withStockAppendDistinct() {

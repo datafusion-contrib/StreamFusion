@@ -12,6 +12,10 @@ import tech.streamfusion.operator.NativeAllocator;
  * ownership.
  */
 public interface ColumnarFileCodec extends Serializable {
+  default boolean acceptsVariableWidthBinary() {
+    return false;
+  }
+
   Encoder createEncoder(
       org.apache.arrow.vector.types.pojo.Schema schema,
       int[] partitions,

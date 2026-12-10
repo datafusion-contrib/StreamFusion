@@ -592,6 +592,6 @@ final class GlobalGroupAggregateMatcher {
         GlobalGroupAggregateMatcher.distinctViewColumns(agg),
         GlobalGroupAggregateMatcher.recordCountColumn(agg),
         GlobalGroupAggregateMatcher.generateUpdateBefore(agg),
-        stateTtlHint == null ? -1 : stateTtlHint);
+        stateTtlHint == null ? -1 : stateTtlHint).withLocalPartials();
   }
 }

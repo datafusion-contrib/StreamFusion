@@ -55,6 +55,13 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
     return partitionColumns.clone();
   }
 
+  private boolean stockRetractingState;
+
+  NativeColumnarTopNExecNode withStockRetractingState(boolean enabled) {
+    stockRetractingState = enabled;
+    return this;
+  }
+
   public NativeColumnarTopNExecNode withStateMaxParallelism(int maximum) {
     if (maximum < 1)
       throw new IllegalArgumentException("State maximum parallelism must be positive");
@@ -198,7 +205,7 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                 maxParallelism,
                 rankEndColumn,
                 firstBound,
-                nonTimeRowNumber),
+                nonTimeRowNumber).withStockRetractingState(stockRetractingState),
             ArrowBatchTypeInformation.INSTANCE,
             input.getParallelism(),
             false);

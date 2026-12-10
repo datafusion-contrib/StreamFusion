@@ -38,6 +38,15 @@ public class NativeColumnarGroupAggExecNode extends ExecNodeBase<ArrowBatch>
   private final long stateTtlHintMillis;
   private final int[] keyTimestampPrecisions;
   private Integer stateMaxParallelism;
+  private Boolean stockMiniBatchAppendOnly;
+
+  private boolean stockMergePartials;
+
+  NativeColumnarGroupAggExecNode withStockMiniBatchOrder(Boolean appendOnly, boolean mergePartials) {
+    stockMiniBatchAppendOnly = appendOnly;
+    stockMergePartials = mergePartials;
+    return this;
+  }
 
   public int groupingKeyCount() {
     return keyColumns.length;
@@ -154,7 +163,7 @@ public class NativeColumnarGroupAggExecNode extends ExecNodeBase<ArrowBatch>
                 miniBatchSize,
                 stateTtlMillis,
                 keyTimestampPrecisions,
-                maxParallelism),
+                maxParallelism).withStockMiniBatchOrder(stockMiniBatchAppendOnly, stockMergePartials),
             ArrowBatchTypeInformation.INSTANCE,
             input.getParallelism(),
             false);

@@ -312,16 +312,17 @@ impl RetractingState {
         let mut rank = 0i64;
         let mut current = None;
         let mut found = false;
-        for key in counts.keys().cloned().collect::<Vec<_>>() {
+        let mut missing = Vec::new();
+        for (key, &count) in counts.iter() {
             if !out.in_end(rank) {
                 break;
             }
-            if !found && key == *sort {
-                rank = rank.wrapping_add(counts[&key]);
+            if !found && key == sort {
+                rank = rank.wrapping_add(count);
                 current = Some(input.alias());
                 found = true;
             } else if found {
-                if let Some(rows) = self.read_list(&key, ttl, out.options.serializes_values) {
+                if let Some(rows) = self.read_list(key, ttl, out.options.serializes_values) {
                     for row in rows {
                         if !out.in_end(rank) {
                             break;
@@ -338,11 +339,14 @@ impl RetractingState {
                         rank = rank.wrapping_add(1);
                     }
                 } else {
-                    counts.remove(&key);
+                    missing.push(key.clone());
                 }
             } else {
-                rank = rank.wrapping_add(counts[&key]);
+                rank = rank.wrapping_add(count);
             }
+        }
+        for key in missing {
+            counts.remove(&key);
         }
         if out.in_end(rank) {
             if let Some(current) = current {
@@ -364,17 +368,18 @@ impl RetractingState {
         let mut found = false;
         let mut collect = false;
         let mut delete = None;
-        for key in counts.keys().cloned().collect::<Vec<_>>() {
+        let mut missing = Vec::new();
+        for (key, &count) in counts.iter() {
             if !out.in_end(rank) {
                 break;
             }
-            if !found && key == *sort {
-                rank = rank.wrapping_add(counts[&key]);
+            if !found && key == sort {
+                rank = rank.wrapping_add(count);
                 collect = out.in_range(rank);
                 found = true;
             } else if found {
-                if let Some(rows) = self.read_list(&key, ttl, out.options.serializes_values) {
-                    let last = rank.wrapping_add(counts[&key]);
+                if let Some(rows) = self.read_list(key, ttl, out.options.serializes_values) {
+                    let last = rank.wrapping_add(count);
                     if out.in_end(last) {
                         rank = last;
                     } else {
@@ -387,11 +392,14 @@ impl RetractingState {
                         break;
                     }
                 } else {
-                    counts.remove(&key);
+                    missing.push(key.clone());
                 }
             } else {
-                rank = rank.wrapping_add(counts[&key]);
+                rank = rank.wrapping_add(count);
             }
+        }
+        for key in missing {
+            counts.remove(&key);
         }
         if let Some(delete) = delete {
             out.unranked(&delete, 3, 0);
@@ -413,12 +421,13 @@ impl RetractingState {
         let mut rank = 0i64;
         let mut previous = None;
         let mut found = false;
-        for key in counts.keys().cloned().collect::<Vec<_>>() {
+        let mut missing = Vec::new();
+        for (key, &count) in counts.iter() {
             if !out.in_end(rank) {
                 break;
             }
-            if !found && key == *sort {
-                if let Some(mut rows) = self.read_list(&key, ttl, out.options.serializes_values) {
+            if !found && key == sort {
+                if let Some(mut rows) = self.read_list(key, ttl, out.options.serializes_values) {
                     let mut index = 0;
                     while index < rows.len() && out.in_end(rank) {
                         let row = rows[index].alias();
@@ -443,20 +452,20 @@ impl RetractingState {
                         rank = rank.wrapping_add(1);
                     }
                     if rows.is_empty() {
-                        self.lists.remove(&key);
+                        self.lists.remove(key);
                     } else {
                         self.put_list(
-                            key,
+                            key.clone(),
                             rows,
                             if ttl.enabled() { ttl.now() } else { 0 },
                             out.options.serializes_values,
                         );
                     }
                 } else {
-                    counts.remove(&key);
+                    missing.push(key.clone());
                 }
             } else if found {
-                if let Some(rows) = self.read_list(&key, ttl, out.options.serializes_values) {
+                if let Some(rows) = self.read_list(key, ttl, out.options.serializes_values) {
                     for row in rows {
                         if !out.in_end(rank) {
                             break;
@@ -473,11 +482,14 @@ impl RetractingState {
                         rank = rank.wrapping_add(1);
                     }
                 } else {
-                    counts.remove(&key);
+                    missing.push(key.clone());
                 }
             } else {
-                rank = rank.wrapping_add(counts[&key]);
+                rank = rank.wrapping_add(count);
             }
+        }
+        for key in missing {
+            counts.remove(&key);
         }
         if out.in_end(rank) {
             if let Some(previous) = previous {
@@ -497,12 +509,13 @@ impl RetractingState {
     ) -> Result<bool, DataFusionError> {
         let mut next = 1i64;
         let mut found = false;
-        for key in counts.keys().cloned().collect::<Vec<_>>() {
+        let mut missing = Vec::new();
+        for (key, &count) in counts.iter() {
             if !out.in_end(next) {
                 break;
             }
-            if !found && key == *sort {
-                if let Some(mut rows) = self.read_list(&key, ttl, out.options.serializes_values) {
+            if !found && key == sort {
+                if let Some(mut rows) = self.read_list(key, ttl, out.options.serializes_values) {
                     let mut index = 0;
                     while index < rows.len() && out.in_end(next) {
                         let row = rows[index].alias();
@@ -520,25 +533,25 @@ impl RetractingState {
                         next = next.wrapping_add(1);
                     }
                     if rows.is_empty() {
-                        self.lists.remove(&key);
+                        self.lists.remove(key);
                     } else {
                         self.put_list(
-                            key,
+                            key.clone(),
                             rows,
                             if ttl.enabled() { ttl.now() } else { 0 },
                             out.options.serializes_values,
                         );
                     }
                 } else {
-                    counts.remove(&key);
+                    missing.push(key.clone());
                 }
             } else if found {
-                let last = next.wrapping_add(counts[&key]).wrapping_sub(1);
+                let last = next.wrapping_add(count).wrapping_sub(1);
                 if last < out.options.end {
                     next = last.wrapping_add(1);
                 } else {
                     let index = out.options.end.wrapping_sub(next) as i32 as usize;
-                    if let Some(rows) = self.read_list(&key, ttl, out.options.serializes_values) {
+                    if let Some(rows) = self.read_list(key, ttl, out.options.serializes_values) {
                         out.unranked(
                             rows.get(index)
                                 .ok_or_else(|| invalid("promotion count exceeds list"))?,
@@ -547,12 +560,15 @@ impl RetractingState {
                         );
                         break;
                     } else {
-                        counts.remove(&key);
+                        missing.push(key.clone());
                     }
                 }
             } else {
-                next = next.wrapping_add(counts[&key]);
+                next = next.wrapping_add(count);
             }
+        }
+        for key in missing {
+            counts.remove(&key);
         }
         Ok(found)
     }

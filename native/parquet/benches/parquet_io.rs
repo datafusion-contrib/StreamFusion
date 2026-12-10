@@ -1,9 +1,10 @@
-use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray, UInt32Array};
+use arrow::datatypes::{DataType, Field, Schema};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use std::sync::Arc;
 use streamfusion_benchmark_support::{header, measure, report, CountingAllocator};
 use streamfusion_bridge::timestamp::{timestamp_array, TimestampValue};
-use streamfusion_parquet::bench::{decode, encode, encode_with_int96};
+use streamfusion_parquet::bench::{decode, encode, encode_legacy_binary, encode_with_int96};
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 fn parquet(c: &mut Criterion) {
@@ -55,6 +56,55 @@ fn parquet(c: &mut Criterion) {
     }
     group.finish();
 }
+fn legacy_binary(c: &mut Criterion) {
+    let declared = Arc::new(Schema::new(vec![Field::new(
+        "bytes",
+        DataType::FixedSizeBinary(1),
+        true,
+    )]));
+    let mut group = c.benchmark_group("format/parquet/legacy_binary");
+    for rows in [16, 1024] {
+        for width in [8, 264, 4096] {
+            let bytes: Vec<u8> = (0..width).map(|i| (i * 37) as u8).collect();
+            let input = RecordBatch::try_from_iter([(
+                "bytes",
+                Arc::new(BinaryArray::from_iter((0..rows).map(|i| {
+                    (i % 7 != 0).then_some(&bytes[..if i % 11 == 0 { 0 } else { width - i % 7 }])
+                }))) as ArrayRef,
+            )])
+            .unwrap();
+            let selected: Vec<_> = (0..rows).step_by(2).collect();
+            for selection in [&[][..], selected.as_slice()] {
+                let label = format!("{rows}/bytes={width}/selected={}", !selection.is_empty());
+                let (encoded, allocations) =
+                    measure(|| encode_legacy_binary(&declared, &input, selection));
+                let decoded = decode(&encoded, rows);
+                let expected = if selection.is_empty() {
+                    input.column(0).clone()
+                } else {
+                    let indices =
+                        UInt32Array::from_iter_values(selection.iter().map(|&i| i as u32));
+                    arrow::compute::take(input.column(0), &indices, None).unwrap()
+                };
+                assert_eq!(decoded.len(), 1);
+                assert_eq!(decoded[0].column(0), &expected);
+                report(&label, input.columns(), &[], allocations);
+                group.throughput(Throughput::Elements(expected.len() as u64));
+                group.bench_function(BenchmarkId::from_parameter(label), |b| {
+                    b.iter(|| {
+                        std::hint::black_box(encode_legacy_binary(
+                            &declared,
+                            std::hint::black_box(&input),
+                            selection,
+                        ))
+                    })
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 fn int96(c: &mut Criterion) {
     header();
     let mut group = c.benchmark_group("format/parquet/int96");
@@ -203,5 +253,5 @@ fn canonical_int96(input: &RecordBatch) -> Vec<u8> {
     writer.close().unwrap();
     bytes
 }
-criterion_group!(benches, parquet, int96);
+criterion_group!(benches, parquet, legacy_binary, int96);
 criterion_main!(benches);

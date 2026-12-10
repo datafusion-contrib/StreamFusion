@@ -127,12 +127,16 @@ final class TextTimeFunctionTestInputs {
   }
 
   static TableEnvironment textRows(String... text) {
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setParallelism(1);
+    return textRowsIn(env, text);
+  }
+
+  static TableEnvironment textRowsIn(StreamExecutionEnvironment env, String[] text) {
     List<Row> rows = new ArrayList<>();
     for (int i = 0; i < text.length; i++) {
       rows.add(Row.of(i, text[i]));
     }
-    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    env.setParallelism(1);
     StreamTableEnvironment tables = StreamTableEnvironment.create(env);
     tables.createTemporaryView(
         "inputs",

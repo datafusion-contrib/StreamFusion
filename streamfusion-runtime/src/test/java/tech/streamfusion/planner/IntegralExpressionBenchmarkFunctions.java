@@ -6,8 +6,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Locale;
 import org.apache.calcite.rel.core.Project;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.api.internal.TableImpl;
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.GenericRowData;
@@ -16,11 +20,13 @@ import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory;
 import org.apache.flink.table.planner.operations.PlannerQueryOperation;
+import org.apache.flink.table.runtime.typeutils.ExternalTypeInfo;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.utils.LogicalTypeParser;
+import org.apache.flink.types.Row;
 import tech.streamfusion.operator.NativeUdf;
 
 /** Actual released SQL/encoder controls for prepared scalar expressions. */
@@ -55,7 +61,10 @@ public final class IntegralExpressionBenchmarkFunctions {
       throws Exception {
     Thread.currentThread().setContextClassLoader(IntegralExpressionBenchmarkFunctions.class.getClassLoader());
     type = element;
-    var table = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+    boolean javaStrings = "1".equals(System.getenv("SF_INTEGRAL_JAVA_STRINGS"));
+    var environment = javaStrings ? StreamExecutionEnvironment.getExecutionEnvironment() : null;
+    var table = javaStrings ? StreamTableEnvironment.create(environment)
+        : TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     boolean timestampInput = type.startsWith("TIMESTAMP_LTZ(") || epochMillisInput() || epochSecondsInput();
     if (timestampInput) table.getConfig().setLocalTimeZone(
         java.time.ZoneId.of(System.getProperty("sf.integral.zone", "UTC")));
@@ -67,9 +76,22 @@ public final class IntegralExpressionBenchmarkFunctions {
     if (!secondary.isEmpty() && !List.of("INT", "BIGINT", "VARCHAR(4096)").contains(secondary))
       throw new IllegalArgumentException("Unsupported secondary input " + secondary);
     String secondaryDeclaration = secondary + (nullable ? "" : " NOT NULL");
-    table.executeSql("CREATE TABLE inputs(v " + declaration
-        + (secondary.isEmpty() ? "" : ",n " + secondaryDeclaration)
-        + ") WITH ('connector'='datagen')");
+    if (javaStrings) {
+      if (!type.equals("VARCHAR(4096)") || !secondary.equals("INT") || binary)
+        throw new IllegalArgumentException("Java-string input requires VARCHAR(4096), INT and GenericRowData");
+      var text = DataTypes.VARCHAR(4096);
+      var integer = DataTypes.INT();
+      var sourceType = DataTypes.ROW(DataTypes.FIELD("v", nullable ? text : text.notNull()),
+          DataTypes.FIELD("n", nullable ? integer : integer.notNull()));
+      ((StreamTableEnvironment) table).createTemporaryView("inputs",
+          tech.streamfusion.compat.FlinkTestSources.fromData(environment,
+              List.of(Row.of("fixture", 0)), ExternalTypeInfo.<Row>of(sourceType)),
+          Schema.newBuilder().fromRowDataType(sourceType).build());
+    } else {
+      table.executeSql("CREATE TABLE inputs(v " + declaration
+          + (secondary.isEmpty() ? "" : ",n " + secondaryDeclaration)
+          + ") WITH ('connector'='datagen')");
+    }
     String expression = System.getProperty("sf.integral.expression", "ABS(v+CAST(1 AS $TYPE))")
         .replace("$TYPE", type);
     var query = ((TableImpl) table.sqlQuery("SELECT " + expression + " FROM inputs")).getQueryOperation();
@@ -159,8 +181,24 @@ public final class IntegralExpressionBenchmarkFunctions {
           + ": native=" + encoded.nativeFunctionCalls() + ", jvm=" + encoded.jvmFunctionCalls());
     binding = encoded.udfBinding();
     long[] constants = binding.bind(encoded.longs(), context);
+    int[] payload = encoded.payload().clone();
+    if (javaStrings) {
+      int caseKind = tech.streamfusion.planner.common.ExpressionKind.REPRESENTED_STRING_CASE.code();
+      int caseSelectKind = tech.streamfusion.planner.common.ExpressionKind.REPRESENTED_STRING_CASE_SELECT.code();
+      int[] offsets = {-1, -1};
+      int[] kinds = encoded.kinds();
+      for (int i = 0; i < kinds.length; i++) {
+        if (kinds[i] != caseKind && kinds[i] != caseSelectKind) continue;
+        int mode = payload[i] == -1 ? 1 : 0;
+        if (offsets[mode] == -1) {
+          offsets[mode] = constants.length;
+          constants = tech.streamfusion.operator.JdkCharacterTable.appendCaseMappings(constants, mode == 1);
+        }
+        payload[i] = offsets[mode];
+      }
+    }
     var program = new java.util.LinkedHashMap<String,Object>(Map.of(
-        "kinds", encoded.kinds(), "payload", encoded.payload(),
+        "kinds", encoded.kinds(), "payload", payload,
         "child_counts", encoded.childCounts(), "longs", constants,
         "doubles", encoded.doubles(), "strings", encoded.strings(),
         "boolean_output", booleanOutput, "string_output", stringOutput,

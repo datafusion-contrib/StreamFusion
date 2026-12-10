@@ -41,6 +41,7 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
   private final int[] keyTimestampPrecisions;
   private final long miniBatchSize;
   private boolean stockAppendDistinct;
+  private boolean stockMiniBatchOrder;
 
   private transient BufferAllocator allocator;
   private transient CDataDictionaryProvider dictionaries;
@@ -120,11 +121,16 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
           if (closing != 0) Native.closeLocalGroupAggregator(closing);
         });
     if (stockAppendDistinct) Native.configureLocalGroupStockAppendCanonical(handle);
+    if (stockMiniBatchOrder) Native.configureLocalGroupMiniBatchOrder(handle);
     if (auxiliaryColumns.length > 0) {
       Native.configureLocalGroupAggregateArguments(handle, auxiliaryColumns);
     }
     boundary = new MiniBatchBoundary(miniBatchSize);
     miniBatchMetrics = new MiniBatchMetrics(getMetricGroup(), true);
+  }
+
+  public void withStockMiniBatchOrder() {
+    stockMiniBatchOrder = true;
   }
 
   public NativeColumnarLocalGroupAggregateOperator withStockAppendDistinct() {

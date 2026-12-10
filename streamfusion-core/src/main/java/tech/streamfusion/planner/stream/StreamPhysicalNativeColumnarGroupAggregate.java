@@ -9,6 +9,8 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNode;
 import org.apache.flink.table.planner.plan.nodes.exec.InputProperty;
+import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalRel;
+import org.apache.flink.table.planner.plan.utils.ChangelogPlanUtils;
 import org.apache.flink.table.planner.utils.ShortcutUtils;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
@@ -36,6 +38,8 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
   // Per-operator TTL from a STATE_TTL hint on the host aggregate (-1 = no hint); the exec node
   // resolves it against table.exec.state.ttl at translate time, hint winning.
   private final long stateTtlHintMillis;
+  private Boolean stockMiniBatchAppendOnly;
+  private boolean mergesLocalPartials;
 
   public StreamPhysicalNativeColumnarGroupAggregate(
       RelOptCluster cluster,
@@ -128,9 +132,44 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
     return keyColumns.length;
   }
 
+  boolean supportsStockMiniBatchOrder() {
+    if (keyColumns.length == 0 || aggregateKinds.length == 0
+        || java.util.Arrays.stream(distinctViewColumns).anyMatch(column -> column >= 0)) return false;
+    for (int index = 0; index < aggregateKinds.length; index++) {
+      int kind = aggregateKinds[index];
+      if (mergesLocalPartials) {
+        if (kind != GroupAggregateKind.SUM || (countColumns[index] >= 0) != (recordCountColumn >= 0))
+          return false;
+      } else {
+        if (countColumns.length > index && countColumns[index] >= 0) return false;
+        if (kind == GroupAggregateKind.COUNT) continue;
+        if (kind != GroupAggregateKind.SUM && kind != GroupAggregateKind.SUM_ZERO) return false;
+      }
+      int type = valueTypes[index];
+      if (type != 0 && type != 2 && type != 4 && type != 5) return false;
+    }
+    return true;
+  }
+
+  boolean usesStockMiniBatchOrder() {
+    return stockMiniBatchAppendOnly != null;
+  }
+
+  StreamPhysicalNativeColumnarGroupAggregate withStockMiniBatchOrder() {
+    var copy = copy(getTraitSet(), getInputs());
+    copy.stockMiniBatchAppendOnly = mergesLocalPartials ? recordCountColumn < 0
+        : ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) getInput());
+    return copy;
+  }
+
+  StreamPhysicalNativeColumnarGroupAggregate withLocalPartials() {
+    mergesLocalPartials = true;
+    return this;
+  }
+
   @Override
-  public RelNode copy(RelTraitSet traitSet, List<RelNode> inputs) {
-    return new StreamPhysicalNativeColumnarGroupAggregate(
+  public StreamPhysicalNativeColumnarGroupAggregate copy(RelTraitSet traitSet, List<RelNode> inputs) {
+    var copy = new StreamPhysicalNativeColumnarGroupAggregate(
         getCluster(),
         traitSet,
         inputs.get(0),
@@ -145,6 +184,9 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
         recordCountColumn,
         generateUpdateBefore,
         stateTtlHintMillis);
+    copy.stockMiniBatchAppendOnly = stockMiniBatchAppendOnly;
+    copy.mergesLocalPartials = mergesLocalPartials;
+    return copy;
   }
 
   @Override
@@ -164,6 +206,7 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
         recordCountColumn,
         generateUpdateBefore,
         stateTtlHintMillis,
-        FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), keyColumns));
+        FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), keyColumns))
+        .withStockMiniBatchOrder(stockMiniBatchAppendOnly, mergesLocalPartials);
   }
 }

@@ -26,8 +26,11 @@ import tech.streamfusion.planner.ExpressionPlanning;
  */
 final class OverAggregateMatcher {
   private static final int LAG_KIND = 13;
-  // Bound the number of typed checkpoint columns per LAG. Larger offsets stay with Flink.
-  private static final int MAX_LAG_OFFSET = 64;
+  // Keep the released encoding and checkpoint columns for the original bounded LAGs.
+  private static final int MAX_INLINE_LAG_OFFSET = 64;
+  private static final int LAG_COLUMN_BITS = 15;
+  private static final int LAG_COLUMN_LIMIT = 1 << LAG_COLUMN_BITS;
+  private static final int EXTENDED_LAG_END = -(1 << (2 * LAG_COLUMN_BITS));
 
   private OverAggregateMatcher() {}
 
@@ -48,8 +51,11 @@ final class OverAggregateMatcher {
       if (call.getKind() != SqlKind.LAG) continue;
       if (frame.value().bounded()) return "OVER: native LAG requires the default unbounded frame";
       if (lagKind(window, over.getInput().getRowType(), call) == null) {
-        return "OVER: native LAG requires a literal offset from 0 to " + MAX_LAG_OFFSET
-            + " and a default with the same resolved type as its value";
+        return "OVER: native LAG requires an INT offset and a matching default; "
+            + call + " arguments " + call.getOperands().stream()
+                .map(operand -> operand.getType().getFullTypeString())
+                .collect(java.util.stream.Collectors.joining(", "))
+            + " result " + call.getType().getFullTypeString();
       }
     }
     if (!allWindowFunctions(group) && valueColumns(window, group, over.getInput().getRowType()) == null)
@@ -207,6 +213,7 @@ final class OverAggregateMatcher {
     if (kind == LAG_KIND) {
       return !distinct && (supportedValueType(type) || type == SqlTypeName.DECIMAL
           || type == SqlTypeName.BOOLEAN || type == SqlTypeName.DATE || type == SqlTypeName.TIME
+          || type == SqlTypeName.CHAR || type == SqlTypeName.VARCHAR
           || GroupAggregateMatcher.isTimestampType(type));
     }
     if (supportedValueType(type)) return true;
@@ -295,11 +302,11 @@ final class OverAggregateMatcher {
     List<RexNode> arguments = call.getOperands();
     if (arguments.size() == 1) return -2;
     if (arguments.size() < 2 || arguments.size() > 3) return null;
-    RexLiteral offset = windowLiteral(window, inputType, arguments.get(1));
-    if (offset == null || offset.isNull() || offset.getType().getSqlTypeName() != SqlTypeName.INTEGER)
-      return null;
-    int value = offset.getValueAs(Integer.class);
-    if (value < 0 || value > MAX_LAG_OFFSET) return null;
+    RexNode offsetArgument = arguments.get(1);
+    if (offsetArgument.getType().getSqlTypeName() != SqlTypeName.INTEGER) return null;
+    RexLiteral offset = windowLiteral(window, inputType, offsetArgument);
+    Integer value = offset == null || offset.isNull() ? null : offset.getValueAs(Integer.class);
+    if (offset != null && (value == null || value < 0 || value == Integer.MAX_VALUE)) return null;
     int defaultColumn = -1;
     if (arguments.size() == 3) {
       RexNode argument = arguments.get(2);
@@ -312,14 +319,27 @@ final class OverAggregateMatcher {
         RelDataType defaultType = defaultColumn < inputType.getFieldCount()
             ? inputType.getFieldList().get(defaultColumn).getType()
             : window.constants.get(defaultColumn - inputType.getFieldCount()).getType();
-        if (!SqlTypeUtil.equalSansNullability(
+        boolean matchingCharacter = SqlTypeFamily.CHARACTER.contains(defaultType)
+            && SqlTypeFamily.CHARACTER.contains(call.getType());
+        if (!matchingCharacter && !SqlTypeUtil.equalSansNullability(
             window.getCluster().getTypeFactory(), call.getType(), defaultType)) return null;
-        if (!call.getType().isNullable() && arguments.get(0).getType().isNullable()) return null;
+        // Released Flink can infer NOT NULL from the default even though a history value
+        // is NULL. The stock projection and sink must retain their handling of that case.
+        if (!call.getType().isNullable()
+            && arguments.get(0).getType().isNullable()) return null;
       }
     }
-    // Keep nonnegative codes unchanged. Negative codes encode the offset plus the default column.
-    long kind = -1L - value - (defaultColumn + 1L) * (MAX_LAG_OFFSET + 1);
-    return kind >= Integer.MIN_VALUE ? (int) kind : null;
+    if (value != null && value <= MAX_INLINE_LAG_OFFSET) {
+      long kind = -1L - value - (defaultColumn + 1L) * (MAX_INLINE_LAG_OFFSET + 1);
+      return kind >= EXTENDED_LAG_END ? (int) kind : null;
+    }
+    if (!(offsetArgument instanceof RexInputRef) || defaultColumn + 1 >= LAG_COLUMN_LIMIT)
+      return null;
+    int offsetColumn = ((RexInputRef) offsetArgument).getIndex();
+    if (offsetColumn < 0 || offsetColumn >= LAG_COLUMN_LIMIT
+        || offsetColumn >= inputType.getFieldCount() + window.constants.size()) return null;
+    // Reserve the lowest quarter of the signed i32 space for two 15-bit column indices.
+    return Integer.MIN_VALUE + (offsetColumn << LAG_COLUMN_BITS) + (defaultColumn + 1);
   }
 
   private static RexLiteral windowLiteral(Window window, RelDataType inputType, RexNode argument) {

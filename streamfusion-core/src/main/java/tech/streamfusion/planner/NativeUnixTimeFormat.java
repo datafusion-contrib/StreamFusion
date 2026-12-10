@@ -2,7 +2,9 @@ package tech.streamfusion.planner;
 
 import java.text.DecimalFormat;
 import java.text.SimpleDateFormat;
+import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.TimeZone;
 import java.util.TreeSet;
 
@@ -11,6 +13,12 @@ final class NativeUnixTimeFormat {
   private static final long JDK_HISTORY_START = -2208988800000L; // 1900-01-01 UTC
   private static final long JDK_HISTORY_END = 2145916799000L; // 2037-12-31 23:59:59 UTC
   private static final long JDK_FINAL_STANDARD_YEAR = 2114380800000L; // 2037-01-01
+  private static final int FIRST_CYCLE_YEAR = 2400;
+  private static final long CYCLE_START = yearStart(FIRST_CYCLE_YEAR);
+  private static final long CYCLE_END = yearStart(FIRST_CYCLE_YEAR + 400);
+  private static final long CYCLE_LENGTH = CYCLE_END - CYCLE_START;
+  private static final long DAY_MILLIS = 86_400_000L;
+  private static final long TAIL_START = Long.MAX_VALUE - 3 * 366 * DAY_MILLIS;
 
   private NativeUnixTimeFormat() {}
 
@@ -42,6 +50,12 @@ final class NativeUnixTimeFormat {
         || ((DecimalFormat) numbersCandidate).getDecimalFormatSymbols().getZeroDigit() != '0')
       return null;
 
+    String offsets = encodeOffsets(zoneId);
+    return offsets == null ? null : offsets + "|" + pattern;
+  }
+
+  static String encodeOffsets(String zoneId) {
+    if (zoneId == null) return null;
     // Use the same ZoneId -> TimeZone conversion and serialized zone ID as Flink code generation.
     var zone = TimeZone.getTimeZone(TimeZone.getTimeZone(ZoneId.of(zoneId)).getID());
     var rules = ZoneId.of(zoneId).getRules();
@@ -72,7 +86,92 @@ final class NativeUnixTimeFormat {
       }
       boundaries.add(end);
     }
-    int offset = zone.getOffset(Long.MIN_VALUE);
+    return encodeHistory(zone, boundaries, Long.MIN_VALUE);
+  }
+
+  static String encodeCalendarOffsets(String zoneId) {
+    String finite = encodeOffsets(zoneId);
+    if (finite != null || zoneId == null) return finite;
+
+    var id = ZoneId.of(zoneId);
+    var zone = TimeZone.getTimeZone(TimeZone.getTimeZone(id).getID());
+    if (!zone.getClass().getName().equals("sun.util.calendar.ZoneInfo")) return null;
+    var rules = id.getRules();
+    var annualRules = rules.getTransitionRules();
+    var explicit = rules.getTransitions();
+    if (annualRules.isEmpty() || explicit.isEmpty() || !hasStableCalendarOffsets(zone)) return null;
+
+    var boundaries = new TreeSet<Long>();
+    boundaries.add(JDK_HISTORY_START);
+    for (var transition : explicit) {
+      long millis = transition.getInstant().toEpochMilli();
+      if (millis >= JDK_HISTORY_START) boundaries.add(millis);
+    }
+    if (boundaries.last() >= CYCLE_START) return null;
+    boundaries.addAll(scanTransitions(zone, JDK_HISTORY_START, CYCLE_END - 1));
+
+    // Legacy TimeZone can use different transition instants from ZoneRules. Take the repeating
+    // offsets from the same API as Flink, and verify that a second Gregorian cycle repeats them.
+    var next = scanTransitions(zone, CYCLE_END, CYCLE_END + CYCLE_LENGTH - 1);
+    if (zone.getOffset(CYCLE_START) != zone.getOffset(CYCLE_END)
+        || !boundaries.tailSet(CYCLE_START, false).equals(next.stream()
+            .map(at -> at - CYCLE_LENGTH)
+            .collect(java.util.stream.Collectors.toCollection(TreeSet::new)))) return null;
+    for (long at : next) {
+      if (zone.getOffset(at) != zone.getOffset(at - CYCLE_LENGTH)) return null;
+    }
+
+    // The legacy JDK computes the final partial year with signed Java longs. Its offset can
+    // differ near Long.MAX_VALUE even though ordinary future dates repeat the cycle.
+    String history = encodeHistory(zone, boundaries, Long.MIN_VALUE);
+    // A probe near signed-long overflow can leave SimpleTimeZone's cache outside its usual
+    // calendar range. Use a fresh legacy zone for the extreme tail.
+    var tailZone = (TimeZone) zone.clone();
+    var tail = scanTransitions(tailZone, TAIL_START, Long.MAX_VALUE);
+    return history + "~" + CYCLE_START + ":" + CYCLE_LENGTH
+        + "~" + TAIL_START + ":" + encodeHistory(tailZone, tail, TAIL_START);
+  }
+
+  private static boolean hasStableCalendarOffsets(TimeZone zone) {
+    var extremeFirst = (TimeZone) zone.clone();
+    extremeFirst.getOffset(Long.MAX_VALUE);
+    // Some legacy rules leave a stale DST cache after an extreme timestamp. A timestamp's
+    // offset then depends on earlier rows, so it cannot use a stateless offset table.
+    for (long at = CYCLE_START; at < CYCLE_START + 366 * DAY_MILLIS; at += DAY_MILLIS) {
+      if (zone.getOffset(at) != extremeFirst.getOffset(at)) return false;
+    }
+    return true;
+  }
+
+  private static TreeSet<Long> scanTransitions(TimeZone zone, long start, long end) {
+    var transitions = new TreeSet<Long>();
+    int offset = zone.getOffset(start);
+    long previous = start;
+    while (previous < end) {
+      long current = previous + Math.min(DAY_MILLIS, end - previous);
+      int next = zone.getOffset(current);
+      if (next != offset) {
+        long low = previous;
+        long high = current;
+        while (high - low > 1) {
+          long middle = low + (high - low) / 2;
+          if (zone.getOffset(middle) == offset) low = middle;
+          else high = middle;
+        }
+        transitions.add(high);
+        offset = next;
+      }
+      previous = current;
+    }
+    return transitions;
+  }
+
+  private static long yearStart(int year) {
+    return LocalDate.of(year, 1, 1).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli();
+  }
+
+  private static String encodeHistory(TimeZone zone, TreeSet<Long> boundaries, long start) {
+    int offset = zone.getOffset(start);
     var encoded = new StringBuilder().append(offset);
     for (long millis : boundaries) {
       int nextOffset = zone.getOffset(millis);
@@ -81,6 +180,6 @@ final class NativeUnixTimeFormat {
         offset = nextOffset;
       }
     }
-    return encoded.append('|').append(pattern).toString();
+    return encoded.toString();
   }
 }

@@ -1,5 +1,6 @@
 package tech.streamfusion;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Locale;
 import org.apache.flink.api.common.typeinfo.Types;
@@ -19,6 +20,7 @@ class UpdatingLimitBenchmark {
   private static final long OFFSET = Long.getLong("limit.offset", 0L);
   private static final boolean RETRACT = Boolean.getBoolean("limit.retract");
   private static final long KEYS = Long.getLong("limit.keys", 4096L);
+  private static final long MINI_BATCH_ROWS = Long.getLong("limit.miniBatchRows", 0L);
   private static final String SQL = "INSERT INTO sink SELECT k, "
       + (RETRACT ? "SUM(v)" : "COUNT(*)") + " AS n FROM src "
       + "GROUP BY k ORDER BY n DESC, k ASC LIMIT 100 OFFSET " + OFFSET;
@@ -30,16 +32,25 @@ class UpdatingLimitBenchmark {
         || !plan.contains("ArrowToRowData")) {
       throw new IllegalStateException("Expected native group aggregation and rank and both transposes: " + plan);
     }
-    double[][] times = new double[2][RUNS];
+    int engines = MINI_BATCH_ROWS > 0 && OFFSET > 0 ? 3 : 2;
+    double[][] times = new double[engines][RUNS];
     for (int trial = 0; trial < WARMUP + RUNS; trial++) {
-      for (int turn = 0; turn < 2; turn++) {
-        int engine = (trial + turn) % 2;
+      for (int turn = 0; turn < engines; turn++) {
+        int engine = (trial + turn) % engines;
         var table = environment();
-        var scan = engine == 1 ? NativePlanner.install(table) : null;
+        if (engine == 2) {
+          table.getConfig().set("streamfusion.operator.topN.enabled", "false");
+          table.getConfig().set("streamfusion.operator.limit.enabled", "false");
+        }
+        var scan = engine == 0 ? null : NativePlanner.install(table);
+        String trialPlan = table.explainSql(SQL);
+        if (trialPlan.contains("NativeColumnarTopN") != (engine == 1))
+          throw new IllegalStateException(trialPlan);
         long start = System.nanoTime();
         table.executeSql(SQL).await();
         double seconds = (System.nanoTime() - start) / 1e9;
-        if (scan != null && scan.substitutions() == 0) throw new IllegalStateException(scan.explainSummary());
+        if (engine == 1 && scan.substitutions() == 0)
+          throw new IllegalStateException(scan.explainSummary());
         if (trial >= WARMUP) times[engine][trial - WARMUP] = seconds;
       }
     }
@@ -48,6 +59,9 @@ class UpdatingLimitBenchmark {
     System.out.printf(Locale.ROOT,
         "[updating-limit] rows=%d keys=%d retract=%s offset=%d Flink=%.6fs Native=%.6fs ratio=%.3fx host_trials=%s native_trials=%s%n",
         ROWS, KEYS, RETRACT, OFFSET, host, nativeTime, host / nativeTime, Arrays.toString(times[0]), Arrays.toString(times[1]));
+    if (engines == 3) System.out.printf(Locale.ROOT,
+        "[updating-limit-previous] batch_rows=%d median=%.6fs trials=%s%n",
+        MINI_BATCH_ROWS, median(times[2]), Arrays.toString(times[2]));
   }
 
   private static double median(double[] values) {
@@ -60,6 +74,13 @@ class UpdatingLimitBenchmark {
     var env = StreamExecutionEnvironment.getExecutionEnvironment();
     env.setParallelism(1);
     var table = StreamTableEnvironment.create(env);
+    if (MINI_BATCH_ROWS > 0) {
+      table.getConfig().set("table.optimizer.agg-phase-strategy", "ONE_PHASE");
+      table.getConfig().set("table.exec.mini-batch.enabled", "true");
+      table.getConfig().set("table.exec.mini-batch.allow-latency",
+          Duration.ofMillis(System.currentTimeMillis()).plusDays(1).toMillis() + " ms");
+      table.getConfig().set("table.exec.mini-batch.size", Long.toString(MINI_BATCH_ROWS));
+    }
     if (RETRACT) {
       table.createTemporaryView("src", env.fromSequence(0, ROWS - 1)
           .map(i -> Row.of(i % KEYS, (i / KEYS) % 2 == 0 ? 1L : -1L))

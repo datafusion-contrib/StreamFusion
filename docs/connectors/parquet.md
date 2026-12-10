@@ -76,6 +76,31 @@ including the legacy `MAP_KEY_VALUE` annotation on each repeated `key_value` gro
 decimals, times, and timestamps use the same host-compatible leaf encoding as top-level columns.
 `BINARY(n)` Arrow buffers are converted to Parquet `BYTE_ARRAY`, matching Flink and Paimon
 rather than Parquet fixed-length byte arrays; nulls, nested fields and sliced batches are preserved.
+For top-level legacy binary casts and Flink 1.18 `ENCODE`, the native writer imports the
+actual variable-width Arrow field and writes its full bytes to the same Parquet `BYTE_ARRAY`.
+The `parquet_io` release fixture verifies complete and selected writes at 16 and 1,024 rows,
+with actual widths up to 4,096 bytes and a mixture of NULL and empty values.
+The prepared writer comparison on Flink 2.2.1 and Temurin 17 starts with matching RowData
+and Arrow data. It writes 64 batches of 1,024 rows to the same Java memory stream, with Snappy,
+NULLs and varying actual widths. Native timing starts in Rust after Arrow preparation and includes
+the JNI output drain and footer. Four warmups and nine alternating trials gave the following medians.
+
+| Maximum bytes | Stock elapsed (ms) | Native elapsed (ms) | Native range (ms) |
+| --- | ---: | ---: | ---: |
+| 8 | 5.84 | 1.57 | 1.54–1.60 |
+| 264 | 13.73 | 2.18 | 2.13–2.21 |
+| 1,024 | 39.40 | 4.02 | 3.95–4.10 |
+
+Use the `legacy_binary_write` release example with the Flink benchmark classpath in
+`SF_NATIVE_BENCH_CLASSPATH` and arguments `1024 <maximum bytes> 64`.
+
+The row-source filesystem benchmark at 200,000 rows gave stock/native median elapsed times
+of 0.227/0.243 s with 264-character input spans and 0.400/0.463 s with 1,024-character spans.
+Five trials per engine retain the cast, the input transpose, file encoding and Flink's commit.
+These remain slower complete jobs at both widths. The preceding planner used the stock writer
+for these schemas. Use `-Pbench,benchmarks -Dtest=LegacyBinaryParquetBenchmark` with
+`SF_BENCHMARK=true` to reproduce.
+
 The partitioned SQL parity test compares stock and native footer schemas and rows with MAP columns.
 
 Partition grouping can produce Arrow slices starting at any row. Before exporting them to

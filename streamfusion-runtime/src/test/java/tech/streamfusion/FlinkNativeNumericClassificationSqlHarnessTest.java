@@ -23,7 +23,7 @@ class FlinkNativeNumericClassificationSqlHarnessTest {
   static java.util.stream.Stream<Arguments> functionsAndTypes() {
     return java.util.stream.Stream.of("IS_ALPHA", "IS_DIGIT", "IS_DECIMAL").flatMap(function ->
         java.util.stream.Stream.of("TINYINT", "SMALLINT", "INT", "BIGINT", "DECIMAL(18,0)",
-            "DECIMAL(18,2)", "DECIMAL(38,18)", "DECIMAL(38,38)")
+            "DECIMAL(18,2)", "DECIMAL(38,18)", "DECIMAL(38,38)", "FLOAT", "DOUBLE")
             .map(type -> Arguments.of(function, type)));
   }
 
@@ -41,7 +41,9 @@ class FlinkNativeNumericClassificationSqlHarnessTest {
           + ",IS_ALPHA(CAST(1 AS " + declaration + ")),NOT IS_ALPHA(v)"
           + ",CASE WHEN id>=0 THEN IS_ALPHA(v) ELSE TRUE END FROM src";
       sql = sql.replace("IS_ALPHA", function);
-      boolean expected = !function.equals("IS_ALPHA") && !declaration.startsWith("DECIMAL");
+      boolean floating = declaration.equals("FLOAT") || declaration.equals("DOUBLE");
+      boolean expected = floating ? function.equals("IS_DECIMAL")
+          : !function.equals("IS_ALPHA") && !declaration.startsWith("DECIMAL");
       for (boolean nativeEnabled : new boolean[] {false, true}) {
         try (var metrics = new RecoveryExecutionMetrics()) {
           var env = metrics.environment(new org.apache.flink.configuration.Configuration(), 1, 0);
@@ -118,6 +120,8 @@ class FlinkNativeNumericClassificationSqlHarnessTest {
       case "SMALLINT": return SMALLINT();
       case "INT": return INT();
       case "BIGINT": return BIGINT();
+      case "FLOAT": return FLOAT();
+      case "DOUBLE": return DOUBLE();
       case "DECIMAL(18,0)": return DECIMAL(18, 0);
       case "DECIMAL(18,2)": return DECIMAL(18, 2);
       case "DECIMAL(38,18)": return DECIMAL(38, 18);
@@ -134,6 +138,8 @@ class FlinkNativeNumericClassificationSqlHarnessTest {
       case "SMALLINT": return (short) number;
       case "INT": return (int) number;
       case "BIGINT": return number;
+      case "FLOAT": return (float) floatingValue(id);
+      case "DOUBLE": return floatingValue(id);
       default:
         int precision = declaration.startsWith("DECIMAL(18") ? 18 : 38;
         int scale = declaration.endsWith(",0)") ? 0 : declaration.endsWith(",2)") ? 2
@@ -142,6 +148,16 @@ class FlinkNativeNumericClassificationSqlHarnessTest {
             : id % 17 == 1 ? BigInteger.TEN.pow(precision).negate().add(BigInteger.ONE)
             : BigInteger.valueOf(number);
         return new BigDecimal(unscaled, scale);
+    }
+  }
+
+  private static double floatingValue(int id) {
+    switch (id % 17) {
+      case 0: return Double.NaN;
+      case 1: return Double.NEGATIVE_INFINITY;
+      case 2: return Double.POSITIVE_INFINITY;
+      case 3: return -0.0;
+      default: return (id - 2500) * 0.125;
     }
   }
 }

@@ -37,6 +37,8 @@ public class NativeColumnarGroupAggregateOperator extends AbstractNativeStateful
   private final boolean miniBatch;
   private final long miniBatchSize;
   private final long stateTtlMillis;
+  private Boolean stockMiniBatchAppendOnly;
+  private boolean stockMergePartials;
 
   private transient MiniBatchBoundary boundary;
   private transient MiniBatchMetrics miniBatchMetrics;
@@ -70,6 +72,31 @@ public class NativeColumnarGroupAggregateOperator extends AbstractNativeStateful
     this.miniBatch = miniBatch;
     this.miniBatchSize = miniBatchSize;
     this.stateTtlMillis = stateTtlMillis;
+  }
+
+  public NativeColumnarGroupAggregateOperator withStockMiniBatchOrder(
+      Boolean appendOnly, boolean mergePartials) {
+    stockMiniBatchAppendOnly = appendOnly;
+    stockMergePartials = mergePartials;
+    return this;
+  }
+
+  @Override
+  protected void configureStateHandle() {
+    configureGroupHandle(handle, directRocksDBState());
+  }
+
+  @Override
+  protected void configureCapturedHandle(long target, boolean persistent) {
+    configureGroupHandle(target, persistent);
+  }
+
+  private void configureGroupHandle(long target, boolean persistent) {
+    if (stockMiniBatchAppendOnly != null) {
+      if (stockMergePartials) Native.configureGroupTypedGlobalCanonical(target, persistent);
+      Native.configureGroupTypedCanonical(
+          target, persistent, aggregateKinds, stockMiniBatchAppendOnly);
+    }
   }
 
   @Override

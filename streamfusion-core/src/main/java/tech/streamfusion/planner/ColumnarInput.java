@@ -8,6 +8,11 @@ package tech.streamfusion.planner;
  * consumer expects.
  */
 public interface ColumnarInput {
+  /** Whether a BINARY field can carry its actual byte length in Arrow Binary. */
+  default boolean acceptsVariableWidthBinary() {
+    return false;
+  }
+
   /** Whether this consumer accepts represented collection layouts on its verified inputs. */
   default boolean acceptsCollectionRepresentation() {
     return false;

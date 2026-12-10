@@ -423,22 +423,15 @@ final class NumericExpressionSemantics {
     return call.getOperands().size() == 1 && isCharacter(call.getOperands().get(0));
   }
 
-  static boolean nativeFloatingIsDecimal(RexCall call) {
-    return call.getOperands().size() == 1
-        && (call.getOperands().get(0) instanceof RexInputRef
-            || call.getOperands().get(0) instanceof RexLiteral)
-        && SqlTypeFamily.APPROXIMATE_NUMERIC.contains(call.getOperands().get(0).getType());
-  }
-
   static boolean nativeNumericClassification(RexCall call) {
     if (call.getOperands().size() != 1) return false;
     RexNode operand = call.getOperands().get(0);
-    return (SqlTypeFamily.INTEGER.contains(operand.getType())
-            || operand.getType().getSqlTypeName() == SqlTypeName.DECIMAL)
-        && (operand instanceof RexInputRef
-            || operand instanceof RexLiteral
-            || SqlTypeFamily.INTEGER.contains(operand.getType())
-                && nativeIntegralRoundingOperand(operand));
+    boolean integer = SqlTypeFamily.INTEGER.contains(operand.getType());
+    if (operand instanceof RexInputRef || operand instanceof RexLiteral) {
+      return integer || operand.getType().getSqlTypeName() == SqlTypeName.DECIMAL
+          || SqlTypeFamily.APPROXIMATE_NUMERIC.contains(operand.getType());
+    }
+    return integer && nativeIntegralRoundingOperand(operand);
   }
 
   static boolean nativeIntegralRoundPosition(RexCall call) {

@@ -76,6 +76,13 @@ class OverBasicValuesBenchmark {
     if (!distinctCount && !countOnly && type.equals("decimal")) reductions += ", SUM(v) OVER w, AVG(v) OVER w";
     if (Boolean.getBoolean("over.values.distinctReductions"))
       reductions = "SUM(DISTINCT v) OVER w, AVG(DISTINCT v) OVER w, COUNT(DISTINCT v) OVER w";
+    Integer lagOffset = Integer.getInteger("over.values.lagOffset");
+    if (lagOffset != null) {
+      if (lagOffset < 0 || frame != 0)
+        throw new IllegalArgumentException("LAG requires a nonnegative offset and default frame");
+      reductions = "LAG(v, " + lagOffset + ") OVER w";
+      bounds = "";
+    }
     String query =
         "SELECT k, "
             + reductions

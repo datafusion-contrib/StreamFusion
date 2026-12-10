@@ -14,7 +14,7 @@ pub(crate) mod binary_cast;
 mod binary_character;
 pub(crate) mod binary_elt;
 pub(crate) mod calendar;
-mod calendar_round;
+pub(crate) mod calendar_round;
 pub(crate) mod certified;
 pub(crate) mod clock;
 pub(crate) mod decimal;

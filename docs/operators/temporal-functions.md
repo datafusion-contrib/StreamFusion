@@ -28,7 +28,7 @@ alone makes every query faster.
 |---|---|
 | `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, `LOCALTIMESTAMP`, `NOW()`, `CURRENT_ROW_TIMESTAMP()` | Rust clock functions; sampled during each batch evaluation, using the session zone for local fields. These nondeterministic functions are admitted by default. |
 | `PROCTIME()`, internal `PROCTIME_MATERIALIZE` | Direct native calls and verified simple COALESCE selections use the Rust execution-time clock. Inside Flink-generated scalar or complete-Calc expressions, materialization reads the owning task's live processing-time service, bound at open and cleared at close. CASE/COALESCE input branches preserve their timestamp precision; materialized values follow Flink's millisecond clock and declared casts. See [generated processing time](calc-filter.md#generated-processing-time). |
-| `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAYOFYEAR`, `DAYOFMONTH`, `DAYOFWEEK`, `HOUR`, `MINUTE`, `SECOND` | All forms Flink accepts for DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ and intervals. DATE/plain-TIMESTAMP calendar fields and HOUR/MINUTE/SECOND over DATE, plain TIMESTAMP and TIME execute in Rust, preserving Java signed arithmetic. Direct LTZ extraction uses the planning JDK's serialized fixed/finite offset history; recurring-DST zones retain Flink. Interval fields and unverified wrappers remain generated. |
+| `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAYOFYEAR`, `DAYOFMONTH`, `DAYOFWEEK`, `HOUR`, `MINUTE`, `SECOND` | All forms Flink accepts for DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ and intervals. DATE/plain-TIMESTAMP calendar fields and HOUR/MINUTE/SECOND over DATE, plain TIMESTAMP and TIME execute in Rust, preserving Java signed arithmetic. LTZ extraction uses the planning JDK's offset history for fixed, historical and verified recurring zones. Interval fields and unverified wrappers remain generated. |
 | `TO_DATE(text)`, `TO_DATE(text, format)` | The one-argument parser stays in Rust; formatted parsing uses Flink. Dynamic formats, NULL behavior and invalid-input failures follow Flink. |
 | `TO_TIMESTAMP(text[, format])` | Flink parsing, including dynamic formats and full-range timestamp results. |
 | `TO_TIMESTAMP_LTZ` | Direct/literal integer epoch seconds or milliseconds with literal precision 0 or 3 execute in Rust. Ordinary Calc also admits verified CASE precision trees whose results are 0, 3 or NULL. TINYINT/SMALLINT/INT widen losslessly to BIGINT first. Verified integer arithmetic, widening and rounding trees also execute in Rust; widening happens after the computed integer result. Direct/literal DECIMAL epochs and verified alternating ABS/negation and same-scale-widening producers with literal precision 0/3 also execute in Rust in ordinary Calc, with the distinct released DECIMAL truncation/wrap contract below. Unverified precision/epoch producers, other numeric signatures and string/format/explicit-zone overloads retain Flink evaluation. On Flink 2.2, omitted numeric precision uses the same verified integer/DECIMAL producer proofs with default precision 3. Flink 1.18 rejects this single-argument signature. Existing UNNEST coverage is unchanged. Released Flink validates explicit numeric precision (0 or 3). |
@@ -36,7 +36,7 @@ alone makes every query faster.
 | `FROM_UNIXTIME` | Constant numeric formats in fixed-offset zones execute in Rust; other forms retain Flink's evaluator. See the exact subset below. |
 | `UNIX_TIMESTAMP()` | Rust current Unix-seconds clock. |
 | `TIMESTAMPADD`, `TIMESTAMPDIFF` | Planner rewrites can use native interval arithmetic and comparisons. Verified runtime MONTH/DAY addition, MONTH difference and LTZ SECOND difference have no generated children; other rewrites retain their existing expression admission. Month-end and precision rules follow Flink. |
-| `FLOOR(timepoint TO unit)`, `CEIL`, `CEILING` | DATE/plain-TIMESTAMP MONTH/YEAR and plain TIMESTAMP DAY/HOUR/MINUTE/SECOND/MILLISECOND use Rust kernels. Direct/literal LTZ FLOOR/CEIL to MONTH/YEAR also uses the existing kernel in fixed zero-offset zones. In the same zones, direct/literal LTZ FLOOR/CEIL uses Rust for DAY/HOUR on both releases and MINUTE/SECOND/MILLISECOND on 2.2; direct LTZ CEIL has its own remainder/overflow kernel. FLOOR/CEIL also accept the verified total integer and DECIMAL epoch producers described below. Released 1.18 cannot compile those three sub-hour LTZ forms; its failure stays intact. Nonzero/regional zones, other computed inputs and other units retain their existing routes. Numeric FLOOR/CEIL admission is unchanged. |
+| `FLOOR(timepoint TO unit)`, `CEIL`, `CEILING` | DATE/plain-TIMESTAMP MONTH/YEAR and plain TIMESTAMP DAY/HOUR/MINUTE/SECOND/MILLISECOND use Rust kernels. LTZ rounding admits DAY through MILLENNIUM for the released units listed below, along with MINUTE/SECOND/MILLISECOND on 2.2. Fixed and verified regional zones use the planning JDK's offset at the input instant. The faster zero-offset paths remain specialized. Released 1.18 retains its code-generation failure for the three sub-hour LTZ units. |
 | Temporal `CAST`, date/time/timestamp/interval literals, interval arithmetic, temporal comparisons, `OVERLAPS` | Timestamp +/- day-time/year-month intervals, DATE +/- month intervals and verified day literals, and TIME +/- day-time intervals execute in Rust. Timestamp results preserve nanoseconds. Matching temporal GREATEST/LEAST operands use native null-propagating comparisons. OVERLAPS can rewrite to native comparisons, including the verified runtime plain-timestamp/day-time-interval form. Other casts, comparisons and interval computations retain their existing expression admission. |
 | `CURRENT_WATERMARK(time_attribute)` | Calc projections and predicates read the last watermark received by that operator; NULL before its first watermark. Join/UNNEST residuals without a Calc watermark context fall back. |
 | `SOURCE_WATERMARK()` | Source declaration, not a scalar calculation. Existing DataStream/source watermarks are forwarded into the native pipeline. Native connector scan admission is unchanged. |
@@ -191,8 +191,8 @@ epoch kernel. This retains narrow and signed-long overflow, rounding NULLs and t
 released epoch bounds. For example, an overflowing INT addition must wrap as an INT
 before conversion; it must not become a wider addition. Existing millisecond/second
 kernels retain their parent validity, range checks and timestamp schema. Session zones
-do not affect the numeric conversion; a recurring-DST extraction consumer may still
-require generated evaluation independently of this epoch conversion.
+do not affect the numeric conversion. LTZ extraction applies the session offset after
+that conversion.
 
 Epoch conversion itself reuses the existing kernels and verified integer proof without
 a new switch, JNI bridge or transport. The
@@ -239,9 +239,8 @@ does not qualify. Released Flink adds/subtracts no offset in these zones and use
 Julian-date arithmetic, including signed millisecond division, int overflow and the Gregorian
 cutover. Output fractions are zero and the declared SQL precision is retained.
 
-Computed inputs outside the verified integer and DECIMAL FLOOR/CEIL epoch subsets below
-and nonzero/regional zones keep their existing paths; fixed-unit
-rounding has the separate verified subsets below.
+Other LTZ rounding uses the shared zone-aware path below. Fixed-unit zero-offset rounding
+has its own specialized kernels.
 In particular, fixed-unit LTZ CEIL has different submillisecond/overflow behavior from plain
 TIMESTAMP CEIL, so the plain kernel is not a blanket replacement. Calendar admission adds
 no new native kernel, JNI bridge or switch. The separate
@@ -266,8 +265,8 @@ adds no new SQL kernel, JNI contract or transport. Fixed widths above one millis
 the internal millisecond buffer with Arrow unary and reuse the parent's sliced validity;
 result fractions are zero. Other fixed-width paths use capacity-sized timestamp component
 buffers instead of collecting and splitting a temporary vector. Arithmetic and validity
-semantics are unchanged. Computed operands outside the verified integer/DECIMAL FLOOR/CEIL epoch subsets below and
-nonzero/regional zones retain their preceding routes. LTZ CEIL ignores fractional nanos
+semantics are unchanged. Other supported LTZ operands use the zone-aware path below.
+LTZ CEIL ignores fractional nanos
 and uses different overflow arithmetic from plain TIMESTAMP CEIL; its separate kernel
 below preserves those rules.
 The [fixed-unit FLOOR qualification](../benchmarks/scalar-functions.md#utc-ltz-fixed-unit-floor)
@@ -318,9 +317,9 @@ remaining paths use the capacity-sized timestamp builder, avoiding a temporary v
 and repeated result-buffer growth. The arithmetic, JNI boundary,
 timestamp transport and configuration remain unchanged.
 
-Nonzero/regional zones, arbitrary or invalid precision, narrowing,
-division/remainder, unknown/stateful producers and other computed timestamp expressions
-retain their preceding routes. Lazy failing branches and empty batches keep their
+The epoch conversion retains its separate admission checks for arbitrary or invalid precision,
+narrowing, division/remainder and unknown or stateful producers. The zone-aware rounding path
+also accepts the admitted epoch outputs. Lazy failing branches and empty batches keep their
 existing semantics. The [qualification](../benchmarks/scalar-functions.md#utc-floor-over-integer-epochs)
 records stock/actual-previous/native results and conversion-inclusive complete jobs.
 
@@ -377,9 +376,8 @@ so both released CEIL formulas produce the same result on every admitted non-NUL
 The native epoch kernel checks the original seconds/milliseconds before conversion.
 
 This proof does not apply to general LTZ columns/literals, whose fractional and full-long
-overflow rules still require the dedicated signed-remainder kernel. Unknown producers,
-other precision/units and nonzero/regional zones retain their preceding routes. UNNEST
-admission is unchanged. Native timestamps retain declared precision, parent validity and
+overflow rules use the dedicated signed-remainder kernel. Precision and producer admission
+for epoch conversion remain separate. UNNEST admission is unchanged. Native timestamps retain declared precision, parent validity and
 zero result fractions, including a rounded result beyond the epoch parser's input bounds.
 Profiling the first candidate found per-row timestamp/validity rebuilding slower than
 stock on one prepared bulk control. Fixed component widths above one millisecond now
@@ -423,7 +421,8 @@ marshalling an intermediate timestamp. Calendar arithmetic, fractions, NULLs, in
 and DST rules follow the running Flink/JDK implementation.
 
 The existing `DATE_FORMAT` and `EXTRACT` `allowIncompatible` options still select their limited
-Rust LTZ fast paths. Dynamic formats, recurring-DST LTZ extraction and unverified units retain Flink even with those options.
+Rust LTZ fast paths when the exact kernels cannot be used. Dynamic patterns and unverified
+units retain their function-specific Flink paths.
 
 TIME columns use Arrow millisecond storage even for a declared `TIME(0)`, because Flink's internal
 TIME values can retain milliseconds. This prevents precision loss during expression evaluation.
@@ -460,14 +459,20 @@ These changes expand the queries that can remain in an accelerated pipeline. The
 that isolated temporal projections are faster than stock Flink. Release-mode measurements, including
 both row/Arrow transposes, are on the [scalar benchmark page](../benchmarks/scalar-functions.md).
 
-## Remaining native boundaries
+## LTZ rounding and extraction in regional zones
 
-[Issue #504](https://github.com/datafusion-contrib/StreamFusion/issues/504) still tracks
-LTZ rounding outside the direct/literal and verified computed epoch fixed-zero subsets above and
-recurring-DST LTZ extraction. Nonzero/regional zones, other computed inputs and unverified units
-retain generated rounding; fixed-zero DAY/HOUR and release-supported sub-hour forms no
-longer require it. MONTH/YEAR rounding in nonzero/regional zones also retains it.
-America/New_York extraction retains it because the zone has recurring future DST transitions.
+For supported LTZ FLOOR and CEIL units, StreamFusion adds the input instant's session-zone
+offset, rounds the signed milliseconds, and subtracts the **same** offset. This follows Flink
+when the rounded instant is across a daylight-saving boundary. Fixed units are DAY and HOUR,
+plus MINUTE, SECOND and MILLISECOND on Flink 2.2. Calendar units are WEEK, MONTH, QUARTER, YEAR,
+DECADE, CENTURY and MILLENNIUM. The calendar calculation retains Flink's Julian cutover,
+signed division and overflow. Rounding clears submillisecond fractions.
+
+The planner reads the legacy JDK `TimeZone` used by Flink. Fixed and finite histories retain their
+exact transitions. For recurring rules the planner verifies two matching 400-year Gregorian cycles
+and records the JDK's special offsets near the upper signed-long limit. Native LTZ extraction and
+rounding reuse that descriptor. The released evaluator handles zones where an extreme
+instant can affect the offset of a later row through the JDK's legacy timezone cache.
 
 The [expanded route audit](../benchmarks/results/calendar-residual-routes-2026-11-02.json)
 compares 128 independent queries, each with 5,003 runtime rows, across Flink 1.18.1/2.2.1,

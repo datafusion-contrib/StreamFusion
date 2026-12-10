@@ -26,13 +26,15 @@ import tech.streamfusion.planner.NativePlanner;
 class FlinkUtcLtzFixedFloorSqlHarnessTest {
   @ParameterizedTest
   @CsvSource({"UTC,0", "UTC,3", "UTC,9", "Z,9", "Etc/UTC,3", "Etc/GMT0,9",
-      "Asia/Shanghai,9", "GMT+05:30,9", "America/New_York,9", "Europe/London,9"})
+      "Asia/Shanghai,9", "GMT+05:30,9", "America/New_York,9", "Europe/London,9", "Australia/Sydney,9"})
   void fixedUnitsPreserveSignedMillisFractionsNullsAndZoneAdmission(String zone, int precision)
       throws Exception {
     String query = "SELECT id,FLOOR(ts TO DAY),FLOOR(ts TO HOUR),"
         + (FlinkCompat.supportsSubHourLtzRounding()
             ? "FLOOR(ts TO MINUTE),FLOOR(ts TO SECOND),FLOOR(ts TO MILLISECOND)," : "")
-        + "YEAR(FLOOR(ts TO DAY)),"
+        + "FLOOR(ts TO WEEK),FLOOR(ts TO MONTH),FLOOR(ts TO QUARTER),FLOOR(ts TO YEAR),"
+        + "FLOOR(ts TO DECADE),FLOOR(ts TO CENTURY),FLOOR(ts TO MILLENNIUM),"
+        + "EXTRACT(WEEK FROM ts), EXTRACT(DOY FROM ts), EXTRACT(HOUR FROM ts),YEAR(FLOOR(ts TO DAY)),"
         + "FLOOR(ts TO HOUR) IS NULL,CASE WHEN MOD(id,3)=0 THEN FLOOR(ts TO HOUR) "
         + "ELSE CAST(NULL AS TIMESTAMP_LTZ(" + precision + ")) END FROM src";
     verify(zone, precision, query);
@@ -86,7 +88,7 @@ class FlinkUtcLtzFixedFloorSqlHarnessTest {
         -86400001, -86400000, -86399999, -3600001, -3600000, -3599999,
         -60001, -60000, -59999, -1001, -1000, -999, -1, 0, 1, 999, 1000, 1001,
         59999, 60000, 60001, 3599999, 3600000, 3600001, 86399999, 86400000, 86400001,
-        951827696123L, 1706659200000L, 1710037800000L, 253402300799999L,
+        951827696123L, 1706659200000L, 1710037800000L, 13575884400000L, 13575888000000L, 253402300799999L,
         Long.MAX_VALUE - 86400000, Long.MAX_VALUE - 1, Long.MAX_VALUE};
     TreeMap<Integer, List<Object>> expected = null;
     List<DataType> expectedTypes = null;
@@ -118,8 +120,7 @@ class FlinkUtcLtzFixedFloorSqlHarnessTest {
           assertEquals(expected, actual, zone + " " + precision);
           assertTrue(scan.fallbackReasons().isEmpty(), scan.explainSummary());
           assertFalse(scan.functionExecutions().isEmpty(), scan.explainSummary());
-          boolean pure = plain || ZoneId.of(zone).normalized().equals(java.time.ZoneOffset.UTC);
-          assertEquals(pure, scan.functionExecutions().stream().allMatch(s -> s.contains("jvm=[]")),
+          assertTrue(scan.functionExecutions().stream().allMatch(s -> s.contains("jvm=[]")),
               scan.explainSummary());
           RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
         } else expected = actual;

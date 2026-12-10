@@ -227,20 +227,22 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
       return root;
     }
     if (root instanceof org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink
-        && substituted instanceof ColumnarInput
-        && (JsonStringIdentity.projectsBinaryString(root)
-            || LegacyBinaryResults.reachesSink(root)
-            || CollectionValueIdentity.requiresRowSink(substituted)
-                && !((ColumnarInput) substituted).acceptsCollectionRepresentation())) {
-      substitutions = previousSubstitutions;
-      rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
-      recordIslandFallback(root,
-          LegacyBinaryResults.reachesSink(root)
-              ? "legacy binary variable bytes require a row sink"
-              : JsonStringIdentity.projectsBinaryString(root)
-                  ? "binary-backed STRING requires a row sink"
-                  : "collection value representation requires a row sink");
-      return root;
+        && substituted instanceof ColumnarInput) {
+      var consumer = (ColumnarInput) substituted;
+      boolean legacyBinary = !consumer.acceptsVariableWidthBinary()
+          && LegacyBinaryResults.reachesSink(root);
+      boolean stringBytes = JsonStringIdentity.projectsBinaryString(root);
+      boolean collections = !consumer.acceptsCollectionRepresentation()
+          && CollectionValueIdentity.requiresRowSink(substituted);
+      if (legacyBinary || stringBytes || collections) {
+        substitutions = previousSubstitutions;
+        rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
+        recordIslandFallback(root,
+            legacyBinary ? "legacy binary variable bytes require a row sink"
+                : stringBytes ? "binary-backed STRING requires a row sink"
+                : "collection value representation requires a row sink");
+        return root;
+      }
     }
     if (CollectionValueIdentity.generatedCollectionCrossesBoundary(substituted, finalOutput)) {
       substitutions = previousSubstitutions;

@@ -198,6 +198,8 @@ final class RexExpression implements EncodedExpression {
   // The session time zone (table.local-time-zone) — needed to format/extract a TIMESTAMP_LTZ, whose
   // calendar fields depend on it. Predicate encoders receive their owning relational node too.
   private String sessionZoneId;
+  private String calendarZoneOffsets;
+  private boolean calendarZoneResolved;
   // A bare predicate without a relational context conservatively declines host-exact numeric casts.
   private Boolean legacyCastBehaviour;
   private boolean watermarkAvailable;
@@ -824,6 +826,8 @@ final class RexExpression implements EncodedExpression {
 
   private void configure(org.apache.flink.table.api.TableConfig tableConfig) {
     sessionZoneId = tableConfig.getLocalTimeZone().getId();
+    calendarZoneOffsets = null;
+    calendarZoneResolved = false;
     var expressionConfig = org.apache.flink.table.api.TableConfig.getDefault();
     expressionConfig.setRootConfiguration(tableConfig.getRootConfiguration());
     expressionConfig.addConfiguration(tableConfig.getConfiguration());
@@ -1847,6 +1851,9 @@ final class RexExpression implements EncodedExpression {
       var args = call.getOperands();
       return emitNativeTrim(call, args.get(args.size() == 3 ? 2 : 0), args.get(1), trim);
     }
+    if (call == projectionRoot && javaStringInputs && isCaseOverStringChoice(call)) {
+      return emitCaseOverStringChoice(call);
+    }
     if (call == projectionRoot && isRepresentedString(call)
         && (NativeStringFusion.representedEdit(call) != ScalarOp.REPLACE
             || call.getOperands().stream().anyMatch(RexExpression::isRepresentedString))) {
@@ -2235,6 +2242,12 @@ final class RexExpression implements EncodedExpression {
       add(KIND_LIT_BOOL, writer.longCount(), 0);
       writer.appendLong(call.getKind() == SqlKind.FLOOR ? 0L : 1L);
       return true;
+    }
+    String zonedRound = nativeZonedRound(call);
+    if (zonedRound != null) {
+      add(ExpressionKind.ZONED_ROUND.code(), writer.stringCount(), 1);
+      writer.appendString(zonedRound);
+      return emit(call.getOperands().get(0));
     }
     if ("ELT".equals(call.getOperator().getName())
         && SqlTypeFamily.BINARY.contains(call.getType())) {
@@ -2920,8 +2933,7 @@ final class RexExpression implements EncodedExpression {
     if ("IS_DECIMAL".equals(functionName) && nativeStringClassification(call)) {
       return emitCharacterFunction(call, ScalarOp.STRING_TO_DECIMAL, 1, 1);
     }
-    if ("IS_DECIMAL".equals(functionName)
-        && (nativeNumericClassification(call) || nativeFloatingIsDecimal(call))) {
+    if ("IS_DECIMAL".equals(functionName) && nativeNumericClassification(call)) {
       return emitNumericClassification(call, ScalarOp.NUMERIC_TO_DECIMAL, true);
     }
     if ("HEX".equals(functionName)) {
@@ -4541,6 +4553,43 @@ final class RexExpression implements EncodedExpression {
                         operand.getType(), call.getType()));
   }
 
+  private String calendarZoneOffsets() {
+    if (!calendarZoneResolved) {
+      calendarZoneOffsets = NativeUnixTimeFormat.encodeCalendarOffsets(sessionZoneId);
+      calendarZoneResolved = true;
+    }
+    return calendarZoneOffsets;
+  }
+
+  private String nativeZonedRound(RexCall call) {
+    if (call.getKind() != SqlKind.FLOOR && call.getKind() != SqlKind.CEIL) return null;
+    if (call.getOperands().size() != 2 || !(call.getOperands().get(1) instanceof RexLiteral)
+        || call.getOperands().get(0).getType().getSqlTypeName()
+            != SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE) return null;
+    String unit = String.valueOf(((RexLiteral) call.getOperands().get(1)).getValue());
+    switch (unit) {
+      case "MILLISECOND":
+      case "SECOND":
+      case "MINUTE":
+        if (!tech.streamfusion.compat.FlinkCompat.supportsSubHourLtzRounding()) return null;
+        break;
+      case "HOUR":
+      case "DAY":
+      case "WEEK":
+      case "MONTH":
+      case "QUARTER":
+      case "YEAR":
+      case "DECADE":
+      case "CENTURY":
+      case "MILLENNIUM":
+        break;
+      default:
+        return null;
+    }
+    String history = calendarZoneOffsets();
+    return history == null ? null : call.getKind() + "|" + unit + "|" + history;
+  }
+
   private String nativeZonedExtract(RexCall call) {
     if (call.getKind() != SqlKind.EXTRACT
         || call.getOperands().size() != 2
@@ -4551,8 +4600,8 @@ final class RexExpression implements EncodedExpression {
     if (!java.util.Set.of(
             "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "QUARTER", "WEEK", "DOY", "DOW")
         .contains(unit)) return null;
-    String history = NativeUnixTimeFormat.encode("yyyy", sessionZoneId);
-    return history == null ? null : unit + "|" + history.substring(0, history.indexOf('|'));
+    String history = calendarZoneOffsets();
+    return history == null ? null : unit + "|" + history;
   }
 
   private static int nativeIntervalArithmetic(RexCall call) {
@@ -5026,12 +5075,31 @@ final class RexExpression implements EncodedExpression {
     }
   }
 
-  static boolean isRepresentedCase(RexCall call) {
+  private static boolean isJdkCaseConversion(RexCall call) {
     return (call.getOperator() == SqlStdOperatorTable.UPPER
             || call.getOperator() == SqlStdOperatorTable.LOWER)
         && call.getOperands().size() == 1
-        && NativeStringFusion.textOperand(call.getOperands().get(0))
         && !NativeConfig.allowsIncompatible(call.getOperator().getName());
+  }
+
+  static boolean isRepresentedCase(RexCall call) {
+    return isJdkCaseConversion(call) && NativeStringFusion.textOperand(call.getOperands().get(0));
+  }
+
+  private static boolean isCaseOverStringChoice(RexCall call) {
+    if (!isJdkCaseConversion(call) || !(call.getOperands().get(0) instanceof RexCall)) return false;
+    var choice = (RexCall) call.getOperands().get(0);
+    if (choice.getKind() != SqlKind.CASE || choice.getOperands().size() != 3) return false;
+    return choice.getOperands().subList(1, 3).stream().allMatch(value ->
+        isCharacter(value) && (value instanceof RexInputRef || value instanceof RexLiteral));
+  }
+
+  private boolean emitCaseOverStringChoice(RexCall call) {
+    var arguments = ((RexCall) call.getOperands().get(0)).getOperands();
+    nativeFunctionCalls.add(call.getOperator().getName());
+    add(ExpressionKind.REPRESENTED_STRING_CASE_SELECT.code(),
+        call.getOperator() == SqlStdOperatorTable.UPPER ? -1 : -2, arguments.size());
+    return emit(arguments.get(0)) && emit(arguments.get(1)) && emit(arguments.get(2));
   }
 
   static boolean isRepresentedString(RexNode node) {

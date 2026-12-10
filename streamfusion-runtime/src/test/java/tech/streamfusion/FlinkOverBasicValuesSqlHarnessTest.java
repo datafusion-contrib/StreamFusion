@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 class FlinkOverBasicValuesSqlHarnessTest {
@@ -111,6 +112,35 @@ class FlinkOverBasicValuesSqlHarnessTest {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({"rt,true", "pt,true", "rt,false"})
+  void lagPreservesCharacterValuesAndRowSpecificDefaults(String order, boolean keyed)
+      throws Exception {
+    String sql = "SELECT id,LAG(s) OVER w,LAG(s, 0) OVER w,LAG(COALESCE(s, ''), 3, 'default') OVER w,"
+        + "LAG(s, 2, s) OVER w,LAG(s, 65) OVER w,LAG(s, CAST(MOD(id, 4) AS INT), CASE WHEN k IS NULL THEN 'default' ELSE s END) OVER w"
+        + " FROM src WINDOW w AS ("
+        + (keyed ? "PARTITION BY k " : "") + "ORDER BY " + order + ")";
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(() -> environment(metrics), sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(runs.host().resultTypes(), runs.nativeRun().resultTypes());
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeOverAggregate");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"ROWS", "RANGE"})
+  void releasedStreamingLagRejectsExplicitFrames(String frame) throws Exception {
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(() -> environment(metrics),
+          "SELECT id, LAG(k) OVER (PARTITION BY k ORDER BY rt " + frame
+              + " UNBOUNDED PRECEDING) FROM src");
+      runs.assertFailure(org.apache.calcite.sql.validate.SqlValidatorException.class,
+          "ROW/RANGE not allowed", NativeFailureParity.Phase.PLANNING,
+          NativeFailureParity.Route.UNPLANNED);
+    }
+  }
+
   @Test
   void lagRetainsReleasedValidationForNegativeOffsets() throws Exception {
     try (var metrics = new RecoveryExecutionMetrics()) {
@@ -118,6 +148,20 @@ class FlinkOverBasicValuesSqlHarnessTest {
           "SELECT LAG(k, -1) OVER (PARTITION BY k ORDER BY rt) FROM src");
       runs.assertFailure(org.apache.flink.table.api.TableException.class,
           "Offset(-1)", runs.host().phase(), NativeFailureParity.Route.FALLBACK);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"-1", "2147483647", "CAST(NULL AS INT)"})
+  void dynamicLagOffsetsKeepTheReleasedFailures(String offset) throws Exception {
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(
+          () -> environment(metrics),
+          "SELECT LAG(s, CASE WHEN id=0 THEN " + offset
+              + " ELSE 1 END) OVER (ORDER BY rt) FROM src");
+      assertNotNull(runs.host().rootCause(), runs::toString);
+      runs.assertFailure(runs.host().rootCause().getClass(),
+          runs.host().phase(), NativeFailureParity.Route.NATIVE);
     }
   }
 
@@ -326,7 +370,8 @@ class FlinkOverBasicValuesSqlHarnessTest {
             .withExecutionMetrics()
             .withWatermarks(java.util.Map.of(3, 1000L, 6, 1400L, 9, 1800L, 12, 5000L))) {
       String query = frame == bounds.length
-          ? "SELECT id, k, LAG(d, 2) OVER w, LAG(t, 3, t) OVER w, LAG(lv) OVER w FROM"
+          ? "SELECT id, k, LAG(d, 2) OVER w, LAG(t, 3, t) OVER w, LAG(lv) OVER w,"
+              + " LAG(s, MOD(id, 3), CASE WHEN k=0 THEN 'missing' ELSE s END) OVER w FROM"
               + " recovery_input WINDOW w AS (PARTITION BY k ORDER BY rt)"
           :
           "SELECT id, k, SUM(d) OVER w, AVG(d) OVER w, MIN(s) OVER w, MAX(s) OVER w, FIRST_VALUE(s)"

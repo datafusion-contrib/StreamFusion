@@ -12,6 +12,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.runtime.common.NativeParity;
 
 class FlinkLegacyEncodeSqlHarnessTest {
+  @org.junit.jupiter.api.io.TempDir
+  java.nio.file.Path sinkDirectory;
+
   @ParameterizedTest
   @ValueSource(
       strings = {
@@ -42,11 +45,12 @@ class FlinkLegacyEncodeSqlHarnessTest {
   }
 
   @Test
-  void unverifiedAggregatesRetainTheLegacyBinaryFallback() throws Exception {
-    NativeParity.assertFallbackReasonContains(
-        FlinkLegacyEncodeSqlHarnessTest::environment,
-        "SELECT ENCODE(s,c), SUM(CHAR_LENGTH(s)) FROM src GROUP BY ENCODE(s,c)",
-        "legacy binary variable bytes");
+  void numericAggregatesCanGroupByTheOriginalBytes() throws Exception {
+    var result = NativeFailureParity.run(FlinkLegacyEncodeSqlHarnessTest::environment,
+        "SELECT ENCODE(s,c), SUM(CHAR_LENGTH(s)) FROM src GROUP BY ENCODE(s,c)");
+    result.assertSuccess(NativeFailureParity.Route.NATIVE);
+    org.junit.jupiter.api.Assertions.assertTrue(
+        result.nativeRun().plan().contains("NativeColumnarGroupAggregate"), result.nativeRun().plan());
   }
 
   @Test
@@ -55,14 +59,18 @@ class FlinkLegacyEncodeSqlHarnessTest {
   }
 
   @Test
-  void fixedWidthSinkRetainsTheHostCastAndWriter() throws Exception {
-    assertEquals(writeSink(false, "BINARY(1)"), writeSink(true, "BINARY(1)"));
+  void fixedWidthParquetSinkWritesTheActualEncodedBytes() throws Exception {
+    var expected = writeSink(false, "BINARY(1)");
+    assertEquals(7, expected.size());
+    org.junit.jupiter.api.Assertions.assertTrue(expected.contains("[104, 101, 108, 108, 111]"));
+    org.junit.jupiter.api.Assertions.assertTrue(expected.contains("null"));
+    assertEquals(expected, writeSink(true, "BINARY(1)"));
   }
 
-  private static java.util.List<String> writeSink(boolean nativeMode, String type)
+  private java.util.List<String> writeSink(boolean nativeMode, String type)
       throws Exception {
     var table = environment();
-    var directory = java.nio.file.Files.createTempDirectory("legacy-encode-sink");
+    var directory = java.nio.file.Files.createTempDirectory(sinkDirectory, "encoded-");
     table.executeSql(
         "CREATE TABLE encoded (b "
             + type
@@ -71,17 +79,16 @@ class FlinkLegacyEncodeSqlHarnessTest {
             + directory.toUri()
             + "')");
     var scan = nativeMode ? tech.streamfusion.planner.NativePlanner.install(table) : null;
-    table
-        .executeSql("INSERT INTO encoded SELECT CAST(ENCODE(s,c) AS " + type + ") FROM src")
-        .await();
+    String encoded = type.equals("BINARY(1)") ? "ENCODE(s,c)" : "CAST(ENCODE(s,c) AS BYTES)";
+    String sql = "INSERT INTO encoded SELECT " + encoded + " FROM src";
     if (nativeMode) {
-      if (type.equals("BYTES"))
-        org.junit.jupiter.api.Assertions.assertTrue(
-            scan.substitutions() > 0, scan.fallbackReasons().toString());
-      else
-        org.junit.jupiter.api.Assertions.assertTrue(
-            scan.fallbackReasons().toString().contains("row sink"),
-            scan.fallbackReasons().toString());
+      String plan = table.explainSql(sql);
+      org.junit.jupiter.api.Assertions.assertTrue(
+          plan.contains("NativeParquetSink"), plan + scan.explainSummary());
+    }
+    table.executeSql(sql).await();
+    if (nativeMode) {
+      org.junit.jupiter.api.Assertions.assertTrue(scan.substitutions() > 0, scan.explainSummary());
     }
     var rows = new java.util.ArrayList<String>();
     try (var input = table.sqlQuery("SELECT b FROM encoded").execute().collect()) {

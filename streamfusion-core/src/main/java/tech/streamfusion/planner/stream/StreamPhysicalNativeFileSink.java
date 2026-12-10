@@ -34,6 +34,11 @@ public class StreamPhysicalNativeFileSink extends StreamPhysicalNativeSingleRel
   }
 
   @Override
+  public boolean acceptsVariableWidthBinary() {
+    return planned.codec.acceptsVariableWidthBinary();
+  }
+
+  @Override
   public String getRelTypeName() {
     return "StreamPhysicalNative"
         + (Character.toUpperCase(planned.format.charAt(0)) + planned.format.substring(1))
