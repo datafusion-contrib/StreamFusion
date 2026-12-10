@@ -1,7 +1,7 @@
 //! Release stock/previous/native integer-expression controls; native timers stay inside Rust.
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Decimal128Array, Int16Array, Int32Array, Int64Array, Int8Array,
-    StringArray, StructArray,
+    Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int16Array, Int32Array,
+    Int64Array, Int8Array, StringArray, StructArray,
 };
 use arrow::array::{Int32Builder, ListBuilder, StringBuilder};
 use arrow::buffer::NullBuffer;
@@ -80,6 +80,20 @@ fn column_checksum(array: &ArrayRef) -> i64 {
         DataType::Int16 => sum!(Int16Array),
         DataType::Int32 => sum!(Int32Array),
         DataType::Int64 => sum!(Int64Array),
+        DataType::Float64 => array
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .iter()
+            .fold(0i64, |sum, value| {
+                sum.wrapping_add(value.map_or(-1, |v| {
+                    (if v.is_nan() {
+                        f64::NAN.to_bits()
+                    } else {
+                        v.to_bits()
+                    }) as i64
+                }))
+            }),
         DataType::Utf8 => string_checksum(array, array),
         DataType::Struct(fields) if fields[0].name() == "utf8" => {
             let represented = array.as_any().downcast_ref::<StructArray>().unwrap();
@@ -138,6 +152,10 @@ fn main() {
         std::env::var("SF_INTEGRAL_PREVIOUS_NATIVE").is_ok()
     );
     let expression_option = format!("-Dsf.integral.expression={expression}");
+    let whole_calc_option = format!(
+        "-Dsf.integral.wholeCalc={}",
+        std::env::var("SF_INTEGRAL_WHOLE_CALC").is_ok()
+    );
     let secondary = std::env::var("SF_INTEGRAL_SECONDARY_TYPE").unwrap_or_default();
     let secondary_option = format!("-Dsf.integral.secondaryType={secondary}");
     let legacy_option = format!(
@@ -159,6 +177,7 @@ fn main() {
         .option(&previous_option)
         .option(&previous_native_option)
         .option(&expression_option)
+        .option(&whole_calc_option)
         .option(&secondary_option)
         .option(&legacy_option)
         .option("-Xmx1g")
@@ -281,6 +300,9 @@ fn main() {
                 (!nullable || i % 7 != 0).then_some(documents[i].as_str())
             })))
         }
+        "DOUBLE" => Arc::new(Float64Array::from_iter(
+            (0..rows).map(|i| (!nullable || i % 7 != 0).then(|| double_value(i))),
+        )),
         "BOOLEAN" => Arc::new(BooleanArray::from_iter(
             (0..rows).map(|i| (!nullable || i % 7 != 0).then_some(i % 2 == 0)),
         )),
@@ -557,6 +579,17 @@ fn decimal_epoch_coefficients(precision: u8, scale: i8) -> Vec<i128> {
     values
 }
 
+fn double_value(row: usize) -> f64 {
+    match row % 17 {
+        0 => -0.0,
+        1 => f64::NEG_INFINITY,
+        2 => f64::INFINITY,
+        3 => f64::NAN,
+        4 => f64::from_bits(1),
+        _ => (row as f64 * 7919.0) / 13.0 * if row % 2 == 0 { -1.0 } else { 1.0 },
+    }
+}
+
 fn json_text(row: usize, corpus: &str) -> String {
     let texts = [
         String::new(),
@@ -570,6 +603,8 @@ fn json_text(row: usize, corpus: &str) -> String {
     ];
 
     match corpus {
+        "base64" => ["YWJj", "/w==", "7aCA", "AA==", "YQ==", ""][row % 6].into(),
+        "regex-prefix" => ["plain suffix", "no plain", "\nplain", "plain", ""][row % 5].into(),
         "json-query-wide" => {
             let fields: Vec<String> = (0..32)
                 .rev()
