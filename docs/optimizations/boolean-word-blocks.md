@@ -41,3 +41,9 @@ Runtime SQL witnesses compare complete cross-batch values, types, NULLs and row 
 on released Flink 1.18.1/2.2.1 with JDK 11/17, and require consumed native work, no fallback
 and empty evaluator descriptors. General STRING producers and unverified cast operands
 retain their existing representation and evaluation guards.
+
+Floating comparisons now pack the Boolean result directly from primitive Arrow values and
+reuse their validity bitmaps. Scalar literals stay scalar through the comparison. This lets
+a floating predicate feed the existing Boolean word formatter without expanding the literal
+into an array. The released comparisons retain Java behavior for NaN and signed zero.
+[Prepared release measurements](../benchmarks/scalar-functions-diagnostics.md#scalar-composition-release-checks)

@@ -24,6 +24,17 @@ pub(super) fn evaluate(op: i64, args: &[ArrayRef], target: &DataType) -> Option<
         } else {
             None
         };
+        if op == certified_op::REGEXP {
+            if let Some(prefix) = pattern.strip_prefix('^').filter(|prefix| {
+                prefix
+                    .bytes()
+                    .all(|byte| !b"\\.^$|?*+()[]{}".contains(&byte))
+            }) {
+                numbers.push(Some(i64::from(value.starts_with(prefix))));
+                strings.push(None);
+                continue;
+            }
+        }
         let key = (pattern, escape);
         if op == certified_op::LIKE_WITH_ESCAPE {
             if !likes.contains_key(&key) {
