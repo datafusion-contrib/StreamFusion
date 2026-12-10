@@ -32,7 +32,7 @@ class FlinkComputedIntegralEpochSqlHarnessTest {
     FlinkIntegralEpochSqlHarnessTest.verify(type, nullable, zone, query + " WHERE id<0", true);
     if (!zone.equals("UTC"))
       FlinkIntegralEpochSqlHarnessTest.verify(type, nullable, zone,
-          "SELECT id,YEAR(TO_TIMESTAMP_LTZ(n+" + one + ",3)) FROM src", false);
+          "SELECT id,YEAR(TO_TIMESTAMP_LTZ(n+" + one + ",3)) FROM src", true);
   }
 
   @Test
