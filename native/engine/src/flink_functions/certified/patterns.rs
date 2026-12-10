@@ -217,7 +217,7 @@ fn compatible_regex(pattern: &str) -> Option<String> {
     let mut class = false;
     let mut previous = 0;
     let mut result = String::new();
-    for byte in pattern.bytes() {
+    for (offset, byte) in pattern.bytes().enumerate() {
         let was_escaped = escaped;
         if escaped {
             if !b"dDsSwW\\.[](){}*+?|^$-".contains(&byte) {
@@ -230,7 +230,7 @@ fn compatible_regex(pattern: &str) -> Option<String> {
                 b'[' if !class => class = true,
                 b']' if class => class = false,
                 b'[' | b']' | b'&' => return None,
-                b'^' if class => {}
+                b'^' if class || offset == 0 => {}
                 b'?' | b'^' | b'$' | b'{' | b'}' => return None,
                 b'*' | b'+' if previous == b')' || previous == b'*' || previous == b'+' => {
                     return None
@@ -329,6 +329,22 @@ mod tests {
         let result = evaluate(6, &args, &DataType::Utf8).unwrap();
         assert_eq!(result.as_ref(), &StringArray::from(vec!["1", "a"]));
     }
+    #[test]
+    fn a_leading_anchor_matches_only_the_start_of_the_input() {
+        assert!(compatible_regex("a^b").is_none());
+        assert!(compatible_regex("^a$").is_none());
+        assert!(compatible_regex("(?m)^a").is_none());
+        let args = [
+            strings(&["abc", "zabc", "\nabc", "\rabc", "abc\n", ""]),
+            strings(&["^abc"; 6]),
+        ];
+        let result = evaluate(certified_op::REGEXP, &args, &DataType::Boolean).unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &arrow::array::BooleanArray::from(vec![true, false, false, false, true, false])
+        );
+    }
+
     #[test]
     fn escape_and_similar_use_whole_string_and_include_newlines() {
         for (op, s, p, e, expected) in [

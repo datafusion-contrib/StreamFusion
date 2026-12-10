@@ -47,6 +47,9 @@ impl ScalarUDFImpl for NumericClassification {
             | DataType::Int32
             | DataType::Int64
             | DataType::Decimal128(_, _)] => Ok(DataType::Boolean),
+            [DataType::Float32 | DataType::Float64] if self.name == "flink_numeric_is_decimal" => {
+                Ok(DataType::Boolean)
+            }
             _ => exec_err!("{} requires one exact numeric argument", self.name()),
         }
     }
@@ -126,11 +129,19 @@ mod tests {
     }
 
     #[test]
+    fn only_is_decimal_accepts_floating_arguments() {
+        for ty in [DataType::Float32, DataType::Float64] {
+            assert!(alpha().return_type(std::slice::from_ref(&ty)).is_err());
+            assert!(digit().return_type(std::slice::from_ref(&ty)).is_err());
+            assert_eq!(decimal().return_type(&[ty]).unwrap(), DataType::Boolean);
+        }
+    }
+
+    #[test]
     fn unqualified_signatures_are_rejected_without_coercion() {
         for function in [alpha(), digit(), decimal()] {
             for types in [
                 vec![],
-                vec![DataType::Float64],
                 vec![DataType::Utf8],
                 vec![DataType::Boolean],
                 vec![DataType::Int32, DataType::Int32],

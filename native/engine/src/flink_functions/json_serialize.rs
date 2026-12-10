@@ -101,6 +101,7 @@ pub(super) fn supported(datatype: &DataType) -> bool {
 pub(super) enum JsonColumn<'a> {
     Null,
     String(&'a StringArray),
+    RawObject(&'a StringArray),
     Boolean(&'a BooleanArray),
     Int8(&'a Int8Array),
     Int16(&'a Int16Array),
@@ -137,6 +138,7 @@ impl<'a> JsonColumn<'a> {
         match self {
             Self::Null => out.write_str("null"),
             Self::String(values) => crate::json_string::write_json_string(out, values.value(row)),
+            Self::RawObject(values) => out.write_str(values.value(row)),
             Self::Boolean(values) => {
                 out.write_str(if values.value(row) { "true" } else { "false" })
             }

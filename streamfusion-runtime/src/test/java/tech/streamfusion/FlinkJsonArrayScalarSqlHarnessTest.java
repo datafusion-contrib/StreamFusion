@@ -65,9 +65,20 @@ class FlinkJsonArrayScalarSqlHarnessTest {
   }
 
   @Test
+  void aDirectObjectIsWrittenAsAnArrayElementWithoutQuoting() throws Exception {
+    for (boolean binary : new boolean[] {false, true}) {
+      verify(18, 3, true, binary,
+          "SELECT id,JSON_ARRAY(JSON_OBJECT('n' VALUE n)),"
+              + "JSON_ARRAY(JSON_OBJECT('s' VALUE s,'n' VALUE n ABSENT ON NULL) NULL ON NULL),"
+              + "JSON_ARRAY(JSON_OBJECT('n' VALUE n,'n' VALUE CAST(NULL AS BIGINT) ABSENT ON NULL))"
+              + " FROM src", true);
+    }
+  }
+
+  @Test
   void nestedRawJsonAndUnverifiedTypesKeepGeneratedSemantics() throws Exception {
     for (String expression : List.of("JSON_ARRAY(JSON_ARRAY(n))",
-        "JSON_ARRAY(JSON_OBJECT('n' VALUE n))", "JSON_ARRAY(ARRAY[i,n])",
+        "JSON_ARRAY(JSON_OBJECT('n' VALUE n),n)", "JSON_ARRAY(ARRAY[i,n])",
         "JSON_ARRAY(CAST(n AS DOUBLE))", "JSON_ARRAY(ROW(i,s))")) {
       verify(18, 3, true, true, "SELECT id," + expression + " FROM src", false);
     }

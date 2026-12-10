@@ -35,10 +35,8 @@ final class IntegerPrintfFormat {
     if (format.length() > 512
         || (allowUnicode ? JsonStringIdentity.containsUnpairedSurrogate(format)
             : format.chars().anyMatch(c -> c > 127))) return false;
-    boolean containsStrings = false;
-    if (stringArguments != null) {
-      for (boolean stringArgument : stringArguments) containsStrings |= stringArgument;
-    }
+    int nextArgument = 0;
+    int previousArgument = -1;
     var matcher = CONVERSION.matcher(format);
     for (int offset = 0; offset < format.length(); ) {
       int percent = format.indexOf('%', offset);
@@ -54,14 +52,23 @@ final class IntegerPrintfFormat {
       }
       if (!matcher.region(percent, format.length()).lookingAt()
           || matcher.group(1) != null && matcher.group(2).contains("<")) return false;
-      if (containsStrings && (matcher.group(5).equals("h") || matcher.group(5).equals("H")))
-        return false;
       try {
+        int argument;
         if (matcher.group(1) != null) {
           int index = Integer.parseInt(matcher.group(1));
           // JDK 11 accepts index zero, unlike later JDKs and the Arrow formatter.
           if (index < 1 || index > arguments) return false;
+          argument = index - 1;
+        } else if (matcher.group(2).contains("<")) {
+          argument = previousArgument;
+        } else {
+          argument = nextArgument++;
         }
+        if (argument < 0 || argument >= arguments) return false;
+        previousArgument = argument;
+        String conversion = matcher.group(5);
+        if (stringArguments != null && stringArguments[argument]
+            && (conversion.equals("h") || conversion.equals("H"))) return false;
         if (matcher.group(3) != null && Integer.parseInt(matcher.group(3)) > 256
             || matcher.group(4) != null && Integer.parseInt(matcher.group(4)) > 256) return false;
       } catch (NumberFormatException ignored) {

@@ -373,7 +373,25 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
         scalar_op::PRINTF_BOOLEAN_ARGUMENTS => integer_printf::boolean_arguments(),
         scalar_op::DECIMAL_EPOCH_MILLIS => decimal_epoch::function(false),
         scalar_op::DECIMAL_EPOCH_SECONDS => decimal_epoch::function(true),
-        scalar_op::JSON_ARRAY => json_array::function(),
+        scalar_op::JSON_ARRAY => json_array::function(false),
+        scalar_op::JSON_ARRAY_OBJECT => json_array::function(true),
+        scalar_op::HALF_POWER => udf(
+            "flink_half_power",
+            vec![DataType::Float64],
+            DataType::Float64,
+            |args| {
+                let input = datafusion::common::cast::as_float64_array(&args[0])?;
+                let output: arrow::array::Float64Array = input.unary(|value| {
+                    // Math.pow(x, 0.5) differs from sqrt for negative zero and infinity.
+                    if value == f64::NEG_INFINITY {
+                        f64::INFINITY
+                    } else {
+                        (value + 0.0).sqrt()
+                    }
+                });
+                Ok(Arc::new(output))
+            },
+        ),
         scalar_op::JSON_QUERY => json_query::function(),
         _ => return None,
     })

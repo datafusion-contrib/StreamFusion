@@ -216,4 +216,6 @@ public final class ScalarOp {
   public static final int JSON_ARRAY = 253;
   public static final int JSON_QUERY = 254;
   public static final int BINARY_CHARACTER_EQUALITY = 255;
+  public static final int HALF_POWER = 256;
+  public static final int JSON_ARRAY_OBJECT = 257;
 }

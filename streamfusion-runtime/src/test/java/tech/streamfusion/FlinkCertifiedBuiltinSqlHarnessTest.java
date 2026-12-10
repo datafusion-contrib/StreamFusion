@@ -18,6 +18,16 @@ class FlinkCertifiedBuiltinSqlHarnessTest {
   }
 
   @Test
+  void aLeadingRegexAnchorDoesNotMatchAfterAnAsciiLineBreak() throws Exception {
+    BuiltinFunctionParity.assertParity(
+        () -> BuiltinFunctionParity.environment(
+            ROW(FIELD("s", STRING())),
+            Arrays.asList(Row.of("abc"), Row.of("zabc"), Row.of("\nabc"), Row.of("\rabc"),
+                Row.of("abc\n"), Row.of(""), Row.of((Object) null))),
+        "SELECT REGEXP(s,'^abc'), REGEXP_REPLACE(s,'^abc','X') FROM src");
+  }
+
+  @Test
   void regexPositionsAndCountsPreserveJavaEmptyMatchProgression() throws Exception {
     tech.streamfusion.compat.FlinkTestCapabilities.requireSqlFunction("REGEXP_COUNT");
     BuiltinFunctionParity.assertParity(

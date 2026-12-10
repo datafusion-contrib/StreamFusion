@@ -97,6 +97,8 @@ final class UdfCallResolver {
       case DECIMAL:
         argument = BigDecimal.class;
         break;
+      case BINARY:
+        return parameter == byte[].class ? 2 : -1;
       case VARBINARY:
         argument = byte[].class;
         break;
