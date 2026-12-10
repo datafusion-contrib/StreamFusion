@@ -397,6 +397,31 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
     })
 }
 
+pub(crate) fn worker_has_verified_half_power() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        static VERIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let Some(vm) = streamfusion_bridge::JVM.get() else {
+            return false;
+        };
+        *VERIFIED.get_or_init(|| {
+            let mut env = vm.attach_current_thread().expect("worker JVM");
+            env.with_local_frame(2, |env| {
+                env.call_static_method(
+                    "tech/streamfusion/Native",
+                    "hasVerifiedHalfPower",
+                    "()Z",
+                    &[],
+                )?
+                .z()
+            })
+            .expect("worker half-power certificate")
+        })
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    false
+}
+
 fn udf(
     name: &str,
     inputs: Vec<DataType>,

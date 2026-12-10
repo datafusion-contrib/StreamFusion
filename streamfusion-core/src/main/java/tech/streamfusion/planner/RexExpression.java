@@ -2326,10 +2326,6 @@ final class RexExpression implements EncodedExpression {
       return emitNumericDateFormat(call.getOperands().get(0),
           ((RexLiteral) call.getOperands().get(1)).getValueAs(String.class));
     }
-    if (nativeHalfPower(call)) {
-      add(KIND_CALL, ScalarOp.HALF_POWER, 1);
-      return emit(call.getOperands().get(0));
-    }
     if (needsTemporalFunction(call) || needsExactPower(call) || needsExactScalarFunction(call)) {
       return emitHostExpression(call, false);
     }
@@ -4932,12 +4928,14 @@ final class RexExpression implements EncodedExpression {
             && ((RexCall) expression).getOperands().get(0) instanceof RexInputRef
             && isLegacyNumericCast(
                 ((RexCall) expression).getOperands().get(0).getType(), call.getType());
+    boolean halfPower = directHalfPower(call);
+    if (halfPower) nativeFunctionCalls.add("POWER");
     add(
         decimalRound != null
             ? KIND_DECIMAL_ROUND_TEXT
             : numericCast
                 ? KIND_NUMERIC_CAST
-                : originalStrings ? KIND_CERTIFIED_BUILTIN : KIND_UDF,
+                : halfPower || originalStrings ? KIND_CERTIFIED_BUILTIN : KIND_UDF,
         writer.longCount(),
         Math.max(1, arguments.size()));
     writer.appendLong((long) localIndex);
@@ -4948,6 +4946,8 @@ final class RexExpression implements EncodedExpression {
                   == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.TRUNCATE
               ? 1L
               : 0L);
+    } else if (halfPower) {
+      writer.appendLong(CertifiedOp.HALF_POWER);
     } else if (!numericCast && originalStrings) {
       // Operation zero retains the exact evaluator and original string caches without a Rust shortcut.
       writer.appendLong(0L);
@@ -6165,7 +6165,7 @@ final class RexExpression implements EncodedExpression {
         || call.getOperands().stream().anyMatch(RexExpression::containsCacheSensitiveString);
   }
 
-  private static boolean nativeHalfPower(RexCall call) {
+  private static boolean directHalfPower(RexCall call) {
     // Both Flink SQL convertlets lower SQRT to POWER with an exact half exponent.
     var args = call.getOperands();
     if (call.getOperator() != SqlStdOperatorTable.POWER
@@ -6181,8 +6181,7 @@ final class RexExpression implements EncodedExpression {
   private static boolean needsExactPower(RexCall call) {
     String name = call.getOperator().getName();
     return ("POWER".equalsIgnoreCase(name) || "POW".equalsIgnoreCase(name))
-        && !nativeHalfPower(call)
-        && !NativeConfig.allowsIncompatible("POWER");
+        && (directHalfPower(call) || !NativeConfig.allowsIncompatible("POWER"));
   }
 
   /** The opt-in Rust implementation; the default path uses Flink's generated Math.pow call. */

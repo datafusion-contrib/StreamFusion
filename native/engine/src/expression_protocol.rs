@@ -180,6 +180,7 @@ pub(crate) mod certified_op {
     pub(crate) const OVERLAY_REPLACE: i64 = 28;
     pub(crate) const ROUND_INTEGER: i64 = 29;
     pub(crate) const TRUNCATE_INTEGER: i64 = 30;
+    pub(crate) const HALF_POWER: i64 = 31;
 }
 
 #[allow(dead_code)]

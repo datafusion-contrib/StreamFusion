@@ -634,6 +634,16 @@ pub(crate) fn build_expr(
                     .call(children);
             }
             let mut function = JvmUdf::new(id, return_type, row_result);
+            if kind == ExpressionKind::CertifiedBuiltin
+                && longs[arg + 2] == certified_op::HALF_POWER
+            {
+                assert_eq!(count, 1, "certified half-power arity");
+                if crate::flink_functions::worker_has_verified_half_power() {
+                    return build_call(scalar_op::HALF_POWER, children);
+                }
+                // Retain Flink's generated Math.pow on workers with a different rounding path.
+                return datafusion::logical_expr::ScalarUDF::new_from_impl(function).call(children);
+            }
             if kind == ExpressionKind::DecimalRoundText {
                 function.decimal_round_text = Some(longs[arg + 2] != 0);
             }

@@ -1490,6 +1490,10 @@
     {
       "name": "TRUNCATE_INTEGER",
       "code": 30
+    },
+    {
+      "name": "HALF_POWER",
+      "code": 31
     }
   ]
 }

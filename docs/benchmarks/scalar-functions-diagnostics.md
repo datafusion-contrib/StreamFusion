@@ -259,7 +259,7 @@ preceding Java encoder with the same native runtime for cases using the generate
 
 | Runtime expression | Paired stock median (ns/row) | Native median (ns/row) | Preceding StreamFusion median (ns/row) |
 | --- | ---: | ---: | ---: |
-| `SQRT(v)` over DOUBLE | 7.76 | 1.07 | 19.11 |
+| `SQRT(v)` over DOUBLE | 8.01 | 1.05 | 19.11 |
 | `ABS(v / 3)` over BIGINT | 4.44 | 1.50 | 15.28 |
 | `CAST(v < 0E0 AS STRING)` over DOUBLE | 5.78 | 3.89 | 24.89 |
 | `IS_DECIMAL(v)` over DOUBLE | 3.37 | 0.48 | 13.11 |
@@ -277,8 +277,10 @@ The `integral_expression` release example prepares these cases using
 `SF_INTEGRAL_WHOLE_CALC=1` and `SF_INTEGRAL_EXPRESSION`. Use `DOUBLE`, `BIGINT`, or
 `VARCHAR(4096)` as the element argument, followed by `true true 1024 512 16 9`.
 The Base64 case uses `SF_INTEGRAL_CORPUS=base64` and `SF_INTEGRAL_SECONDARY_TYPE=INT`.
-The regex case uses `SF_INTEGRAL_CORPUS=regex-prefix` and the evaluator-bearing mode
-(`SF_INTEGRAL_PREVIOUS=1`). Both controls consume the output with the same checksum.
+The regex case uses `SF_INTEGRAL_CORPUS=regex-prefix`. Both regex and `SQRT` carry
+the Flink evaluator in the plan and use `SF_INTEGRAL_PREVIOUS=1` in the driver.
+The native `SQRT` measurements apply to verified Apple Silicon workers running
+Temurin 11 or 17. Both controls consume the output with the same checksum.
 
 The complete jobs use one million input rows, a row sink, both production transposes,
 two warmups and three alternating measurements per engine. Elapsed time includes submission
@@ -286,7 +288,7 @@ through completion. The interval in brackets is the observed minimum to maximum.
 
 | Runtime expression | Stock median [min–max] (s) | Native median [min–max] (s) |
 | --- | ---: | ---: |
-| DOUBLE `SQRT` | 0.1564 [0.1510–0.1599] | 0.1594 [0.1590–0.1737] |
+| DOUBLE `SQRT` | 0.1517 [0.1498–0.1545] | 0.1588 [0.1586–0.1682] |
 | BIGINT `ABS(v / 3)` | 0.1520 [0.1518–0.1534] | 0.1645 [0.1634–0.1769] |
 | Single nested JSON object | 0.5364 [0.5293–0.5422] | 0.2543 [0.2529–0.2589] |
 

@@ -34,7 +34,7 @@ class FlinkScalarCompositionSqlHarnessTest {
       rows.add(Row.of(id, value));
     }
     verify(ROW(FIELD("id", INT()), FIELD("v", DOUBLE())), rows,
-        "SELECT id,SQRT(v),POWER(v,0.5) FROM src", false, true);
+        "SELECT id,SQRT(v),POWER(v,0.5) FROM src", false, false);
   }
 
   @ParameterizedTest

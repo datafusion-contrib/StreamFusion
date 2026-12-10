@@ -1186,6 +1186,15 @@ into one generated expression. The surrounding operator remains columnar; the po
 itself executes on the JVM. The Rust alternative remains available under
 `streamfusion.expression.POWER.allowIncompatible=true` or the blanket flag.
 
+Both released planners lower `SQRT(x)` to `POWER(x, 0.5)`. For a direct DOUBLE column,
+the Arrow kernel is enabled on Apple Silicon workers running Temurin 11 or 17. The worker
+selects the implementation when building the expression, so a plan created on another
+platform can carry the same Flink-generated evaluator. HotSpot's x86-64 optimized pow can
+differ from square root by one ULP, including for `DOUBLE.MAX_VALUE`. Those workers and
+other JVMs use Flink's evaluator. On the verified native route, negative finite values
+produce NaN, negative zero produces positive zero, and negative infinity produces positive
+infinity. [OpenJDK x86 pow stub](https://github.com/openjdk/jdk17u/blob/master/src/hotspot/cpu/x86/stubGenerator_x86_64.cpp#L6953)
+
 
 ## Exact floating math {#exact-floating-math}
 
@@ -1195,12 +1204,6 @@ through Flink-generated evaluation in the existing batch JVM bridge. Resolved nu
 overloads, including integer and DECIMAL operands, use the selected released Flink line's
 own conversions and math functions. This preserves deterministic last-bit results, signed
 zero, NaN, infinities, domain results and NULL behavior.
-
-For a direct DOUBLE column, the released planner's lowering of `SQRT(x)` to
-`POWER(x, 0.5)` uses a native Arrow kernel. It follows the released power operation:
-negative finite values produce NaN, negative zero produces positive zero and negative
-infinity produces positive infinity. Other exponent values and input shapes retain
-their existing evaluation routes.
 
 Non-DECIMAL ROUND and INT/BIGINT TRUNCATE use generated evaluation outside the verified
 single-argument integer and bounded literal-position ROUND/TRUNCATE paths above. FLOAT TRUNCATE also uses generated evaluation,
