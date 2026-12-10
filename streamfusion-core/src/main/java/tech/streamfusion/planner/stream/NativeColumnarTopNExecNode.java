@@ -15,6 +15,7 @@ import org.apache.flink.table.planner.plan.nodes.exec.utils.ExecNodeUtil;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
+import tech.streamfusion.operator.NativeColumnarStockRetractingTopNOperator;
 import tech.streamfusion.operator.NativeColumnarTopNOperator;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
 
@@ -180,15 +181,14 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
         stateMaxParallelism != null
             ? stateMaxParallelism
             : FlinkKeyGroupUtils.maxParallelism(planner.getExecEnv(), input.getParallelism());
-    OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
-        ExecNodeUtil.createOneInputTransformation(
-            input,
-            createTransformationMeta(TRANSFORMATION, config),
-            new NativeColumnarTopNOperator(
+    // The buffered state row is the input row, even when the output appends a rank column.
+    RowType inputRowType = (RowType) getInputEdges().get(0).getOutputType();
+    NativeColumnarTopNOperator operator =
+        stockRetractingState
+            ? new NativeColumnarStockRetractingTopNOperator(
                 partitionColumns,
                 keyTimestampPrecisions,
-                // The buffered state row is the INPUT row; the output may append a rank column.
-                (RowType) getInputEdges().get(0).getOutputType(),
+                inputRowType,
                 sortIndices,
                 sortAscending,
                 sortNullsFirst,
@@ -205,7 +205,33 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                 maxParallelism,
                 rankEndColumn,
                 firstBound,
-                nonTimeRowNumber).withStockRetractingState(stockRetractingState),
+                nonTimeRowNumber)
+            : new NativeColumnarTopNOperator(
+                partitionColumns,
+                keyTimestampPrecisions,
+                inputRowType,
+                sortIndices,
+                sortAscending,
+                sortNullsFirst,
+                offset,
+                limit,
+                outputRankNumber,
+                retracting,
+                rowKeyColumns,
+                rowKeyTimestampPrecisions,
+                generateUpdateBefore,
+                netDiff,
+                miniBatchSize,
+                stateTtlMillis,
+                maxParallelism,
+                rankEndColumn,
+                firstBound,
+                nonTimeRowNumber);
+    OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
+        ExecNodeUtil.createOneInputTransformation(
+            input,
+            createTransformationMeta(TRANSFORMATION, config),
+            operator,
             ArrowBatchTypeInformation.INSTANCE,
             input.getParallelism(),
             false);

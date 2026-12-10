@@ -239,6 +239,12 @@ public final class NativeExecution {
     return type.getName().equals("tech.streamfusion.operator.NativeAliasedFilterOperator")
             || type.getName().equals("tech.streamfusion.operator.AdaptiveTextCalcOperator")
             || type.getName().equals("tech.streamfusion.operator.NativeBoundedProjectionCalcOperator")
+            || type.getName().equals(
+                "tech.streamfusion.operator.NativeColumnarStockMiniBatchGroupAggregateOperator")
+            || type.getName().equals(
+                "tech.streamfusion.operator.NativeColumnarStockMiniBatchLocalGroupAggregateOperator")
+            || type.getName().equals(
+                "tech.streamfusion.operator.NativeColumnarStockRetractingTopNOperator")
         ? type.getSuperclass().getSimpleName()
         : type.getSimpleName();
   }

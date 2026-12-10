@@ -49,7 +49,6 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   private final boolean generateUpdateBefore;
   private final boolean netDiff;
   private final long miniBatchSize;
-  private boolean stockRetractingState;
   private final long stateTtlMillis;
 
   private transient MiniBatchBoundary boundary;
@@ -470,25 +469,16 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
         : Native.topNRankerStateBytes(handle);
   }
 
-  public NativeColumnarTopNOperator withStockRetractingState(boolean enabled) {
-    stockRetractingState = enabled;
-    return this;
-  }
-
   @Override
   protected void configureCapturedHandle(long captured, boolean persistent) {
-    configureRankHandle(captured, persistent);
-  }
-
-  private void configureRankHandle(long captured, boolean persistent) {
-    if (stockRetractingState) Native.enableStockRetractingTopNState(captured, persistent);
     if (nonTimeRowNumber) Native.enableNonTimeRowNumber(captured, persistent);
     if (firstBound) Native.enableTopNFirstBound(captured, persistent, generateUpdateBefore);
   }
 
   @Override
   protected void configureStateHandle() {
-    configureRankHandle(handle, directRocksDBState());
+    if (nonTimeRowNumber) Native.enableNonTimeRowNumber(handle, directRocksDBState());
+    if (firstBound) Native.enableTopNFirstBound(handle, directRocksDBState(), generateUpdateBefore);
   }
 
   @Override

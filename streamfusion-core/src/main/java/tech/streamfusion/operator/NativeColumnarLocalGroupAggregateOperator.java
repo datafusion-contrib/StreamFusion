@@ -30,6 +30,7 @@ import tech.streamfusion.operator.stream.MiniBatchMetrics.FlushReason;
  */
 public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch> {
+  private static final long serialVersionUID = 6057537904823758500L;
 
   private final int[] aggregateKinds;
   private final int[] valueTypes;
@@ -41,7 +42,6 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
   private final int[] keyTimestampPrecisions;
   private final long miniBatchSize;
   private boolean stockAppendDistinct;
-  private boolean stockMiniBatchOrder;
 
   private transient BufferAllocator allocator;
   private transient CDataDictionaryProvider dictionaries;
@@ -121,7 +121,7 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
           if (closing != 0) Native.closeLocalGroupAggregator(closing);
         });
     if (stockAppendDistinct) Native.configureLocalGroupStockAppendCanonical(handle);
-    if (stockMiniBatchOrder) Native.configureLocalGroupMiniBatchOrder(handle);
+    configureMiniBatchOrder(handle);
     if (auxiliaryColumns.length > 0) {
       Native.configureLocalGroupAggregateArguments(handle, auxiliaryColumns);
     }
@@ -129,9 +129,7 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
     miniBatchMetrics = new MiniBatchMetrics(getMetricGroup(), true);
   }
 
-  public void withStockMiniBatchOrder() {
-    stockMiniBatchOrder = true;
-  }
+  protected void configureMiniBatchOrder(long target) {}
 
   public NativeColumnarLocalGroupAggregateOperator withStockAppendDistinct() {
     this.stockAppendDistinct = true;
