@@ -3,6 +3,12 @@
   "flink_line": "2.2",
   "cases": [
     {
+      "test": "org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testDisjunctivePredicate",
+      "display_name": "testDisjunctivePredicate()",
+      "count": 1,
+      "route": "native"
+    },
+    {
       "test": "org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testSelectStar",
       "display_name": "testSelectStar()",
       "count": 1,

@@ -5,6 +5,7 @@ org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testSelectStar	*	Nat
 org.apache.flink.table.planner.runtime.batch.sql.TableSinkITCase#testCollectSinkConfiguration	*	NativeCalcOperator
 org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testManySelectWithFilter	*	NativeCalcOperator
 org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testFilterOnInteger	*	NativeCalcOperator
+org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testDisjunctivePredicate	*	NativeCalcOperator
 org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testUserDefinedScalarFunction	*	NativeCalcOperator
 # * matches every invocation; field=true/false selects a pinned fixture parameter.
 org.apache.flink.table.planner.runtime.stream.sql.CalcITCase#testNonPrimitiveMapType	*	!collection value representation requires a final projection or fused consumer

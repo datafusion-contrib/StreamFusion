@@ -53,8 +53,8 @@ API aggregate fixture uses its `LegacyRowExtension`. This remains test-only.
 Flink 1.18 additionally needs its released Scala Table bridge on the test classpath.
 
 The batch Calc contracts require positive native work for
-`testManySelectWithFilter`, `testFilterOnInteger`, `testUserDefinedScalarFunction`
-and the contracted standalone DATE comparisons. Both runtime-route scope files
+`testManySelectWithFilter`, `testFilterOnInteger`, `testDisjunctivePredicate`,
+`testUserDefinedScalarFunction` and the contracted standalone DATE comparisons. Both runtime-route scope files
 require native execution for these methods. The unchanged `CodeSplitITCase`
 methods `testManyIns` and `testManyOrsInCondition` also require positive native
 Calc work: balanced pure Boolean trees now fit the native compiler's depth limit.
@@ -691,7 +691,7 @@ fixtures require `native` for `changelog=false` and `full_fallback` for `changel
 exact witness is independently checked against the existing execution contract. No upstream test
 configuration is changed to force a preferred route.
 
-The bundled `runtime-route-scope-2.2.json` and `runtime-route-scope-1.18.json` require 208 and 182
+The bundled `runtime-route-scope-2.2.json` and `runtime-route-scope-1.18.json` require 209 and 183
 verified runtime variants respectively. Run them with:
 
 ```sh
@@ -699,7 +699,7 @@ FLINK_VERSION=2.2.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 FLINK_VERSION=1.18.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 ```
 
-The option selects the scope's 77 upstream methods on each line, enables fresh SQL inventory collection/reporting,
+The option selects the scope's 78 upstream methods on each line, enables fresh SQL inventory collection/reporting,
 and applies the appropriate scope automatically. Add `FLINK_SUITE_REUSE_BUILD=true` after a
 compatible suite build. A custom `FLINK_SUITE_TEST` selection must still satisfy every required
 variant; omitted variants fail. The audit option requires the runtime suite and cannot be combined
