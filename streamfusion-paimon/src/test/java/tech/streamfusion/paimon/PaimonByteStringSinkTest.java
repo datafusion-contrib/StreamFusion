@@ -40,6 +40,98 @@ class PaimonByteStringSinkTest {
   private static final String INSERT =
       "INSERT INTO output_rows SELECT id, s, CONCAT(s, '!'), bin, pt FROM src";
 
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 2})
+  @Timeout(120)
+  void cachedPassthroughsAndJvmDatesKeepEightColumnFilesNative(int buckets) throws Exception {
+    var type =
+        ROW(
+                FIELD("payload", STRING()),
+                FIELD("seq", STRING()),
+                FIELD("msg", STRING()),
+                FIELD("pk", STRING()),
+                FIELD("guid", STRING()),
+                FIELD("event_time", STRING()))
+            .bridgedTo(RowData.class);
+    String insert =
+        "INSERT INTO cached_rows SELECT CONCAT_WS('|', payload, 'tail'), seq, msg, pk, guid,"
+            + " DATE_FORMAT(event_time, 'yyyyMMdd'), DATE_FORMAT(event_time, 'HH'),"
+            + " DATE_FORMAT(event_time, 'mm') FROM cached_src";
+    List<List<String>> twins = new ArrayList<>();
+    for (boolean nativeSink : new boolean[] {false, true}) {
+      var env = StreamExecutionEnvironment.getExecutionEnvironment();
+      env.setParallelism(1);
+      var sql = NativePlannerTestEnvironment.create(env);
+      List<Integer> ids = new ArrayList<>();
+      for (int id = 0; id < 12; id++) ids.add(id);
+      // Construct strings after source deserialization, as the production decoder does.
+      var input =
+          FlinkTestSources.fromData(env, ids)
+              .map(PaimonByteStringSinkTest::cachedInput)
+              .returns(InternalTypeInfo.of((RowType) type.getLogicalType()));
+      sql.createTemporaryView(
+          "cached_src", input, Schema.newBuilder().fromRowDataType(type).build());
+      Path warehouse = directory.resolve((nativeSink ? "native" : "stock") + buckets);
+      sql.executeSql(
+          "CREATE CATALOG p WITH ('type'='paimon', 'warehouse'='" + warehouse.toUri() + "')");
+      sql.useCatalog("p");
+      sql.createTemporaryView(
+          "cached_src", sql.from("default_catalog.default_database.cached_src"));
+      sql.executeSql(
+          "CREATE TABLE cached_rows (content STRING, sort_ts STRING, md5_content STRING,"
+              + " pk_fields STRING, dd_record_id STRING, ds STRING, hh STRING, mm STRING)"
+              + " PARTITIONED BY(ds, hh, mm) WITH ('bucket'='"
+              + buckets
+              + "', 'file.format'='parquet', 'write-only'='true'"
+              + (buckets > 0 ? ", 'bucket-key'='sort_ts'" : "")
+              + ")");
+      var scan = nativeSink ? NativePlanner.install(sql) : null;
+      if (nativeSink) {
+        String plan = sql.explainSql(insert);
+        assertTrue(plan.contains("NativeCalc("), plan);
+        assertTrue(plan.contains("NativePaimonSink("), plan);
+        assertTrue(plan.contains("jvmFunctions=[DATE_FORMAT]"), plan);
+      }
+      sql.executeSql(insert).await();
+      var table =
+          FileStoreTableFactory.create(
+              LocalFileIO.create(),
+              new org.apache.paimon.fs.Path(warehouse.resolve("default.db/cached_rows").toUri()));
+      var actual = new ArrayList<String>();
+      var read = table.newReadBuilder();
+      try (var reader = read.newRead().createReader(read.newScan().plan())) {
+        reader.forEachRemaining(
+            row -> {
+              List<String> values = new ArrayList<>();
+              for (int field = 0; field < 8; field++)
+                values.add(bytes(row.isNullAt(field) ? null : row.getString(field).toBytes()));
+              actual.add(String.join(":", values));
+            });
+      }
+      Collections.sort(actual);
+      assertEquals(ids.size(), actual.size());
+      twins.add(actual);
+      int files = 0;
+      for (var split : read.newScan().plan().splits()) {
+        var data = (DataSplit) split;
+        for (var file : data.dataFiles()) {
+          var path = new org.apache.paimon.fs.Path(data.bucketPath(), file.fileName());
+          try (var reader = PaimonTestCompat.parquetReader(table.fileIO(), path, file.fileSize())) {
+            var metadata = reader.getFooter().getFileMetaData();
+            assertEquals(8, metadata.getSchema().getFieldCount());
+            assertFalse(metadata.getSchema().toString().contains("$string_java_"));
+            if (nativeSink) assertTrue(metadata.getCreatedBy().contains("parquet-rs"));
+          }
+          files++;
+        }
+      }
+      assertTrue(files > 0);
+      if (nativeSink) assertTrue(scan.fallbackReasons().isEmpty(), scan.explainSummary());
+    }
+    assertEquals(
+        twins.get(0), twins.get(1), "raw bytes, cached strings, NULLs and JVM date partitions");
+  }
+
   @Test
   void rawRowStringsKeepTheCalcAndAppendWriterNative() throws Exception {
     var env = StreamExecutionEnvironment.getExecutionEnvironment();
@@ -176,6 +268,16 @@ class PaimonByteStringSinkTest {
 
   private static String bytes(byte[] value) {
     return value == null ? "NULL" : Base64.getEncoder().encodeToString(value);
+  }
+
+  private static RowData cachedInput(int id) {
+    return GenericRowData.of(
+        id % 3 == 0 ? null : BinaryStringData.fromBytes(new byte[] {(byte) 0xff, (byte) id}),
+        BinaryStringData.fromString(id % 2 == 0 ? "\ud800" : "sequence"),
+        id % 3 == 0 ? null : BinaryStringData.fromString(""),
+        BinaryStringData.fromString("é🙂"),
+        BinaryStringData.fromString("record" + id),
+        BinaryStringData.fromString(id % 2 == 0 ? "2026-12-10 12:05:00" : "2026-12-10 13:10:00"));
   }
 
   private static StreamTableEnvironment source(
