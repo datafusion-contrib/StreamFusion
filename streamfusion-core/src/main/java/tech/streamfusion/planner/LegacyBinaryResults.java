@@ -1,10 +1,14 @@
 package tech.streamfusion.planner;
 
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Exchange;
+import org.apache.calcite.rel.core.Union;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalCalc;
+import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalGroupAggregate;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 
 /** Legacy binary casts and Flink 1.18 ENCODE can return bytes beyond their declared fixed width. */
@@ -51,11 +55,26 @@ public final class LegacyBinaryResults {
   }
 
   public static boolean crossesBoundary(RelNode node, boolean finalOutput) {
-    for (RelNode input : node.getInputs()) {
-      if (projects(input) && !(node instanceof StreamPhysicalSink)) return true;
-      if (crossesBoundary(input, true)) return true;
+    if (projects(node) && !finalOutput) return true;
+    // Terminal forwarding and key-only COUNT use the actual binary arrays. The row sink reads
+    // fixed and variable vectors at their stored width.
+    boolean forwarded = node instanceof StreamPhysicalSink
+        || finalOutput && (node instanceof Union && ((Union) node).all
+            || node instanceof Exchange
+            || node instanceof StreamPhysicalGroupAggregate
+                && countsRows((StreamPhysicalGroupAggregate) node));
+    return node.getInputs().stream().anyMatch(input -> crossesBoundary(input, forwarded));
+  }
+
+  static boolean countsRows(StreamPhysicalGroupAggregate group) {
+    var calls = group.aggCalls();
+    if (calls.isEmpty() || group.grouping().length == 0) return false;
+    for (int i = 0; i < calls.size(); i++) {
+      var call = calls.apply(i);
+      if (call.getAggregation().getKind() != SqlKind.COUNT || !call.getArgList().isEmpty()
+          || call.isDistinct() || call.filterArg >= 0) return false;
     }
-    return projects(node) && !finalOutput;
+    return true;
   }
 
   public static boolean reachesSink(RelNode node) {

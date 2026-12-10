@@ -183,6 +183,8 @@ The agent records the JVM aggregate and table-function operators after successfu
 consumption, using the same consumed-row recorder as the other columnar operators.
 The synchronous built-in string variant also requires completed Arrow-batch work from its own
 operator class for runtime-route classification.
+Native builtin OVER and columnar UNNEST are also recognized when the submitted graph
+names the operator and the completed job reports its own positive input work.
 
 The unchanged Table API `OverAggregateITCase` methods containing admitted scalar JVM
 aggregates require consumed `NativeColumnarJvmOverOperator` input. Constants, shared
@@ -607,9 +609,10 @@ or streaming-only native operators in batch graphs. An invocation containing suc
 a failure keeps this failure route even if another job succeeds; any unresolved
 job still makes the invocation unclassified. Successful native jobs continue to
 require positive work for every native operator.
-The agent observes `JobResult` before
-its conversion to an execution result, preserving the authoritative outcome even after an archived
-job's status lookup becomes unavailable. Results join by job ID, including those observed before
+The agent observes `JobResult` before its conversion to an execution result. This preserves the
+outcome if an archived job's status lookup becomes unavailable. A successful application result
+confirms the submitted job completed even when the observer's separate client future is still
+pending. Results join by job ID, including those observed before
 submission returns. Repeated outcomes are deduplicated; conflicting outcomes, a successful result
 paired with a failed application status, or contradictory terminal job statuses stay unclassified.
 Unmatched results remain in `unmatched_job_results` through inventory loading and the exact
@@ -659,6 +662,12 @@ including planners created before an invocation starts. A preserved planner else
 same test cannot classify an ordinary planner's job. Batch jobs retain their batch route; an
 explicitly preserved streaming plan takes precedence over scan-only classification.
 
+The inventory records completed generated Flink Calc evaluations as `generated_calc_rows`
+on the owning job. Unmatched and unattributed callbacks remain visible separately.
+These counts distinguish JVM evaluator work inside a columnar operator from a native
+kernel witness. A registered evaluator or a batch callback that declines evaluation
+contributes no rows.
+
 For direct summary calls, use `--sql-inventory <directory> --flink-line 2.2` (or `1.18`).
 Add repeatable `--require-runtime-route-prefix <class#method-prefix>` options to declare the
 scope that must have classified runtime evidence. Every matching parameterized case must be
@@ -682,7 +691,7 @@ fixtures require `native` for `changelog=false` and `full_fallback` for `changel
 exact witness is independently checked against the existing execution contract. No upstream test
 configuration is changed to force a preferred route.
 
-The bundled `runtime-route-scope-2.2.json` and `runtime-route-scope-1.18.json` require 199 and 172
+The bundled `runtime-route-scope-2.2.json` and `runtime-route-scope-1.18.json` require 208 and 182
 verified runtime variants respectively. Run them with:
 
 ```sh
@@ -690,7 +699,7 @@ FLINK_VERSION=2.2.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 FLINK_VERSION=1.18.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 ```
 
-The option selects the scope's upstream methods (26 on 2.2 and 25 on 1.18), enables fresh SQL inventory collection/reporting,
+The option selects the scope's 77 upstream methods on each line, enables fresh SQL inventory collection/reporting,
 and applies the appropriate scope automatically. Add `FLINK_SUITE_REUSE_BUILD=true` after a
 compatible suite build. A custom `FLINK_SUITE_TEST` selection must still satisfy every required
 variant; omitted variants fail. The audit option requires the runtime suite and cannot be combined
@@ -973,6 +982,12 @@ planner explicitly. The gate checks the adapter reports independently for
 missing suites, failures, and skips. See [MaxCompute verification](connectors/maxcompute.md#emulator-verification).
 
 ## Paimon compaction fixtures
+
+For the released `TableWriteTest.testLookupDeleteWithPrimaryKeyOnly` fixture, the suite agent
+waits for the writer-owned compaction executor after Paimon requests its shutdown. This keeps
+late asynchronous file removal out of JUnit's temporary-directory walk. Both stock and native
+fixture modes use the same wait. The released writer's close failure, any wait failure, and
+the original result assertions remain blocking.
 
 The modern maintenance corpus includes **152 unchanged compaction invocations** from the canonical released
 Paimon **2.1.0** test JARs on Flink **2.2.1**. This is a separate maintenance corpus, covering core

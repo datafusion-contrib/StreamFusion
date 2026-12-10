@@ -602,13 +602,16 @@ with the JDK diagnostics, including signed-byte hexadecimal values. Complete gro
 released SIMD decoder; the last group and invalid-input diagnostics follow Flink's rules.
 
 Decoded STRING values may contain arbitrary bytes. Final scalar STRING projections therefore
-travel as Arrow Binary and are read as Flink StringData without UTF-8 normalization. Consumers such as
-comparison, length, casts and re-encoding fuse in Flink before Arrow export. Sensitive STRING
-results crossing another relational operator, feeding a native columnar sink, or contained in
-whole-Calc complex outputs retain fallback rather than exposing invalid Arrow Utf8. Row sinks
-can consume the final decoded bytes through the Arrow-to-RowData transpose. Unselected branches
-retain lazy generated evaluation; an all-filtered batch never invokes the decoder. These
-consumer and relational restrictions remain tracked in
+travel as Arrow Binary and are read as Flink StringData without UTF-8 normalization. Direct
+`CHAR_LENGTH`, `TO_BASE64`, casts to `BYTES`, and all six comparisons against another decode or
+a verified STRING literal consume the Binary result natively. Lexicographic byte comparison follows
+Flink's freshly decoded STRING representation. Terminal `UNION ALL` of verified branches can
+forward the decoded bytes through the Arrow-to-RowData transpose to a row sink. A terminal
+single-phase `COUNT(*)` can also group those results by raw bytes. Other consumers
+use generated evaluation. Native columnar sinks, other relational boundaries and whole-Calc
+complex outputs use fallback. A searched CASE over direct BOOLEAN conditions, integer literals
+and decoded lengths evaluates only the selected arm. Other conditional compositions use lazy
+generated evaluation. An all-filtered batch never invokes the decoder. These restrictions are tracked in
 [#498](https://github.com/datafusion-contrib/StreamFusion/issues/498).
 
 ### IS_DECIMAL, IS_DIGIT and IS_ALPHA {#is_decimal-is_digit-and-is_alpha}
@@ -819,8 +822,11 @@ On Flink 2.2, ASCII literal formats of at most 512 characters have a JVM-free pa
 all arguments are verified integer inputs/literals, arithmetic, lossless widening or
 admitted integer rounding trees, or BOOLEAN inputs/literals and verified logical/integer-comparison
 trees. Integer and BOOLEAN arguments may be mixed. Supported conversions are `%s`/`%S`, `%d`, `%x`/`%X`,
-`%o`, `%b`/`%B` and `%%`, including argument indices/reuse, alignment, sign/zero padding and string
-precision. Width and precision are bounded at 256. The planner checks the running JDK's
+`%o`, `%b`/`%B`, `%h`/`%H` for boxed integer and BOOLEAN values, and `%%`, including argument
+indices/reuse, alignment, sign/zero padding and string precision. Width and precision are bounded
+at 256. The `%n` conversion uses the native formatter when the running JDK reports LF as its
+line separator. Calls with elided STRING arguments and a hash conversion keep Flink's formatter
+to preserve the original object's hash. The planner checks the running JDK's
 flags/indexing and argument-type rules during planning with `Locale.US`; data rows execute only the Arrow formatter.
 Explicit index zero retains its preceding route because JDK 11 accepts it while JDK 17 rejects it.
 NULL arguments retain their formatted `null`/`NULL` text, including precision and padding.
@@ -859,8 +865,8 @@ The [BOOLEAN/mixed-integer qualification](../benchmarks/scalar-functions.md#bool
 retains the slower shared-loop prototypes, final old-native integer and certified DECIMAL controls,
 allocation diagnostics and complete jobs with both transposes.
 
-This path borrows the literal format and reuses row/conversion buffers, appending each
-result to Arrow directly. It binds no JVM evaluator. Dynamic/non-ASCII formats, unverified
+This path parses the literal once per batch and reuses row/conversion buffers, appending
+each result to Arrow directly. It binds no JVM evaluator. Dynamic/non-ASCII formats, unverified
 STRING/DECIMAL/other arguments, other conversions, larger widths/precision and unverified
 producers retain their existing paths. Direct built-in CHAR_LENGTH and CHARACTER_LENGTH over
 this verified primitive formatter also bind no JVM evaluator: its ASCII result has identical
@@ -892,14 +898,19 @@ STRING/integer/DECIMAL `%s`, signed integer `%d`, two's-complement `%x`/`%X`/`%o
 alignment and sign/zero padding. BIGINT character conversions retain the formatter, which
 rejects non-NULL Long arguments.
 BOOLEAN-object arguments outside the verified literal-format path retain their released evaluator.
-DECIMAL `%s`/`%S` conversion uses `DecimalData.toString()`'s plain fixed-scale text,
-including leading/trailing zeros: DECIMAL(19,19) with unscaled value 1 renders as
-`0.0000000000000000001`, and zero as `0.0000000000000000000`. Formatter string precision
+Direct DECIMAL values and literals with verified `%s`/`%S` and `%b`/`%B` formats bind no JVM
+evaluator. Text conversion writes the same plain fixed-scale text as `DecimalData.toString()`.
+DECIMAL(19,19) with unscaled value 1 renders as `0.0000000000000000001`, and zero as
+`0.0000000000000000000`. Formatter string precision
 and width apply to that exact text; scientific notation would change both projections and
 predicates. The released SQL evaluator passes internal `DecimalData`, so DECIMAL numeric
 formats such as `%f`, `%d` and `%x` retain Flink's NULL result rather
-than introducing BigDecimal formatting. Non-ASCII, temporal/hash/floating formats and unverified
-flags retain Flink's Locale.US formatter; invalid formats still return NULL.
+than introducing BigDecimal formatting. Verified primitive literal formats are parsed once
+per native batch, including integer and BOOLEAN hash conversions and `%n` where the JDK
+uses LF. The final projection can also copy well-formed Unicode literal text around the
+same verified conversions. The ASCII consumer proofs remain in place. Other hash,
+temporal, floating, and unverified formats retain Flink's Locale.US formatter and its NULL
+result for invalid formats.
 
 Certificates apply to complete batches. Retained evaluator descriptors indicate that a call
 **may** use Java, not that a certified batch performed an upcall. Unverified string consumers
@@ -1847,8 +1858,14 @@ unit remains distinct from a literal `?` until the result is encoded.
 Qualified chains of `LPAD`, `RPAD`, `OVERLAY`, `UPPER`, `LOWER`, and `REPLACE`
 carry the Java UTF-16 alongside the Arrow bytes within native Calc. A later edit
 can join surrogate halves before encoding. `CHAR_LENGTH` traverses the resulting
-bytes as Flink does. Other consumers and intermediate relational boundaries
-remain subject to the STRING representation gate.
+bytes as Flink does. Verified padding and overlay projections can forward through a
+final `UNION ALL` into a row sink, where Flink serializes the UTF-16 result.
+Padding and overlay with ASCII literal text can compare against a runtime string.
+Their runtime width or position cannot create an isolated surrogate. A terminal
+single-phase `COUNT(*)` can group verified edits over runtime STRINGs because
+Flink's binary row key serializer observes their encoded bytes. Other stateful
+consumers of sensitive edits and native columnar sinks use the STRING representation
+gate.
 [Issue #519](https://github.com/datafusion-contrib/StreamFusion/issues/519) tracks those boundaries.
 
 ### RPAD {#rpad}

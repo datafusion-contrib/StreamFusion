@@ -1061,3 +1061,32 @@ full-job copy/conversion optimization remain in
 Additional SQL/JSON signatures remain in
 [#506](https://github.com/datafusion-contrib/StreamFusion/issues/506).
 
+### Row-fed wide string-array copy removal
+
+Flink's represented collection writer can read the concrete BinaryArrayData directly.
+For GenericArrayData containing BinaryStringData, it materializes the string bytes in
+serializer order and writes owned Arrow bytes and UTF-16 units. Other array
+representations continue through Flink's normalizer.
+
+The paired Flink 1.18.1 and 2.2.1 trials used Apple M4/macOS 15.3.1, JDK 17 and one million
+runtime rows containing width-32 `ARRAY<VARCHAR(128)>` values. The release
+`IntegralExpressionPipelineBenchmark` retained the original row generator, SQL,
+rowwise sink and both transposes. Each pair used the same UTF-8 provenance
+declaration for the fixture and the same release DSO within that release.
+The 1.18.1 DSO was `63041027aff7ce75d2656800d33dd71da29609148989ff3e0266b1e34aad042c`
+and the 2.2.1 DSO was `8a4d9d5a8ab36cfedcf080208ca983d5aeb0231693d20ee603b980cf200ba8a1`.
+The preceding control retained ArrayDataSerializer copies in the transpose.
+Each engine ran two warmups followed by five alternating measured trials.
+
+| Flink | Array writer | Paired stock median [min–max], s | Native median [min–max], s |
+| --- | --- | ---: | ---: |
+| 1.18.1 | Preceding copy | 2.866 [2.855–2.873] | 3.641 [3.629–3.667] |
+| 1.18.1 | Direct read | 2.743 [2.729–2.751] | 3.278 [3.268–3.304] |
+| 2.2.1 | Preceding copy | 2.903 [2.894–2.915] | 3.580 [3.574–3.588] |
+| 2.2.1 | Direct read | 2.786 [2.776–2.808] | 3.280 [3.269–3.292] |
+
+The native median decreased by 10.0% on Flink 1.18.1 and by 8.4% on Flink 2.2.1.
+It remained 19.5% and 17.7% above paired stock, respectively.
+The earlier wide-array timings above use a different revision and keep their
+original provenance.
+

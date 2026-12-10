@@ -108,6 +108,19 @@ class FlinkJsonUnionSqlHarnessTest {
     check(projection + "WHERE id <> 3 UNION ALL " + projection + "WHERE id = 3", 2, true, true);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void paddingAndOverlayCrossOnlyTheSerializedUnionBoundary(boolean chaining) throws Exception {
+    check(paddingUnion(), 2, true, chaining);
+  }
+
+  private static String paddingUnion() {
+    return "SELECT id, LPAD(j, 13, '😀') AS v FROM src WHERE MOD(id, 3) = 0"
+        + " UNION ALL SELECT id, RPAD(j, 13, '😀') FROM src WHERE MOD(id, 3) = 1"
+        + " UNION ALL SELECT id, OVERLAY(j PLACING '😀' FROM 2 FOR 1) FROM src"
+        + " WHERE MOD(id, 3) = 2";
+  }
+
   private static String runtimeCaseUnion() {
     List<String> documents =
         List.of(DOCUMENTS[0], DOCUMENTS[1], DOCUMENTS[3], DOCUMENTS[2], DOCUMENTS[8]);
@@ -189,6 +202,15 @@ class FlinkJsonUnionSqlHarnessTest {
   @CsvSource({"1,false", "3,false", "3,true"})
   void jsonUnionSurvivesTwoCheckpointRestores(int parallelism, boolean computedDocument)
       throws Exception {
+    assertUnionRestoration(parallelism, computedDocument ? runtimeCaseUnion() : UNION);
+  }
+
+  @Test
+  void paddingUnionSurvivesTwoCheckpointRestores() throws Exception {
+    assertUnionRestoration(3, paddingUnion());
+  }
+
+  private static void assertUnionRestoration(int parallelism, String sql) throws Exception {
     List<Row> input = new ArrayList<>();
     for (int i = 0; i < 64; i++) input.add(Row.of(i, DOCUMENTS[i % DOCUMENTS.length]));
     try (var recovery = new PortableSqlRecovery("hashmap", input,
@@ -202,13 +224,13 @@ class FlinkJsonUnionSqlHarnessTest {
       };
       var comparison = NativeFailureParity.runRecovery(
           () -> setup.apply(recovery.uninterrupted()), () -> setup.apply(recovery.get()),
-          computedDocument ? runtimeCaseUnion() : UNION);
+          sql);
       comparison.assertSuccess(NativeFailureParity.Route.NATIVE);
       assertEquals(64, comparison.host().rows().size());
       assertEquals(comparison.host().resultTypes(), comparison.nativeRun().resultTypes());
       recovery.verifyRepeatedRecovery();
       RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeCalc");
-      SharedFlinkCluster.assertNativeMemoryReleased("json-union-recovery");
+      SharedFlinkCluster.assertNativeMemoryReleased("represented-string-union-recovery");
     }
   }
 

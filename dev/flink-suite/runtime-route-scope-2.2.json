@@ -21,6 +21,42 @@
       "route": "native"
     },
     {
+      "test": "org.apache.flink.table.planner.runtime.stream.sql.UnnestITCase#testUnnestPrimitiveArrayFromTable",
+      "display_name": "StateBackend=HEAP",
+      "count": 1,
+      "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.stream.sql.UnnestITCase#testUnnestPrimitiveArrayFromTable",
+      "display_name": "StateBackend=ROCKSDB",
+      "count": 1,
+      "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.stream.sql.UnnestITCase#testUnnestObjectArrayFromTableWithFilter",
+      "display_name": "StateBackend=HEAP",
+      "count": 1,
+      "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.stream.sql.UnnestITCase#testUnnestObjectArrayFromTableWithFilter",
+      "display_name": "StateBackend=ROCKSDB",
+      "count": 1,
+      "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.stream.table.CalcITCase#testUserDefinedFunctionWithParameter",
+      "display_name": "StateBackend=HEAP",
+      "count": 1,
+      "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.stream.table.CalcITCase#testUserDefinedFunctionWithParameter",
+      "display_name": "StateBackend=ROCKSDB",
+      "count": 1,
+      "route": "native"
+    },
+    {
       "test": "org.apache.flink.table.planner.runtime.stream.table.CalcITCase#testInlineScalarFunction",
       "display_name": "StateBackend=HEAP",
       "count": 1,

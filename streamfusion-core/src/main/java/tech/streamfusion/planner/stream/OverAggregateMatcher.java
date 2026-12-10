@@ -12,6 +12,7 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalOverAggregate;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalRel;
@@ -24,6 +25,9 @@ import tech.streamfusion.planner.ExpressionPlanning;
  * bounded RANGE requires event time. Ranking functions require an unbounded frame.
  */
 final class OverAggregateMatcher {
+  private static final int LAG_KIND = 13;
+  // Bound the number of typed checkpoint columns per LAG. Larger offsets stay with Flink.
+  private static final int MAX_LAG_OFFSET = 64;
 
   private OverAggregateMatcher() {}
 
@@ -40,6 +44,14 @@ final class OverAggregateMatcher {
     if (!frame.isAccepted()) return frame.reason();
     Window window = over.logicWindow();
     Window.Group group = window.groups.get(0);
+    for (var call : group.aggCalls) {
+      if (call.getKind() != SqlKind.LAG) continue;
+      if (frame.value().bounded()) return "OVER: native LAG requires the default unbounded frame";
+      if (lagKind(window, over.getInput().getRowType(), call) == null) {
+        return "OVER: native LAG requires a literal offset from 0 to " + MAX_LAG_OFFSET
+            + " and a default with the same resolved type as its value";
+      }
+    }
     if (!allWindowFunctions(group) && valueColumns(window, group, over.getInput().getRowType()) == null)
       return "OVER: expected COUNT(*) or one supported argument per aggregate; direct AVG requires DECIMAL";
     return null;
@@ -98,7 +110,8 @@ final class OverAggregateMatcher {
         columns[a] = inputType.getFieldCount() + window.constants.size();
         continue;
       }
-      if (call.getOperands().size() != 1
+      if ((kind != LAG_KIND && call.getOperands().size() != 1)
+          || call.getOperands().isEmpty()
           || !(call.getOperands().get(0) instanceof RexInputRef)
           || kind < 0) {
         return null;
@@ -145,8 +158,8 @@ final class OverAggregateMatcher {
         return null;
       }
       if (!supportedValueType(valueType.getSqlTypeName(), kind, aggCalls.get(a).distinct)
-          && !(index >= inputType.getFieldCount()
-              && window.constants.get(index - inputType.getFieldCount()).isNull())) {
+          && (kind == LAG_KIND || index < inputType.getFieldCount()
+              || !window.constants.get(index - inputType.getFieldCount()).isNull())) {
         return null;
       }
       columns[a] = index;
@@ -191,6 +204,11 @@ final class OverAggregateMatcher {
   }
 
   private static boolean supportedValueType(SqlTypeName type, int kind, boolean distinct) {
+    if (kind == LAG_KIND) {
+      return !distinct && (supportedValueType(type) || type == SqlTypeName.DECIMAL
+          || type == SqlTypeName.BOOLEAN || type == SqlTypeName.DATE || type == SqlTypeName.TIME
+          || GroupAggregateMatcher.isTimestampType(type));
+    }
     if (supportedValueType(type)) return true;
     if (type == SqlTypeName.VARBINARY
         || type.getFamily() == SqlTypeFamily.INTERVAL_DAY_TIME
@@ -257,13 +275,58 @@ final class OverAggregateMatcher {
   }
 
   static int[] kinds(StreamPhysicalOverAggregate over) {
-    List<Window.RexWinAggCall> aggCalls = over.logicWindow().groups.get(0).aggCalls;
+    Window window = over.logicWindow();
+    RelDataType inputType = over.getInput().getRowType();
+    List<Window.RexWinAggCall> aggCalls = window.groups.get(0).aggCalls;
     int[] kinds = new int[aggCalls.size()];
     for (int i = 0; i < aggCalls.size(); i++) {
-      int kind = kindCode(aggCalls.get(i).getOperator().getKind());
-      kinds[i] = aggCalls.get(i).distinct ? kind + 100 : kind;
+      var call = aggCalls.get(i);
+      if (call.getKind() == SqlKind.LAG) {
+        kinds[i] = lagKind(window, inputType, call);
+      } else {
+        int kind = kindCode(call.getOperator().getKind());
+        kinds[i] = call.distinct ? kind + 100 : kind;
+      }
     }
     return kinds;
+  }
+
+  private static Integer lagKind(Window window, RelDataType inputType, RexCall call) {
+    List<RexNode> arguments = call.getOperands();
+    if (arguments.size() == 1) return -2;
+    if (arguments.size() < 2 || arguments.size() > 3) return null;
+    RexLiteral offset = windowLiteral(window, inputType, arguments.get(1));
+    if (offset == null || offset.isNull() || offset.getType().getSqlTypeName() != SqlTypeName.INTEGER)
+      return null;
+    int value = offset.getValueAs(Integer.class);
+    if (value < 0 || value > MAX_LAG_OFFSET) return null;
+    int defaultColumn = -1;
+    if (arguments.size() == 3) {
+      RexNode argument = arguments.get(2);
+      RexLiteral defaultValue = windowLiteral(window, inputType, argument);
+      if (defaultValue == null || !defaultValue.isNull()) {
+        if (!(argument instanceof RexInputRef)) return null;
+        defaultColumn = ((RexInputRef) argument).getIndex();
+        if (defaultColumn < 0
+            || defaultColumn >= inputType.getFieldCount() + window.constants.size()) return null;
+        RelDataType defaultType = defaultColumn < inputType.getFieldCount()
+            ? inputType.getFieldList().get(defaultColumn).getType()
+            : window.constants.get(defaultColumn - inputType.getFieldCount()).getType();
+        if (!SqlTypeUtil.equalSansNullability(
+            window.getCluster().getTypeFactory(), call.getType(), defaultType)) return null;
+        if (!call.getType().isNullable() && arguments.get(0).getType().isNullable()) return null;
+      }
+    }
+    // Keep nonnegative codes unchanged. Negative codes encode the offset plus the default column.
+    long kind = -1L - value - (defaultColumn + 1L) * (MAX_LAG_OFFSET + 1);
+    return kind >= Integer.MIN_VALUE ? (int) kind : null;
+  }
+
+  private static RexLiteral windowLiteral(Window window, RelDataType inputType, RexNode argument) {
+    if (argument instanceof RexLiteral) return (RexLiteral) argument;
+    if (!(argument instanceof RexInputRef)) return null;
+    int index = ((RexInputRef) argument).getIndex() - inputType.getFieldCount();
+    return index >= 0 && index < window.constants.size() ? window.constants.get(index) : null;
   }
 
   /**
@@ -276,6 +339,7 @@ final class OverAggregateMatcher {
 
   /** Preserves the planner's zero-on-empty reduction independently of ordinary SUM. */
   private static int overKind(SqlKind kind) {
+    if (kind == SqlKind.LAG) return LAG_KIND;
     if (kind == SqlKind.SUM0) {
       return WindowAggregateMatcher.KIND_SUM_ZERO;
     }

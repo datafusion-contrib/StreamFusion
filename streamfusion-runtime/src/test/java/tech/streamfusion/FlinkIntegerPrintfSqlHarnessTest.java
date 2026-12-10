@@ -38,8 +38,11 @@ class FlinkIntegerPrintfSqlHarnessTest {
           for (String format : List.of("%d", "%+08d", "% 08d", "%-12d", "%s", "%.0s",
               "%12.3S", "%x", "%08X", "%o", "%2$s:%1$d:%<x:%s",
               "%%:%1$d/%2$08x/%<X", "%b", "%B", "%.0b", "%8.2B", "%-8.3b",
-              "%2$b:%1$d:%<B:%s")) {
+              "%2$b:%1$d:%<B:%s", "%1$-12.4H/%2$h/%<H", "中%%😀%1$d café %2$H")) {
             expressions.add("PRINTF('" + format + "',n,CAST(n AS BIGINT))");
+          }
+          if (System.lineSeparator().equals("\n")) {
+            expressions.add("PRINTF('%n%1$d%n%<h%%n',n)");
           }
           expressions.add("PRINTF('%d/%1$x',n+CAST(1 AS " + type + "))");
           expressions.add("PRINTF('%b/%1$B',n+CAST(1 AS " + type + "))");

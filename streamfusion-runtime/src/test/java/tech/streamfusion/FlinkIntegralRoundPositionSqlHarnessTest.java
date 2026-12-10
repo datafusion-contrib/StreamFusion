@@ -133,6 +133,33 @@ class FlinkIntegralRoundPositionSqlHarnessTest {
     }
   }
 
+  @Test
+  void arbitraryPositionColumnsRetainExtremeFailuresAndNullShortCircuiting() throws Exception {
+    DataType type = ROW(FIELD("id", INT()), FIELD("v", BIGINT()), FIELD("digits", INT()));
+    List<Row> rows = List.of(
+        Row.of(0, Long.MIN_VALUE, -19), Row.of(1, 155L, -1), Row.of(2, null, Integer.MIN_VALUE),
+        Row.of(3, 155L, null), Row.of(4, 0L, -39), Row.of(5, 155L, Integer.MIN_VALUE),
+        Row.of(6, 155L, Integer.MAX_VALUE));
+    for (String function : List.of("ROUND", "TRUNCATE")) {
+      String expression = function + "(v, digits)";
+      NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows),
+              "SELECT id, " + expression + " FROM src WHERE id < 5")
+          .assertSuccess(NativeFailureParity.Route.NATIVE);
+      NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows),
+              "SELECT " + expression + " FROM src WHERE id = 5")
+          .assertFailure(ArithmeticException.class, "Underflow",
+              NativeFailureParity.Phase.ROW_EVALUATION, NativeFailureParity.Route.NATIVE);
+      BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows),
+          "SELECT CASE WHEN id < 0 THEN " + expression + " ELSE v END FROM src");
+    }
+    NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows),
+            "SELECT ROUND(v, digits) FROM src WHERE id = 6")
+        .assertFailure(ArithmeticException.class, "overflow",
+            NativeFailureParity.Phase.ROW_EVALUATION, NativeFailureParity.Route.NATIVE);
+    BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows),
+        "SELECT TRUNCATE(v, digits) FROM src WHERE id = 6");
+  }
+
   private static TableEnvironment environment(String type, boolean nullable) {
     return BuiltinFunctionParity.environment(inputType(type, nullable), rows(type, 41, nullable));
   }

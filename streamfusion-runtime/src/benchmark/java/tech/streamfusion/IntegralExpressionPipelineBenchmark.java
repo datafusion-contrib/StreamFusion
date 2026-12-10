@@ -113,13 +113,17 @@ class IntegralExpressionPipelineBenchmark {
             table.createTemporaryView("inputs", source,
                 Schema.newBuilder().fromRowDataType(sourceType).build());
           } else {
-            var internal = env.fromSequence(0, count - 1).map(i ->
-                (org.apache.flink.table.data.RowData) org.apache.flink.table.data.GenericRowData.of(!notNull && i % 7 == 0 ? null
-                    : tech.streamfusion.planner.IntegralExpressionBenchmarkFunctions
-                        .jsonContainerInput(container, (int) (i % 1024))))
-                .returns(org.apache.flink.table.runtime.typeutils.InternalTypeInfo.of(
-                    (org.apache.flink.table.types.logical.RowType) sourceType.getLogicalType()));
-            table.createTemporaryView("inputs", internal);
+            // The fixture generator creates all nested strings from well-formed Java text.
+            // Declare that guarantee while keeping the row generator and rowwise sink.
+            VerifiedUtf8Fixture.register(table, "inputs",
+                sourceEnv -> sourceEnv.fromSequence(0, count - 1).map(i ->
+                    (org.apache.flink.table.data.RowData) org.apache.flink.table.data.GenericRowData.of(
+                        !notNull && i % 7 == 0 ? null
+                            : tech.streamfusion.planner.IntegralExpressionBenchmarkFunctions
+                                .jsonContainerInput(container, (int) (i % 1024))))
+                    .returns(org.apache.flink.table.runtime.typeutils.InternalTypeInfo.of(
+                        (org.apache.flink.table.types.logical.RowType) sourceType.getLogicalType())),
+                sourceType);
           }
           var resultTypes = table.sqlQuery("SELECT " + expression + " FROM inputs")
               .getResolvedSchema().getColumnDataTypes();
@@ -132,7 +136,7 @@ class IntegralExpressionPipelineBenchmark {
           var scan = nativeRun ? NativePlanner.install(table) : null;
           String plan = table.explainSql(sql);
           if (nativeRun && !fallback) {
-            assertTrue(plan.contains("NativeCalc"), plan);
+            assertTrue(plan.contains("NativeCalc"), () -> plan + scan.explainSummary());
             assertTrue(plan.contains("RowDataToArrow"), plan);
             assertTrue(plan.contains("ArrowToRowData"), plan);
             assertFalse(scan.functionExecutions().isEmpty());

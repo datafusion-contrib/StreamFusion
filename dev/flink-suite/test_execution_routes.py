@@ -80,6 +80,15 @@ class RuntimeRoutesTest(unittest.TestCase):
                 self.assertEqual('unclassified', self.classify(
                     {'job': self.job(classes, {'NativeCalcOperator': 3})}))
 
+    def test_over_and_unnest_require_their_own_completed_work(self):
+        for operator in ('NativeOverAggregateOperator', 'NativeColumnarUnnestOperator'):
+            classes = [self.SOURCE, self.CALC, 'tech.streamfusion.operator.' + operator, self.SINK]
+            with self.subTest(operator=operator):
+                calc = {'NativeCalcOperator': 3}
+                self.assertEqual('unclassified', self.classify({'job': self.job(classes, calc)}))
+                self.assertEqual('native', self.classify(
+                    {'job': self.job(classes, dict(calc, **{operator: 4}))}))
+
     def test_event_time_source_helper_remains_visible_in_the_jvm_over_route(self):
         name = 'NativeColumnarJvmOverOperator'
         classes = [self.SOURCE,
@@ -132,6 +141,23 @@ class RuntimeRoutesTest(unittest.TestCase):
         failure = copy.deepcopy(success)
         failure.update(status='RESULT_FAILED', job_status='FAILED')
         self.assertEqual('host_failure', self.classify({'success': success, 'failure': failure}))
+
+    def test_terminal_application_success_confirms_a_pending_client_result(self):
+        aggregate = 'tech.streamfusion.operator.NativeBatchAggregateOperator'
+        job = self.job([self.SOURCE, aggregate, self.SINK], {'NativeBatchAggregateOperator': 18})
+        job['graph']['job_type'] = 'BATCH'
+        job['status'] = 'SUBMITTED'
+        self.assertEqual('unclassified', self.classify({'job': job}))
+
+        job['application_statuses'] = ['SUCCEEDED']
+        self.assertEqual('native', self.classify({'job': job}))
+        for status in ('FAILED', 'CANCELED', 'SUSPENDED'):
+            with self.subTest(status=status):
+                self.assertEqual('unclassified', self.classify({'job': dict(job, job_status=status)}))
+        for result in ('RESULT_FAILED', 'UNAVAILABLE'):
+            with self.subTest(result=result):
+                self.assertEqual('unclassified', self.classify({'job': dict(job, status=result)}))
+        self.assertEqual('unclassified', self.classify({'job': dict(job, native_work={})}))
 
     def test_authoritative_job_result_survives_archived_status_lookup(self):
         job = self.job([self.SOURCE, self.MAP, self.SINK])

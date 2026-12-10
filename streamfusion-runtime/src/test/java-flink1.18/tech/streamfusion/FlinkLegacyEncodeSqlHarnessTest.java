@@ -35,10 +35,17 @@ class FlinkLegacyEncodeSqlHarnessTest {
   }
 
   @Test
-  void fixedWidthMetadataCannotLeakIntoAStatefulConsumer() throws Exception {
+  void terminalCountsGroupTheActualEncodedBytes() throws Exception {
+    NativeParity.assertChangelogParity(
+        FlinkLegacyEncodeSqlHarnessTest::environment,
+        "SELECT ENCODE(s,c), COUNT(*) FROM src GROUP BY ENCODE(s,c)");
+  }
+
+  @Test
+  void unverifiedAggregatesRetainTheLegacyBinaryFallback() throws Exception {
     NativeParity.assertFallbackReasonContains(
         FlinkLegacyEncodeSqlHarnessTest::environment,
-        "SELECT ENCODE(s,c), COUNT(*) FROM src GROUP BY ENCODE(s,c)",
+        "SELECT ENCODE(s,c), SUM(CHAR_LENGTH(s)) FROM src GROUP BY ENCODE(s,c)",
         "legacy binary variable bytes");
   }
 
@@ -89,9 +96,11 @@ class FlinkLegacyEncodeSqlHarnessTest {
         ROW(FIELD("s", STRING()), FIELD("c", STRING())),
         Arrays.asList(
             Row.of("hello", "UTF-8"),
+            Row.of("help", "UTF-8"),
             Row.of("", "UTF-16"),
             Row.of("中😀", "UTF-8"),
             Row.of(null, "UTF-8"),
+            Row.of("hello", "UTF-8"),
             Row.of("abcdef", "UTF-16LE")));
   }
 }

@@ -1,5 +1,17 @@
 use crate::*;
 
+/// Negative kind codes carry a bounded LAG offset and an optional default input column.
+/// The JVM planner uses 65 slots per column, with column code zero meaning a NULL default.
+pub(crate) fn lag_arguments(kind: i64) -> Option<(usize, Option<usize>)> {
+    (kind < 0).then(|| {
+        let encoded = -1 - kind;
+        (
+            (encoded % 65) as usize,
+            usize::try_from(encoded / 65 - 1).ok(),
+        )
+    })
+}
+
 mod canonical;
 mod cleanup;
 mod event_cleanup;
@@ -137,10 +149,11 @@ impl OverResultColumn {
                 caches[row] = java_utf16.clone();
             }
             Self::Timestamps(values) => {
-                let RunningAgg::OverTimestampValue { value, .. } = &state.agg else {
-                    unreachable!("timestamp OVER result accumulator");
+                values[row] = match &state.agg {
+                    RunningAgg::OverTimestampValue { value, .. } => *value,
+                    RunningAgg::OverLag(lag) => lag.timestamp(),
+                    _ => unreachable!("timestamp OVER result accumulator"),
                 };
-                values[row] = *value;
             }
         }
     }
@@ -202,8 +215,10 @@ impl OverValueColumn<'_> {
         }
     }
 
-    fn fold(&self, row: usize, state: &mut OverAggState) {
-        if let Some(text) = self.text(row) {
+    fn fold(&self, row: usize, state: &mut OverAggState, default: Option<&OverValueColumn<'_>>) {
+        if let RunningAgg::OverLag(lag) = &mut state.agg {
+            lag.advance(self.at(row), default.and_then(|column| column.at(row)));
+        } else if let Some(text) = self.text(row) {
             let cache = match self {
                 Self::Text(_, Some(cache)) => cache.value(row),
                 _ => None,
@@ -435,7 +450,11 @@ impl OverAggState {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.text_bytes()
+        let lag = match &self.agg {
+            RunningAgg::OverLag(lag) => lag.heap_bytes(),
+            _ => 0,
+        };
+        lag + self.text_bytes()
             + self
                 .distinct
                 .as_ref()
@@ -498,6 +517,9 @@ impl OverAggState {
     }
 
     fn state_types(&self) -> Vec<DataType> {
+        if let RunningAgg::OverLag(lag) = &self.agg {
+            return lag.state_types();
+        }
         let mut types = vec![self.agg.state_type()];
         if self.has_count_state() {
             types.push(DataType::Int64);
@@ -506,6 +528,9 @@ impl OverAggState {
     }
 
     fn state(&self) -> Vec<ScalarValue> {
+        if let RunningAgg::OverLag(lag) = &self.agg {
+            return lag.snapshot();
+        }
         let mut values = vec![self.agg.emit()];
         if self.has_count_state() {
             values.push(ScalarValue::Int64(Some(self.non_null)));
@@ -514,6 +539,10 @@ impl OverAggState {
     }
 
     fn restore_state(&mut self, scalars: &[ScalarValue]) {
+        if let RunningAgg::OverLag(lag) = &mut self.agg {
+            lag.restore(scalars);
+            return;
+        }
         self.agg.restore_value(&scalars[0]);
         if self.has_count_state() {
             let ScalarValue::Int64(Some(count)) = scalars[1] else {
@@ -646,6 +675,27 @@ impl OverAggregator {
                 }
             })
             .collect();
+        let lag_defaults = if self
+            .kinds
+            .iter()
+            .any(|&kind| lag_arguments(kind).is_some_and(|(_, default)| default.is_some()))
+        {
+            self.kinds
+                .iter()
+                .enumerate()
+                .map(|(a, &kind)| {
+                    let (_, default) = lag_arguments(kind)?;
+                    default.map(|_| {
+                        let column = batch
+                            .column_by_name(&format!("lag_default{a}"))
+                            .expect("lag default");
+                        over_value_column(column, &self.value_types[a], kind)
+                    })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let key_arrays = key_arrays(batch);
         self.key_types = key_types(&key_arrays);
         let n = batch.num_rows();
@@ -660,7 +710,7 @@ impl OverAggregator {
             .map(|(&kind, ty)| OverResultColumn::new(&OverAggState::new(kind, ty).result_type(), n))
             .collect::<Vec<_>>();
         let dynamic_state = self.value_types.contains(&DataType::Utf8)
-            || self.kinds.iter().any(|&kind| kind >= 100);
+            || self.kinds.iter().any(|&kind| !(0..100).contains(&kind));
         let mut start = 0;
         while start < n {
             let mut end = start + 1;
@@ -679,7 +729,7 @@ impl OverAggregator {
                     0
                 };
                 for (a, state) in states.iter_mut().enumerate() {
-                    value_columns[a].fold(row, state);
+                    value_columns[a].fold(row, state, lag_defaults.get(a).and_then(Option::as_ref));
                 }
                 let after = if track && dynamic_state {
                     states.iter().map(OverAggState::heap_bytes).sum::<usize>()
@@ -4840,6 +4890,18 @@ impl OverWindowAggregator {
                 true,
             ));
             columns.push(complete.column(value_column).clone());
+        }
+        if let OverInner::Aggregates(inner) = &self.inner {
+            for (a, &kind) in inner.kinds.iter().enumerate() {
+                if let Some((_, Some(default))) = lag_arguments(kind) {
+                    fields.push(Field::new(
+                        format!("lag_default{a}"),
+                        complete.column(default).data_type().clone(),
+                        true,
+                    ));
+                    columns.push(complete.column(default).clone());
+                }
+            }
         }
         for (j, &key) in self.key_columns.iter().enumerate() {
             fields.push(Field::new(

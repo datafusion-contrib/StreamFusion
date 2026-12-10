@@ -113,8 +113,9 @@ On Flink 1.18, SQL `ENCODE` reports `BINARY(1)` despite returning variable-lengt
 Verified direct projections use the [native charset kernel](calc-filter-strings.md#encode).
 The generated Flink evaluator handles other compositions and batches outside its verified scope.
 Both use Arrow Binary for affected scalar columns and retain the SQL schema and complete bytes.
-A declared fixed-width result crossing into another operator or a native sink falls back before
-execution. Casting the result to BYTES establishes a normal variable-length boundary.
+A final `UNION ALL` can forward the actual variable-width vectors to a row sink.
+Other relational consumers and native columnar sinks retain fallback. Casting the result to
+BYTES establishes a normal variable-length boundary.
 
 
 ## Flink 1.18 mixed timestamp comparison compatibility {#flink-118-mixed-timestamp-comparison-compatibility}

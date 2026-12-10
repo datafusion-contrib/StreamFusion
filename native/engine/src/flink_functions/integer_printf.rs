@@ -48,7 +48,11 @@ impl ScalarUDFImpl for PrimitivePrintf {
             || types[1..].iter().any(|t| {
                 !matches!(
                     t,
-                    DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+                    DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::Decimal128(_, _)
                 ) && !(self.allow_booleans && t == &DataType::Boolean)
             })
         {
@@ -150,7 +154,7 @@ mod tests {
         )
         .is_err());
         assert!(evaluate(
-            vec![ColumnarValue::Scalar(ScalarValue::Utf8(Some("%n".into()))),],
+            vec![ColumnarValue::Scalar(ScalarValue::Utf8(Some("%2n".into()))),],
             1
         )
         .is_err());

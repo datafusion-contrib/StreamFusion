@@ -107,7 +107,6 @@ class FlinkIntegralTruncateSqlHarnessTest {
             "TRUNCATE(-v)",
             "TRUNCATE(CAST(CAST(v AS SMALLINT) AS INT))",
             "TRUNCATE(v, -39)",
-            "TRUNCATE(v, 39)",
             "TRUNCATE(v, id-1)",
             "TRUNCATE(1/(id-id))")) {
       var table = environment("INT");
@@ -120,7 +119,7 @@ class FlinkIntegralTruncateSqlHarnessTest {
                       route.contains("jvm=[")
                           && route.contains("TRUNCATE")
                           && !route.contains("jvm=[]")),
-          scan.functionExecutions().toString());
+          expression + ": " + scan.functionExecutions());
     }
   }
 
@@ -131,7 +130,8 @@ class FlinkIntegralTruncateSqlHarnessTest {
         "SELECT TRUNCATE(v,0), TRUNCATE(v,-1), TRUNCATE(v,2), TRUNCATE(v,MOD(id,5)-2),"
             + " TRUNCATE(v,CAST(NULL AS INT)) FROM src");
     BuiltinFunctionParity.assertParity(
-        () -> environment("INT"), "SELECT TRUNCATE(v,-1), TRUNCATE(v,MOD(id,5)-2) FROM src");
+        () -> environment("INT"),
+        "SELECT TRUNCATE(v,-1), TRUNCATE(v,39), TRUNCATE(v,MOD(id,5)-2) FROM src");
   }
 
   @Test

@@ -14,16 +14,10 @@ pub(crate) mod trim;
 mod url;
 
 pub(super) fn integer_printf(pattern: &str, args: &[ArrayRef], rows: usize) -> Option<ArrayRef> {
-    if !pattern.is_ascii() {
-        return None;
-    }
     printf::primitive_literal::<false>(pattern, args, rows)
 }
 
 pub(super) fn boolean_printf(pattern: &str, args: &[ArrayRef], rows: usize) -> Option<ArrayRef> {
-    if !pattern.is_ascii() {
-        return None;
-    }
     printf::primitive_literal::<true>(pattern, args, rows)
 }
 
@@ -44,6 +38,20 @@ pub(crate) fn evaluate(
             return None;
         };
         return super::split_index::integer_separator([input, separator, index], caches);
+    }
+    if matches!(
+        operation,
+        certified_op::ROUND_INTEGER | certified_op::TRUNCATE_INTEGER
+    ) {
+        let [input, position] = arrays else {
+            return None;
+        };
+        return super::integral_round::positioned_array(
+            input,
+            position,
+            operation == certified_op::TRUNCATE_INTEGER,
+        )
+        .ok();
     }
     if (certified_op::TRIM..=certified_op::RTRIM).contains(&operation) {
         return trim::evaluate(operation, arrays, caches, target);
@@ -182,6 +190,40 @@ fn number_output(values: Vec<Option<i64>>, target: &DataType) -> Option<ArrayRef
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_rounding_certifies_only_positions_with_native_semantics() {
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![Some(155), Some(155), None]));
+        let safe: ArrayRef = Arc::new(Int32Array::from(vec![Some(-1), None, Some(i32::MIN)]));
+        for (operation, expected) in [
+            (certified_op::ROUND_INTEGER, 160),
+            (certified_op::TRUNCATE_INTEGER, 150),
+        ] {
+            let output = evaluate(
+                operation,
+                &[values.clone(), safe.clone()],
+                &[],
+                &DataType::Int64,
+            )
+            .unwrap();
+            assert_eq!(
+                output.as_any().downcast_ref::<Int64Array>().unwrap(),
+                &Int64Array::from(vec![Some(expected), None, None]),
+            );
+            let extreme: ArrayRef = Arc::new(Int32Array::from(vec![Some(i32::MIN), None, None]));
+            assert!(
+                evaluate(operation, &[values.clone(), extreme], &[], &DataType::Int64).is_none()
+            );
+        }
+        let large: ArrayRef = Arc::new(Int32Array::from(vec![Some(i32::MAX), None, None]));
+        assert!(evaluate(
+            certified_op::TRUNCATE_INTEGER,
+            &[values, large],
+            &[],
+            &DataType::Int64,
+        )
+        .is_some());
+    }
 
     #[test]
     fn original_java_utf16_must_agree_before_native_matching() {

@@ -322,6 +322,8 @@ def collect(reports: Path, evidence: Path, line: str, suite_name: str = 'runtime
                 'unattributed_native_work': record.get('unattributed_native_work'),
                 'unmatched_native_jobs': record.get('unmatched_native_jobs'),
                 'unmatched_job_results': record.get('unmatched_job_results', {}),
+                'unmatched_generated_calc_rows': record.get('unmatched_generated_calc_rows', {}),
+                'unattributed_generated_calc_rows': record.get('unattributed_generated_calc_rows', 0),
             })
     if not rows:
         raise ValueError('No upstream JUnit cases found')
@@ -341,7 +343,11 @@ def write(rows: list[dict], output: Path, revision: str) -> None:
                'labels_passed': dict(Counter(r['label'] for r in rows if r['outcome'] == 'passed')),
                'categories_passed': dict(Counter(r['category'] for r in rows if r['outcome'] == 'passed'))}
     (output / 'inventory.json').write_text(json.dumps({'schema_version': 1, 'summary': summary, 'tests': rows}, indent=2) + '\n')
-    fields = [key for key in rows[0] if key not in ('sql', 'plans', 'operation_failures', 'planners', 'translations', 'query_verdicts', 'native_work', 'translation_details', 'execution_contracts', 'jobs', 'unattributed_native_work', 'unmatched_native_jobs', 'unmatched_job_results')]
+    fields = [key for key in rows[0] if key not in (
+        'sql', 'plans', 'operation_failures', 'planners', 'translations', 'query_verdicts',
+        'native_work', 'translation_details', 'execution_contracts', 'jobs',
+        'unattributed_native_work', 'unmatched_native_jobs', 'unmatched_job_results',
+        'unmatched_generated_calc_rows')]
     with (output / 'inventory.csv').open('w', newline='', encoding='utf-8', errors='backslashreplace') as stream:
         writer = csv.DictWriter(stream, fields, extrasaction='ignore')
         writer.writeheader()

@@ -66,7 +66,7 @@ pub(crate) fn represented_edit(operation: i64, count: usize) -> ScalarUDF {
 pub(crate) fn represented_comparison(operation: i64) -> ScalarUDF {
     ScalarUDF::new_from_impl(RepresentedComparison {
         negate: operation == scalar_op::NOT_EQUAL,
-        signature: Signature::any(2, Volatility::Immutable),
+        signature: Signature::any(4, Volatility::Immutable),
     })
 }
 
@@ -91,8 +91,8 @@ impl ScalarUDFImpl for RepresentedComparison {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let invalid = || exec_datafusion_err!("Invalid operands for represented string comparison");
-        let left = Strings::new(&args.args[0], None).ok_or_else(invalid)?;
-        let right = Strings::new(&args.args[1], None).ok_or_else(invalid)?;
+        let left = Strings::new(&args.args[0], args.args.get(2)).ok_or_else(invalid)?;
+        let right = Strings::new(&args.args[1], args.args.get(3)).ok_or_else(invalid)?;
         let mut result = BooleanBuilder::with_capacity(args.number_rows);
         for row in 0..args.number_rows {
             result.append_option(
@@ -371,13 +371,16 @@ fn represented_replace(
             result.append(None)?;
             continue;
         };
-        for (units, value) in input.iter_mut().zip([source, old, replacement]) {
-            units.clear();
-            value.append_units(units);
-        }
-        let [source, old, replacement] = &input;
+        let [source_units, old_units, replacement_units] = &mut input;
+        let source = source.borrow_units(source_units);
+        let old = old.borrow_units(old_units);
+        let replacement = replacement.borrow_units(replacement_units);
         text.clear();
         if old.is_empty() {
+            if replacement.is_empty() {
+                result.append(Some(source))?;
+                continue;
+            }
             for &unit in source {
                 super::check_string_capacity(text.len(), replacement.len() + 1)?;
                 text.extend_from_slice(replacement);
@@ -386,7 +389,7 @@ fn represented_replace(
             super::check_string_capacity(text.len(), replacement.len())?;
             text.extend_from_slice(replacement);
         } else {
-            let mut rest = source.as_slice();
+            let mut rest = source;
             while let Some(position) = rest
                 .windows(old.len())
                 .position(|candidate| candidate == old)
@@ -395,6 +398,10 @@ fn represented_replace(
                 text.extend_from_slice(&rest[..position]);
                 text.extend_from_slice(replacement);
                 rest = &rest[position + old.len()..];
+            }
+            if rest.len() == source.len() {
+                result.append(Some(source))?;
+                continue;
             }
             super::check_string_capacity(text.len(), rest.len())?;
             text.extend_from_slice(rest);
@@ -742,6 +749,18 @@ mod tests {
 }
 
 impl<'a> Span<'a> {
+    fn borrow_units<'b>(self, scratch: &'b mut Vec<u16>) -> &'b [u16]
+    where
+        'a: 'b,
+    {
+        if let Self::Utf16(units) = self {
+            return units;
+        }
+        scratch.clear();
+        self.append_units(scratch);
+        scratch
+    }
+
     fn append_units(self, output: &mut Vec<u16>) {
         match self {
             Self::Utf8(s) if s.is_ascii() => output.extend(s.bytes().map(u16::from)),

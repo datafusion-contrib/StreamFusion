@@ -10,7 +10,7 @@ pub(super) fn evaluate(args: &[ArrayRef]) -> Option<ArrayRef> {
         if rows != 0 && formats.null_count() == 0 {
             let pattern = formats.value(0);
             if formats.iter().skip(1).all(|value| value == Some(pattern)) {
-                return primitive_literal::<false>(pattern, &args[1..], rows);
+                return literal::<false>(pattern, &args[1..], rows, false);
             }
         }
     }
@@ -28,7 +28,9 @@ pub(super) fn evaluate(args: &[ArrayRef]) -> Option<ArrayRef> {
 fn format(pattern: &str, args: &[ArrayRef], row: usize) -> Option<String> {
     let mut output = String::with_capacity(pattern.len() + 32);
     let mut value = String::new();
-    write_format::<false>(pattern, args, row, &mut output, &mut value)?;
+    parse_format(pattern, false, |part| {
+        part.write::<false>(args, row, &mut output, &mut value)
+    })?;
     Some(output)
 }
 
@@ -37,42 +39,78 @@ pub(super) fn primitive_literal<const BOOLEAN_OBJECTS: bool>(
     args: &[ArrayRef],
     rows: usize,
 ) -> Option<ArrayRef> {
+    literal::<BOOLEAN_OBJECTS>(pattern, args, rows, true)
+}
+
+fn literal<const BOOLEAN_OBJECTS: bool>(
+    pattern: &str,
+    args: &[ArrayRef],
+    rows: usize,
+    primitive: bool,
+) -> Option<ArrayRef> {
+    let mut parts = Vec::new();
+    parse_format(pattern, primitive, |part| {
+        parts.push(part);
+        Some(())
+    })?;
     let mut output = StringBuilder::with_capacity(rows, rows.saturating_mul(pattern.len() + 32));
     let mut scratch = String::with_capacity(pattern.len() + 32);
     let mut value = String::with_capacity(32);
     for row in 0..rows {
         scratch.clear();
-        write_format::<BOOLEAN_OBJECTS>(pattern, args, row, &mut scratch, &mut value)?;
+        for part in &parts {
+            part.write::<BOOLEAN_OBJECTS>(args, row, &mut scratch, &mut value)?;
+        }
         output.append_value(&scratch);
     }
     Some(Arc::new(output.finish()))
 }
 
-fn write_format<const BOOLEAN_OBJECTS: bool>(
-    pattern: &str,
-    args: &[ArrayRef],
-    row: usize,
-    output: &mut String,
-    value: &mut String,
+enum FormatPart<'a> {
+    Text(&'a str),
+    Argument {
+        index: usize,
+        conversion: u8,
+        width: usize,
+        precision: Option<usize>,
+        left: bool,
+        zero: bool,
+        plus: bool,
+        space: bool,
+    },
+}
+
+fn parse_format<'a>(
+    pattern: &'a str,
+    primitive: bool,
+    mut append: impl FnMut(FormatPart<'a>) -> Option<()>,
 ) -> Option<()> {
-    let mut digits = itoa::Buffer::new();
+    if !primitive && !pattern.is_ascii() {
+        return None;
+    }
     let bytes = pattern.as_bytes();
     let mut i = 0;
     let mut ordinary = 0;
     let mut previous = None;
     while i < bytes.len() {
-        if bytes[i] != b'%' {
-            output.push(bytes[i] as char);
+        let Some(percent) = pattern[i..].find('%') else {
+            return append(FormatPart::Text(&pattern[i..]));
+        };
+        if percent > 0 {
+            append(FormatPart::Text(&pattern[i..i + percent]))?;
+        }
+        i += percent + 1;
+        let escape = match bytes.get(i) {
+            Some(b'%') => Some("%"),
+            // The planner admits %n only when the running JDK's line separator is LF.
+            Some(b'n') if primitive => Some("\n"),
+            _ => None,
+        };
+        if let Some(escape) = escape {
+            append(FormatPart::Text(escape))?;
             i += 1;
             continue;
         }
-        i += 1;
-        if bytes.get(i) == Some(&b'%') {
-            output.push('%');
-            i += 1;
-            continue;
-        }
-        // Platform newline and temporal/hash/float formatting retain the running JDK.
         let digits_start = i;
         while bytes.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
@@ -138,11 +176,19 @@ fn write_format<const BOOLEAN_OBJECTS: bool>(
         }
         let conversion = *bytes.get(i)?;
         i += 1;
-        if matches!(conversion, b's' | b'S' | b'b' | b'B') && (plus || space || zero) {
+        if matches!(conversion, b's' | b'S' | b'b' | b'B' | b'h' | b'H') && (plus || space || zero)
+        {
             return None;
         }
         if matches!(conversion, b'x' | b'X' | b'o') && (plus || space)
             || matches!(conversion, b'c' | b'C') && (precision.is_some() || plus || space || zero)
+        {
+            return None;
+        }
+        if !matches!(
+            conversion,
+            b's' | b'S' | b'd' | b'x' | b'X' | b'o' | b'b' | b'B' | b'f' | b'c' | b'C'
+        ) && !(primitive && matches!(conversion, b'h' | b'H'))
         {
             return None;
         }
@@ -156,15 +202,48 @@ fn write_format<const BOOLEAN_OBJECTS: bool>(
             index
         };
         previous = Some(index);
+        append(FormatPart::Argument {
+            index,
+            conversion,
+            width,
+            precision,
+            left,
+            zero,
+            plus,
+            space,
+        })?;
+    }
+    Some(())
+}
+
+impl FormatPart<'_> {
+    fn write<const BOOLEAN_OBJECTS: bool>(
+        &self,
+        args: &[ArrayRef],
+        row: usize,
+        output: &mut String,
+        value: &mut String,
+    ) -> Option<()> {
+        let Self::Argument {
+            index,
+            conversion,
+            width,
+            precision,
+            left,
+            zero,
+            plus,
+            space,
+        } = *self
+        else {
+            if let Self::Text(text) = self {
+                output.push_str(text);
+            }
+            return Some(());
+        };
+        let mut digits = itoa::Buffer::new();
         let arg = args.get(index)?;
         value.clear();
         if arg.is_null(row) {
-            if !matches!(
-                conversion,
-                b's' | b'S' | b'd' | b'x' | b'X' | b'o' | b'b' | b'B' | b'f' | b'c' | b'C'
-            ) {
-                return None;
-            }
             value.push_str(if matches!(conversion, b'b' | b'B') {
                 "false"
             } else {
@@ -189,7 +268,7 @@ fn write_format<const BOOLEAN_OBJECTS: bool>(
                             },
                         );
                     } else if let Some(values) = arg.as_any().downcast_ref::<Decimal128Array>() {
-                        *value = decimal_text(values.value(row), values.scale())?;
+                        append_decimal_text(values.value(row), values.scale(), value)?;
                     } else {
                         return None;
                     }
@@ -206,11 +285,15 @@ fn write_format<const BOOLEAN_OBJECTS: bool>(
                     }
                     value.push_str(digits.format(number));
                 }
-                // Formatter treats any non-NULL boxed integer, including zero, as true.
+                // Formatter treats a non-NULL number or DecimalData, including zero, as true.
                 b'b' | b'B'
                     if matches!(
                         arg.data_type(),
-                        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+                        DataType::Int8
+                            | DataType::Int16
+                            | DataType::Int32
+                            | DataType::Int64
+                            | DataType::Decimal128(_, _)
                     ) =>
                 {
                     value.push_str("true");
@@ -221,6 +304,23 @@ fn write_format<const BOOLEAN_OBJECTS: bool>(
                     } else {
                         "false"
                     });
+                }
+                b'h' | b'H' => {
+                    let hash = if BOOLEAN_OBJECTS && arg.data_type() == &DataType::Boolean {
+                        if arg.as_any().downcast_ref::<BooleanArray>()?.value(row) {
+                            1231
+                        } else {
+                            1237
+                        }
+                    } else {
+                        let number = integer(arg, row)?;
+                        if arg.data_type() == &DataType::Int64 {
+                            (number ^ (number >> 32)) as u32
+                        } else {
+                            number as u32
+                        }
+                    };
+                    write!(value, "{hash:x}").ok()?;
                 }
                 b'f' => {
                     // The released SQL evaluator passes DecimalData, not BigDecimal.
@@ -264,13 +364,15 @@ fn write_format<const BOOLEAN_OBJECTS: bool>(
                 _ => return None,
             }
         }
-        if precision.is_some() && !matches!(conversion, b's' | b'S' | b'b' | b'B' | b'f') {
+        if precision.is_some()
+            && !matches!(conversion, b's' | b'S' | b'b' | b'B' | b'f' | b'h' | b'H')
+        {
             return None;
         }
         if let Some(limit) = precision.filter(|_| conversion != b'f' || arg.is_null(row)) {
             value.truncate(value.len().min(limit));
         }
-        if matches!(conversion, b'S' | b'X' | b'B' | b'C') {
+        if matches!(conversion, b'S' | b'X' | b'B' | b'C' | b'H') {
             value.make_ascii_uppercase();
         }
         let padding = width.saturating_sub(value.len());
@@ -287,26 +389,33 @@ fn write_format<const BOOLEAN_OBJECTS: bool>(
             output.extend(std::iter::repeat_n(' ', padding));
             output.push_str(value);
         }
+        Some(())
     }
-    Some(())
 }
 
-fn decimal_text(value: i128, scale: i8) -> Option<String> {
+fn append_decimal_text(value: i128, scale: i8, text: &mut String) -> Option<()> {
     if !(0..=38).contains(&scale) {
         return None;
     }
     let scale = scale as usize;
-    let mut digits = value.unsigned_abs().to_string();
-    if digits.len() <= scale {
-        digits.insert_str(0, &"0".repeat(scale + 1 - digits.len()));
-    }
-    if scale != 0 {
-        digits.insert(digits.len() - scale, '.');
-    }
     if value < 0 {
-        digits.insert(0, '-');
+        text.push('-');
     }
-    Some(digits)
+    let mut buffer = itoa::Buffer::new();
+    let digits = buffer.format(value.unsigned_abs());
+    if scale == 0 {
+        text.push_str(digits);
+    } else if digits.len() <= scale {
+        text.push_str("0.");
+        text.extend(std::iter::repeat_n('0', scale - digits.len()));
+        text.push_str(digits);
+    } else {
+        let (integer, fraction) = digits.split_at(digits.len() - scale);
+        text.push_str(integer);
+        text.push('.');
+        text.push_str(fraction);
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -429,6 +538,10 @@ mod tests {
 
     #[test]
     fn decimal_string_preserves_plain_notation_and_scale() {
+        let decimal_text = |value, scale| {
+            let mut text = String::new();
+            append_decimal_text(value, scale, &mut text).map(|()| text)
+        };
         assert_eq!(decimal_text(12345, 3).as_deref(), Some("12.345"));
         assert_eq!(decimal_text(-1, 3).as_deref(), Some("-0.001"));
         assert_eq!(decimal_text(12345000, 6).as_deref(), Some("12.345000"));

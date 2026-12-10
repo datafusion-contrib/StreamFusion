@@ -45,6 +45,10 @@ a row sink, before result collection can hide a mismatch. Fused scalar consumers
 original UTF-16 inside their generated expression as described in [Calc](calc-filter.md#json_value).
 Direct binary-to-character CAST and TRY_CAST use the same serialized boundary. An implicit
 VARCHAR widening in a UNION branch keeps the bounded cast's result before serialization.
+Padding and overlay projections also use this row-sink boundary and retain their native Calc.
+Affected legacy `BINARY(n)` casts and Flink 1.18 `ENCODE` can forward their physical variable-width
+vectors through the final union. The row sink sees the actual bytes and the original SQL type.
+
 
 At the entry transpose, a parse-only document marker allows redundant caches to be omitted:
 valid lazy Java strings encode losslessly, and materialized ASCII strings must match their bytes

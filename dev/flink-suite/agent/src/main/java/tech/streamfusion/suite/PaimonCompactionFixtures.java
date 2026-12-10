@@ -3,6 +3,8 @@ package tech.streamfusion.suite;
 import java.lang.reflect.Field;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** Test-only selection and work evidence for the released Paimon compaction fixtures. */
 public final class PaimonCompactionFixtures {
@@ -38,6 +40,36 @@ public final class PaimonCompactionFixtures {
             write.getClass().getClassLoader())
         .getMethod("bucket", Object.class, Object.class, int.class, Object.class)
         .invoke(null, write, partition, bucket, container);
+  }
+
+  public static void writerClosed(Object writer, Throwable failure) throws Exception {
+    if (mode().isEmpty()
+        || !SqlInventory.activeTestIs(
+            "org.apache.paimon.table.sink.TableWriteTest", "testLookupDeleteWithPrimaryKeyOnly")) {
+      return;
+    }
+    try {
+      ExecutorService executor =
+          (ExecutorService) writer.getClass().getMethod("getCompactExecutor").invoke(writer);
+      awaitOwnedCompaction(executor);
+    } catch (Exception cleanupFailure) {
+      if (failure == null) throw cleanupFailure;
+      failure.addSuppressed(cleanupFailure);
+    }
+  }
+
+  static void awaitOwnedCompaction(ExecutorService executor) throws InterruptedException {
+    // Paimon requests cancellation at close. Its executor can still be removing uncommitted
+    // files when JUnit begins walking this test's temporary directory.
+    if (executor == null || !executor.isShutdown()) return;
+    try {
+      if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
+        throw new IllegalStateException("Paimon lookup compaction did not finish before teardown");
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw interrupted;
+    }
   }
 
   public static Object appendWrite(Object table, Object write) throws Exception {

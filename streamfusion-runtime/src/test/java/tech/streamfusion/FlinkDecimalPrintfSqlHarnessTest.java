@@ -24,12 +24,12 @@ class FlinkDecimalPrintfSqlHarnessTest {
         int decimalScale = scale;
         cases.add(DynamicTest.dynamicTest("DECIMAL(" + precision + "," + scale + ")", () -> {
           String sql = "SELECT id,PRINTF('%s',d),PRINTF('%S',d),PRINTF('%.4s',d),"
-              + "PRINTF('%1$24.7S/%2$s',d,e),PRINTF('%.0s',d) FROM src";
+              + "PRINTF('%1$24.7S/%2$s',d,e),PRINTF('%.0s',d),PRINTF('%b/%1$B',d) FROM src";
           for (boolean nullable : new boolean[] {false, true}) {
             FlinkDecimalBooleanTryCastSqlHarnessTest.verify(
-                precision, decimalScale, nullable, false, sql, false);
+                precision, decimalScale, nullable, false, sql, true);
             FlinkDecimalBooleanTryCastSqlHarnessTest.verify(
-                precision, decimalScale, nullable, false, sql + " WHERE id<0", false);
+                precision, decimalScale, nullable, false, sql + " WHERE id<0", true);
           }
         }));
       }

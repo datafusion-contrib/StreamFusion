@@ -524,7 +524,7 @@ pub(crate) fn build_expr(
             build_typed_call(schema, scalar_op::CHAR_LENGTH, vec![bytes])
         }
         ExpressionKind::RepresentedStringComparison => {
-            let children = (0..2)
+            let mut children = (0..2)
                 .map(|_| {
                     build_expr(
                         schema,
@@ -538,6 +538,7 @@ pub(crate) fn build_expr(
                     )
                 })
                 .collect();
+            append_string_caches(schema, &mut children, 2);
             crate::flink_functions::string_fusion::represented_comparison(payload[node])
                 .call(children)
         }
@@ -642,6 +643,7 @@ pub(crate) fn build_expr(
                 let cache_count = match longs[arg + 2] {
                     certified_op::SPLIT_INDEX_INTEGER => 1, // Integer SPLIT_INDEX needs only the source string cache.
                     certified_op::SHA2_RUNTIME => 0, // SHA2 hashes bytes without consulting decoded string caches.
+                    certified_op::ROUND_INTEGER | certified_op::TRUNCATE_INTEGER => 0,
                     _ => count,
                 };
                 append_string_caches(schema, &mut children, cache_count);
@@ -3002,6 +3004,10 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
             if (certified_op::REGEXP..=certified_op::RTRIM).contains(&operation)
                 || (certified_op::ENCODE_CHARSET..=certified_op::DECODE_CHARSET_LEGACY_BOM)
                     .contains(&operation)
+                || matches!(
+                    operation,
+                    certified_op::ROUND_INTEGER | certified_op::TRUNCATE_INTEGER
+                )
             {
                 if let Some(output) = crate::flink_functions::certified::evaluate(
                     operation,

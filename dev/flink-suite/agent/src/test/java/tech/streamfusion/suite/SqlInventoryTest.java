@@ -582,6 +582,32 @@ class SqlInventoryTest {
     }
   }
 
+  @Test
+  void generatedCalcWorkRemainsSeparateFromNativeOperatorWork() throws Exception {
+    System.setProperty("streamfusion.flink-suite.sql-inventory", directory.toString());
+    try {
+      var identifier = new Identifier();
+      SqlInventory.started(identifier);
+      Object evaluator = new Object();
+      SqlInventory.openedEvaluator(evaluator, new JobOperator("generated-job"));
+      SqlInventory.generatedCalcCompleted(evaluator, 3);
+      SqlInventory.generatedCalcCompleted(evaluator, 0);
+      SqlInventory.generatedCalcCompleted(new Object(), 50);
+      SqlInventory.submitted(
+          SqlInventory.submitting(),
+          new JobClient("generated-job", java.util.concurrent.CompletableFuture.completedFuture(null)),
+          null);
+      SqlInventory.finished(identifier, new Result());
+      try (var files = Files.list(directory)) {
+        String json = Files.readString(files.findFirst().orElseThrow());
+        assertTrue(json.contains("\"native_work\":{}"), json);
+        assertTrue(json.contains("\"generated_calc_rows\":3"), json);
+      }
+    } finally {
+      System.clearProperty("streamfusion.flink-suite.sql-inventory");
+    }
+  }
+
   public static class JobOperator {
     private final String job;
 

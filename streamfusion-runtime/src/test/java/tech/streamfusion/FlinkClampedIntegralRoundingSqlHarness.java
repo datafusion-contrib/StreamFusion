@@ -51,7 +51,8 @@ abstract class FlinkClampedIntegralRoundingSqlHarness {
     verify("INT", true, "UTC",
         "SELECT id,$FN(n,GREATEST(-39,LEAST(id-2500,39))) FROM src", false);
     verify("INT", true, "UTC",
-        "SELECT id,$FN(n,GREATEST(-38,id-2500)) FROM src WHERE id<0", false);
+        "SELECT id,$FN(n,GREATEST(-38,id-2500)) FROM src WHERE id<0",
+        function().equals("TRUNCATE"));
     verify("INT", true, "UTC",
         "SELECT id,$FN(n,GREATEST(-38,LEAST(CASE WHEN id<2500 THEN -id ELSE id END,38))) "
             + "FROM src", false);

@@ -388,6 +388,21 @@ class ExecutionAuditTest(unittest.TestCase):
         self.assertEqual(1, status)
         self.assertNotIn('runtime_route', audit['testcases'][0])
 
+    def test_generated_calc_rows_survive_inventory_join_independently_of_native_work(self):
+        self.cases(("Batch#query", "passed"))
+        record = self.batch_observation()
+        record['jobs']['batch-job']['generated_calc_rows'] = 4
+        record['unmatched_generated_calc_rows'] = {'unsubmitted': 3}
+        record['unattributed_generated_calc_rows'] = 2
+        args = self.inventory(record)
+        status, audit = self.run_audit(*args)
+        self.assertEqual(0, status)
+        case = audit['testcases'][0]
+        self.assertEqual(4, case['jobs']['batch-job']['generated_calc_rows'])
+        self.assertEqual({'unsubmitted': 3}, case['unmatched_generated_calc_rows'])
+        self.assertEqual(2, case['unattributed_generated_calc_rows'])
+        self.assertEqual({}, case['native_input_rows'])
+
     def test_invalid_job_partition_fails_without_publishing_partial_join(self):
         self.cases(("Batch#query", "passed"))
         changes = [

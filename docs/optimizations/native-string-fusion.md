@@ -80,9 +80,11 @@ indexes and the other qualified consumers can use the Arrow representation that
 retains both bytes and optional UTF-16. Cached and byte-backed inputs select the
 matching representation for each value.
 
-An input reference as a comparison target can observe a Java cache populated
-by the producer through an alias. Those comparisons and unsupported
-surrounding expressions retain exact generated evaluation. Inter-operator STRING
+An input reference as a comparison target can use the existing represented comparison
+when the edit reads only ASCII text literals. The comparison reads the target's original
+cache, and the edit cannot populate that cache through an alias. When the edit reads
+runtime STRINGs, an aliased comparison target still requires exact generated evaluation.
+Inter-operator STRING
 identity remains a separate fallback tracked in
 [issue #519](https://github.com/datafusion-contrib/StreamFusion/issues/519).
 [Issue #521](https://github.com/datafusion-contrib/StreamFusion/issues/521) tracks
@@ -377,3 +379,7 @@ For the complete growing replacement job, select
 `-Dfusion.pipeline.minLength=280` and
 `-Dfusion.pipeline.expression="REPLACE(LPAD(s,n,'X?'), '?', 'Z')"`.
 The blackhole sink derives its column type from the selected expression.
+
+Represented replacement in native Calc borrows existing UTF-16 caches for the source,
+search, and replacement. It assembles a new UTF-16 value when matches change the result.
+A miss can write the original units directly, preserving the same cache and serialized bytes.

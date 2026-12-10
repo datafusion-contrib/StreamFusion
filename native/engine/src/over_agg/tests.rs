@@ -191,6 +191,67 @@ fn reductions(
 }
 
 #[test]
+fn lag_restores_offset_history_and_nulls() {
+    for proctime in [false, true] {
+        let input = [Some(40), None, Some(70), Some(80)];
+        for offset in [0, 1, 2, 4] {
+            assert_lag_restores_history(proctime, &input, offset, false);
+            assert_lag_restores_history(proctime, &input, offset, true);
+        }
+    }
+}
+
+fn assert_lag_restores_history(
+    proctime: bool,
+    inputs: &[Option<i64>],
+    offset: usize,
+    use_current_as_default: bool,
+) {
+    let kind = if use_current_as_default {
+        -1 - 3 * 65
+    } else {
+        -1
+    } - offset as i64;
+    let mut over =
+        OverWindowAggregator::new(vec![0], vec![kind], 1, vec![2], vec![0], 3, 0, proctime);
+    for (index, &input) in inputs.iter().enumerate() {
+        let time = 100 * (index + 1) as i64;
+        let batch = reductions(&[time], vec![input], vec![None], 12, 2);
+        let output = if proctime {
+            over.push_proctime(batch, 0).unwrap()
+        } else {
+            over.push(batch, 0).unwrap();
+            over.flush(time, 0).unwrap()
+        };
+        let expected = index.checked_sub(offset).map_or_else(
+            || if use_current_as_default { input } else { None },
+            |index| inputs[index],
+        );
+        assert_eq!(
+            ScalarValue::try_from_array(output.column(4), 0).unwrap(),
+            ScalarValue::Int64(expected),
+        );
+        let snapshots = over
+            .snapshot_partitions(8, &[-1])
+            .into_values()
+            .collect::<Vec<_>>();
+        over = OverWindowAggregator::restore_partitions(
+            vec![0],
+            vec![kind],
+            1,
+            vec![2],
+            vec![0],
+            3,
+            0,
+            proctime,
+            &snapshots,
+            0,
+            0,
+        );
+    }
+}
+
+#[test]
 fn running_mixed_reductions_restore_raw_sums_counts_and_result_scales() {
     for frame in [0, 3] {
         for proctime in [false, true] {

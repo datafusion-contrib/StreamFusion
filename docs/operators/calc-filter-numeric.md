@@ -514,9 +514,11 @@ retain their signature gates.
 
 Legacy casts leave the input byte length unchanged even when the SQL result declares
 BINARY(n). Their final projections use the existing variable-binary representation, as
-Flink 1.18 ENCODE does. Fused scalar consumers and row sinks preserve all bytes; a legacy
-fixed-width result crossing another operator boundary or entering a native columnar sink
-falls back before execution. The reported reason starts with `legacy binary variable bytes`.
+Flink 1.18 ENCODE does. Fused scalar consumers and row sinks preserve all bytes.
+A final `UNION ALL` forwards the physical batches and their actual byte lengths to a row sink.
+Terminal single-phase `COUNT(*)` can group these values by their actual bytes.
+Other stateful consumers and native columnar sinks use the explicit
+`legacy binary variable bytes` fallback.
 
 Runtime-source tests cover widths 1/2/4/16, NULLs, zero padding, truncation, non-text bytes,
 typed literals, ELT selection, short-circuiting, and 5,003-row inputs. Bridge tests cover
@@ -832,7 +834,10 @@ The planner proves every condition and result failure-free before emitting a typ
 selector. It picks the first TRUE condition in one Arrow pass; NULL conditions behave as
 false. ROUND consumes that INT column without the generic CASE filter/scatter machinery
 or a JVM evaluator. Empty filtered batches remain empty. No configuration switch or JNI
-contract changes are needed. Arbitrary position columns, out-of-range results,
+contract changes are needed. An otherwise verified integer expression with a direct
+INT position column uses the same Arrow kernel when all non-NULL input pairs in the
+batch have a position from -38 through 38. Other batches call the released
+generated evaluator, preserving value-dependent BigDecimal failures. Out-of-range literals,
 division/remainder, narrowing, stateful or other unverified conditions/producers retain the
 complete generated expression. TRUNCATE has the separate verified subset below.
 The [runtime-position measurements](../benchmarks/scalar-functions.md#integer-round-with-a-bounded-runtime-position)
@@ -918,8 +923,12 @@ INT/BIGINT TRUNCATE also accepts positions conservatively bounded through built-
 GREATEST/LEAST and CASE, for example `TRUNCATE(value, GREATEST(-38, LEAST(position, 38)))`.
 It reuses ROUND's interval/totality proof and existing extrema/selection kernels; the
 rounding kernel retains its toward-zero branch. NULL-only branches and independent value/
-position NULLs preserve their existing behavior. One-sided/unbounded/out-of-range positions,
-failing/unverified producers and same-name catalog functions keep their preceding routes.
+position NULLs preserve their existing behavior. The upper bound can extend to
+`INT_MAX` as long as the position is proven to be at least -38. Positive positions
+preserve the integral value. Direct INT position columns use the guarded batch route
+with a -38 lower bound and the full positive INT range. The original evaluator handles
+batches outside the proof, other unverified position producers and failing producers.
+Same-name catalog functions retain their own implementations.
 Direct TINYINT/SMALLINT signatures retain their released failure. The
 [clamped TRUNCATE qualification](../benchmarks/scalar-functions.md#integer-truncate-with-clamped-runtime-positions)
 uses its own actual preceding encoder, stock/native measurements and complete-job controls.

@@ -2720,6 +2720,13 @@ The scope is limited to raw bytes in grouping keys and `COUNT(*)` aggregates. Th
 [complete-job measurement](../benchmarks/scalar-functions-strings.md#complete-byte-backed-string-jobs)
 retains the exchange and both perimeter transposes.
 
+A terminal single-phase `COUNT(*)` can also group verified FROM_BASE64, LPAD, RPAD
+and OVERLAY results at Flink's binary row key boundary. FROM_BASE64 keys retain
+their raw bytes. Padding and overlay keys use the bytes the stock key serializer
+emits, including its replacement for isolated surrogates. The same COUNT shape
+preserves the stored lengths of legacy BINARY casts and Flink 1.18 ENCODE.
+These results can exit to a row sink.
+
 Verified COLLECT and, on Flink 2.2, ARRAY_AGG admit STRING/VARCHAR and CHAR grouping keys.
 The character-field check applies to aggregate results rather than serialized grouping fields;
 character collection values use the [verified extension](#string-collection-elements);

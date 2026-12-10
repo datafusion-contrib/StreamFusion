@@ -196,19 +196,112 @@ class FlinkFromBase64SqlHarnessTest {
   }
 
   @Test
-  void sensitiveConsumersRetainTheExactGeneratedRoute() throws Exception {
-    String sql =
-        "SELECT FROM_BASE64(v)='?', CHAR_LENGTH(FROM_BASE64(v)),"
-            + " TO_BASE64(FROM_BASE64(v)), CAST(FROM_BASE64(v) AS BYTES) FROM src";
-    var table = source(List.of("/w==", "7aCA", "AA==", "YQ==", "", "NULL"));
+  void nativeLengthCaseDecodesOnlySelectedRows() throws Exception {
+    String sql = "SELECT CASE WHEN chosen THEN CHAR_LENGTH(FROM_BASE64(v)) ELSE -1 END FROM src";
+    var type = ROW(FIELD("chosen", org.apache.flink.table.api.DataTypes.BOOLEAN()),
+        FIELD("v", STRING()));
+    var rows = List.of(Row.of(true, "8J+YgA=="), Row.of(true, "7aCA"), Row.of(true, null),
+        Row.of(false, "!A"), Row.of(null, "!A"), Row.of(true, ""));
+    BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows), sql);
+    var table = BuiltinFunctionParity.environment(type, rows);
     var scan = NativePlanner.install(table);
-    table.explainSql(sql);
-    assertTrue(
-        scan.functionExecutions().stream()
-            .anyMatch(route -> route.contains("jvm=[") && !route.contains("jvm=[]")),
-        scan.functionExecutions().toString());
-    BuiltinFunctionParity.assertParity(
-        () -> source(List.of("/w==", "7aCA", "AA==", "YQ==", "", "NULL")), sql);
+    assertTrue(table.explainSql(sql).contains("NativeCalc"), scan.explainSummary());
+    assertTrue(scan.functionExecutions().stream()
+        .anyMatch(route -> route.contains("FROM_BASE64") && route.contains("jvm=[]")),
+        scan.explainSummary());
+  }
+
+  @Test
+  void countGroupsDistinctDecodedByteKeysWithoutNormalization() throws Exception {
+    String sql = "SELECT FROM_BASE64(v), COUNT(*) FROM src GROUP BY FROM_BASE64(v)";
+    var values = List.of("/w==", "/g==", "7aCA", "AA==", "Pw==", "", "NULL");
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var runs = NativeFailureParity.run(() -> {
+        var env = metrics.environment(new org.apache.flink.configuration.Configuration(), 1, 0);
+        var table = StreamTableEnvironment.create(env);
+        var type = ROW(FIELD("v", STRING()));
+        var rows = new ArrayList<Row>();
+        for (String value : values) rows.add(Row.of(value.equals("NULL") ? null : value));
+        table.createTemporaryView("src", tech.streamfusion.compat.FlinkTestSources.fromData(
+            env, rows, ExternalTypeInfo.<Row>of(type)), Schema.newBuilder().fromRowDataType(type).build());
+        return table;
+      }, sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(values.size(), runs.nativeRun().rows().size());
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarGroupAggregate");
+    }
+  }
+
+  @Test
+  void directConsumersPreserveDecodedBytesWithoutGeneratedEvaluation() throws Exception {
+    String sql =
+        "SELECT FROM_BASE64(v)='?', 'a'<>FROM_BASE64(v), FROM_BASE64(v)<'\ue000',"
+            + " FROM_BASE64(v)<='?', 'a'>FROM_BASE64(v), '\ue000'>=FROM_BASE64(v),"
+            + " CHAR_LENGTH(FROM_BASE64(v)),"
+            + " TO_BASE64(FROM_BASE64(v)), CAST(FROM_BASE64(v) AS BYTES) FROM src";
+    var values = List.of("/w==", "7aCA", "AA==", "8J+YgA==", "wA==", "YQ==", "Pw==", "", "NULL");
+    BuiltinFunctionParity.assertParity(() -> source(values), sql);
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var env = metrics.environment(new org.apache.flink.configuration.Configuration(), 1, 0);
+      var table = StreamTableEnvironment.create(env);
+      var type = ROW(FIELD("v", STRING()));
+      var rows = new ArrayList<Row>();
+      for (String value : values) rows.add(Row.of(value.equals("NULL") ? null : value));
+      table.createTemporaryView(
+          "src",
+          tech.streamfusion.compat.FlinkTestSources.fromData(
+              env, rows, ExternalTypeInfo.<Row>of(type)),
+          Schema.newBuilder().fromRowDataType(type).build());
+      var scan = NativePlanner.install(table);
+      try (var results = table.executeSql(sql).collect()) {
+        results.forEachRemaining(ignored -> {});
+      }
+      assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
+      assertTrue(
+          scan.functionExecutions().stream()
+              .anyMatch(route -> route.contains("FROM_BASE64") && route.contains("jvm=[]")),
+          scan.functionExecutions().toString());
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
+    }
+  }
+
+  @Test
+  void finalUnionPreservesBytesAtTheRowBoundary() throws Exception {
+    var values = List.of("/w==", "7aCA", "AA==", "8J+YgA==", "wA==", "YQ==", "Pw==", "");
+    String sql = "SELECT id, FROM_BASE64(v) AS decoded FROM src WHERE MOD(id, 2) = 0"
+        + " UNION ALL SELECT id, FROM_BASE64(v) FROM src WHERE MOD(id, 2) = 1";
+    List<String> expected = null;
+    for (boolean nativeRun : new boolean[] {false, true}) {
+      try (var metrics = new RecoveryExecutionMetrics()) {
+        var env = metrics.environment(new org.apache.flink.configuration.Configuration(), 1, 0);
+        var table = StreamTableEnvironment.create(env);
+        var type = ROW(FIELD("id", INT()), FIELD("v", STRING()));
+        var rows = new ArrayList<Row>();
+        for (int i = 0; i < values.size(); i++) rows.add(Row.of(i, values.get(i)));
+        rows.add(Row.of(rows.size(), null));
+        table.createTemporaryView("src", tech.streamfusion.compat.FlinkTestSources.fromData(
+            env, rows, ExternalTypeInfo.<Row>of(type)), Schema.newBuilder().fromRowDataType(type).build());
+        var scan = nativeRun ? NativePlanner.install(table) : null;
+        table.executeSql("CREATE TABLE out_rows (id INT, decoded STRING) WITH "
+            + "('connector'='json-utf16-results', 'raw-bytes'='true')");
+        String insert = "INSERT INTO out_rows " + sql;
+        String plan = table.explainSql(insert);
+        var result = table.executeSql(insert);
+        result.await();
+        var job = result.getJobClient().orElseThrow().getJobExecutionResult().get();
+        List<String> actual = job.getAccumulatorResult(Utf16ResultTableFactory.RESULTS);
+        actual.sort(String::compareTo);
+        assertEquals(values.size() + 1, actual.size());
+        if (!nativeRun) {
+          expected = actual;
+        } else {
+          assertEquals(expected, actual);
+          assertTrue(plan.contains("NativeUnion"), plan + scan.explainSummary());
+          assertTrue(scan.fallbackReasons().isEmpty(), scan.explainSummary());
+          RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
+        }
+      }
+    }
   }
 
   private static TableEnvironment source(List<String> values) {

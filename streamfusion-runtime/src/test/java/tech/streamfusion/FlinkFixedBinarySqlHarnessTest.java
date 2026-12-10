@@ -24,12 +24,53 @@ class FlinkFixedBinarySqlHarnessTest {
   }
 
   @Test
-  void fixedResultsCrossNativeOperatorBoundariesButLegacyVariableBytesFallBack() throws Exception {
+  void countGroupsPreserveTheActualBinaryWidths() throws Exception {
     String sql =
         "SELECT TRY_CAST(s AS BINARY(4)), COUNT(*) FROM src GROUP BY TRY_CAST(s AS BINARY(4))";
-    BuiltinFunctionParity.assertParity(() -> strings(false), sql);
-    NativeParity.assertFallbackReasonContains(
-        () -> strings(true), sql, "legacy binary variable bytes");
+    for (boolean legacy : new boolean[] {false, true}) {
+      var runs = NativeFailureParity.run(() -> strings(legacy), sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      org.junit.jupiter.api.Assertions.assertTrue(
+          runs.nativeRun().plan().contains("NativeColumnarGroupAggregate"), runs.nativeRun().plan());
+    }
+    NativeParity.assertFallbackReasonContains(() -> strings(true),
+        "SELECT TRY_CAST(s AS BINARY(4)), SUM(id) FROM src GROUP BY TRY_CAST(s AS BINARY(4))",
+        "legacy binary variable bytes");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void finalUnionForwardsVariableAndFixedBinaryBatches(boolean legacy) throws Exception {
+    String sql = "SELECT id, CAST(s AS BINARY(4)) AS b FROM src WHERE id < 3"
+        + " UNION ALL SELECT id, TRY_CAST(s AS BINARY(4)) FROM src WHERE id >= 3";
+    var runs = NativeFailureParity.run(() -> strings(legacy), sql);
+    runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+    org.junit.jupiter.api.Assertions.assertTrue(
+        runs.nativeRun().plan().contains("NativeUnion"), runs.nativeRun().plan());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"hashmap", "tech.streamfusion.state.RocksDBNativeStateBackendFactory"})
+  void legacyBinaryGroupKeysKeepTheirOriginalBytesAfterRecovery(String backend) throws Exception {
+    var values = new String[] {"", "a", "a\u0000", "1234", "123456789", "中😀", null};
+    var rows = new ArrayList<Row>();
+    for (int id = 0; id < 35; id++) rows.add(Row.of(id, values[id % values.length]));
+    var schema = org.apache.flink.table.api.Schema.newBuilder()
+        .column("id", INT()).column("s", STRING()).build();
+    var types = org.apache.flink.api.common.typeinfo.Types.ROW_NAMED(
+        new String[] {"id", "s"}, org.apache.flink.api.common.typeinfo.Types.INT,
+        org.apache.flink.api.common.typeinfo.Types.STRING);
+    String sql = "SELECT CAST(s AS BINARY(4)), COUNT(*) FROM recovery_input "
+        + "GROUP BY CAST(s AS BINARY(4))";
+    try (var recovery = new PortableSqlRecovery(backend, rows, types, schema, false, 8, 16)
+        .withExecutionMetrics()) {
+      var runs = NativeFailureParity.runRecovery(
+          () -> configured(recovery.uninterrupted(), true),
+          () -> configured(recovery.get(), true), sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      recovery.verifyRepeatedRecovery();
+      RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeColumnarGroupAggregate");
+    }
   }
 
   @Test

@@ -32,4 +32,6 @@ public final class CertifiedOp {
   public static final int LPAD_REPLACE = 26;
   public static final int RPAD_REPLACE = 27;
   public static final int OVERLAY_REPLACE = 28;
+  public static final int ROUND_INTEGER = 29;
+  public static final int TRUNCATE_INTEGER = 30;
 }

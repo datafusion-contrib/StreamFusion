@@ -178,6 +178,8 @@ pub(crate) mod certified_op {
     pub(crate) const LPAD_REPLACE: i64 = 26;
     pub(crate) const RPAD_REPLACE: i64 = 27;
     pub(crate) const OVERLAY_REPLACE: i64 = 28;
+    pub(crate) const ROUND_INTEGER: i64 = 29;
+    pub(crate) const TRUNCATE_INTEGER: i64 = 30;
 }
 
 #[allow(dead_code)]
