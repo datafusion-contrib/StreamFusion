@@ -114,6 +114,21 @@ class RuntimeRoutesTest(unittest.TestCase):
         job['graph']['nodes'].insert(2, dict(operator_class=self.MAP))
         self.assertEqual('mixed', self.classify({'split': job}))
 
+    def test_ordered_split_aggregate_and_rank_require_work_from_every_operator(self):
+        classes = [self.SOURCE,
+                   'tech.streamfusion.operator.NativeColumnarMiniBatchAssignerOperator',
+                   'tech.streamfusion.operator.NativeColumnarStockMiniBatchLocalGroupAggregateOperator',
+                   'tech.streamfusion.operator.NativeColumnarStockMiniBatchGroupAggregateOperator',
+                   'tech.streamfusion.operator.NativeColumnarStockRetractingTopNOperator',
+                   self.SINK]
+        work = {'NativeColumnarLocalGroupAggregateOperator': 12,
+                'NativeColumnarGroupAggregateOperator': 5, 'NativeColumnarTopNOperator': 5}
+        self.assertEqual('native', self.classify({'job': self.job(classes, work)}))
+        for operator in work:
+            with self.subTest(operator=operator):
+                partial = {name: count for name, count in work.items() if name != operator}
+                self.assertEqual('unclassified', self.classify({'job': self.job(classes, partial)}))
+
     def test_scan_only_requires_both_source_and_sink_without_other_operators(self):
         for classes, expected in (([self.SOURCE, self.SINK], 'scan_only'),
                                   ([self.SOURCE], 'unclassified'), ([self.SINK], 'unclassified'),
