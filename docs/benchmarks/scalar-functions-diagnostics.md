@@ -247,3 +247,50 @@ Reverse search benefits from avoiding Flink's reversed-string allocations. The s
 search remains slower with rowwise input/output; these results do not establish a blanket
 INSTR speedup. Controls return STRING rather than INT and are not subtracted from timings.
 
+
+## Scalar composition release checks {#scalar-composition-release-checks}
+
+The release/mimalloc measurements use Flink 2.2.1, Temurin JDK 17, and an Apple M4 running
+macOS 15.3.1. The prepared driver compares generated Flink evaluation over binary RowData
+with production Calc over an equivalent Arrow batch. Its timer includes expression evaluation
+and output consumption. Each trial processes 524,288 rows in 1,024-row batches. The driver
+alternates order with 16 warmups and nine measured trials. The preceding column uses the
+preceding Java encoder with the same native runtime for cases using the generated evaluator.
+
+| Runtime expression | Paired stock median (ns/row) | Native median (ns/row) | Preceding StreamFusion median (ns/row) |
+| --- | ---: | ---: | ---: |
+| `SQRT(v)` over DOUBLE | 8.01 | 1.05 | 19.11 |
+| `ABS(v / 3)` over BIGINT | 4.44 | 1.50 | 15.28 |
+| `CAST(v < 0E0 AS STRING)` over DOUBLE | 5.78 | 3.89 | 24.89 |
+| `IS_DECIMAL(v)` over DOUBLE | 3.37 | 0.48 | 13.11 |
+| `PRINTF('%s:%h', CAST(v AS STRING), v)` over BIGINT | 114.40 | 52.81 | 127.76 |
+| `CASE WHEN n > 0 THEN CHAR_LENGTH(FROM_BASE64(v)) ELSE -1 END` | 26.01 | 17.30 | 38.85 |
+| `REGEXP(v, '^plain')` over ASCII samples | 45.78 | 37.63 | — |
+| `JSON_ARRAY(JSON_OBJECT('id' VALUE v))` over BIGINT | 297.64 | 35.03 | 346.20 |
+
+The initial floating comparison and cast took 7.82 ns/row. Keeping a literal as a scalar and
+packing the comparison bits directly reduced that median to 3.89 ns/row. The initial
+certified regex took 57.74 ns/row. A direct prefix check reduced it to 37.63 ns/row. The
+regex plan retains the generated Flink evaluator for batches outside its ASCII certificate.
+
+The `integral_expression` release example prepares these cases using
+`SF_INTEGRAL_WHOLE_CALC=1` and `SF_INTEGRAL_EXPRESSION`. Use `DOUBLE`, `BIGINT`, or
+`VARCHAR(4096)` as the element argument, followed by `true true 1024 512 16 9`.
+The Base64 case uses `SF_INTEGRAL_CORPUS=base64` and `SF_INTEGRAL_SECONDARY_TYPE=INT`.
+The regex case uses `SF_INTEGRAL_CORPUS=regex-prefix`. Both regex and `SQRT` carry
+the Flink evaluator in the plan and use `SF_INTEGRAL_PREVIOUS=1` in the driver.
+The native `SQRT` measurements apply to verified Apple Silicon workers running
+Temurin 11 or 17. Both controls consume the output with the same checksum.
+
+The complete jobs use one million input rows, a row sink, both production transposes,
+two warmups and three alternating measurements per engine. Elapsed time includes submission
+through completion. The interval in brackets is the observed minimum to maximum.
+
+| Runtime expression | Stock median [min–max] (s) | Native median [min–max] (s) |
+| --- | ---: | ---: |
+| DOUBLE `SQRT` | 0.1517 [0.1498–0.1545] | 0.1588 [0.1586–0.1682] |
+| BIGINT `ABS(v / 3)` | 0.1520 [0.1518–0.1534] | 0.1645 [0.1634–0.1769] |
+| Single nested JSON object | 0.5364 [0.5293–0.5422] | 0.2543 [0.2529–0.2589] |
+
+The prepared gains for `SQRT` and `ABS` accompany slightly higher native elapsed times
+in these complete jobs. The nested JSON object cuts the complete-job median by 52.6%.

@@ -1100,6 +1100,14 @@
     {
       "name": "BINARY_CHARACTER_EQUALITY",
       "code": 255
+    },
+    {
+      "name": "HALF_POWER",
+      "code": 256
+    },
+    {
+      "name": "JSON_ARRAY_OBJECT",
+      "code": 257
     }
   ],
   "groupAggregateKinds": [
@@ -1482,6 +1490,10 @@
     {
       "name": "TRUNCATE_INTEGER",
       "code": 30
+    },
+    {
+      "name": "HALF_POWER",
+      "code": 31
     }
   ]
 }

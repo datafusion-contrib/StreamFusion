@@ -135,9 +135,11 @@ For character targets, the same proof additionally admits integer-to-BOOLEAN TRY
 over those verified integer operands and DECIMAL-to-BOOLEAN TRY_CAST over direct inputs
 or literals, including surrounding logical and NULL checks. Direct same-type DECIMAL
 comparisons and DECIMAL input/literal NULL checks also qualify for character consumers.
-This character-consumer extension does not change the separate BOOLEAN-to-integer proof.
+Direct FLOAT/DOUBLE input and literal comparisons and their NULL checks also use the
+native BOOLEAN formatter. The comparisons retain Java's NaN and signed-zero behavior
+in both cast modes. The BOOLEAN-to-integer and PRINTF admission rules are separate.
 The formatting operation is total for these BOOLEAN values; TRY_CAST still preserves
-failures while evaluating unverified operands. Computed/mixed-type DECIMAL comparisons, character, floating,
+failures while evaluating unverified operands. Computed/mixed-type DECIMAL comparisons, computed floating operands, character,
 temporal, division, remainder and stateful comparison operands keep their existing routes.
 Modern mode emits uppercase `TRUE`/`FALSE`, truncates VARCHAR/CHAR
 and pads bounded CHAR with spaces. Legacy mode emits lowercase `true`/`false` and ignores
@@ -515,6 +517,9 @@ retain their signature gates.
 Legacy casts leave the input byte length unchanged even when the SQL result declares
 BINARY(n). Their final projections use the existing variable-binary representation, as
 Flink 1.18 ENCODE does. Fused scalar consumers and row sinks preserve all bytes.
+A scalar JVM function with a top-level fixed BINARY argument using the default
+`byte[]` conversion and a BYTES result receives the actual bytes in either cast
+mode. The callback reads the fixed or variable Arrow representation directly.
 A final `UNION ALL` forwards the physical batches and their actual byte lengths to a row sink.
 Terminal single-phase `COUNT(*)` can group these values by their actual bytes.
 Other stateful consumers and native columnar sinks use the explicit
@@ -945,8 +950,9 @@ Both nullable and NOT NULL inputs retain their width. NULL propagates; the minim
 value remains negative, matching Flink's `SqlFunctionUtils.abs` and Java narrowing/wrapping
 rather than DataFusion's checked integer ABS. Input buffers and sliced validity remain owned
 by the input; the kernel allocates the result values and shares validity without a JVM callback.
-Division, remainder, casts outside that whitelist, DECIMAL arithmetic and other unverified
-ABS producers retain the enclosing generated Flink evaluation. This replaces
+INT and BIGINT division with a nonzero integer literal divisor also composes with ABS.
+It uses Flink's truncation and wrapping behavior, including the minimum value divided by −1.
+Other division, remainder, unverified casts and DECIMAL arithmetic keep their existing routes. This replaces
 computation inside an already-admitted Calc and introduces no configuration switch.
 See the [release controls and small-batch limits](../benchmarks/scalar-functions.md#integral-abs).
 The [arithmetic-producer controls](../benchmarks/scalar-functions.md#integer-abs-over-arithmetic)
@@ -1179,6 +1185,15 @@ signed zeros, NaN, infinities, overflow/underflow and NULL propagation. Nested p
 into one generated expression. The surrounding operator remains columnar; the power operation
 itself executes on the JVM. The Rust alternative remains available under
 `streamfusion.expression.POWER.allowIncompatible=true` or the blanket flag.
+
+Both released planners lower `SQRT(x)` to `POWER(x, 0.5)`. For a direct DOUBLE column,
+the Arrow kernel is enabled on Apple Silicon workers running Temurin 11 or 17. The worker
+selects the implementation when building the expression, so a plan created on another
+platform can carry the same Flink-generated evaluator. HotSpot's x86-64 optimized pow can
+differ from square root by one ULP, including for `DOUBLE.MAX_VALUE`. Those workers and
+other JVMs use Flink's evaluator. On the verified native route, negative finite values
+produce NaN, negative zero produces positive zero, and negative infinity produces positive
+infinity. [OpenJDK x86 pow stub](https://github.com/openjdk/jdk17u/blob/master/src/hotspot/cpu/x86/stubGenerator_x86_64.cpp#L6953)
 
 
 ## Exact floating math {#exact-floating-math}

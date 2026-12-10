@@ -610,8 +610,9 @@ forward the decoded bytes through the Arrow-to-RowData transpose to a row sink. 
 single-phase `COUNT(*)` can also group those results by raw bytes. Other consumers
 use generated evaluation. Native columnar sinks, other relational boundaries and whole-Calc
 complex outputs use fallback. A searched CASE over direct BOOLEAN conditions, integer literals
-and decoded lengths evaluates only the selected arm. Other conditional compositions use lazy
-generated evaluation. An all-filtered batch never invokes the decoder. These restrictions are tracked in
+and decoded lengths evaluates only the selected arm. Those conditions also admit verified
+failure-free Boolean expressions over integer inputs and literals, such as `n > 0`.
+Other conditional compositions use lazy generated evaluation. An all-filtered batch never invokes the decoder. These restrictions are tracked in
 [#498](https://github.com/datafusion-contrib/StreamFusion/issues/498).
 
 ### IS_DECIMAL, IS_DIGIT and IS_ALPHA {#is_decimal-is_digit-and-is_alpha}
@@ -643,8 +644,10 @@ evaluating unused intermediates. Division, remainder,
 narrowing, UDFs and unverified producers retain generated evaluation of the complete call,
 so exceptions and state changes are not discarded. Folded results are not evidence
 of executed predicate-kernel work. Conditional branches and empty filtered batches retain
-their existing guards. Floating classification signatures and other unqualified object
-overloads remain generated.
+their existing guards. Direct FLOAT and DOUBLE inputs and literals also run natively for `IS_DECIMAL`.
+The released evaluator tests the boxed numeric type, so finite values, NaN, infinities
+and nullable primitive defaults all yield TRUE. Other floating classifiers and unqualified
+object overloads retain generated evaluation.
 The [classification measurements](../benchmarks/scalar-functions.md#string-is_alpha)
 include stock Flink and the actual previous callback as well as complete row-source jobs.
 The [digit measurements](../benchmarks/scalar-functions.md#string-is_digit) cover the separate
@@ -825,8 +828,9 @@ trees. Integer and BOOLEAN arguments may be mixed. Supported conversions are `%s
 `%o`, `%b`/`%B`, `%h`/`%H` for boxed integer and BOOLEAN values, and `%%`, including argument
 indices/reuse, alignment, sign/zero padding and string precision. Width and precision are bounded
 at 256. The `%n` conversion uses the native formatter when the running JDK reports LF as its
-line separator. Calls with elided STRING arguments and a hash conversion keep Flink's formatter
-to preserve the original object's hash. The planner checks the running JDK's
+line separator. Hash conversions use the resolved argument index, including ordinary indices, explicit
+indices and reuse. An elided STRING can feed a different conversion in the same format.
+A hash of a STRING or DECIMAL still uses Flink's formatter to preserve that object's hash. The planner checks the running JDK's
 flags/indexing and argument-type rules during planning with `Locale.US`; data rows execute only the Arrow formatter.
 Explicit index zero retains its preceding route because JDK 11 accepts it while JDK 17 rejects it.
 NULL arguments retain their formatted `null`/`NULL` text, including precision and padding.
@@ -1181,9 +1185,10 @@ The kernel prepares typed column views and scalar arguments once per batch, then
 each result directly into the Arrow string builder with the existing Jackson-compatible
 scalar serializer. It handles sliced validity, constant/column mixtures and empty inputs
 without building per-row JSON trees or calling the JVM. Ordinary scalar consumers and
-CASE-selected strings remain ordinary string values. Direct nested JSON_OBJECT, JSON_ARRAY
-and JSON(value) arguments retain the generated route because Flink inserts these as raw
-JSON. Other scalar/container types also retain their existing routes. Remaining JSON
+CASE-selected strings remain ordinary string values. An array with a single directly nested,
+admitted `JSON_OBJECT` emits the object's native output as a raw array element. For example,
+`JSON_ARRAY(JSON_OBJECT('id' VALUE id))` produces `[{"id":1}]` for `id = 1`. Other nested
+constructors, mixed lists with a nested object, and unverified types retain their existing routes. Remaining JSON
 kernel coverage is tracked by [#506](https://github.com/datafusion-contrib/StreamFusion/issues/506).
 
 The [scalar-array qualification](../benchmarks/scalar-functions.md#flat-scalar-json_array-2026-11-06)
@@ -1975,7 +1980,8 @@ backreferences, UTF-16 positions, empty matches, literal replacement strings, in
 behavior and resolved INT/BOOLEAN/STRING types are retained. AND/OR consumers fuse with these
 calls to preserve Flink evaluation order. Direct input/literal calls also have a certified Rust batch path, including REGEXP_EXTRACT.
 It accepts ASCII text/patterns, ordinary literals, dot, simple classes, grouping/alternation,
-`*`/`+`, and verified ASCII escapes. Anchors, lookaround, backreferences, Unicode properties,
+`*`/`+`, a leading start-of-input `^`, and verified ASCII escapes. Other anchors,
+lookaround, backreferences, Unicode properties,
 counted/lazy/possessive quantifiers, repeated capture groups and uncertain class syntax retain
 Java. Empty matches advance like Matcher.find, including the empty match following a nonempty
 one; replacement text is literal, not a capture expansion. Compilation is shared by equal

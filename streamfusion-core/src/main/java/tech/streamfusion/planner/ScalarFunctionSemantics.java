@@ -109,6 +109,8 @@ final class ScalarFunctionSemantics {
       case "FROM_BASE64":
         return !nativeFromBase64(call);
       case "IS_DECIMAL":
+        return !nativeStringClassification(call) && !nativeNumericClassification(call)
+            && !nativeFloatingIsDecimal(call);
       case "IS_DIGIT":
       case "IS_ALPHA":
         return !nativeStringClassification(call) && !nativeNumericClassification(call);

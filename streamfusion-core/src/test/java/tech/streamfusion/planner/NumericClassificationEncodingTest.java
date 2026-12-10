@@ -10,6 +10,7 @@ import org.apache.flink.table.planner.calcite.FlinkTypeFactory;
 import org.apache.flink.table.planner.calcite.FlinkTypeSystem;
 import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.planner.common.ScalarOp;
 
 class NumericClassificationEncodingTest {
   @Test
@@ -65,17 +66,28 @@ class NumericClassificationEncodingTest {
   }
 
   @Test
-  void floatingSignaturesStayGenerated() {
+  void floatingDecimalUsesTheNativeKernelForInputsAndLiterals() {
     var types = new FlinkTypeFactory(getClass().getClassLoader(), FlinkTypeSystem.INSTANCE);
     var rex = new RexBuilder(types);
-    for (var function : List.of(FlinkSqlOperatorTable.IS_ALPHA,
-        FlinkSqlOperatorTable.IS_DIGIT, FlinkSqlOperatorTable.IS_DECIMAL)) {
-      for (var name : List.of(SqlTypeName.DOUBLE)) {
-        var call = rex.makeCall(types.createSqlType(SqlTypeName.BOOLEAN), function,
-            List.of(rex.makeInputRef(types.createSqlType(name), 0)));
-        var encoded = RexExpression.encodeProjections(List.of(call), List.of("v"));
-        assertNotNull(encoded);
-        assertTrue(encoded.jvmFunctionCalls().contains(function.getName()));
+    for (var name : List.of(SqlTypeName.FLOAT, SqlTypeName.DOUBLE)) {
+      var type = types.createSqlType(name);
+      var input = rex.makeInputRef(type, 0);
+      var literal = rex.makeApproxLiteral(BigDecimal.ONE, type);
+      var computed = rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, literal));
+      for (var function : List.of(FlinkSqlOperatorTable.IS_ALPHA,
+          FlinkSqlOperatorTable.IS_DIGIT, FlinkSqlOperatorTable.IS_DECIMAL)) {
+        for (var operand : List.of(input, literal, rex.makeNullLiteral(type), computed)) {
+          var call = rex.makeCall(types.createSqlType(SqlTypeName.BOOLEAN), function, List.of(operand));
+          var encoded = RexExpression.encodeProjections(List.of(call), List.of("v"));
+          assertNotNull(encoded, call.toString());
+          if (function == FlinkSqlOperatorTable.IS_DECIMAL && operand != computed) {
+            assertTrue(encoded.jvmFunctionCalls().isEmpty(), call.toString());
+            assertTrue(encoded.nativeFunctionCalls().contains(function.getName()), call.toString());
+            assertEquals(ScalarOp.NUMERIC_TO_DECIMAL, encoded.payload()[0], call.toString());
+          } else {
+            assertTrue(encoded.jvmFunctionCalls().contains(function.getName()), call.toString());
+          }
+        }
       }
     }
   }

@@ -49,10 +49,12 @@ class IntegerPrintfFormatTest {
   void integerTextKeepsTheStringArgumentConversionContract() {
     boolean[] bool = {false, false};
     boolean[] text = {true, false};
-    for (String format : List.of("%s/%d", "%1$12.3S/%1$b/%2$08x", "%2$s/%<d/%s")) {
+    for (String format : List.of("%s/%d", "%1$12.3S/%1$b/%2$08x", "%2$s/%<d/%s",
+        "%s:%h", "%2$H/%<h/%s", "%%/%2$h/%s/%h")) {
       assertTrue(IntegerPrintfFormat.supports(format, bool, text), format);
     }
-    for (String format : List.of("%1$d", "%1$x", "%1$o", "%1$s/%<d", "%1$h", "%0$s")) {
+    for (String format : List.of("%1$d", "%1$x", "%1$o", "%1$s/%<d", "%1$h", "%s/%<H",
+        "%2$h/%h", "%0$s")) {
       assertFalse(IntegerPrintfFormat.supports(format, bool, text), format);
     }
     assertTrue(IntegerPrintfFormat.supports("%1$s/%2$b/%1$B",

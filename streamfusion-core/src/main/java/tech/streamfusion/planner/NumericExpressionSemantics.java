@@ -2,6 +2,7 @@ package tech.streamfusion.planner;
 
 import static tech.streamfusion.planner.ExpressionTypeSemantics.*;
 
+import java.math.BigDecimal;
 import java.util.List;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.type.RelDataType;
@@ -101,16 +102,46 @@ final class NumericExpressionSemantics {
   static boolean nativeBooleanCharacterCast(RexCall call) {
     return call.getOperands().size() == 1
         && SqlTypeFamily.CHARACTER.contains(call.getType())
-        && nativeBooleanTextOperand(call.getOperands().get(0));
+        && nativeBooleanCastOperand(call.getOperands().get(0));
+  }
+
+  static boolean nativeBooleanCastOperand(RexNode operand) {
+    return nativeBooleanFormattingOperand(
+        operand,
+        producer -> nativeNumericBooleanTextProducer(producer)
+            || nativeDirectFloatingPredicate(producer));
   }
 
   static boolean nativeBooleanTextOperand(RexNode operand) {
-    return nativeBooleanFormattingOperand(
-        operand,
-        producer ->
-            nativeIntegralBooleanTryCast(producer)
-                || nativeDecimalBooleanTryCast(producer)
-                || nativeDirectDecimalPredicate(producer));
+    return nativeBooleanFormattingOperand(operand, NumericExpressionSemantics::nativeNumericBooleanTextProducer);
+  }
+
+  private static boolean nativeNumericBooleanTextProducer(RexCall producer) {
+    return nativeIntegralBooleanTryCast(producer)
+        || nativeDecimalBooleanTryCast(producer)
+        || nativeDirectDecimalPredicate(producer);
+  }
+
+  private static boolean nativeDirectFloatingPredicate(RexCall call) {
+    switch (call.getKind()) {
+      case IS_NULL:
+      case IS_NOT_NULL:
+        if (call.getOperands().size() != 1) return false;
+        break;
+      case EQUALS:
+      case NOT_EQUALS:
+      case LESS_THAN:
+      case LESS_THAN_OR_EQUAL:
+      case GREATER_THAN:
+      case GREATER_THAN_OR_EQUAL:
+        if (call.getOperands().size() != 2) return false;
+        break;
+      default:
+        return false;
+    }
+    return call.getOperands().stream().allMatch(operand ->
+        (operand instanceof RexInputRef || operand instanceof RexLiteral)
+            && SqlTypeFamily.APPROXIMATE_NUMERIC.contains(operand.getType()));
   }
 
   static int nativePrintf(RexCall call) {
@@ -390,6 +421,13 @@ final class NumericExpressionSemantics {
 
   static boolean nativeStringClassification(RexCall call) {
     return call.getOperands().size() == 1 && isCharacter(call.getOperands().get(0));
+  }
+
+  static boolean nativeFloatingIsDecimal(RexCall call) {
+    return call.getOperands().size() == 1
+        && (call.getOperands().get(0) instanceof RexInputRef
+            || call.getOperands().get(0) instanceof RexLiteral)
+        && SqlTypeFamily.APPROXIMATE_NUMERIC.contains(call.getOperands().get(0).getType());
   }
 
   static boolean nativeNumericClassification(RexCall call) {
@@ -722,6 +760,13 @@ final class NumericExpressionSemantics {
     if (nativeIntegralAbs(call)
         || nativeIntegralArithmetic(call, NumericExpressionSemantics::nativeIntegralAbsOperand))
       return true;
+    if (call.getKind() == SqlKind.DIVIDE) {
+      SqlTypeName type = call.getType().getSqlTypeName();
+      return (type == SqlTypeName.INTEGER || type == SqlTypeName.BIGINT)
+          && hasNonzeroIntegerDivisor(call)
+          && call.getOperands().get(0).getType().getSqlTypeName() == type
+          && nativeIntegralAbsOperand(call.getOperands().get(0));
+    }
     return call.getKind() == SqlKind.CAST
         && call.getOperands().size() == 1
         && SqlTypeFamily.INTEGER.contains(call.getType())
@@ -730,6 +775,17 @@ final class NumericExpressionSemantics {
                 call.getType().getSqlTypeName())
             >= 0
         && nativeIntegralAbsOperand(call.getOperands().get(0));
+  }
+
+  static boolean hasNonzeroIntegerDivisor(RexCall call) {
+    if (!SqlTypeFamily.INTEGER.contains(call.getType())
+        || call.getOperands().size() != 2
+        || !call.getOperands().stream().allMatch(arg -> SqlTypeFamily.INTEGER.contains(arg.getType()))) {
+      return false;
+    }
+    RexNode divisor = call.getOperands().get(1);
+    return divisor instanceof RexLiteral && !((RexLiteral) divisor).isNull()
+        && ((RexLiteral) divisor).getValueAs(BigDecimal.class).signum() != 0;
   }
 
   static boolean nativeIntegralArithmetic(

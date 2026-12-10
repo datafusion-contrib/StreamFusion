@@ -450,6 +450,14 @@ public final class Native {
 
   private Native() {}
 
+  // Called by the Apple Silicon native library on the worker that will evaluate the expression.
+  private static boolean hasVerifiedHalfPower() {
+    int feature = Runtime.version().feature();
+    return (feature == 11 || feature == 17)
+        && System.getProperty("java.vendor.version", "").startsWith("Temurin-")
+        && "OpenJDK 64-Bit Server VM".equals(System.getProperty("java.vm.name"));
+  }
+
   /**
    * {@code System.loadLibrary} above searches java.library.path before the bundled JAR resource, so
    * a leftover library from another StreamFusion release would silently win; its snapshot and plan

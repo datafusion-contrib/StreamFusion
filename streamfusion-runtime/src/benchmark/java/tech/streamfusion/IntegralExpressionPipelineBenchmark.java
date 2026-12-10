@@ -27,6 +27,7 @@ class IntegralExpressionPipelineBenchmark {
     boolean fallback = previous && Boolean.getBoolean("sf.integral.fallbackControl");
     boolean booleanInput = Boolean.getBoolean("sf.integral.booleanInput");
     boolean bigintInput = Boolean.getBoolean("sf.integral.bigintInput");
+    boolean doubleInput = Boolean.getBoolean("sf.integral.doubleInput");
     boolean stringInput = Boolean.getBoolean("sf.integral.stringInput");
     int decimalPrecision = Integer.getInteger("sf.integral.decimalPrecision", 0);
     int decimalScale = Integer.getInteger("sf.integral.decimalScale", 0);
@@ -47,6 +48,7 @@ class IntegralExpressionPipelineBenchmark {
         : timestampPrecision >= 0 ? DataTypes.TIMESTAMP_LTZ(timestampPrecision)
         : decimalPrecision > 0 ? DataTypes.DECIMAL(decimalPrecision, decimalScale)
         : booleanInput ? DataTypes.BOOLEAN()
+        : doubleInput ? DataTypes.DOUBLE()
         : bigintInput || epochMillisInput || epochSecondsInput ? DataTypes.BIGINT() : DataTypes.INT();
     var inputType = notNull ? primary.notNull() : primary;
     var second = secondary.equals("VARCHAR(4096)") ? DataTypes.VARCHAR(4096)
@@ -95,6 +97,8 @@ class IntegralExpressionPipelineBenchmark {
                         * (decimalPrecision == 4 ? i * 7919L % 10000 : 9007199254740993L + i * 7919L));
                 value = new BigDecimal(unscaled, decimalScale);
               } else if (booleanInput) value = i % 2 == 0;
+              else if (doubleInput) value = tech.streamfusion.planner.IntegralExpressionBenchmarkFunctions
+                  .doubleValue(i.intValue());
               else if (bigintInput) value = i % 17 == 0 ? Long.MIN_VALUE
                   : (i % 2 == 0 ? -1L : 1L) * (9007199254740993L + i * 7919L);
               else value = i % 17 == 0 ? Integer.MIN_VALUE : (int) ((i % 2 == 0 ? -1 : 1) * i * 7919);

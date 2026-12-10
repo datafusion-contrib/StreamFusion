@@ -10,3 +10,8 @@ compilation is pure, so caching it changes nothing observable.
 A CPU profile put the per-call compile at ~13% of q21's total. Caching it lifted the whole query
 +12.5% (96 → 108 profile-loop iterations), with the compile subtree measuring zero afterward. Stock
 Flink pays the recompile cost on every REGEXP_EXTRACT row; we no longer do.
+
+A certified ASCII `REGEXP` with a start anchor and a literal prefix uses a direct byte-prefix
+comparison. Other admitted patterns continue to share compiled patterns within each batch, and
+the retained Flink evaluator handles uncertified inputs.
+[Prepared release measurements](../benchmarks/scalar-functions-diagnostics.md#scalar-composition-release-checks)

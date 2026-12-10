@@ -214,6 +214,7 @@ public final class IntegralExpressionBenchmarkFunctions {
       case "VARCHAR(4096)": return org.apache.flink.table.data.StringData.fromString(
           jsonInputText(row));
       case "BOOLEAN": return row % 2 == 0;
+      case "DOUBLE": return doubleValue(row);
       case "TINYINT": return row % 17 == 0 ? Byte.MIN_VALUE : (byte) v;
       case "SMALLINT": return row % 17 == 0 ? Short.MIN_VALUE : (short) v;
       case "INT": return row % 17 == 0 ? Integer.MIN_VALUE : (int) ((row % 2 == 0 ? -1L : 1L) * v);
@@ -302,8 +303,24 @@ public final class IntegralExpressionBenchmarkFunctions {
     }
   }
 
+  public static double doubleValue(int row) {
+    switch (row % 17) {
+      case 0: return -0.0;
+      case 1: return Double.NEGATIVE_INFINITY;
+      case 2: return Double.POSITIVE_INFINITY;
+      case 3: return Double.NaN;
+      case 4: return Double.MIN_VALUE;
+      default: return (row * 7919.0) / 13.0 * (row % 2 == 0 ? -1.0 : 1.0);
+    }
+  }
+
+  private static final String[] BASE64_SAMPLES = {"YWJj", "/w==", "7aCA", "AA==", "YQ==", ""};
+  private static final String[] REGEX_PREFIX_SAMPLES = {"plain suffix", "no plain", "\nplain", "plain", ""};
+
   public static String jsonInputText(int row) {
     String corpus = System.getenv("SF_INTEGRAL_CORPUS");
+    if ("base64".equals(corpus)) return BASE64_SAMPLES[row % BASE64_SAMPLES.length];
+    if ("regex-prefix".equals(corpus)) return REGEX_PREFIX_SAMPLES[row % REGEX_PREFIX_SAMPLES.length];
     if (corpus == null || !corpus.startsWith("json-query")) return jsonScalarText(row);
     if (corpus.equals("json-query-wide")) {
       StringBuilder document = new StringBuilder("{\"a\":{");
@@ -373,6 +390,7 @@ public final class IntegralExpressionBenchmarkFunctions {
           case SMALLINT: sum += result.getShort(0); break;
           case INTEGER: sum += result.getInt(0); break;
           case BIGINT: sum += result.getLong(0); break;
+          case DOUBLE: sum += Double.doubleToLongBits(result.getDouble(0)); break;
           case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
             var timestamp = result.getTimestamp(0, 3);
             sum += timestamp.getMillisecond() + timestamp.getNanoOfMillisecond();

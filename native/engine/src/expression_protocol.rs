@@ -180,6 +180,7 @@ pub(crate) mod certified_op {
     pub(crate) const OVERLAY_REPLACE: i64 = 28;
     pub(crate) const ROUND_INTEGER: i64 = 29;
     pub(crate) const TRUNCATE_INTEGER: i64 = 30;
+    pub(crate) const HALF_POWER: i64 = 31;
 }
 
 #[allow(dead_code)]
@@ -396,6 +397,8 @@ pub(crate) mod scalar_op {
     pub(crate) const JSON_ARRAY: i64 = 253;
     pub(crate) const JSON_QUERY: i64 = 254;
     pub(crate) const BINARY_CHARACTER_EQUALITY: i64 = 255;
+    pub(crate) const HALF_POWER: i64 = 256;
+    pub(crate) const JSON_ARRAY_OBJECT: i64 = 257;
 }
 
 #[allow(dead_code)]
