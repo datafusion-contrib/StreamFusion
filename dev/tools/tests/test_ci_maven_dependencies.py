@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from xml.dom import minidom
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
@@ -36,6 +37,7 @@ class MavenDependenciesTest(unittest.TestCase):
             retry = PREPARE.central_retry_command(command, root)
             self.assertEqual(self.without_settings(command), self.without_settings(retry))
             self.assertEqual(retry[2], retry[4])
+            self.assertEqual("settings", minidom.parse(retry[2]).documentElement.tagName)
             ns = {"s": "http://maven.apache.org/SETTINGS/1.0.0"}
             tree = ET.parse(retry[2])
             mirror = tree.find("s:mirrors/s:mirror", ns)

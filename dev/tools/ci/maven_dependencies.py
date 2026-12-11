@@ -156,6 +156,9 @@ def central_retry_command(command, directory):
             for mirror in matched:
                 mirror.find(tag("url")).text = CENTRAL_ENDPOINTS[1]
             path = directory / f"settings-{len(rewritten)}.xml"
+            # Maven rejects a prefixed settings root even when its XML namespace is correct.
+            if namespace:
+                ET.register_namespace("", namespace[1:-1])
             tree.write(path, encoding="utf-8", xml_declaration=True)
             path.chmod(0o600)
             rewritten[source] = path

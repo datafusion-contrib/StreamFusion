@@ -415,6 +415,10 @@ tests exercise the Arrow sink and its fault rules. Each mode uses a separate loo
 digest-pinned emulator.
 
 The runner reuses a local image when its ID matches the pinned emulator release.
+For a missing digest-pinned registry image, prerequisite acquisition retries transient transport
+failures up to three times, with a 120-second limit per pull and bounded backoff. Container startup
+then disables implicit pulls. Permanent image errors fail immediately, and failed acquisition
+cannot start or satisfy SQL coverage; SQL executions themselves are never retried.
 If Docker cannot reach the registry and the image is missing, download the official
 Linux amd64 archive.
 [Pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0)
