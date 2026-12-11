@@ -658,13 +658,18 @@ jobs:
 
   maxcompute-tests:
     needs: [native-build, maven-dependencies]
-    name: MaxCompute (Flink 1.18, JDK 17, ${{ matrix.mode }})
+    name: MaxCompute (Flink 1.18, JDK ${{ matrix.jdk }}, ${{ matrix.mode }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        mode: [stock, native-upstream, adapter]
+        include:
+          - {jdk: '11', mode: stock}
+          - {jdk: '11', mode: adapter}
+          - {jdk: '17', mode: stock}
+          - {jdk: '17', mode: native-upstream}
+          - {jdk: '17', mode: adapter}
     env:
       MAVEN_ARGS: -o
     steps:
@@ -672,10 +677,10 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: ${{ matrix.jdk }}
       - uses: ./.github/actions/maven-cache
         with:
-          jdk: '17'
+          jdk: ${{ matrix.jdk }}
       - uses: actions/download-artifact@v5
         with:
           name: test-native-${{ github.sha }}

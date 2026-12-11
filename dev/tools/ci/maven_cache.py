@@ -35,6 +35,8 @@ def recipes(jdk):
     result.extend([
         ["--profile", "hudi,flink-1.18", "--projects", "streamfusion-hudi", "--also-make"],
         ["--profile", "delta", "--projects", "streamfusion-delta", "--also-make"],
+        ["--profile", "flink-1.18,maxcompute,maxcompute-upstream", "--projects", "streamfusion-maxcompute",
+         "--also-make"],
         ["--pom", "dev/flink-suite/agent/pom.xml"],
         ["--artifact", "org.apache.maven.surefire:surefire-junit-platform:3.2.5",
          "--artifact", "org.apache.maven.surefire:surefire-junit-platform:3.5.3",
@@ -63,8 +65,6 @@ def recipes(jdk):
              "--projects", "streamfusion-hudi", "--also-make"],
             ["--model-only", "--pom", "dev/flink-suite/hudi-fixtures/pom.xml"],
             ["--profile", "iceberg,iceberg-upstream", "--projects", "streamfusion-iceberg", "--also-make"],
-            ["--profile", "flink-1.18,maxcompute,maxcompute-upstream", "--projects", "streamfusion-maxcompute",
-             "--also-make"],
             *[["--profile", profile, "--projects", "streamfusion-doris", "--also-make"]
               for profile in ("doris,doris-it", "doris,doris-upstream", "doris,doris-it,doris-upstream")],
             ["--profile", "image-it"],
