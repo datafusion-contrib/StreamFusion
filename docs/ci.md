@@ -240,6 +240,13 @@ workflows; it does not suppress the lightweight `pull_request_target` reporter.
 The Paimon 1 workflow includes the shared append-routing StreamGraph regression, checking
 that routing inherits upstream parallelism while preserving configured writer counts.
 
+The append-routing recovery fixture gives each stock/native run its own observation identifier.
+Serialized callbacks from a canceled run cannot mark a later run failed or restored, and switching
+engines waits for job termination rather than only the cancellation acknowledgement. The fixture
+retains all partition cases, completed-checkpoint failure injection, the 40-second deadline, exact
+rows and native Parquet assertions. A delayed-callback regression verifies isolation without
+substituting a passing result for the actual recovery checks.
+
 Use `--include docs.yml` or `--include paimon1.yml` for applicable checks in the same
 qualification. The launcher requires a clean committed worktree and the exact pushed PR head;
 the first qualification also requires current canonical main to be integrated. It reuses the
