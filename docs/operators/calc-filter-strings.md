@@ -906,7 +906,14 @@ which that release does not provide.
 
 Verified literal formats with non-ASCII text can supply group, ordering and join keys
 at a materializing exchange. The native consumer sees the bytes Flink's row serializer
-writes at the same boundary.
+writes at the same boundary. A single STRING conversion with literal precision, such
+as `%6.1s`, also runs natively for arbitrary STRING values. Before serialization the
+result retains the Java UTF-16 units, including a surrogate split by the precision,
+for comparisons and supported string consumers. After serialization a materializing
+exchange sends the matching bytes to the downstream operator. Width and precision
+in this route are capped at 256. The
+[release benchmark](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md)
+includes the previous generated evaluation for this case.
 
 Direct six-way built-in comparisons of qualified primitive formatter results against another
 such result or ASCII/NULL character literals also bind no JVM evaluator. ASCII compares

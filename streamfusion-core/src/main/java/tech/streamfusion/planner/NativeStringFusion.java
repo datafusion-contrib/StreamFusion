@@ -95,6 +95,7 @@ final class NativeStringFusion {
   static int representedEdit(RexCall call) {
     var args = call.getOperands();
     String name = call.getOperator().getName().toUpperCase(Locale.ROOT);
+    if (name.equals("PRINTF") && printfTextPrefix(call) != null) return ScalarOp.PRINTF_TEXT_PREFIX;
     if (name.equals("REPLACE") && args.size() == 3
         && args.stream().allMatch(NativeStringFusion::textOperand))
       return ScalarOp.REPLACE;
@@ -107,6 +108,14 @@ final class NativeStringFusion {
         && textOperand(args.get(2)))
       return name.equals("LPAD") ? ScalarOp.LPAD : ScalarOp.RPAD;
     return -1;
+  }
+
+  static IntegerPrintfFormat.TextPrefix printfTextPrefix(RexCall call) {
+    var args = call.getOperands();
+    if (!NumericExpressionSemantics.isBuiltinPrintf(call)
+        || args.size() != 2 || !stringLiteral(args.get(0))
+        || ((RexLiteral) args.get(0)).isNull() || !textOperand(args.get(1))) return null;
+    return IntegerPrintfFormat.textPrefix(((RexLiteral) args.get(0)).getValueAs(String.class));
   }
 
   static boolean asciiPaddingOrOverlay(RexCall call) {

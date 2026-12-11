@@ -223,4 +223,5 @@ public final class ScalarOp {
   public static final int BYTE_STRING_CASE = 260;
   public static final int DECIMAL_FLOOR_TEXT = 261;
   public static final int DECIMAL_CEIL_TEXT = 262;
+  public static final int PRINTF_TEXT_PREFIX = 263;
 }

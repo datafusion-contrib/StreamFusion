@@ -262,6 +262,26 @@ impl ScalarUDFImpl for RepresentedEdit {
         let invalid = || exec_datafusion_err!("Invalid operands for native string edit");
         let overlay = self.operation == scalar_op::OVERLAY;
         let source = Strings::new(&operands[0], caches.first()).ok_or_else(invalid)?;
+        if self.operation == scalar_op::PRINTF_TEXT_PREFIX {
+            if args.number_rows == 0 {
+                return JavaStringOutput::new(0, !self.serialized).finish();
+            }
+            let constant = |column| {
+                Integers::new(column)
+                    .and_then(|value| value.value(0))
+                    .and_then(|value| usize::try_from(value).ok())
+                    .filter(|&value| value <= 256)
+                    .ok_or_else(invalid)
+            };
+            return printf_text_prefix(
+                source,
+                constant(&operands[1])?,
+                constant(&operands[2])?,
+                constant(&operands[3])? != 0,
+                args.number_rows,
+                self.serialized,
+            );
+        }
         if self.operation == scalar_op::REPLACE {
             if self.serialized {
                 return Err(invalid());
@@ -350,6 +370,42 @@ impl ScalarUDFImpl for RepresentedEdit {
         }
         output.finish()
     }
+}
+
+fn printf_text_prefix(
+    source: Strings<'_>,
+    width: usize,
+    precision: usize,
+    left: bool,
+    rows: usize,
+    serialized: bool,
+) -> Result<ColumnarValue> {
+    let mut output = JavaStringOutput::new(rows, !serialized);
+    let mut decoded = String::new();
+    let mut text = Vec::with_capacity(width.max(precision));
+    for row in 0..rows {
+        let value = source
+            .value(row, &mut decoded)
+            .unwrap_or(Span::Utf8("null"));
+        text.clear();
+        match value {
+            Span::Utf16(value) => text.extend_from_slice(&value[..value.len().min(precision)]),
+            Span::Utf8(value) => text.extend(value.encode_utf16().take(precision)),
+            Span::Unit(unit) if precision != 0 => text.push(unit),
+            Span::Unit(_) => {}
+        }
+        let length = text.len();
+        if width > length {
+            text.resize(width, u16::from(b' '));
+            if !left {
+                let padding = width - length;
+                text.copy_within(..length, padding);
+                text[..padding].fill(u16::from(b' '));
+            }
+        }
+        output.append(Some(&text))?;
+    }
+    output.finish()
 }
 
 struct JavaStringOutput {

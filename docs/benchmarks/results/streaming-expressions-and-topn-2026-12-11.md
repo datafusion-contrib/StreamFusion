@@ -18,6 +18,7 @@ Values are seconds, shown as median and observed minimum–maximum.
 | --- | ---: | ---: | ---: | ---: |
 | Changing update-fast bound with TTL, unique sort order | 0.811 (0.787–0.825) | 0.222 (0.214–0.224) | 0.798 (0.791–0.815) | 0.802 (0.796–0.820) |
 | Dynamic Unicode `PRINTF` | 0.200 (0.200–0.205) | 0.119 (0.116–0.125) | 0.205 (0.197–0.208) | 0.203 (0.198–0.208) |
+| Unicode `PRINTF('%6.1s', value)` | 0.218 (0.215–0.228) | 0.197 (0.192–0.202) | 0.262 (0.259–0.269) | 0.218 (0.214–0.224) |
 | `CAST(FLOOR(n) AS STRING)`, DECIMAL(38,9) | 0.124 (0.123–0.134) | 0.111 (0.106–0.117) | 0.147 (0.144–0.150) | 0.127 (0.124–0.147) |
 | `CAST(CEIL(n) AS STRING)`, DECIMAL(38,9) | 0.127 (0.124–0.129) | 0.107 (0.107–0.109) | 0.147 (0.145–0.152) | 0.129 (0.127–0.132) |
 | Unicode LPAD grouping with SUM | 0.380 (0.378–0.394) | 0.355 (0.347–0.362) | 0.327 (0.318–0.334) | 0.326 (0.316–0.330) |
@@ -40,6 +41,10 @@ positive TTL took 1.133 s (1.123–1.142) native and 6.783 s (6.603–8.300) on
 stock. Enable `-Dvariabletopn.tiedRocks=true` in addition to the changing-bound
 and TTL options below. Controlled recovery tests exercise expiry and restoration
 independently of this throughput comparison.
+
+Select `-Dscalar.functions=PRINTF_TEXT_PREFIX` with `-Dscalar.unicode=true` for the
+literal single-argument precision comparison. Its data includes precision cuts in
+supplementary characters. The previous planner used generated Flink evaluation.
 
 The prepared dynamic `PRINTF` control uses 262,144 rows per trial, three warmups,
 and five measurements. Stock starts from prebuilt `BinaryRowData` and uses the

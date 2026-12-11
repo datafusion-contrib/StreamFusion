@@ -11,7 +11,32 @@ final class IntegerPrintfFormat {
   private static final Pattern CONVERSION =
       Pattern.compile("%(?:([0-9]+)\\$)?([-0+ <#(,]*)([0-9]+)?(?:\\.([0-9]+))?([sSdxXobBhH%]|[tT][sQ])");
 
+  private static final Pattern TEXT_PREFIX =
+      Pattern.compile("%(?:1\\$)?(-?)([1-9][0-9]{0,2})?\\.([0-9]{1,3})s");
+
+  static final class TextPrefix {
+    final int width;
+    final int precision;
+    final boolean leftAligned;
+
+    TextPrefix(int width, int precision, boolean leftAligned) {
+      this.width = width;
+      this.precision = precision;
+      this.leftAligned = leftAligned;
+    }
+  }
+
   private IntegerPrintfFormat() {}
+
+  static TextPrefix textPrefix(String pattern) {
+    var matcher = TEXT_PREFIX.matcher(pattern);
+    if (!matcher.matches()) return null;
+    boolean left = !matcher.group(1).isEmpty();
+    int width = matcher.group(2) == null ? 0 : Integer.parseInt(matcher.group(2));
+    int precision = Integer.parseInt(matcher.group(3));
+    if (width > 256 || precision > 256 || left && width == 0) return null;
+    return new TextPrefix(width, precision, left);
+  }
 
   static boolean supports(String format, int arguments) {
     return supports(format, arguments, null, null, null, null, false);

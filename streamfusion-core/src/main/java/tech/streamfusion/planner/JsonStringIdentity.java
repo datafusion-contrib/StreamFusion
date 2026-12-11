@@ -294,7 +294,7 @@ public final class JsonStringIdentity {
   private static boolean serializedStringProducer(RexNode expression) {
     if (!(expression instanceof RexCall)) return false;
     var call = (RexCall) expression;
-    return representedPaddingOrOverlay(call) || NumericExpressionSemantics.nativePrintf(call, true) != 0;
+    return serializedRepresentedString(call) || NumericExpressionSemantics.nativePrintf(call, true) != 0;
   }
 
   private static boolean representedPaddingOrOverlay(RexCall call) {
@@ -305,9 +305,11 @@ public final class JsonStringIdentity {
         && RexExpression.isRepresentedString(call);
   }
 
-  static boolean serializedPaddingOrOverlay(RexNode expression) {
+  static boolean serializedRepresentedString(RexNode expression) {
     var value = unwrapWideningVarchar(expression);
-    return value instanceof RexCall && representedPaddingOrOverlay((RexCall) value);
+    if (!(value instanceof RexCall)) return false;
+    var call = (RexCall) value;
+    return representedPaddingOrOverlay(call) || NativeStringFusion.printfTextPrefix(call) != null;
   }
 
   private static boolean decodedBase64Leaf(RexNode expression) {

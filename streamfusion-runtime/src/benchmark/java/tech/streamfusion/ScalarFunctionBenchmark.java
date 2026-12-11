@@ -192,6 +192,7 @@ class ScalarFunctionBenchmark {
           new Query("PRINTF_RUNTIME_UNICODE", "bigint",
               "PRINTF(CASE WHEN n < CAST(0 AS BIGINT) THEN '中%1$(020d' ELSE '文%1$#020X' END,n)",
               "STRING"),
+          new Query("PRINTF_TEXT_PREFIX", "tt_pad", "PRINTF('%6.1s',s)", "STRING"),
           new Query("LPAD_GROUPED_SUM", "tt_pad", "SUM(CAST(n AS BIGINT))", "BIGINT",
               "LPAD(s, n, p)"),
           new Query("BTRIM_DYNAMIC", "text", "BTRIM(s, LEFT(s, 1))", "STRING"),

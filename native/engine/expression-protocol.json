@@ -1144,6 +1144,10 @@
     {
       "name": "DECIMAL_CEIL_TEXT",
       "code": 262
+    },
+    {
+      "name": "PRINTF_TEXT_PREFIX",
+      "code": 263
     }
   ],
   "groupAggregateKinds": [

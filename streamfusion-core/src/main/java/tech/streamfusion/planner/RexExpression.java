@@ -396,7 +396,7 @@ final class RexExpression implements EncodedExpression {
           encoder.writer.rewritePayload(root, ScalarOp.JSON_VALUE_JAVA_INPUT);
           encoder.preserveCollections = true;
         } else if (encoder.writer.kind(root) == ExpressionKind.REPRESENTED_STRING_EDIT.code()
-            && JsonStringIdentity.serializedPaddingOrOverlay(expression)) {
+            && JsonStringIdentity.serializedRepresentedString(expression)) {
           // The checked downstream boundary observes the edited string after Flink serialization.
           encoder.writer.rewriteKind(root, ExpressionKind.SERIALIZED_STRING_EDIT);
         }
@@ -5362,6 +5362,16 @@ final class RexExpression implements EncodedExpression {
       return true;
     } else {
       int edit = NativeStringFusion.representedEdit(call);
+      if (edit == ScalarOp.PRINTF_TEXT_PREFIX) {
+        var format = NativeStringFusion.printfTextPrefix(call);
+        add(ExpressionKind.REPRESENTED_STRING_EDIT.code(), edit, 4);
+        if (!emitStringOperand(call.getOperands().get(1))) return false;
+        for (int value : new int[] {format.width, format.precision, format.leftAligned ? 1 : 0}) {
+          add(KIND_LIT_INT, writer.longCount(), 0);
+          writer.appendLong((long) value);
+        }
+        return true;
+      }
       add(ExpressionKind.REPRESENTED_STRING_EDIT.code(), edit, call.getOperands().size());
     }
     for (RexNode operand : call.getOperands()) {

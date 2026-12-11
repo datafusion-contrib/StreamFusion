@@ -98,6 +98,28 @@ class FlinkIntegerPrintfSqlHarnessTest {
           () -> BuiltinFunctionParity.environment(type, rows),
           "SELECT id,PRINTF(f,s,cp+1,NOT b) FROM src WHERE id < 4");
     }));
+    cases.add(DynamicTest.dynamicTest("text precision preserves split UTF-16 units for consumers", () -> {
+      var type = DataTypes.ROW(DataTypes.FIELD("id", DataTypes.INT()), DataTypes.FIELD("s", DataTypes.STRING()));
+      var rows = List.of(Row.of(0, "😀"), Row.of(1, "?"), Row.of(2, "é"),
+          Row.of(3, ""), Row.of(4, null), Row.of(5, "中😀"), Row.of(6, "😃"));
+      var factory = (java.util.function.Supplier<org.apache.flink.table.api.TableEnvironment>)
+          () -> BuiltinFunctionParity.environment(type, rows);
+      String sql = "SELECT id,PRINTF('%.1s',s),PRINTF('%1$-5.1s',s),PRINTF('%5.1s',s),"
+          + "REPLACE(PRINTF('%.1s',s),'?','!'),PRINTF('%.1s',s) = '?' FROM src";
+      BuiltinFunctionParity.assertParity(factory, sql);
+      BuiltinFunctionParity.assertParity(factory, sql + " WHERE id<0");
+      var table = factory.get();
+      var scan = NativePlanner.install(table);
+      assertTrue(table.explainSql(sql).contains("NativeCalc"));
+      assertTrue(scan.functionExecutions().stream().anyMatch(
+          route -> route.contains("PRINTF") && route.contains("jvm=[]")), scan.explainSummary());
+
+      String group = "SELECT prefix,COUNT(*) FROM (SELECT PRINTF('%.1s',s) AS prefix FROM src)"
+          + " GROUP BY prefix";
+      tech.streamfusion.runtime.common.NativeParity.assertChangelogParity(factory, group);
+      var plan = NativePlanner.explain(factory.get(), group);
+      assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
+    }));
     cases.add(DynamicTest.dynamicTest("decimal formatting and hashing retain the coefficient and scale", () -> {
       var type = DataTypes.ROW(DataTypes.FIELD("id", DataTypes.INT()),
           DataTypes.FIELD("d", DataTypes.DECIMAL(38, 9)),
