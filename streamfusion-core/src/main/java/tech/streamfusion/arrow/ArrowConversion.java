@@ -220,7 +220,8 @@ public final class ArrowConversion {
 
   private static Field toArrowField(
       String fieldName, LogicalType logicalType, boolean nested, boolean preserve) {
-    if (tech.streamfusion.compat.FlinkCompat.isVariant(logicalType)) {
+    // The worker only has Flink's runtime types. VARIANT was added after Flink 1.18.
+    if (logicalType.getTypeRoot().name().equals("VARIANT")) {
       return new Field(
           fieldName,
           new FieldType(logicalType.isNullable(), ArrowType.Struct.INSTANCE, null),
@@ -500,7 +501,7 @@ public final class ArrowConversion {
           carrier == null ? null : (TinyIntVector) carrier.getChild("array_copy_class"));
     } else if (vector instanceof StructVector) {
       StructVector structVector = (StructVector) vector;
-      if (tech.streamfusion.compat.FlinkCompat.isVariant(fieldType)) {
+      if (fieldType.getTypeRoot().name().equals("VARIANT")) {
         // Flink 2.2's ColumnarRowData reads a Variant from a row of value and metadata bytes.
         return new ArrowRowColumnVector(
             structVector,

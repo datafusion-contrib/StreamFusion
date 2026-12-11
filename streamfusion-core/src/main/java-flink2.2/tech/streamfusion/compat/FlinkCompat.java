@@ -8,10 +8,6 @@ import org.apache.flink.table.planner.plan.logical.WindowSpec;
 
 /** Planner constructs selected at build time for the target Flink line. */
 public final class FlinkCompat {
-  public static boolean isVariant(org.apache.flink.table.types.logical.LogicalType type) {
-    return type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.VARIANT);
-  }
-
   public static int variantJsonOperation(org.apache.calcite.sql.SqlOperator operator) {
     if (!(operator instanceof org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction))
       return -1;
