@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from xml.dom import minidom
 
 ROOT = Path(__file__).resolve().parents[3]
 if __package__ in (None, ""):
@@ -157,9 +158,15 @@ def central_retry_command(command, directory):
                 mirror.find(tag("url")).text = CENTRAL_ENDPOINTS[1]
             path = directory / f"settings-{len(rewritten)}.xml"
             # Maven rejects a prefixed settings root even when its XML namespace is correct.
+            document = minidom.parseString(ET.tostring(root, encoding="utf-8"))
             if namespace:
-                ET.register_namespace("", namespace[1:-1])
-            tree.write(path, encoding="utf-8", xml_declaration=True)
+                uri = namespace[1:-1]
+                document.documentElement.setAttributeNS(
+                    "http://www.w3.org/2000/xmlns/", "xmlns", uri)
+                for element in document.getElementsByTagName("*"):
+                    if element.namespaceURI == uri:
+                        document.renameNode(element, uri, element.localName)
+            path.write_bytes(document.toxml(encoding="utf-8"))
             path.chmod(0o600)
             rewritten[source] = path
         result[index] = str(rewritten[source])

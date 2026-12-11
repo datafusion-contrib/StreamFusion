@@ -78,7 +78,9 @@ cached failed lookups, HTTP retries are bounded and outer delays include jitter.
 are not retried. Failed dependency setup can retry through Maven Central's alternate HTTPS
 endpoint while retaining repository IDs, cache metadata and custom repository routes. A
 retry settings file preserves the unprefixed Maven `settings` root and its default XML namespace;
-a synthetic element prefix makes Maven ignore the alternate mirror despite well-formed XML. A
+a synthetic element prefix makes Maven ignore the alternate mirror despite well-formed XML.
+Normalization is confined to that output file, preserving process-wide XML namespace registrations
+and subsequent POM serialization. A
 checksum-pinned Maven Wrapper retains its distribution version and SHA-256 when using that
 endpoint through `MVNW_REPOURL`; explicit custom wrapper repositories remain in force.
 If a checksum-pinned shell wrapper cannot bootstrap from Central, dependency retries

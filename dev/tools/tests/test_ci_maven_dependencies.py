@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -22,6 +23,26 @@ from dev.tools.tests import maven_fixtures
 
 
 class MavenDependenciesTest(unittest.TestCase):
+    def test_retry_settings_do_not_change_other_xml_namespace_registrations(self):
+        source = '''
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+from dev.tools.ci.maven_dependencies import central_retry_command
+ET.register_namespace('', 'http://maven.apache.org/POM/4.0.0')
+project = ET.Element('{http://maven.apache.org/POM/4.0.0}project')
+before = ET.tostring(project)
+root = Path(sys.argv[1])
+settings = root / 'settings.xml'
+settings.write_text('<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"/>')
+central_retry_command(['mvn', '-s', str(settings)], root)
+assert before == ET.tostring(project), 'Retry changed unrelated POM serialization'
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, "-c", source, directory], cwd=ROOT,
+                                    capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
     @staticmethod
     def without_settings(command):
         return [argument for index, argument in enumerate(command)
