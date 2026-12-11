@@ -384,6 +384,8 @@ fn main() {
         let values =
             (0..rows).map(|i| (!nullable || i % 11 != 0).then(|| value(&secondary, i + 3)));
         let input: ArrayRef = match secondary.as_str() {
+            "TINYINT" => Arc::new(Int8Array::from_iter(values.map(|v| v.map(|v| v as i8)))),
+            "SMALLINT" => Arc::new(Int16Array::from_iter(values.map(|v| v.map(|v| v as i16)))),
             "INT" => Arc::new(Int32Array::from_iter(values.map(|v| v.map(|v| v as i32)))),
             "BIGINT" => Arc::new(Int64Array::from_iter(values)),
             "VARCHAR(4096)" => {

@@ -3,6 +3,7 @@ package tech.streamfusion.planner;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
+import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Exchange;
 import org.apache.calcite.rel.core.Union;
@@ -18,7 +19,10 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalCalc;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalGroupAggregate;
+import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalJoin;
+import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalRank;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
+import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSortLimit;
 
 /**
  * Keeps sensitive Java UTF-16 results inside a generated expression or at the final output
@@ -48,6 +52,7 @@ public final class JsonStringIdentity {
             || call.getOperator().getName().equals("JSON_QUERY")
             || call.getOperator().getName().equals("JSON_UNQUOTE")
             || call.getOperator().getName().equals("PRINTF")
+                && NumericExpressionSemantics.nativePrintf(call) == 0
             || call.getOperator() == FlinkSqlOperatorTable.PRINT
             || (call.getOperator().getName().equals("LPAD")
                     || call.getOperator().getName().equals("RPAD")
@@ -112,24 +117,39 @@ public final class JsonStringIdentity {
   }
 
   static boolean crossesOperatorBoundary(RelNode root, boolean finalOutput) {
-    return finalUnionJsonInputs(root, finalOutput) == null;
+    return boundaryProof(root, finalOutput) == null;
   }
 
-  public static Set<RelNode> finalUnionJsonInputs(RelNode root, boolean finalOutput) {
-    Set<RelNode> calcs = Collections.newSetFromMap(new IdentityHashMap<>());
-    return collectUnionProjections(root, null, finalOutput, finalOutput, false, calcs) ? calcs : null;
+  public static final class BoundaryProof {
+    private final Set<RelNode> projections = Collections.newSetFromMap(new IdentityHashMap<>());
+    private boolean rowSinkRequired;
+
+    public Set<RelNode> projections() {
+      return projections;
+    }
+
+    public boolean rowSinkRequired() {
+      return rowSinkRequired;
+    }
   }
 
-  private static boolean collectUnionProjections(
-      RelNode node, RelNode parent, boolean finalOutput, boolean forwarding, boolean groupInput,
-      Set<RelNode> calcs) {
+  public static BoundaryProof boundaryProof(RelNode root, boolean finalOutput) {
+    var proof = new BoundaryProof();
+    return collectProjections(root, null, finalOutput, finalOutput, null, false, proof) ? proof : null;
+  }
+
+  private static boolean collectProjections(
+      RelNode node, RelNode parent, boolean finalOutput, boolean forwarding,
+      RelNode serializedBoundary, boolean terminalBoundary, BoundaryProof proof) {
     if (node instanceof StreamPhysicalCalc
         && !(parent == null && finalOutput)
         && !(parent instanceof StreamPhysicalSink)) {
       StreamPhysicalCalc calc = ((StreamPhysicalCalc) node);
 
       var program = calc.getProgram();
-      for (var projection : program.getProjectList()) {
+      var projections = program.getProjectList();
+      for (int index = 0; index < projections.size(); index++) {
+        var projection = projections.get(index);
         RexNode expression = program.expandLocalRef(projection);
         // A decoded cast is Java-backed in Flink; Arrow UTF-8 alone cannot preserve its cache
         // for representation-sensitive downstream comparators. Fused consumers stay in the Calc.
@@ -137,16 +157,19 @@ public final class JsonStringIdentity {
             && (containsSensitiveString(expression)
                 || containsRepresentedCase(expression)
                 || containsDecodedBinaryCast(expression))) {
-          if (!(forwarding && serializedUnionString(expression)
-              || groupInput && serializedGroupString(expression))) return false;
-          calcs.add(node);
+          boolean serialized =
+              serializedBoundaryString(expression, index, serializedBoundary, terminalBoundary);
+          if (!serialized && !(forwarding && serializedUnionString(expression))) return false;
+          if (!serialized || decodedBase64Leaf(expression)) proof.rowSinkRequired = true;
+          proof.projections.add(node);
         }
       }
-      if (calcs.contains(node)) {
-        for (var projection : program.getProjectList()) {
+      if (proof.projections.contains(node)) {
+        for (int index = 0; index < projections.size(); index++) {
+          var projection = projections.get(index);
           RexNode expression = program.expandLocalRef(projection);
           if (forwarding && serializedUnionString(expression)
-              || groupInput && serializedGroupString(expression)
+              || serializedBoundaryString(expression, index, serializedBoundary, terminalBoundary)
               || expression instanceof RexLiteral && ((RexLiteral) expression).isNull()) continue;
           if (containsCharacter(expression.getType()) || hasCharacterInput(expression)) return false;
         }
@@ -154,15 +177,47 @@ public final class JsonStringIdentity {
             && hasCharacterInput(program.expandLocalRef(program.getCondition()))) return false;
       }
     }
-    boolean next = node instanceof StreamPhysicalSink
-        || forwarding && node instanceof Union && ((Union) node).all;
-    boolean nextGroupInput = forwarding && node instanceof StreamPhysicalGroupAggregate
-            && LegacyBinaryResults.countsRows((StreamPhysicalGroupAggregate) node)
-        || groupInput && node instanceof Exchange;
+    boolean next = node instanceof StreamPhysicalSink || forwarding && isUnionAll(node);
+    RelNode nextBoundary = null;
+    if (node instanceof StreamPhysicalGroupAggregate
+            && (forwarding || serializesInput(node.getInput(0)))
+        || shufflesOrderedRows(node)
+        || node instanceof StreamPhysicalJoin
+            && node.getInputs().stream().allMatch(JsonStringIdentity::serializesInput)) {
+      nextBoundary = node;
+    } else if (node instanceof Exchange || isUnionAll(node) || forwardsRowsWithoutText(node)) {
+      nextBoundary = serializedBoundary;
+    }
+    boolean nextTerminalBoundary = nextBoundary == node ? forwarding : terminalBoundary;
     for (RelNode input : node.getInputs()) {
-      if (!collectUnionProjections(input, node, false, next, nextGroupInput, calcs)) return false;
+      if (!collectProjections(input, node, false, next, nextBoundary, nextTerminalBoundary, proof)) {
+        return false;
+      }
     }
     return true;
+  }
+
+  private static boolean isUnionAll(RelNode node) {
+    return node instanceof Union && ((Union) node).all;
+  }
+
+  private static boolean shufflesOrderedRows(RelNode node) {
+    return (node instanceof StreamPhysicalRank || node instanceof StreamPhysicalSortLimit)
+        && serializesInput(node.getInput(0));
+  }
+
+  private static boolean serializesInput(RelNode input) {
+    if (!(input instanceof Exchange)) return false;
+    var distribution = ((Exchange) input).getDistribution().getType();
+    return distribution == RelDistribution.Type.HASH_DISTRIBUTED
+        || distribution == RelDistribution.Type.SINGLETON;
+  }
+
+  private static boolean forwardsRowsWithoutText(RelNode node) {
+    if (!(node instanceof StreamPhysicalCalc)) return false;
+    var program = ((StreamPhysicalCalc) node).getProgram();
+    return program.projectsOnlyIdentity() && (program.getCondition() == null
+        || !hasCharacterInput(program.expandLocalRef(program.getCondition())));
   }
 
   private static boolean hasCharacterInput(RexNode expression) {
@@ -191,11 +246,49 @@ public final class JsonStringIdentity {
             && containsSensitiveString(operand));
   }
 
-  private static boolean serializedGroupString(RexNode expression) {
+  private static boolean serializedBoundaryString(
+      RexNode expression, int index, RelNode boundary, boolean terminalBoundary) {
+    if (boundary == null) return false;
     expression = unwrapWideningVarchar(expression);
-    // A COUNT(*) group materializes these keys exactly as Flink's binary row key serializer.
-    return decodedBase64Leaf(expression)
-        || expression instanceof RexCall && representedPaddingOrOverlay((RexCall) expression);
+    if (boundary instanceof StreamPhysicalRank || boundary instanceof StreamPhysicalSortLimit
+        || boundary instanceof StreamPhysicalJoin) {
+      // The comparators and retained rows observe the serialized StringData after the exchange.
+      return expression instanceof RexCall && representedPaddingOrOverlay((RexCall) expression);
+    }
+    if (!(boundary instanceof StreamPhysicalGroupAggregate)) return false;
+    var group = (StreamPhysicalGroupAggregate) boundary;
+    if (java.util.Arrays.stream(group.grouping()).noneMatch(key -> key == index)) {
+      return false;
+    }
+    if (decodedBase64Leaf(expression)) return terminalBoundary && LegacyBinaryResults.countsRows(group);
+    if (!serializesInput(group.getInput(0))
+        || !(expression instanceof RexCall) || !representedPaddingOrOverlay((RexCall) expression)) {
+      return false;
+    }
+    // Group keys use Flink's serialized bytes. The accumulators must not consume the edited text.
+    var input = group.getInput().getRowType().getFieldList();
+    var calls = group.aggCalls();
+    if (calls.isEmpty()) return false;
+    for (int i = 0; i < calls.size(); i++) {
+      var call = calls.apply(i);
+      if (call.isDistinct() || call.filterArg >= 0
+          || call.getArgList().contains(index)
+          || !call.getCollation().getFieldCollations().isEmpty()) return false;
+      switch (call.getAggregation().getKind()) {
+        case COUNT:
+          break;
+        case SUM:
+        case SUM0:
+          if (call.getArgList().size() != 1
+              || !SqlTypeFamily.INTEGER.contains(input.get(call.getArgList().get(0)).getType())) {
+            return false;
+          }
+          break;
+        default:
+          return false;
+      }
+    }
+    return true;
   }
 
   private static boolean representedPaddingOrOverlay(RexCall call) {
@@ -204,6 +297,11 @@ public final class JsonStringIdentity {
             || edit == tech.streamfusion.planner.common.ScalarOp.RPAD
             || edit == tech.streamfusion.planner.common.ScalarOp.OVERLAY)
         && RexExpression.isRepresentedString(call);
+  }
+
+  static boolean serializedPaddingOrOverlay(RexNode expression) {
+    var value = unwrapWideningVarchar(expression);
+    return value instanceof RexCall && representedPaddingOrOverlay((RexCall) value);
   }
 
   private static boolean decodedBase64Leaf(RexNode expression) {

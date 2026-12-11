@@ -16,8 +16,11 @@ class NullSafeJoinBenchmark {
   private static final long ROWS = Long.getLong("join.rows", 1_000_000L);
   private static final int WARMUP = Integer.getInteger("join.warmup", 2);
   private static final int RUNS = Integer.getInteger("join.runs", 5);
+  private static final boolean JSON = Boolean.getBoolean("join.jsonResidual");
   private static final String SQL = "INSERT INTO sink SELECT a.v FROM A a JOIN B b "
-      + "ON a.k IS NOT DISTINCT FROM b.k";
+      + "ON a.k IS NOT DISTINCT FROM b.k"
+      + (JSON ? " AND JSON_VALUE(a.doc,b.path RETURNING INT "
+          + "DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected" : "");
 
   @Test
   void nullSafeJoin() throws Exception {
@@ -42,8 +45,8 @@ class NullSafeJoinBenchmark {
     double host = median(times[0]);
     double nativeTime = median(times[1]);
     System.out.printf(Locale.ROOT,
-        "[null-safe-join] rows=%d Flink=%.6fs Native=%.6fs ratio=%.3fx host_trials=%s native_trials=%s%n",
-        ROWS, host, nativeTime, host / nativeTime, Arrays.toString(times[0]), Arrays.toString(times[1]));
+        "[null-safe-join] json_residual=%s rows=%d Flink=%.6fs Native=%.6fs ratio=%.3fx host_trials=%s native_trials=%s%n",
+        JSON, ROWS, host, nativeTime, host / nativeTime, Arrays.toString(times[0]), Arrays.toString(times[1]));
   }
 
   private static double median(double[] values) {
@@ -56,12 +59,24 @@ class NullSafeJoinBenchmark {
     var env = StreamExecutionEnvironment.getExecutionEnvironment();
     env.setParallelism(1);
     var table = StreamTableEnvironment.create(env);
-    table.createTemporaryView("A", env.fromSequence(0, ROWS - 1)
-        .map(i -> Row.of(i % 4096 == 0 ? null : i % 1023, i))
-        .returns(Types.ROW_NAMED(new String[] {"k", "v"}, Types.LONG, Types.LONG)));
-    table.createTemporaryView("B", env.fromSequence(0, 1023)
-        .map(i -> Row.of(i == 1023 ? null : i))
-        .returns(Types.ROW_NAMED(new String[] {"k"}, Types.LONG)));
+    if (JSON) {
+      table.createTemporaryView("A", env.fromSequence(0, ROWS - 1)
+          .map(i -> Row.of(i % 4096 == 0 ? null : i % 1023, i,
+              i % 257 == 0 ? "broken" : "{\"a\":" + i % 8 + ",\"b\":" + i % 4 + "}"))
+          .returns(Types.ROW_NAMED(new String[] {"k", "v", "doc"},
+              Types.LONG, Types.LONG, Types.STRING)));
+      table.createTemporaryView("B", env.fromSequence(0, 1023)
+          .map(i -> Row.of(i == 1023 ? null : i, i % 2 == 0 ? "$.a" : "$.b", (int) (i % 4)))
+          .returns(Types.ROW_NAMED(new String[] {"k", "path", "expected"},
+              Types.LONG, Types.STRING, Types.INT)));
+    } else {
+      table.createTemporaryView("A", env.fromSequence(0, ROWS - 1)
+          .map(i -> Row.of(i % 4096 == 0 ? null : i % 1023, i))
+          .returns(Types.ROW_NAMED(new String[] {"k", "v"}, Types.LONG, Types.LONG)));
+      table.createTemporaryView("B", env.fromSequence(0, 1023)
+          .map(i -> Row.of(i == 1023 ? null : i))
+          .returns(Types.ROW_NAMED(new String[] {"k"}, Types.LONG)));
+    }
     table.executeSql("CREATE TABLE sink (v BIGINT) WITH ('connector' = 'blackhole')");
     return table;
   }

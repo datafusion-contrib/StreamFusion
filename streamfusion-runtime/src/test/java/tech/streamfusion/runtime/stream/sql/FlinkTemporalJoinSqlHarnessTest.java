@@ -48,6 +48,15 @@ class FlinkTemporalJoinSqlHarnessTest {
   }
 
   @Test
+  void temporalJsonPredicateReadsTheSelectedVersion() throws Exception {
+    String sql = JOIN + " AND JSON_VALUE(CONCAT('{\"a\":', CAST(o.amount AS STRING), '}'),"
+        + " CASE WHEN r.rate > 10 THEN '$.a' ELSE '$.missing' END RETURNING INT) = o.amount";
+    String plan = tech.streamfusion.planner.NativePlanner.explain(environment(), sql);
+    org.junit.jupiter.api.Assertions.assertTrue(plan.contains("NativeTemporalJoin"), plan);
+    NativeParity.assertParity(FlinkTemporalJoinSqlHarnessTest::environment, sql);
+  }
+
+  @Test
   void leftTemporalJoinMatchesHost() throws Exception {
     // A GBP order has no rate version at all → null-padded by the LEFT join.
     NativeParity.assertParity(

@@ -34,8 +34,11 @@ import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
 import tech.streamfusion.state.RocksDBNativeStateBackendFactory;
 
@@ -44,6 +47,147 @@ class FlinkUpdateFastFirstBoundOperatorTest {
   private static final int MAX_PARALLELISM = 128;
   private static final RowType INPUT =
       RowType.of(new BigIntType(), new BigIntType(), new BigIntType(), new BigIntType());
+
+  @Test
+  void stockCheckpointRefreshesDirtyRowsIndependentlyOfTheFirstBound() throws Exception {
+    OperatorSubtaskState checkpoint;
+    try (var before = flinkHarness(true, true, 1000)) {
+      before.open();
+      before.setProcessingTime(5000);
+      before.setStateTtlProcessingTime(5000);
+      before.processElement(new StreamRecord<>(row(1, 10, 10, 1)));
+      before.setProcessingTime(5750);
+      before.setStateTtlProcessingTime(5750);
+      checkpoint = before.snapshot(1, 5750);
+    }
+    try (var after = flinkHarness(true, true, 1000)) {
+      after.setProcessingTime(6000);
+      after.setStateTtlProcessingTime(6000);
+      after.initializeState(checkpoint);
+      after.open();
+      // At 6000 the old bound has expired. The older row remains until 6750 because its
+      // dirty buffer entry was written at the checkpoint, so the new proposal enters at rank 2.
+      after.processElement(new StreamRecord<>(row(1, 20, 20, 2)));
+      var output = new ArrayList<List<Object>>();
+      for (Object item : after.getOutput()) {
+        if (item instanceof StreamRecord<?>) {
+          output.add(values((RowData) ((StreamRecord<?>) item).getValue()));
+        }
+      }
+      assertEquals(List.of(List.of(org.apache.flink.types.RowKind.INSERT, 1L, 20L, 20L, 2L, 2L)),
+          output);
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(Transition.class)
+  void dirtyRowsRefreshOnCheckpointWhileTheFirstBoundExpires(Transition transition)
+      throws Exception {
+    OperatorSubtaskState nativeSnapshot;
+    OperatorSubtaskState stockSnapshot;
+    try (var candidate = nativeHarness(true, transition.sourceRocks, true, 1, 0, 1000, 10000);
+        var stock = flinkHarness(true, true, 1000)) {
+      candidate.open();
+      stock.open();
+      compare(candidate, stock, true, 5000, row(1, 10, 10, 1), row(2, 11, 10, 3));
+      compare(candidate, stock, true, 5100, row(2, 12, 10, 3), row(2, 13, 10, 3));
+      compare(candidate, stock, true, 5500, row(2, 11, 1, 3));
+      candidate.setProcessingTime(5750);
+      stock.setProcessingTime(5750);
+      stock.setStateTtlProcessingTime(5750);
+      nativeSnapshot = transition.snapshot(candidate);
+      stockSnapshot = stock.snapshot(1, 5750);
+    }
+    try (var candidate = nativeHarness(true, transition.targetRocks, true, 1, 0, 1000, 10000);
+        var stock = flinkHarness(true, true, 1000)) {
+      candidate.setProcessingTime(6000);
+      stock.setProcessingTime(6000);
+      stock.setStateTtlProcessingTime(6000);
+      candidate.initializeState(nativeSnapshot);
+      stock.initializeState(stockSnapshot);
+      candidate.open();
+      stock.open();
+      compare(candidate, stock, true, 6000, row(1, 20, 20, 2), row(2, 14, 10, 4));
+      compare(candidate, stock, true, 6500, row(2, 13, 2, 1));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void sizeEvictionPublishesDirtyRowsWithoutRenewingTheBound(boolean rocks)
+      throws Exception {
+    try (var candidate = nativeHarness(true, rocks, true, 1, 0, 1000, 100);
+        var stock = flinkHarness(true, true, 1000, 100)) {
+      candidate.open();
+      stock.open();
+      compare(candidate, stock, true, 5000, row(1, 10, 10, 1), row(1, 11, 11, 3));
+      compare(candidate, stock, true, 5750, row(2, 30, 10, 5));
+      compare(candidate, stock, true, 6000, row(1, 20, 20, 4));
+    }
+  }
+
+  @Test
+  void cacheExpiryDropsDirtyRowsAndReloadsTheLastCheckpointedVersion() throws Exception {
+    try (var candidate = nativeHarness(true, false, true, 1, 0, 1000, 100);
+        var stock = flinkHarness(true, true, 1000, 100)) {
+      candidate.open();
+      stock.open();
+      compare(candidate, stock, true, 5000, row(1, 10, 10, 1));
+      candidate.setProcessingTime(5050);
+      stock.setProcessingTime(5050);
+      stock.setStateTtlProcessingTime(5050);
+      candidate.snapshot(1, 5050).discardState();
+      stock.snapshot(1, 5050).discardState();
+      compare(candidate, stock, true, 5100, row(1, 10, 5, 1));
+      // Guava's expiry uses the monotonic system clock. The durable TTL clock is harness-controlled.
+      java.util.concurrent.TimeUnit.MILLISECONDS.sleep(1100);
+      compare(candidate, stock, true, 5600, row(1, 20, 8, 1));
+    }
+  }
+
+  @Test
+  void stockRestoreCanCollapseDuplicateInnerRanksAfterPartialTieExpiry() throws Exception {
+    OperatorSubtaskState state;
+    try (var stock = flinkHarness(true, true, 1000)) {
+      stock.open();
+      stockRows(stock, 5000, row(1, 10, 10, 100), row(1, 11, 10, 100), row(1, 12, 10, 100));
+      stock.snapshot(1, 5000).discardState();
+      stockRows(stock, 5500, row(1, 11, 10, 101), row(1, 12, 10, 101));
+      state = stock.snapshot(2, 5500);
+    }
+    try (var stock = flinkHarness(true, true, 1000)) {
+      stock.setProcessingTime(6000);
+      stock.setStateTtlProcessingTime(6000);
+      stock.initializeState(state);
+      stock.open();
+      stockRows(stock, 6000, row(1, 13, 10, 100));
+      state = stock.snapshot(3, 6000);
+    }
+    try (var stock = flinkHarness(true, true, 1000)) {
+      stock.setProcessingTime(6200);
+      stock.setStateTtlProcessingTime(6200);
+      stock.initializeState(state);
+      stock.open();
+      stockRows(stock, 6200, row(1, 14, 20, 100));
+      var output = new ArrayList<List<Object>>();
+      for (Object item : stock.getOutput()) {
+        if (item instanceof StreamRecord<?>) {
+          output.add(values((RowData) ((StreamRecord<?>) item).getValue()));
+        }
+      }
+      assertEquals(List.of(List.of(org.apache.flink.types.RowKind.INSERT, 1L, 14L, 20L, 100L, 3L)),
+          output);
+    }
+  }
+
+  private static void stockRows(
+      KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> stock,
+      long now, RowData... rows) throws Exception {
+    stock.setProcessingTime(now);
+    stock.setStateTtlProcessingTime(now);
+    var serializer = new RowDataSerializer(INPUT);
+    for (RowData row : rows) stock.processElement(new StreamRecord<>(serializer.copy(row)));
+  }
 
   @ParameterizedTest
   @MethodSource("transitions")
@@ -161,16 +305,7 @@ class FlinkUpdateFastFirstBoundOperatorTest {
   @MethodSource("transitions")
   void changingBoundsSurviveScaleOutAndBack(
       Transition transition, boolean rank, boolean updateBefore) throws Exception {
-    long[][] keys = new long[2][2];
-    int[] counts = new int[2];
-    var serializer = new RowDataSerializer(new BigIntType());
-    for (long key = 0; counts[0] < 2 || counts[1] < 2; key++) {
-      int group =
-          KeyGroupRangeAssignment.computeKeyGroupForKeyHash(
-              serializer.toBinaryRow(GenericRowData.of(key)).hashCode(), MAX_PARALLELISM);
-      int task = KeyGroupRangeAssignment.computeOperatorIndexForKeyGroup(MAX_PARALLELISM, 2, group);
-      if (counts[task] < 2) keys[task][counts[task]++] = key;
-    }
+    long[][] keys = keysForTwoSubtasks(2);
     try (var flink = flinkHarness(rank, updateBefore)) {
       flink.open();
       OperatorSubtaskState initial;
@@ -227,6 +362,71 @@ class FlinkUpdateFastFirstBoundOperatorTest {
         }
       }
     }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = Transition.class, names = {"MEMORY_TO_ROCKSDB", "ROCKSDB_TO_MEMORY"})
+  void dirtyRowTtlAgesSurviveScaleOutAndBack(Transition transition) throws Exception {
+    long[][] keys = keysForTwoSubtasks(1);
+    OperatorSubtaskState initial;
+    OperatorSubtaskState stockState;
+    try (var candidate = nativeHarness(true, transition.sourceRocks, true, 1, 0, 1000, 10000);
+        var stock = flinkHarness(true, true, 1000)) {
+      candidate.open();
+      stock.open();
+      for (long[] task : keys) {
+        compare(candidate, stock, true, 5000, row(task[0], 10, 10, 1));
+      }
+      candidate.setProcessingTime(5750);
+      stockRows(stock, 5750);
+      initial = canonical(candidate);
+      stockState = stock.snapshot(1, 5750);
+    }
+    var scaledStates = new OperatorSubtaskState[2];
+    try (var stock = flinkHarness(true, true, 1000)) {
+      stockRows(stock, 6000);
+      stock.initializeState(stockState);
+      stock.open();
+      for (int task = 0; task < 2; task++) {
+        try (var candidate = nativeHarness(true, transition.targetRocks, true, 2, task, 1000, 10000)) {
+          candidate.setProcessingTime(6000);
+          candidate.initializeState(AbstractStreamOperatorTestHarness.repartitionOperatorState(
+              initial, MAX_PARALLELISM, 1, 2, task));
+          candidate.open();
+          compare(candidate, stock, true, 6000, row(keys[task][0], 20, 20, 4));
+          candidate.setProcessingTime(6400);
+          scaledStates[task] = canonical(candidate);
+        }
+      }
+      stockRows(stock, 6400);
+      stockState = stock.snapshot(2, 6400);
+    }
+    try (var candidate = nativeHarness(true, transition.sourceRocks, true, 1, 0, 1000, 10000);
+        var stock = flinkHarness(true, true, 1000)) {
+      candidate.setProcessingTime(6750);
+      stockRows(stock, 6750);
+      candidate.initializeState(AbstractStreamOperatorTestHarness.repartitionOperatorState(
+          AbstractStreamOperatorTestHarness.repackageState(scaledStates), MAX_PARALLELISM, 2, 1, 0));
+      stock.initializeState(stockState);
+      candidate.open();
+      stock.open();
+      for (long[] task : keys) {
+        compare(candidate, stock, true, 6750, row(task[0], 30, 30, 4));
+      }
+    }
+  }
+
+  private static long[][] keysForTwoSubtasks(int each) {
+    long[][] keys = new long[2][each];
+    int[] counts = new int[2];
+    var serializer = new RowDataSerializer(new BigIntType());
+    for (long key = 0; counts[0] < each || counts[1] < each; key++) {
+      int group = KeyGroupRangeAssignment.computeKeyGroupForKeyHash(
+          serializer.toBinaryRow(GenericRowData.of(key)).hashCode(), MAX_PARALLELISM);
+      int task = KeyGroupRangeAssignment.computeOperatorIndexForKeyGroup(MAX_PARALLELISM, 2, group);
+      if (counts[task] < each) keys[task][counts[task]++] = key;
+    }
+    return keys;
   }
 
   private static OperatorSubtaskState canonical(AbstractStreamOperatorTestHarness<?> harness)
@@ -317,6 +517,12 @@ class FlinkUpdateFastFirstBoundOperatorTest {
   private static KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch>
       nativeHarness(boolean rank, boolean rocks, boolean updateBefore, int parallelism, int task)
           throws Exception {
+    return nativeHarness(rank, rocks, updateBefore, parallelism, task, 0, 10000);
+  }
+
+  private static KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch>
+      nativeHarness(boolean rank, boolean rocks, boolean updateBefore, int parallelism, int task,
+          long ttlMillis, long cacheSize) throws Exception {
     var operator =
         new NativeColumnarTopNOperator(
             new int[] {0},
@@ -334,10 +540,11 @@ class FlinkUpdateFastFirstBoundOperatorTest {
             updateBefore,
             false,
             -1,
-            0,
+            ttlMillis,
             MAX_PARALLELISM,
             3,
             true);
+    operator.setRankCacheSize(cacheSize);
     int[] stateKeys = FlinkKeyGroupUtils.stateKeysForSubtasks(MAX_PARALLELISM, parallelism);
     var harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
@@ -361,6 +568,16 @@ class FlinkUpdateFastFirstBoundOperatorTest {
 
   private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> flinkHarness(
       boolean rank, boolean updateBefore) throws Exception {
+    return flinkHarness(rank, updateBefore, 0);
+  }
+
+  private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> flinkHarness(
+      boolean rank, boolean updateBefore, long ttlMillis) throws Exception {
+    return flinkHarness(rank, updateBefore, ttlMillis, 10000);
+  }
+
+  private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> flinkHarness(
+      boolean rank, boolean updateBefore, long ttlMillis, long cacheSize) throws Exception {
     var comparator =
         new GeneratedRecordComparator("", "", new Object[0]) {
           @Override
@@ -370,7 +587,7 @@ class FlinkUpdateFastFirstBoundOperatorTest {
         };
     AbstractTopNFunction function =
         new UpdatableTopNFunction(
-            StateConfigUtil.createTtlConfig(0),
+            StateConfigUtil.createTtlConfig(ttlMillis),
             InternalTypeInfo.of(INPUT),
             new LongKey(1),
             comparator,
@@ -379,7 +596,7 @@ class FlinkUpdateFastFirstBoundOperatorTest {
             new VariableRankRange(3),
             updateBefore,
             rank,
-            10000);
+            cacheSize);
     var operator = new KeyedProcessOperator<RowData, RowData, RowData>(function);
     function.setKeyContext(operator);
     var key = new LongKey(0);

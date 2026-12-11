@@ -40,6 +40,26 @@ class CanonicalRegularJoinPlanTest {
     return cases.stream();
   }
 
+  @org.junit.jupiter.api.Test
+  void compiledJsonResidualUsesTheSerializedNativeJoin() throws Exception {
+    var table = environment("none", false);
+    String sql = "INSERT INTO output_table SELECT l.k,l.x,r.x FROM left_input l "
+        + "JOIN right_input r ON l.k=r.k "
+        + "AND JSON_VALUE(CONCAT('[',CAST(l.x AS STRING),']'),"
+        + "CASE WHEN r.v>=0 THEN '$[0]' ELSE 'lax $[1]' END "
+        + "RETURNING INT DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR)=CAST(r.x AS INT)";
+    var plan = table.compilePlanSql(sql);
+    String portable = plan.asJsonString();
+    assertFalse(portable.contains("tech.streamfusion"));
+    var planner = (PlannerBase) ((TableEnvironmentImpl) table).getPlanner();
+    var transformations = planner.translatePlan(planner.loadPlan(PlanReference.fromJsonString(portable)));
+    var graph = graph(planner, table, transformations);
+    assertTrue(graph.getStreamNodes().stream().anyMatch(
+        node -> node.getOperatorName().contains("NativeColumnarUpdatingJoin")),
+        graph.getStreamingPlanAsJSON());
+    assertEquals(portable, plan.asJsonString());
+  }
+
   @ParameterizedTest
   @MethodSource("cases")
   void stockContractsBindToActualNativeOwners(String kind, String shape, boolean compiled)

@@ -224,6 +224,14 @@
     {
       "name": "REPRESENTED_STRING_CASE_SELECT",
       "code": 57
+    },
+    {
+      "name": "SERIALIZED_STRING_EDIT",
+      "code": 58
+    },
+    {
+      "name": "DECIMAL_RUNTIME_ROUND_CAST",
+      "code": 59
     }
   ],
   "reservedNodeKinds": [
@@ -1128,6 +1136,14 @@
     {
       "name": "BYTE_STRING_CASE",
       "code": 260
+    },
+    {
+      "name": "DECIMAL_FLOOR_TEXT",
+      "code": 261
+    },
+    {
+      "name": "DECIMAL_CEIL_TEXT",
+      "code": 262
     }
   ],
   "groupAggregateKinds": [

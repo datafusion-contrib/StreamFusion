@@ -54,11 +54,12 @@ impl ScalarUDFImpl for LiteralComparison {
     }
 }
 
-pub(crate) fn represented_edit(operation: i64, count: usize) -> ScalarUDF {
+pub(crate) fn represented_edit(operation: i64, count: usize, serialized: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(RepresentedEdit {
         operation: operation & !LEGACY_OVERLAY_INDEX_MESSAGE,
         legacy_overlay_index_message: operation & LEGACY_OVERLAY_INDEX_MESSAGE != 0,
         count,
+        serialized,
         signature: Signature::any(count * 2, Volatility::Immutable),
     })
 }
@@ -231,12 +232,17 @@ struct RepresentedEdit {
     operation: i64,
     legacy_overlay_index_message: bool,
     count: usize,
+    serialized: bool,
     signature: Signature,
 }
 
 impl ScalarUDFImpl for RepresentedEdit {
     fn name(&self) -> &str {
-        "flink_represented_string_edit"
+        if self.serialized {
+            "flink_serialized_string_edit"
+        } else {
+            "flink_represented_string_edit"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -244,7 +250,11 @@ impl ScalarUDFImpl for RepresentedEdit {
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(super::collection_string::represented_type())
+        Ok(if self.serialized {
+            DataType::Utf8
+        } else {
+            super::collection_string::represented_type()
+        })
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -253,6 +263,9 @@ impl ScalarUDFImpl for RepresentedEdit {
         let overlay = self.operation == scalar_op::OVERLAY;
         let source = Strings::new(&operands[0], caches.first()).ok_or_else(invalid)?;
         if self.operation == scalar_op::REPLACE {
+            if self.serialized {
+                return Err(invalid());
+            }
             let old = Strings::new(&operands[1], caches.get(1)).ok_or_else(invalid)?;
             let replacement = Strings::new(&operands[2], caches.get(2)).ok_or_else(invalid)?;
             return represented_replace(source, old, replacement, args.number_rows);
@@ -267,7 +280,7 @@ impl ScalarUDFImpl for RepresentedEdit {
             Some(None) => return Err(invalid()),
             None => None,
         };
-        let mut output = JavaStringOutput::new(args.number_rows);
+        let mut output = JavaStringOutput::new(args.number_rows, !self.serialized);
         let mut text = Vec::new();
         let mut source_decoded = String::new();
         let mut pattern_decoded = String::new();
@@ -324,7 +337,7 @@ impl ScalarUDFImpl for RepresentedEdit {
                 continue;
             } else {
                 let size = number as usize;
-                super::check_string_capacity(output.cache.values().len(), size)?;
+                output.check_unit_capacity(size)?;
                 pad_units(
                     source,
                     pattern,
@@ -340,35 +353,44 @@ impl ScalarUDFImpl for RepresentedEdit {
 }
 
 struct JavaStringOutput {
-    cache: ListBuilder<UInt16Builder>,
+    cache: Option<ListBuilder<UInt16Builder>>,
     bytes: StringBuilder,
     encoded: Vec<u8>,
 }
 
 impl JavaStringOutput {
-    fn new(rows: usize) -> Self {
-        let DataType::Struct(fields) = super::collection_string::represented_type() else {
-            unreachable!()
-        };
-        let DataType::List(unit) = fields[1].data_type() else {
-            unreachable!()
-        };
+    fn new(rows: usize, retain_cache: bool) -> Self {
         let capacity = rows.saturating_mul(32).min(1 << 20);
         Self {
-            cache: ListBuilder::with_capacity(UInt16Builder::with_capacity(capacity), rows)
-                .with_field(unit.clone()),
+            cache: retain_cache.then(|| {
+                let DataType::Struct(fields) = super::collection_string::represented_type() else {
+                    unreachable!()
+                };
+                let DataType::List(unit) = fields[1].data_type() else {
+                    unreachable!()
+                };
+                ListBuilder::with_capacity(UInt16Builder::with_capacity(capacity), rows)
+                    .with_field(unit.clone())
+            }),
             bytes: StringBuilder::with_capacity(rows, capacity),
             encoded: Vec::new(),
         }
     }
 
+    fn check_unit_capacity(&mut self, size: usize) -> Result<()> {
+        let used = self.cache.as_mut().map_or(0, |cache| cache.values().len());
+        super::check_string_capacity(used, size)
+    }
+
     fn append(&mut self, value: Option<&[u16]>) -> Result<()> {
         let Some(value) = value else {
-            self.cache.append(false);
+            if let Some(cache) = self.cache.as_mut() {
+                cache.append(false);
+            }
             self.bytes.append_null();
             return Ok(());
         };
-        super::check_string_capacity(self.cache.values().len(), value.len())?;
+        self.check_unit_capacity(value.len())?;
         self.encoded.clear();
         if value.iter().all(|&unit| unit < 128) {
             self.encoded.extend(value.iter().map(|&unit| unit as u8));
@@ -379,8 +401,10 @@ impl JavaStringOutput {
         let encoded = unsafe { std::str::from_utf8_unchecked(&self.encoded) };
         super::check_string_capacity(self.bytes.values_slice().len(), encoded.len())?;
         self.bytes.append_value(encoded);
-        self.cache.values().append_slice(value);
-        self.cache.append(true);
+        if let Some(cache) = self.cache.as_mut() {
+            cache.values().append_slice(value);
+            cache.append(true);
+        }
         Ok(())
     }
 
@@ -398,21 +422,28 @@ impl JavaStringOutput {
                 unreachable!()
             };
             self.bytes.write_str(value)?;
-            span.append_units(units);
+            if self.cache.is_some() {
+                span.append_units(units);
+            }
         }
         self.bytes.append_value("");
         // The completed byte buffer bounds the number of UTF-16 units.
-        self.cache.values().append_slice(units);
-        self.cache.append(true);
+        if let Some(cache) = self.cache.as_mut() {
+            cache.values().append_slice(units);
+            cache.append(true);
+        }
         Ok(true)
     }
 
     fn finish(mut self) -> Result<ColumnarValue> {
-        super::collection_string::represented_values(
-            Arc::new(self.bytes.finish()),
-            Some(self.cache.finish()),
-        )
-        .map(ColumnarValue::Array)
+        let bytes = Arc::new(self.bytes.finish());
+        match self.cache {
+            Some(mut cache) => {
+                super::collection_string::represented_values(bytes, Some(cache.finish()))
+                    .map(ColumnarValue::Array)
+            }
+            None => Ok(ColumnarValue::Array(bytes)),
+        }
     }
 }
 
@@ -456,7 +487,7 @@ fn represented_replace(
     replacement: Strings<'_>,
     rows: usize,
 ) -> Result<ColumnarValue> {
-    let mut result = JavaStringOutput::new(rows);
+    let mut result = JavaStringOutput::new(rows, true);
     let mut decoded = [String::new(), String::new(), String::new()];
     let mut input = [Vec::new(), Vec::new(), Vec::new()];
     let mut text = Vec::new();

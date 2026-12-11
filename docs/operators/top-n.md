@@ -132,7 +132,7 @@ The rank column can be projected or omitted, and mini-batch materializations rem
 
 The proof recognizes an entire computed key as invariant; it does not infer that the key's inputs
 are constant. Several different values of `k` can share `PARTITION BY MOD(k, 3)`, so a bound of
-`k` requires first-bound state. Update-fast input additionally requires disabled state TTL. Repeated UDF calls do not establish invariance, even when the function
+`k` requires first-bound state. Repeated UDF calls do not establish invariance, even when the function
 declares itself deterministic. The whitelist checks the built-in COALESCE identity,
 rather than accepting a function by name.
 
@@ -146,7 +146,7 @@ Arrow row and reuse its existing rank-buffer state, TTL and memory/RocksDB check
 The proof retains Calc expressions through native substitution and input pruning.
 
 Append-only, general retracting and update-fast input also admit a non-null integral bound that changes
-independently of the partition keys. Update-fast input requires disabled state TTL (the default). Native state retains the first bound per partition, ignores later proposals,
+independently of the partition keys. Native state retains the first bound per partition, ignores later proposals,
 and increments `topn.invalidTopSize` for every mismatch, including rows that fail rank admission.
 Retractions count mismatches too, and deleting the last row leaves the bound intact. Even a
 first retraction with no matching row establishes the bound. The emitted payload keeps each row's
@@ -158,31 +158,43 @@ retains the entire first sort-key group extending beyond N, including at N=0, ma
 updates when the bound expires and widens.
 
 This changing-bound path honors the plan's UPDATE_BEFORE setting and emits per-record
-transitions even with mini-batching enabled;
+transitions even with mini-batching enabled. This matters because
 naive net diffs would introduce deletions that Flink does not emit when an expired bound shrinks.
 Memory checkpoints, RocksDB checkpoints, canonical savepoints and rescaling preserve both the
 bound and its independent timestamp. Mismatch counts return through the existing batch JNI call;
 there is no JNI call per row. Partition-invariant bounds keep their existing net-diff optimization
-and row-only checkpoint layout. Nullable bounds remain on Flink because its primitive row access
-does not express ordinary SQL null propagation here. Changing update-fast bounds with positive
-TTL remain on Flink: its cached rows can acquire a fresh write timestamp when checkpointed,
-independently of the bound's creation clock. The native store currently timestamps rows at ingestion.
-A controlled-clock oracle exposed different retained rows after checkpoint and expiry; this
-combination is not admitted until those clocks match. The remaining work is tracked in
+and row-only checkpoint layout. A nullable SMALLINT, INT, or BIGINT bound can follow a
+hash or singleton shuffle. Flink's primitive getter reads zero from the serialized NULL
+slot. The native ranker uses the same proposal and preserves the NULL in the row payload.
+Other nullable input representations use Flink's own row access.
+
+With positive TTL, changing update-fast bounds require the partition and sort columns to
+identify each updatable row. The ranker keeps working rows separate from durable rows. A batched
+call to the released Flink cache policy supplies partition hits, expirations and size evictions.
+The native ranker writes only dirty rows at checkpoints or size evictions and removes retired
+row keys immediately. Expiration of a cache entry discards its dirty copies. A subsequent read can
+still load live durable rows, even when the bound has expired. The cache uses the worker's
+monotonic clock. The durable row ages and the first-bound age use the operator's processing clock
+and survive checkpoint restore, including savepoints restored with the other backend.
+The remaining work is tracked in
 [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
 
-The SQL fallback check uses a one-hour positive TTL so independent host/native-enabled jobs do
+The SQL execution check uses a one-hour positive TTL so independent host/native-enabled jobs do
 not compare rows that expired at different wall-clock times. Expiry and checkpoint clock semantics
 are checked by the controlled-clock operator tests. The changing update-fast mini-batch
-fallback check also uses a one-hour flush interval and small count-triggered bundles: a one-second
-timer can split independent host jobs into different bundles and change the first proposed bound.
-The test still requires identical results, no native substitutions, and the expected fallback reason.
+check uses a one-hour flush interval and small count-triggered bundles. A shorter timer can split
+independent jobs into different bundles and change the first proposed bound. The tests compare the
+released ordered changelog and require native substitution.
+
+The [changing-bound TTL benchmark](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md)
+measured 0.222 s native and 0.811 s on Flink for 300,000 rows with both transposes.
 
 With mini-batching, independently changing retracting or update-fast bounds require input whose per-record order
 is preserved: changelog sources through projections, filters, exchanges and batch markers qualify.
-Upstream aggregates or other stateful operators fall back because their bundle emission order can
-change which row establishes the first bound. Without mini-batching, grouped retractions are
-supported. Retracting row-state expiry still uses the whole-buffer model described above; the
+Verified single-phase integral SUM/SUM0 and COUNT bundles and two-phase integral SUM
+bundles use Flink's emission order. Unverified stateful operators fall back because their
+emission order can change which row establishes the first bound. Without mini-batching,
+grouped retractions are supported. Retracting row-state expiry still uses the whole-buffer model described above; the
 bound's independent clock does not add per-sort-key TTL to that model.
 
 Initially zero and negative bounds select no materialized rows. For insert-only and update-fast input,
@@ -337,9 +349,11 @@ Reproduce with `SF_BENCHMARK=true mvn -Pbench -pl :streamfusion-runtime -am test
   both retain their released row kinds. Unverified upstream stateful shapes use the
   `retracting OFFSET requires unchanged upstream mini-batch changelog order` fallback.
 
-- Nullable variable bounds, changing update-fast bounds with positive state TTL, and changing
-  bounds after upstream stateful mini-batch operators that can reorder proposals.
-  These remain in [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
+- Changing bounds after unverified upstream stateful mini-batch shapes and nullable bounds
+  without a verified physical carrier remain in [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
+  Positive-TTL update-fast rank still uses Flink when rows can tie. A partially expired tie group
+  can create duplicate saved inner ranks after the next write, and Flink resolves those ranks
+  using its state backend's map iteration order.
 - A row type the native converter can't carry.
 - Time-ordered ranks beyond the existing rank-1 dedup forms and the processing-time first-N
   form above: event-time N > 1, descending processing-time N > 1, updating first-N input,

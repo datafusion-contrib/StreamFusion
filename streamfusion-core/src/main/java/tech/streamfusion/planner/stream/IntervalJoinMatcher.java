@@ -92,7 +92,7 @@ final class IntervalJoinMatcher {
     }
     RexNode expanded =
         ExpressionPlanning.expandSearch(join.getCluster().getRexBuilder(), null, condition.get());
-    return ExpressionPlanning.encode(expanded, join);
+    return ExpressionPlanning.encodeJoinPredicate(expanded, join);
   }
 
   /** The native join-type code for a time-bounded join (0=INNER,1=LEFT,2=RIGHT,3=FULL), or -1. */

@@ -3479,11 +3479,12 @@ final class StockCompiledPlanLowering {
             index ->
                 org.apache.flink.table.types.logical.utils.LogicalTypeChecks.isProctimeAttribute(
                     inputType.getTypeAt(index)))) return stock;
-    if ((retracting || updating)
-        && bound >= 0
+    if (bound >= 0
         && (bound >= inputType.getFieldCount()
             || inputType.getTypeAt(bound).isNullable()
-            || !(inputType.getTypeAt(bound).is(LogicalTypeRoot.INTEGER)
+                && !materializingExchange(stockNodes.get(stock.getId()).getInputEdges().get(0).getSource())
+            || !(inputType.getTypeAt(bound).is(LogicalTypeRoot.SMALLINT)
+                || inputType.getTypeAt(bound).is(LogicalTypeRoot.INTEGER)
                 || inputType.getTypeAt(bound).is(LogicalTypeRoot.BIGINT)))) return stock;
     if (!RowDataArrowConverter.supports(inputType)
         || !RowDataArrowConverter.supports((RowType) stock.getOutputType())
@@ -3651,7 +3652,7 @@ final class StockCompiledPlanLowering {
       RexNode condition =
           org.apache.calcite.rex.RexUtil.expandSearch(
               new RexBuilder(planner.getTypeFactory()), null, spec.getNonEquiCondition().get());
-      predicate = ExpressionPlanning.encode(condition);
+      predicate = joinPredicate(condition, stock, config);
       if (predicate == null || predicate.requiresCollectionRepresentation()) return stock;
     }
     var original =
@@ -4260,11 +4261,11 @@ final class StockCompiledPlanLowering {
     EncodedExpression predicate = null;
     if (joinSpec.getNonEquiCondition().isPresent()) {
       predicate =
-          ExpressionPlanning.encode(
+          joinPredicate(
               org.apache.calcite.rex.RexUtil.expandSearch(
                   new RexBuilder(planner.getTypeFactory()),
                   null,
-                  joinSpec.getNonEquiCondition().get()));
+                  joinSpec.getNonEquiCondition().get()), stock, config);
       if (predicate == null || predicate.requiresCollectionRepresentation()) return stock;
     }
     var originalTransform = stockTransformations.get(stock.getId());
@@ -4390,11 +4391,11 @@ final class StockCompiledPlanLowering {
     EncodedExpression predicate = null;
     if (joinSpec.getNonEquiCondition().isPresent()) {
       predicate =
-          ExpressionPlanning.encode(
+          joinPredicate(
               org.apache.calcite.rex.RexUtil.expandSearch(
                   new RexBuilder(planner.getTypeFactory()),
                   null,
-                  joinSpec.getNonEquiCondition().get()));
+                  joinSpec.getNonEquiCondition().get()), stock, config);
       if (predicate == null || predicate.requiresCollectionRepresentation()) return stock;
     }
     var originalTransform = stockTransformations.get(stock.getId());
@@ -4543,11 +4544,11 @@ final class StockCompiledPlanLowering {
     EncodedExpression predicate = null;
     if (joinSpec.getNonEquiCondition().isPresent()) {
       predicate =
-          ExpressionPlanning.encode(
+          joinPredicate(
               org.apache.calcite.rex.RexUtil.expandSearch(
                   new RexBuilder(planner.getTypeFactory()),
                   null,
-                  joinSpec.getNonEquiCondition().get()));
+                  joinSpec.getNonEquiCondition().get()), stock, config);
       if (predicate == null || predicate.requiresCollectionRepresentation()) return stock;
     }
     var original =
@@ -4653,6 +4654,27 @@ final class StockCompiledPlanLowering {
         new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
     connect(join, exit);
     return exit;
+  }
+
+  private EncodedExpression joinPredicate(RexNode condition, ExecNode<?> stock, Configuration config) {
+    EncodedExpression predicate = ExpressionPlanning.encode(condition);
+    if (predicate != null) return predicate;
+    var original = stockNodes.get(stock.getId());
+    if (!original.getInputEdges().stream()
+        .allMatch(edge -> materializingExchange(edge.getSource()))) return null;
+    var tableConfig = org.apache.flink.table.api.TableConfig.getDefault();
+    tableConfig.setRootConfiguration(planner.getTableConfig().getRootConfiguration());
+    tableConfig.addConfiguration(config);
+    return ExpressionPlanning.encodeSerializedJsonPredicate(
+        condition, tableConfig, planner.getFlinkContext().getClassLoader());
+  }
+
+  private static boolean materializingExchange(ExecNode<?> input) {
+    if (!(input instanceof StreamExecExchange)) return false;
+    var distribution = input.getInputProperties().get(0).getRequiredDistribution().getType();
+    return distribution == InputProperty.DistributionType.HASH
+        || distribution == InputProperty.DistributionType.SINGLETON
+        || distribution == InputProperty.DistributionType.BROADCAST;
   }
 
   private ExecNode<?> canonicalJoinInput(

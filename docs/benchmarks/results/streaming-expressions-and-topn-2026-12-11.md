@@ -1,0 +1,76 @@
+# Streaming expressions and Top-N, 2026-12-11
+
+Measurements use released Flink 2.2.1 and JDK 17 on an Apple M4 with release Rust and
+mimalloc. Benchmarks run at parallelism one. Complete jobs read runtime row sources
+and write to a row blackhole sink, retaining startup, JNI and both transposes. Each
+job uses 300,000 rows, two warmup pairs and five timed pairs, alternating execution
+order. Bounds use one hour of TTL so the measurement includes cache maintenance
+without depending on elapsed-time expiration.
+
+The preceding controls use the planner and operators at canonical commit
+`f3a47b896cb02fe8137745edc3e9c624479df937` with the same
+release library and benchmark data. Its changing-bound Top-N selects the whole-query
+Flink fallback, as do its grouped LPAD and dynamic JSON join queries. Its scalar
+projections use native Calc with the preceding evaluator paths.
+Values are seconds, shown as median and observed minimum–maximum.
+
+| Workload | Stock Flink | Current native | Previous native-enabled | Previous stock |
+| --- | ---: | ---: | ---: | ---: |
+| Changing update-fast bound with TTL, unique sort order | 0.811 (0.787–0.825) | 0.222 (0.214–0.224) | 0.798 (0.791–0.815) | 0.802 (0.796–0.820) |
+| Dynamic Unicode `PRINTF` | 0.200 (0.200–0.205) | 0.119 (0.116–0.125) | 0.205 (0.197–0.208) | 0.203 (0.198–0.208) |
+| `CAST(FLOOR(n) AS STRING)`, DECIMAL(38,9) | 0.124 (0.123–0.134) | 0.111 (0.106–0.117) | 0.147 (0.144–0.150) | 0.127 (0.124–0.147) |
+| `CAST(CEIL(n) AS STRING)`, DECIMAL(38,9) | 0.127 (0.124–0.129) | 0.107 (0.107–0.109) | 0.147 (0.145–0.152) | 0.129 (0.127–0.132) |
+| Unicode LPAD grouping with SUM | 0.380 (0.378–0.394) | 0.355 (0.347–0.362) | 0.327 (0.318–0.334) | 0.326 (0.316–0.330) |
+| Dynamic JSON_VALUE null-safe join | 0.303 (0.300–0.335) | 0.262 (0.219–0.282) | 0.305 (0.293–0.354) | 0.297 (0.289–0.307) |
+| Compact DECIMAL/INT IF with BOOLEAN consumer | 0.108 (0.104–0.108) | 0.111 (0.105–0.127) | 0.116 (0.111–0.121) | 0.106 (0.103–0.125) |
+| BIGINT identity | 0.105 (0.092–0.108) | 0.094 (0.088–0.097) | 0.093 (0.091–0.096) | 0.106 (0.101–0.124) |
+| DECIMAL identity | 0.104 (0.095–0.107) | 0.108 (0.098–0.111) | 0.105 (0.104–0.108) | 0.104 (0.090–0.106) |
+
+Grouped LPAD uses the serialized string result without allocating an outgoing
+UTF-16 cache. An earlier run retaining that allocation measured 0.367 s native
+and 0.368 s stock. The independent preceding control ran materially faster than
+the paired stock control, so these samples do not establish an absolute grouped
+LPAD gain over the preceding implementation. The JSON join measures the complete
+job, including released generated residual evaluation.
+
+The prepared dynamic `PRINTF` control uses 262,144 rows per trial, three warmups,
+and five measurements. Stock starts from prebuilt `BinaryRowData` and uses the
+released `Formatter(Locale.US)` call. Native starts with Arrow, with only parsing,
+formatting and output consumption timed in Rust. Both paths produce checksum
+`-1336410821664044544`. Stock takes 0.09209 s (0.09151–0.09274), and Rust takes
+0.01513 s (0.01486–0.01543), a 6.09× ratio.
+
+The prepared compact IF matrix uses `DECIMAL(4,2)` and `DECIMAL(18,2)`, each
+paired with TINYINT, SMALLINT or INT in both branch orders. Inputs are nullable
+with signed extrema. Stock begins on `BinaryRowData` and native begins on
+matching Arrow buffers. Each cell has 131,072 logical rows per trial, 16 warmups
+and nine alternating measurements. The BOOLEAN consumer is
+`IF(n>=0,v,n)>0 OR CAST(NULL AS BOOLEAN)` or its branch reversal.
+All stock, previous and native checksums agree.
+
+| Prepared batch | Cells | Stock elapsed / native | Previous elapsed / native |
+| --- | ---: | ---: | ---: |
+| 1,024 rows | 12 | 4.790–6.182× | 8.940–19.643× |
+| 16 rows | 12 | 0.091–0.146× | 7.620–9.025× |
+
+The complete compact IF job retains both transposes and is slightly slower than
+paired stock. Reproduce it with `IntegralExpressionPipelineBenchmark`,
+`-Dsf.integral.decimalPrecision=4`, `-Dsf.integral.decimalScale=2`,
+`-Dsf.integral.secondaryType=INT` and `-Dintegral.expression.rows=300000`.
+Prepared comparisons use `integral_expression` with `SF_INTEGRAL_SECONDARY_TYPE`
+and `SF_INTEGRAL_EXPRESSION`, and `SF_INTEGRAL_PREVIOUS=true` on the preceding
+encoder.
+
+Run the complete controls with `SF_BENCHMARK=true`, `-Pbench,benchmarks`,
+`ScalarFunctionBenchmark#individualFunctions` and `VariableTopNBenchmark#variableTopN`.
+Select `-Dscalar.functions=PRINTF_RUNTIME_UNICODE,DECIMAL_FLOOR_STRING,DECIMAL_CEIL_STRING`,
+`-Dscalar.rows=300000`, `-Dscalar.nullEvery=7`,
+`-Dvariabletopn.rows=300000`, `-Dvariabletopn.updateFast=true`,
+`-Dvariabletopn.changingBound=true` and `-Dvariabletopn.ttlMillis=3600000`.
+Run `CertifiedScalarBenchmark#preparedProductionFunctions` with
+`-Dcertified.rows=262144` and `certified_scalars 262144 3 5 264 1` for the prepared comparison.
+
+For the grouped string control select `-Dscalar.functions=LPAD_GROUPED_SUM` and
+`-Dscalar.unicode=true`. For the dynamic join use
+`NullSafeJoinBenchmark#nullSafeJoin` with `-Djoin.jsonResidual=true` and
+`-Djoin.rows=300000`.

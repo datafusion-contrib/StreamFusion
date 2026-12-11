@@ -9,29 +9,30 @@ import java.util.regex.Pattern;
 /** Literal formats whose conversions depend only on verified primitive formatting. */
 final class IntegerPrintfFormat {
   private static final Pattern CONVERSION =
-      Pattern.compile("%(?:([0-9]+)\\$)?([-0+ <]*)([0-9]+)?(?:\\.([0-9]+))?([sSdxXobBhH])");
+      Pattern.compile("%(?:([0-9]+)\\$)?([-0+ <#(,]*)([0-9]+)?(?:\\.([0-9]+))?([sSdxXobBhH%]|[tT][sQ])");
 
   private IntegerPrintfFormat() {}
 
   static boolean supports(String format, int arguments) {
-    return supports(format, arguments, null, null, false);
+    return supports(format, arguments, null, null, null, null, false);
   }
 
   static boolean supports(String format, boolean[] booleanArguments) {
-    return supports(format, booleanArguments.length, booleanArguments, null, false);
+    return supports(format, booleanArguments.length, booleanArguments, null, null, null, false);
   }
 
   static boolean supports(String format, boolean[] booleanArguments, boolean[] stringArguments) {
-    return supports(format, booleanArguments, stringArguments, false);
+    return supports(format, booleanArguments, stringArguments, null, null, false);
   }
 
   static boolean supports(String format, boolean[] booleanArguments, boolean[] stringArguments,
-      boolean allowUnicode) {
-    return supports(format, booleanArguments.length, booleanArguments, stringArguments, allowUnicode);
+      boolean[] longArguments, boolean[] decimalArguments, boolean allowUnicode) {
+    return supports(format, booleanArguments.length, booleanArguments, stringArguments, longArguments,
+        decimalArguments, allowUnicode);
   }
 
   private static boolean supports(String format, int arguments, boolean[] booleanArguments,
-      boolean[] stringArguments, boolean allowUnicode) {
+      boolean[] stringArguments, boolean[] longArguments, boolean[] decimalArguments, boolean allowUnicode) {
     if (format.length() > 512
         || (allowUnicode ? JsonStringIdentity.containsUnpairedSurrogate(format)
             : format.chars().anyMatch(c -> c > 127))) return false;
@@ -53,6 +54,14 @@ final class IntegerPrintfFormat {
       if (!matcher.region(percent, format.length()).lookingAt()
           || matcher.group(1) != null && matcher.group(2).contains("<")) return false;
       try {
+        String conversion = matcher.group(5);
+        if (matcher.group(3) != null && Integer.parseInt(matcher.group(3)) > 256
+            || matcher.group(4) != null && Integer.parseInt(matcher.group(4)) > 256) return false;
+        if (conversion.equals("%")) {
+          if (matcher.group(1) != null && Integer.parseInt(matcher.group(1)) < 1) return false;
+          offset = matcher.end();
+          continue;
+        }
         int argument;
         if (matcher.group(1) != null) {
           int index = Integer.parseInt(matcher.group(1));
@@ -66,11 +75,8 @@ final class IntegerPrintfFormat {
         }
         if (argument < 0 || argument >= arguments) return false;
         previousArgument = argument;
-        String conversion = matcher.group(5);
         if (stringArguments != null && stringArguments[argument]
             && (conversion.equals("h") || conversion.equals("H"))) return false;
-        if (matcher.group(3) != null && Integer.parseInt(matcher.group(3)) > 256
-            || matcher.group(4) != null && Integer.parseInt(matcher.group(4)) > 256) return false;
       } catch (NumberFormatException ignored) {
         return false;
       }
@@ -79,6 +85,11 @@ final class IntegerPrintfFormat {
     // Validate the running JDK's flags/indexing during planning, never per input row.
     Object[] zeros = new Object[arguments];
     Arrays.fill(zeros, 0);
+    if (longArguments != null) {
+      for (int i = 0; i < arguments; i++) {
+        if (longArguments[i]) zeros[i] = 0L;
+      }
+    }
     if (booleanArguments != null) {
       for (int i = 0; i < arguments; i++) {
         if (booleanArguments[i]) zeros[i] = Boolean.FALSE;
@@ -87,6 +98,11 @@ final class IntegerPrintfFormat {
     if (stringArguments != null) {
       for (int i = 0; i < arguments; i++) {
         if (stringArguments[i]) zeros[i] = "";
+      }
+    }
+    if (decimalArguments != null) {
+      for (int i = 0; i < arguments; i++) {
+        if (decimalArguments[i]) zeros[i] = org.apache.flink.table.data.DecimalData.zero(1, 0);
       }
     }
     try (var formatter = new Formatter(Locale.US)) {

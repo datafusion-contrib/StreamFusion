@@ -2753,7 +2753,11 @@ and OVERLAY results at Flink's binary row key boundary. FROM_BASE64 keys retain
 their raw bytes. Padding and overlay keys use the bytes the stock key serializer
 emits, including its replacement for isolated surrogates. The same COUNT shape
 preserves the stored lengths of legacy BINARY casts and Flink 1.18 ENCODE.
-These results can exit to a row sink.
+These results can exit to a row sink. For padding and overlay keys, a hash or singleton
+exchange also supports ordinary non-distinct `COUNT(value)` and integral `SUM` or `SUM0` of
+other fields. Native grouping receives the same serialized bytes through verified
+`UNION ALL` inputs, and a following scalar can use the grouped string. Heap and RocksDB
+recovery exercises edited keys with inserts and retractions.
 
 Verified COLLECT and, on Flink 2.2, ARRAY_AGG admit STRING/VARCHAR and CHAR grouping keys.
 The character-field check applies to aggregate results rather than serialized grouping fields;

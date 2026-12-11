@@ -65,6 +65,13 @@ fn main() {
         charset_bytes.iter().map(Vec::as_slice),
     )) as ArrayRef;
     let numbers = Arc::new(Int64Array::from_iter_values((0..1024).map(|i| i - 512))) as ArrayRef;
+    let formats = Arc::new(StringArray::from_iter_values((0..1024).map(|row| {
+        if row < 512 {
+            "中%1$(020d"
+        } else {
+            "文%1$#020X"
+        }
+    }))) as ArrayRef;
     let dates = Arc::new(Date32Array::from_iter_values((0..1024).map(|i| 10957 + i))) as ArrayRef;
     let timestamps = Arc::new(timestamp_array((0..1024).map(|i| {
         Some(TimestampValue::new((10957 + i) * 86_400_000 + 45_296_123, 456789).unwrap())
@@ -106,7 +113,13 @@ fn main() {
         (
             "PRINTF",
             10,
-            vec![constant("n=%020d"), numbers],
+            vec![constant("n=%020d"), numbers.clone()],
+            DataType::Utf8,
+        ),
+        (
+            "PRINTF_RUNTIME_UNICODE",
+            10,
+            vec![formats, numbers],
             DataType::Utf8,
         ),
         ("YEAR_DATE", 203, vec![dates], DataType::Int64),

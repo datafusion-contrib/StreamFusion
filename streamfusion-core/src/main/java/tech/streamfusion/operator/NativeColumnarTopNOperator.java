@@ -215,9 +215,6 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
       throw new IllegalArgumentException(
           "first-bound state requires variable Top-N without OFFSET");
     }
-    if (firstBound && rowKeyColumns != null && stateTtlMillis > 0) {
-      throw new IllegalArgumentException("changing update-fast bounds require disabled state TTL");
-    }
     if (nonTimeRowNumber
         && (offset != 0
             || limit != Long.MAX_VALUE
@@ -248,6 +245,24 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   /** Whether this is Flink's UpdatableTopNFunction shape (a unique-keyed changelog input). */
   private boolean updateFast() {
     return rowKeyColumns != null;
+  }
+
+  private long rankCacheSize = org.apache.flink.table.api.config.ExecutionConfigOptions
+      .TABLE_EXEC_RANK_TOPN_CACHE_SIZE.defaultValue();
+
+  public void setRankCacheSize(long size) {
+    rankCacheSize = size;
+  }
+
+  private boolean usesStockTtlCache() {
+    return firstBound && updateFast() && stateTtlMillis > 0;
+  }
+
+  private void flushStockTtlCache() {
+    if (usesStockTtlCache()) {
+      Native.flushTopNTtlCache(handle, directRocksDBState(),
+          getProcessingTimeService().getCurrentProcessingTime());
+    }
   }
 
   @Override
@@ -338,6 +353,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   @Override
   protected String[] checkpointRocksDBHandle(String snapshotDirectory) {
+    if (directRocksDBState()) flushStockTtlCache();
     return directRocksDBState()
         ? Native.checkpointRocksDBTopNRanker(handle, snapshotDirectory)
         : super.checkpointRocksDBHandle(snapshotDirectory);
@@ -345,6 +361,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   @Override
   protected byte[][] snapshotCanonicalPartitions() {
+    if (directRocksDBState()) flushStockTtlCache();
     return directRocksDBState()
         ? Native.snapshotRocksDBTopNRankerPartitions(handle)
         : snapshotRawPartitions();
@@ -428,6 +445,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   @Override
   protected byte[][] snapshotRawPartitions() {
+    flushStockTtlCache();
     return Native.snapshotTopNRankerPartitions(handle, maxParallelism(), keyTimestampPrecisions());
   }
 
@@ -479,6 +497,10 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   protected void configureStateHandle() {
     if (nonTimeRowNumber) Native.enableNonTimeRowNumber(handle, directRocksDBState());
     if (firstBound) Native.enableTopNFirstBound(handle, directRocksDBState(), generateUpdateBefore);
+    if (usesStockTtlCache()) {
+      Native.enableTopNTtlCache(handle, directRocksDBState(),
+          new RankPartitionCache(partitionColumns.length, rankCacheSize, stateTtlMillis));
+    }
   }
 
   @Override

@@ -22,6 +22,7 @@ class VariableTopNBenchmark {
   private static final boolean COMPUTED_PARTITION =
       Boolean.getBoolean("variabletopn.computedPartition");
   private static final boolean CHANGING_BOUND = Boolean.getBoolean("variabletopn.changingBound");
+  private static final long TTL_MILLIS = Long.getLong("variabletopn.ttlMillis", 0L);
   private static final int SOURCE_KEYS = COMPUTED_PARTITION ? 8192 : 4096;
   private static final String PARTITION = COMPUTED_PARTITION ? "MOD(k, 4096)" : "k";
   private static final String BOUND =
@@ -73,12 +74,13 @@ class VariableTopNBenchmark {
     double nativeTime = median(times[1]);
     System.out.printf(
         Locale.ROOT,
-        "[variable-top-n] computed_partition=%s retracting=%s update_fast=%s changing_bound=%s"
+        "[variable-top-n] computed_partition=%s retracting=%s update_fast=%s changing_bound=%s ttl_ms=%d"
             + " rows=%d Flink=%.6fs Native=%.6fs ratio=%.3fx host_trials=%s native_trials=%s%n",
         COMPUTED_PARTITION,
         RETRACTING,
         UPDATE_FAST,
         CHANGING_BOUND,
+        TTL_MILLIS,
         ROWS,
         host,
         nativeTime,
@@ -97,6 +99,9 @@ class VariableTopNBenchmark {
     var env = StreamExecutionEnvironment.getExecutionEnvironment();
     env.setParallelism(1);
     var table = StreamTableEnvironment.create(env);
+    if (TTL_MILLIS > 0) {
+      table.getConfig().setIdleStateRetention(java.time.Duration.ofMillis(TTL_MILLIS));
+    }
     var input =
         env.fromSequence(0, ROWS - 1)
             .map(

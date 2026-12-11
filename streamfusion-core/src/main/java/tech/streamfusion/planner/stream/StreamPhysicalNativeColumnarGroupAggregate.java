@@ -69,10 +69,19 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
     this.stateTtlHintMillis = stateTtlHintMillis;
   }
 
-  /** COUNT(*) uses the stock binary key format and never interprets a string as text. */
+  /** Group keys use the stock binary key format independently of integral accumulators. */
   BitSet byteKeyOutputs(BitSet input) {
+    if (mergesLocalPartials) return null;
     for (int i = 0; i < aggregateKinds.length; i++) {
-      if (aggregateKinds[i] != GroupAggregateKind.COUNT || valueColumns[i] >= 0) return null;
+      int kind = aggregateKinds[i];
+      int type = valueTypes[i];
+      int value = valueColumns[i];
+      if (filterColumns[i] >= 0 || distinctViewColumns[i] >= 0 || value >= 0 && input.get(value)) {
+        return null;
+      }
+      if (kind != GroupAggregateKind.COUNT
+          && !((kind == GroupAggregateKind.SUM || kind == GroupAggregateKind.SUM_ZERO)
+              && (type == 0 || type == 2 || type == 4 || type == 5))) return null;
     }
     return ByteStringInputs.groupingKeyOutputs(input, keyColumns);
   }

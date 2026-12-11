@@ -104,7 +104,7 @@ final class TemporalJoinMatcher {
     }
     RexNode expanded =
         ExpressionPlanning.expandSearch(join.getCluster().getRexBuilder(), null, residual);
-    return ExpressionPlanning.encode(expanded, join);
+    return ExpressionPlanning.encodeJoinPredicate(expanded, join);
   }
 
   /** The conjunction of the non-equi condition's conjuncts other than the temporal marker, or null. */

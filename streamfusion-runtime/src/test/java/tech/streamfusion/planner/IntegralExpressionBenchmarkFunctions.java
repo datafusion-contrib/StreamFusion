@@ -73,7 +73,7 @@ public final class IntegralExpressionBenchmarkFunctions {
     String declaration = ("plain-timestamp".equals(System.getenv("SF_INTEGRAL_CORPUS"))
         ? type.replace("TIMESTAMP_LTZ(", "TIMESTAMP(") : type) + (nullable ? "" : " NOT NULL");
     String secondary = System.getProperty("sf.integral.secondaryType", "");
-    if (!secondary.isEmpty() && !List.of("INT", "BIGINT", "VARCHAR(4096)").contains(secondary))
+    if (!secondary.isEmpty() && !List.of("TINYINT", "SMALLINT", "INT", "BIGINT", "VARCHAR(4096)").contains(secondary))
       throw new IllegalArgumentException("Unsupported secondary input " + secondary);
     String secondaryDeclaration = secondary + (nullable ? "" : " NOT NULL");
     if (javaStrings) {

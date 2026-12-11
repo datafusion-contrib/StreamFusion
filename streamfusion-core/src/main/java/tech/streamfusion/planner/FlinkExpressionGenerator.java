@@ -342,36 +342,31 @@ final class FlinkExpressionGenerator {
   }
 
   static org.apache.calcite.rex.RexCall decimalRoundingTextCall(RexNode expression) {
-    Object scaleCandidate;
-    Object valueCandidate;
-    Object roundCandidate;
     if (!(expression instanceof org.apache.calcite.rex.RexCall)
-        || ((org.apache.calcite.rex.RexCall) expression).getKind()
-            != org.apache.calcite.sql.SqlKind.CAST
-        || ((org.apache.calcite.rex.RexCall) expression).getType().getSqlTypeName()
-            != org.apache.calcite.sql.type.SqlTypeName.VARCHAR
-        || ((org.apache.calcite.rex.RexCall) expression).getType().getPrecision()
-            != Integer.MAX_VALUE
-        || !((roundCandidate = ((org.apache.calcite.rex.RexCall) expression).getOperands().get(0))
-            instanceof org.apache.calcite.rex.RexCall)
-        || (((org.apache.calcite.rex.RexCall) roundCandidate).getOperator()
-                != org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.ROUND
-            && ((org.apache.calcite.rex.RexCall) roundCandidate).getOperator()
-                != org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.TRUNCATE)
-        || ((org.apache.calcite.rex.RexCall) roundCandidate).getOperands().size() != 2
-        || !((valueCandidate =
-                ((org.apache.calcite.rex.RexCall) roundCandidate).getOperands().get(0))
-            instanceof org.apache.calcite.rex.RexInputRef)
-        || !((scaleCandidate =
-                ((org.apache.calcite.rex.RexCall) roundCandidate).getOperands().get(1))
-            instanceof org.apache.calcite.rex.RexInputRef)
-        || ((org.apache.calcite.rex.RexInputRef) valueCandidate).getType().getSqlTypeName()
-            != org.apache.calcite.sql.type.SqlTypeName.DECIMAL
-        || ((org.apache.calcite.rex.RexInputRef) scaleCandidate).getType().getSqlTypeName()
-            != org.apache.calcite.sql.type.SqlTypeName.INTEGER) return null;
-    org.apache.calcite.rex.RexCall round = ((org.apache.calcite.rex.RexCall) roundCandidate);
+        || expression.getKind() != org.apache.calcite.sql.SqlKind.CAST
+        || expression.getType().getSqlTypeName() != org.apache.calcite.sql.type.SqlTypeName.VARCHAR
+        || expression.getType().getPrecision() != Integer.MAX_VALUE) return null;
+    return directRuntimeDecimalRounding(
+        ((org.apache.calcite.rex.RexCall) expression).getOperands().get(0));
+  }
 
-    return round;
+  static org.apache.calcite.rex.RexCall decimalRuntimeRoundCast(RexNode expression) {
+    if (!(expression instanceof org.apache.calcite.rex.RexCall)
+        || expression.getKind() != org.apache.calcite.sql.SqlKind.CAST
+        || expression.getType().getSqlTypeName() != org.apache.calcite.sql.type.SqlTypeName.DECIMAL
+        || !expression.getType().isNullable()) return null;
+    var operand = ((org.apache.calcite.rex.RexCall) expression).getOperands().get(0);
+    if (org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(
+        operand.getType(), expression.getType())) return null;
+    return directRuntimeDecimalRounding(operand);
+  }
+
+  private static org.apache.calcite.rex.RexCall directRuntimeDecimalRounding(RexNode operand) {
+    if (!(operand instanceof org.apache.calcite.rex.RexCall)) return null;
+    var round = (org.apache.calcite.rex.RexCall) operand;
+    return NumericExpressionSemantics.isDecimalRuntimeRounding(round)
+            && round.getOperands().stream().allMatch(org.apache.calcite.rex.RexInputRef.class::isInstance)
+        ? round : null;
   }
 
   private static String decimalRoundingText(RexNode expression) {

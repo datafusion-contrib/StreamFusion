@@ -60,6 +60,27 @@ class IntegralRoundPositionEncodingTest {
   }
 
   @Test
+  void totalRuntimePositionsReachTheNativeBatchCertificate() {
+    var type = types.createSqlType(SqlTypeName.INTEGER);
+    var value = rex.makeInputRef(type, 0);
+    var position = rex.makeInputRef(type, 1);
+    var computed = rex.makeCall(type, FlinkSqlOperatorTable.PLUS,
+        List.of(position, rex.makeExactLiteral(BigDecimal.ONE, type)));
+    for (var operator : List.of(FlinkSqlOperatorTable.ROUND, FlinkSqlOperatorTable.TRUNCATE)) {
+      for (var digits : List.of(position, computed)) {
+        var call = rex.makeCall(type, operator, List.of(value, digits));
+        var encoded = RexExpression.encodeProjections(List.of(call), List.of("v"));
+        assertNotNull(encoded);
+        assertEquals(tech.streamfusion.planner.common.ExpressionKind.CERTIFIED_BUILTIN.code(),
+            encoded.kinds()[0]);
+        assertEquals(operator == FlinkSqlOperatorTable.ROUND
+            ? tech.streamfusion.planner.common.CertifiedOp.ROUND_INTEGER
+            : tech.streamfusion.planner.common.CertifiedOp.TRUNCATE_INTEGER, encoded.longs()[2]);
+      }
+    }
+  }
+
+  @Test
   void runtimeExtremeAndUnverifiedProducersStayGenerated() {
     var type = types.createSqlType(SqlTypeName.INTEGER);
     var input = rex.makeInputRef(type, 0);
@@ -72,7 +93,7 @@ class IntegralRoundPositionEncodingTest {
     }
     var scale = rex.makeExactLiteral(BigDecimal.valueOf(-1), type);
     for (var operation : List.of(FlinkSqlOperatorTable.DIVIDE, FlinkSqlOperatorTable.MOD)) {
-      var unsafe = rex.makeCall(type, operation, List.of(input, rex.makeExactLiteral(BigDecimal.ONE, type)));
+      var unsafe = rex.makeCall(type, operation, List.of(input, rex.makeExactLiteral(BigDecimal.ZERO, type)));
       assertGenerated(type, rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, unsafe)), scale);
       assertGenerated(type, unsafe, rex.makeNullLiteral(type));
     }

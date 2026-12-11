@@ -20,8 +20,8 @@ import tech.streamfusion.runtime.common.NativeParity;
 
 class FlinkMixedExactIfSqlHarnessTest {
   @ParameterizedTest
-  @CsvSource({"4,2,false,false,false", "4,2,false,true,true", "4,2,true,false,false",
-      "4,2,true,true,true", "18,2,true,false,false", "18,2,false,true,true",
+  @CsvSource({"4,2,false,false,true", "4,2,false,true,true", "4,2,true,false,true",
+      "4,2,true,true,true", "18,2,true,false,true", "18,2,false,true,true",
       "19,19,false,false,true", "19,19,false,true,true", "19,19,true,false,true",
       "19,19,true,true,true", "18,2,true,true,true", "38,18,true,false,true", "38,18,true,true,true"})
   void completeRuntimeBatchesPreserveValuesTypesNullsAndResolvedScale(
@@ -99,7 +99,7 @@ class FlinkMixedExactIfSqlHarnessTest {
   }
 
   @Test
-  void compactNarrowIntegerBranchesKeepGeneratedParity() throws Exception {
+  void compactNarrowIntegerBranchesSelectNatively() throws Exception {
     Supplier<TableEnvironment> factory = () -> BuiltinFunctionParity.environment(
         ROW(FIELD("d", DECIMAL(4,2)), FIELD("a", TINYINT()), FIELD("b", SMALLINT())),
         List.of(Row.of(new BigDecimal("99.99"), Byte.MIN_VALUE, Short.MIN_VALUE),
@@ -109,9 +109,7 @@ class FlinkMixedExactIfSqlHarnessTest {
     BuiltinFunctionParity.assertParity(factory, sql);
     var table = factory.get();
     var scan = NativePlanner.install(table);
-    table.explainSql(sql);
-    assertTrue(scan.functionExecutions().stream().anyMatch(route -> !route.contains("jvm=[]")),
-        scan.explainSummary());
+    assertPureNative(table, scan, sql);
   }
 
   @Test
@@ -127,10 +125,17 @@ class FlinkMixedExactIfSqlHarnessTest {
   }
 
   @Test
-  void lowerScaleAndUnverifiedCallsKeepGeneratedParity() throws Exception {
-    Supplier<TableEnvironment> factory = () -> environment(38, 38, false, true);
-    BuiltinFunctionParity.assertParity(factory,
-        "SELECT id,IF(n>=0,d,n),CAST(IF(n>=0,d,n) AS STRING) FROM src");
+  void selectedScaleReductionAndTotalArithmeticUseTheNativeDecimalSelector() throws Exception {
+    Supplier<TableEnvironment> factory = () -> environment(38, 38, true, true);
+    String sql = "SELECT id,IF(n>=0,d,n),IF(n>=0,n+CAST(1 AS BIGINT),ABS(d)),"
+        + "IF(n>=0,d+d,n) FROM src";
+    var table = factory.get();
+    assertPureNative(table, NativePlanner.install(table), sql);
+    BuiltinFunctionParity.assertParity(factory, sql);
+  }
+
+  @Test
+  void unverifiedCallsKeepGeneratedParity() throws Exception {
     BuiltinFunctionParity.assertParity(() -> environment(18, 2, false, false),
         "SELECT IF(n>=0,ABS(d),n),IF(n>=0,d+d,n) FROM src");
     NativeFailureParity.run(() -> environment(18, 2, false, false),

@@ -227,6 +227,7 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                 rankEndColumn,
                 firstBound,
                 nonTimeRowNumber);
+    operator.setRankCacheSize(config.get(ExecutionConfigOptions.TABLE_EXEC_RANK_TOPN_CACHE_SIZE));
     OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,

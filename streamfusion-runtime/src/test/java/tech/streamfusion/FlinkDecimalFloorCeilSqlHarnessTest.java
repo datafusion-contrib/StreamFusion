@@ -100,6 +100,7 @@ class FlinkDecimalFloorCeilSqlHarnessTest {
       }
       assertEquals(5003, count);
       assertTrue(scan.fallbackReasons().isEmpty(), scan.explainSummary());
+      assertTrue(scan.explainSummary().contains("jvm=[]"), scan.explainSummary());
       var groups = reporter.findOperatorMetricGroups(
           result.getJobClient().orElseThrow().getJobID(), "(?i)NativeCalc\\(");
       assertEquals(1, groups.size());

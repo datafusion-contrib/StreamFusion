@@ -171,6 +171,10 @@ class ScalarFunctionBenchmark {
               "tt_decimal_scale",
               "CAST(TRUNCATE(n,s) AS STRING)",
               "STRING"),
+          new Query("DECIMAL_ROUND_RUNTIME_CAST", "tt_decimal_scale",
+              "CAST(ROUND(n,s) AS DECIMAL(38,8))", "DECIMAL(38,8)"),
+          new Query("DECIMAL_TRUNCATE_RUNTIME_CAST", "tt_decimal_scale",
+              "CAST(TRUNCATE(n,s) AS DECIMAL(38,8))", "DECIMAL(38,8)"),
           new Query("DECIMAL_CEIL_STRING", "tt_decimal", "CAST(CEIL(n) AS STRING)", "STRING"),
           new Query("GREATEST_RUNTIME_STRING", "text", "GREATEST(s, 'm')", "STRING"),
           new Query("IF_BOOLEAN", "integer", "IF(n > 0, TRUE, FALSE)", "BOOLEAN"),
@@ -185,6 +189,11 @@ class ScalarFunctionBenchmark {
           new Query(
               "PARSE_URL", "text", "PARSE_URL(CONCAT('http://example.org/', s), 'PATH')", "STRING"),
           new Query("PRINTF_BIGINT", "bigint", "PRINTF('n=%020d', n)", "STRING"),
+          new Query("PRINTF_RUNTIME_UNICODE", "bigint",
+              "PRINTF(CASE WHEN n < CAST(0 AS BIGINT) THEN '中%1$(020d' ELSE '文%1$#020X' END,n)",
+              "STRING"),
+          new Query("LPAD_GROUPED_SUM", "tt_pad", "SUM(CAST(n AS BIGINT))", "BIGINT",
+              "LPAD(s, n, p)"),
           new Query("BTRIM_DYNAMIC", "text", "BTRIM(s, LEFT(s, 1))", "STRING"),
           new Query("IS_ALPHA", "text", "IS_ALPHA(s)", "BOOLEAN"),
           new Query("SPLIT_DYNAMIC", "tt_text", "SPLIT(s, LEFT(s,1))", "ARRAY<STRING>"),
@@ -968,11 +977,7 @@ class ScalarFunctionBenchmark {
 
   private static void assertPlan(Query query) {
     TableEnvironment tables = environment(query.input());
-    if (!query.groupBy().isEmpty()) {
-      tables.getConfig().set("table.exec.mini-batch.enabled", "true");
-      tables.getConfig().set("table.exec.mini-batch.allow-latency", "5 s");
-      tables.getConfig().set("table.exec.mini-batch.size", "1024");
-    }
+    configureGrouping(tables, query);
     tables.executeSql(query.ddl());
     String plan = NativePlanner.explain(tables, query.sql());
     if (!expectsNative(query)) {
@@ -998,18 +1003,24 @@ class ScalarFunctionBenchmark {
     return query.name().startsWith("BASELINE_") || EXPECT_NATIVE;
   }
 
+  private static void configureGrouping(TableEnvironment tables, Query query) {
+    if (query.groupBy().isEmpty()) return;
+    tables.getConfig().set("table.exec.mini-batch.enabled", "true");
+    tables.getConfig().set("table.exec.mini-batch.allow-latency", "5 s");
+    tables.getConfig().set("table.exec.mini-batch.size", "1024");
+    if (query.name().equals("LPAD_GROUPED_SUM")) {
+      tables.getConfig().set("table.optimizer.agg-phase-strategy", "ONE_PHASE");
+    }
+  }
+
   private static double run(Query query, boolean useNative) throws Exception {
     try (var metrics =
         java.util.Set.of("tt_binary_multiset", "tt_not_null_binary_map", "tt_not_null_binary_keys")
-                .contains(query.input())
+                .contains(query.input()) || query.name().equals("LPAD_GROUPED_SUM")
             ? new RecoveryExecutionMetrics()
             : null) {
       TableEnvironment tables = environment(query.input(), metrics);
-      if (!query.groupBy().isEmpty()) {
-        tables.getConfig().set("table.exec.mini-batch.enabled", "true");
-        tables.getConfig().set("table.exec.mini-batch.allow-latency", "5 s");
-        tables.getConfig().set("table.exec.mini-batch.size", "1024");
-      }
+      configureGrouping(tables, query);
       tables.executeSql(query.ddl());
       PhysicalPlanScan scan = useNative ? NativePlanner.install(tables) : null;
       long start = System.nanoTime();
@@ -1027,6 +1038,9 @@ class ScalarFunctionBenchmark {
             if (metrics.recordsIn(jobId, operator) <= 0)
               throw new IllegalStateException(
                   query.name() + " has no consumed " + operator + " work");
+          if (query.name().equals("LPAD_GROUPED_SUM")) {
+            RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarGroupAggregate");
+          }
         } else if (!metrics.nativeOperators().isEmpty())
           throw new IllegalStateException(query.name() + " unexpectedly executed native work");
       }

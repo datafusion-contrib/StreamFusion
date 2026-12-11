@@ -66,7 +66,7 @@ class IntegralTruncatePositionEncodingTest {
     assertGenerated(type, input, rex.makeExactLiteral(BigDecimal.valueOf(-39), type));
     var scale = rex.makeExactLiteral(BigDecimal.valueOf(-1), type);
     for (var operation : List.of(FlinkSqlOperatorTable.DIVIDE, FlinkSqlOperatorTable.MOD)) {
-      var unsafe = rex.makeCall(type, operation, List.of(input, rex.makeExactLiteral(BigDecimal.ONE, type)));
+      var unsafe = rex.makeCall(type, operation, List.of(input, rex.makeExactLiteral(BigDecimal.ZERO, type)));
       assertGenerated(type, rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, unsafe)), scale);
       assertGenerated(type, unsafe, rex.makeNullLiteral(type));
     }

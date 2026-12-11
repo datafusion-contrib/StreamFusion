@@ -213,8 +213,8 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
           "legacy binary variable bytes require a final projection or fused scalar consumer");
       return root;
     }
-    Set<RelNode> javaJsonInputs = JsonStringIdentity.finalUnionJsonInputs(root, finalOutput);
-    if (javaJsonInputs == null) {
+    var stringBoundaries = JsonStringIdentity.boundaryProof(root, finalOutput);
+    if (stringBoundaries == null) {
       recordIslandFallback(
           root, "JSON string identity requires a final projection or a fused scalar consumer");
       return root;
@@ -223,8 +223,9 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
     int previousSubstitutions = substitutions;
     int previousFunctionExecutions = functionExecutions.size();
     int previousJvmFunctionOperators = jvmFunctionOperators;
-    RelNode substituted = rewrite(root, new PlanContext(this, repeatedSources, javaJsonInputs));
-    if (!javaJsonInputs.isEmpty() && substituted instanceof ColumnarInput) {
+    RelNode substituted =
+        rewrite(root, new PlanContext(this, repeatedSources, stringBoundaries.projections()));
+    if (stringBoundaries.rowSinkRequired() && substituted instanceof ColumnarInput) {
       substitutions = previousSubstitutions;
       rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
       recordIslandFallback(root, "JSON string identity across UNION requires a row sink");

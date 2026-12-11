@@ -129,13 +129,14 @@ on Flink when they can reorder which proposal establishes the bound; source chan
 row-local transformations and exchanges are supported. The update-fast persistent buffer uses
 this same optional bound trailer and canonical metadata, preserving the old row-only codec.
 
-The controlled-clock update-fast oracle exposed a separate cache-write issue: a row ingested at
-6000 with 1000 ms TTL and flushed by a checkpoint at 6001 remains in Flink's map state at 7000,
-where the native ingestion timestamp expires it. The bound's independent clock can expire in that
-interval too. This is not treated as harmless clock sampling: changing update-fast bounds with
-positive TTL stay on Flink until checkpoint/cache write semantics are implemented. Disabled TTL
-has no expiry clock and is covered by exact released-operator changelog and restore comparisons.
-Nullable bounds and changing update-fast bounds with TTL remain gated under
+The controlled-clock update-fast oracle shows that a row ingested at 5000 with 1000 ms TTL
+and first flushed by a checkpoint at 5750 remains in Flink's map state at 6000. The bound
+written at 5000 expires at 6000. The native ranker matches those separate clocks for changing
+bounds with a unique sort key, including when a checkpoint or a size eviction refreshes a dirty row.
+The cache itself expires on the worker's monotonic timer and can discard unflushed copies.
+Repeated restore of tied rows with partially expired state still uses Flink's map iteration
+order. Nullable fixed-width bounds use zero at a verified serialized input while retaining
+SQL NULL in the payload. The remaining carrier and tie cases are tracked in
 [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
 
 ## Proctime keep-last dedup: which Flink to match

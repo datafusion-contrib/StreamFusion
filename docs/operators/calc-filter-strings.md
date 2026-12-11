@@ -46,22 +46,21 @@ condition selects the first value; false or NULL selects the second. Pure branch
 types already match Flink's result type use the existing native searched-CASE expression,
 so unselected branches are not evaluated. Empty filtered batches skip the projection.
 
-Mixed integer/DECIMAL and DECIMAL branches also use native selection when both branches are direct
-inputs/literals, fit the resolved DECIMAL integral capacity, require no scale reduction and resolve
-to a noncompact DECIMAL result (precision greater than 18).
-The typed Arrow selector converts only each row's selected value to that resolved precision/scale.
-It avoids filtered input batches, separate cast columns and a result merge. Unlike GREATEST/LEAST,
-released IF checks the selected branch's NULL flag before conversion, so verified nullable
-DECIMAL metadata changes remain native here. Typed NULLs and TRUE/FALSE/NULL conditions retain
-their branch selection. The [qualification](../benchmarks/scalar-functions.md#mixed-exact-if)
-records stock/actual-previous/native measurements and complete jobs with both transposes.
+Mixed integer/DECIMAL and DECIMAL branches also use native selection for verified total
+branches that resolve to a noncompact DECIMAL result. Only the selected branch is coerced,
+including when that conversion reduces scale or overflows the resolved precision. The
+typed Arrow selector avoids filtered batches and separate cast columns. Flink checks the
+selected branch's NULL flag before conversion, so verified nullable metadata changes and
+typed NULLs remain native.
 
-Mixed normalization to a compact result retains generated evaluation: even the fused selector
-remains slower than released Flink for the measured compact control. Matching-type compact
-branches continue to use the existing native CASE path.
-Other branch normalization, scalar UDFs and volatile calls use the existing generated-expression
-bridge inside native Calc. Computed/unverified mixed branches, narrowing and scale reduction
-retain generated evaluation.
+A compact result admits direct DECIMAL and TINYINT, SMALLINT or INT inputs when both fit
+the result's integral width and neither requires scale reduction. The selector constructs
+the result validity from the condition and both input bitmaps. Matching-type branches
+continue to use the native CASE path. See the
+[mixed IF qualification](../benchmarks/scalar-functions.md#mixed-exact-if).
+
+Unverified branches, scalar UDFs and volatile calls use the existing generated-expression
+bridge inside native Calc.
 This retains Flink's branch casts, call counts and code-generation evaluation order. A
 user-defined function named IF retains its own implementation. Unsupported children retain
 the existing admission rules. SQL parity tests cover exact numerics, strings, temporal and
@@ -849,7 +848,8 @@ indices/reuse, alignment, sign/zero padding and string precision. Width and prec
 at 256. The `%n` conversion uses the native formatter when the running JDK reports LF as its
 line separator. Hash conversions use the resolved argument index, including ordinary indices, explicit
 indices and reuse. An elided STRING can feed a different conversion in the same format.
-A hash of a STRING or DECIMAL still uses Flink's formatter to preserve that object's hash. The planner checks the running JDK's
+The primitive path also accepts epoch seconds and milliseconds (`%ts` and `%tQ`) for
+boxed BIGINT values. The planner checks the running JDK's
 flags/indexing and argument-type rules during planning with `Locale.US`; data rows execute only the Arrow formatter.
 Explicit index zero retains its preceding route because JDK 11 accepts it while JDK 17 rejects it.
 NULL arguments retain their formatted `null`/`NULL` text, including precision and padding.
@@ -860,7 +860,9 @@ formats as false/FALSE. Their `%s`/`%S` conversion uses true/false words, with n
 NULL inputs. Integer formatting does not interpret zero as SQL FALSE. Boolean arguments
 at numeric conversions or invalid boolean-format flags retain Flink's NULL result through
 their preceding route, including the running JDK's index-zero behavior.
-Signed widths and two's-complement formatting remain exact. All child producers must be
+Signed widths and two's-complement formatting include parenthesized negative decimals,
+alternate octal and hexadecimal prefixes, and percent literals with field width.
+All child producers must be
 failure-free even when the format does not use an argument.
 
 Unbounded STRING CAST/TRY_CAST of those verified total integer producers can also feed
@@ -876,12 +878,13 @@ also applies to the direct length/comparison consumers below. See the
 
 The same verified BOOLEAN producer proof used by character casts also applies to PRINTF:
 integer-to-BOOLEAN TRY_CAST over total integer producers, direct DECIMAL-to-BOOLEAN TRY_CAST,
-direct DECIMAL comparisons with matching precision/scale, and their verified logical/NULL
-wrappers. Ordinary DECIMAL-to-BOOLEAN CAST benefits from its existing comparison rewrite
-where released Flink supports it; DECIMAL(p,p) retains its released planning failure.
-Computed/mixed DECIMAL predicates, failing/stateful producers, and unverified string consumers
-keep their preceding routes. This shares the proof without widening integer-target or
-rounding-position admission.
+DECIMAL comparisons with matching precision and scale over verified total arithmetic
+and unary trees, and their logical and NULL wrappers. Ordinary DECIMAL-to-BOOLEAN CAST
+uses the existing comparison rewrite where released Flink supports it. DECIMAL(p,p)
+retains its released planning failure. Mixed-metadata DECIMAL predicates, failing or
+stateful producers, and unverified string consumers keep their preceding routes.
+The literal formatter also consumes those total DECIMAL trees directly for text,
+truth and internal-object hash conversions.
 The [numeric BOOLEAN producer qualification](../benchmarks/scalar-functions.md#numeric-boolean-producers-for-printf)
 records exact previous-encoder controls, prepared trials and complete jobs.
 The [BOOLEAN/mixed-integer qualification](../benchmarks/scalar-functions.md#boolean-object-and-mixed-integer-printf)
@@ -891,7 +894,7 @@ allocation diagnostics and complete jobs with both transposes.
 This path parses the literal once per batch and reuses row/conversion buffers, appending
 each result to Arrow directly. It binds no JVM evaluator. Dynamic/non-ASCII formats, unverified
 STRING/DECIMAL/other arguments, other conversions, larger widths/precision and unverified
-producers retain their existing paths. Direct built-in CHAR_LENGTH and CHARACTER_LENGTH over
+producers use the checked or generated paths below. Direct built-in CHAR_LENGTH and CHARACTER_LENGTH over
 this verified primitive formatter also bind no JVM evaluator: its ASCII result has identical
 byte, character and UTF-16 length. The producer proof includes the numeric BOOLEAN subset above.
 This does not bypass a catalog UDF with the same name. Dynamic/non-ASCII/invalid formats,
@@ -906,8 +909,10 @@ such result or ASCII/NULL character literals also bind no JVM evaluator. ASCII c
 identically under Flink's cached Java UTF-16 and serialized UTF-8 representations. At least
 one operand must be the formatter; arbitrary character inputs, non-ASCII literals, unverified
 formatters/producers and enclosing consumers retain their preceding paths. This includes
-native predicates filtering formatted values, without widening the general string ordering
-gate. See the [comparison qualification](../benchmarks/scalar-functions.md#comparisons-of-primitive-ascii-printf).
+native predicates filtering formatted values. Pure ASCII formats also compose with relational
+operators, including grouping, because Java's cached and serialized representations agree.
+Formats using the worker's line separator keep the general string representation checks.
+See the [comparison qualification](../benchmarks/scalar-functions.md#comparisons-of-primitive-ascii-printf).
 The [integer-format qualification](../benchmarks/scalar-functions.md#integer-printf-with-a-literal-format)
 retains both release controls, stock/actual-previous/native measurements and the initial
 prototype that did not improve over every existing certified path.
@@ -931,9 +936,30 @@ formats such as `%f`, `%d` and `%x` retain Flink's NULL result rather
 than introducing BigDecimal formatting. Verified primitive literal formats are parsed once
 per native batch, including integer and BOOLEAN hash conversions and `%n` where the JDK
 uses LF. The final projection can also copy well-formed Unicode literal text around the
-same verified conversions. The ASCII consumer proofs remain in place. Other hash,
-temporal, floating, and unverified formats retain Flink's Locale.US formatter and its NULL
-result for invalid formats.
+same verified conversions. The ASCII consumer proofs remain in place. Unverified formats
+retain Flink's Locale.US formatter and its NULL result for invalid formats.
+
+The checked batch path also accepts runtime formats with well-formed Unicode literal text,
+including formats selected by failure-free CASE expressions over verified literals.
+It counts Java UTF-16 units for field width and string precision, supports Unicode scalar
+values in integer `%c`, and uses boxed primitive boolean and hash conversions. Floating
+`%a` uses the boxed value's binary exponent and mantissa, rounding explicitly requested
+hexadecimal precision to nearest with ties to even.
+Floating `%f` uses the checked path for exact integer magnitudes up to 2^53 and for
+NaN and infinities. `%n` uses the worker JVM's line separator. Repeated
+runtime formats share parsed directives within each batch. Unicode uppercase conversions use
+the worker JDK's `Locale.US` mappings, including expansions such as `ß` to `SS`.
+STRING and DECIMAL hash conversions use Flink's internal string and decimal object hashes.
+Fixed, scientific and general floating formats certify decimal rounding when the adjacent
+representable doubles round to the same result at the requested precision. The batch uses the
+released formatter when the result depends on the JDK's chosen decimal digits, when a cached
+string differs from its Arrow representation, when precision splits a surrogate pair, or when
+a directive is outside the checked grammar.
+Calendar conversions for BIGINT milliseconds use the worker's JDK time-zone offsets.
+Calendar fields use verified Gregorian dates, and time-zone names use fixed-offset zones.
+TIMESTAMP text and hash conversions keep the internal object's nanosecond remainder.
+The [dynamic format comparison](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md)
+includes prepared formatting and complete jobs.
 
 Certificates apply to complete batches. Retained evaluator descriptors indicate that a call
 **may** use Java, not that a certified batch performed an upcall. Unverified string consumers
@@ -1064,9 +1090,12 @@ They capture JVM-generated NPE messages before the next execution and validate `
 when details are present; JDK version alone does not guarantee helpful NPE diagnostics. The same
 SQL and stable assertions are exercised with helpful messages disabled, without a fallback or skip.
 
-The JSON string identity gate below still applies, including to JSON_QUERY. Non-Calc
-expression contexts, such as residual join predicates, retain their existing narrower
-native/fused-expression admission. JSON connector decoding is unaffected. This is general
+The JSON string identity gate below still applies, including to JSON_QUERY. Regular,
+interval, window and temporal joins over serialized inputs can evaluate a generated
+SQL/JSON residual over batches of candidate pairs. The released predicate evaluates paths
+and their consumers together. Interval joins check their time bounds before the residual,
+and a NULL predicate result does not match. Other non-Calc expression contexts retain
+their narrower native/fused-expression admission. JSON connector decoding is unaffected. This is general
 coverage, not a JSON speed optimization: the [release comparison](../benchmarks/scalar-functions.md#sqljson-jvm-bridge-prototype-2026-09-18)
 rejected replacing the measured native fast paths wholesale. The [nested-boundary comparison](../benchmarks/scalar-functions.md#nested-sqljson-batch-boundaries-2026-09-19)
 also measured slower row-fed execution (0.85× array serialization and 0.54× a nested result).
@@ -1932,11 +1961,10 @@ after executing the edit. Other runtime comparisons use the stored byte ordering
 one value has no cache. If LPAD or RPAD compares for equality or inequality with its source,
 the kernel can compare the Java UTF-16 lengths without materializing the edited value.
 See the [release measurements](../optimizations/native-string-fusion.md#padding-source-comparison).
-A terminal
-single-phase `COUNT(*)` can group verified edits over runtime STRINGs because
-Flink's binary row key serializer observes their encoded bytes. Other stateful
-consumers of sensitive edits and native columnar sinks use the STRING representation
-gate.
+Terminal single-phase COUNT and integral SUM can group verified edits over runtime
+STRINGs because Flink's binary row key serializer observes their encoded bytes.
+The aggregate arguments must be independent of the edited key. Other stateful
+consumers of sensitive edits and native columnar sinks use the STRING representation gate.
 [Issue #519](https://github.com/datafusion-contrib/StreamFusion/issues/519) tracks those boundaries.
 
 ### RPAD {#rpad}

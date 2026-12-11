@@ -20,9 +20,11 @@ class FlinkDecimalRuntimeScaleSqlHarnessTest {
     var source = (java.util.function.Supplier<TableEnvironment>) () ->
         BuiltinFunctionParity.environment(ROW(FIELD("d", DECIMAL(20,3)), FIELD("s", INT())),
             List.of(Row.of(new BigDecimal("1.234"), Integer.MIN_VALUE)));
-    NativeFailureParity.run(source, "SELECT CAST(" + function + "(d,s) AS STRING) FROM src")
-        .assertFailure(ArithmeticException.class, "Underflow", NativeFailureParity.Phase.ROW_EVALUATION,
-            NativeFailureParity.Route.NATIVE);
+    for (String cast : List.of("STRING", "DECIMAL(30,4)")) {
+      NativeFailureParity.run(source, "SELECT CAST(" + function + "(d,s) AS " + cast + ") FROM src")
+          .assertFailure(ArithmeticException.class, "Underflow", NativeFailureParity.Phase.ROW_EVALUATION,
+              NativeFailureParity.Route.NATIVE);
+    }
     BuiltinFunctionParity.assertParity(source,
         "SELECT s < 0 OR " + function + "(d,s) > 0, s > 0 AND " + function + "(d,s) > 0 FROM src");
   }
@@ -95,6 +97,23 @@ class FlinkDecimalRuntimeScaleSqlHarnessTest {
         "SELECT id, CAST(ROUND(d,s) AS STRING), CAST(TRUNCATE(d,s) AS STRING), "
             + "CAST(ROUND(d,s) AS BIGINT), CAST(TRUNCATE(d,s) AS DECIMAL(38,4)), "
             + "ROUND(d,s) + CAST(1 AS DECIMAL(20,3)), ROUND(d,s) = TRUNCATE(d,s) FROM src");
+  }
+
+  @Test
+  void terminalDecimalCastsNormalizeTheActualRoundedScale() throws Exception {
+    var type = ROW(FIELD("d", DECIMAL(6,3)), FIELD("s", INT()));
+    var rows = List.of(Row.of(new BigDecimal("1.449"), 2),
+        Row.of(new BigDecimal("-1.449"), 2), Row.of(new BigDecimal("999.999"), 0),
+        Row.of(null, 0), Row.of(BigDecimal.ONE, null));
+    var input = (java.util.function.Supplier<TableEnvironment>)
+        () -> BuiltinFunctionParity.environment(type, rows);
+    String sql = "SELECT CAST(ROUND(d,s) AS DECIMAL(4,1)), CAST(TRUNCATE(d,s) AS DECIMAL(4,1)) FROM src";
+    BuiltinFunctionParity.assertParity(input, sql);
+    var table = input.get();
+    var scan = tech.streamfusion.planner.NativePlanner.install(table);
+    table.explainSql(sql);
+    org.junit.jupiter.api.Assertions.assertTrue(scan.functionExecutions().stream()
+        .anyMatch(route -> route.contains("native=[ROUND, TRUNCATE]")), scan.explainSummary());
   }
 
   @Test

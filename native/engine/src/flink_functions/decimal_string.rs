@@ -9,19 +9,44 @@ use datafusion::logical_expr::{
 };
 
 pub(crate) fn function() -> ScalarUDF {
+    formatter(DecimalRounding::None)
+}
+
+pub(super) fn rounded(ceil: bool) -> ScalarUDF {
+    formatter(if ceil {
+        DecimalRounding::Ceil
+    } else {
+        DecimalRounding::Floor
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DecimalRounding {
+    None,
+    Floor,
+    Ceil,
+}
+
+fn formatter(rounding: DecimalRounding) -> ScalarUDF {
     ScalarUDF::new_from_impl(DecimalString {
         signature: Signature::any(1, Volatility::Immutable),
+        rounding,
     })
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DecimalString {
     signature: Signature,
+    rounding: DecimalRounding,
 }
 
 impl ScalarUDFImpl for DecimalString {
     fn name(&self) -> &str {
-        "flink_decimal_to_string"
+        match self.rounding {
+            DecimalRounding::None => "flink_decimal_to_string",
+            DecimalRounding::Floor => "flink_decimal_floor_to_string",
+            DecimalRounding::Ceil => "flink_decimal_ceil_to_string",
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -37,21 +62,26 @@ impl ScalarUDFImpl for DecimalString {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         match args.args.as_slice() {
-            [ColumnarValue::Array(input)] => Ok(ColumnarValue::Array(format(input)?)),
+            [ColumnarValue::Array(input)] => {
+                Ok(ColumnarValue::Array(format(input, self.rounding)?))
+            }
             [ColumnarValue::Scalar(input)] => Ok(ColumnarValue::Scalar(
-                ScalarValue::try_from_array(&format(&input.to_array()?)?, 0)?,
+                ScalarValue::try_from_array(&format(&input.to_array()?, self.rounding)?, 0)?,
             )),
             _ => exec_err!("Decimal formatting expects one argument"),
         }
     }
 }
 
-fn format(input: &ArrayRef) -> Result<ArrayRef> {
+fn format(input: &ArrayRef, rounding: DecimalRounding) -> Result<ArrayRef> {
     let input = input.as_any().downcast_ref::<Decimal128Array>().unwrap();
     let DataType::Decimal128(precision, scale) = input.data_type() else {
         unreachable!()
     };
-    let scale = *scale as usize;
+    let (scale, divisor) = match rounding {
+        DecimalRounding::None => (*scale as usize, 1),
+        _ => (0, 10_i128.pow(*scale as u32)),
+    };
     let mut offsets = Vec::with_capacity(input.len() + 1);
     offsets.push(0_i32);
     let mut bytes = Vec::with_capacity(
@@ -65,6 +95,17 @@ fn format(input: &ArrayRef) -> Result<ArrayRef> {
         let Some(value) = value else {
             offsets.push(*offsets.last().unwrap());
             continue;
+        };
+        let value = if divisor == 1 {
+            value
+        } else {
+            let quotient = value / divisor;
+            let remainder = value % divisor;
+            match rounding {
+                DecimalRounding::Floor => quotient - i128::from(remainder < 0),
+                DecimalRounding::Ceil => quotient + i128::from(remainder > 0),
+                DecimalRounding::None => unreachable!("unrounded DECIMAL uses divisor one"),
+            }
         };
         let coefficient = match u64::try_from(value.unsigned_abs()) {
             Ok(value) => digits.format(value),

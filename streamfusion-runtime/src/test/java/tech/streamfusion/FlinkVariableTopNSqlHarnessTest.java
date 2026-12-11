@@ -1,8 +1,10 @@
 package tech.streamfusion;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Supplier;
@@ -20,6 +22,7 @@ import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.planner.NativePlanner;
@@ -142,16 +145,38 @@ class FlinkVariableTopNSqlHarnessTest {
     }
   }
 
-  @Test
-  void changingBoundsOverMiniBatchAggregatesRequireStableInputOrder() throws Exception {
-    NativeParity.assertFallbackReasonContains(
-        () -> {
-          var table = environment(false, true);
-          table.executeSql("CREATE TEMPORARY VIEW recovery_input AS SELECT k, v FROM src");
-          return table;
-        },
-        changingGroupedQuery(true),
-        "changing bounds require unchanged upstream mini-batch changelog order");
+  @ParameterizedTest
+  @CsvSource({
+    "hashmap,ONE_PHASE",
+    "hashmap,TWO_PHASE",
+    "tech.streamfusion.state.RocksDBNativeStateBackendFactory,ONE_PHASE",
+    "tech.streamfusion.state.RocksDBNativeStateBackendFactory,TWO_PHASE"
+  })
+  void changingBoundsOverMiniBatchSumsKeepFirstProposalAfterRecovery(String backend, String phase)
+      throws Exception {
+    try (var recovery = new PortableSqlRecovery(backend).withExecutionMetrics()) {
+      var runs = NativeFailureParity.runRecovery(
+          () -> orderedMiniBatch(recovery.get(), phase),
+          () -> orderedMiniBatch(recovery.get(), phase), changingGroupedQuery(true));
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(runs.host().rows(), runs.nativeRun().rows(), runs::toString);
+      recovery.verifyRepeatedRecovery(true);
+      RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeColumnarGroupAggregate");
+      if (phase.equals("TWO_PHASE")) {
+        RecoveryExecutionMetrics.assertConsumed(
+            recovery.nativeExecution(), "NativeColumnarLocalGroupAggregate");
+      }
+      RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeColumnarTopN");
+    }
+  }
+
+  private static TableEnvironment orderedMiniBatch(TableEnvironment table, String phase) {
+    table.getConfig().set("table.optimizer.agg-phase-strategy", phase);
+    table.getConfig().set("table.exec.mini-batch.enabled", "true");
+    table.getConfig().set("table.exec.mini-batch.allow-latency",
+        Duration.ofMillis(System.currentTimeMillis()).plusDays(1).toMillis() + " ms");
+    table.getConfig().set("table.exec.mini-batch.size", "4");
+    return table;
   }
 
   private static String changingGroupedQuery(boolean rank) {
@@ -171,11 +196,16 @@ class FlinkVariableTopNSqlHarnessTest {
   }
 
   @Test
-  void nullableComputedBoundRetainsHostRowAccess() throws Exception {
-    NativeParity.assertFallbackReasonContains(
-        () -> environment(false, false),
-        query("MOD(v, 3) + 1", true).replace("PARTITION BY k", "PARTITION BY MOD(v, 3)"),
-        "nullable variable rank bounds require Flink's row-access semantics");
+  void nullableComputedBoundUsesTheSerializedRankEnd() throws Exception {
+    for (boolean retracting : new boolean[] {false, true}) {
+      Supplier<TableEnvironment> input =
+          () -> retracting ? retractingEnvironment(false) : environment(false, false);
+      String sql = query("MOD(v, 3) + 1", true)
+          .replace("PARTITION BY k", "PARTITION BY MOD(v, 3)");
+      String plan = NativePlanner.explain(input.get(), sql);
+      assertTrue(plan.contains("NativeColumnarTopN"), plan);
+      NativeParity.assertOrderedKindedParity(input, sql);
+    }
   }
 
   @Test
@@ -193,11 +223,13 @@ class FlinkVariableTopNSqlHarnessTest {
   }
 
   @Test
-  void nullableBoundsRetainHostRowAccess() throws Exception {
-    NativeParity.assertFallbackReasonContains(
-        () -> environment(true, false),
-        query("k", true),
-        "nullable variable rank bounds require Flink's row-access semantics");
+  void nullablePartitionBoundsUseTheSerializedRankEnd() throws Exception {
+    for (String expression : List.of("k", "CAST(MOD(k,3) AS INT)", "CAST(MOD(k,3) AS SMALLINT)")) {
+      String sql = query(expression, true);
+      String plan = NativePlanner.explain(environment(true, false), sql);
+      assertTrue(plan.contains("NativeColumnarTopN"), plan);
+      NativeParity.assertOrderedKindedParity(() -> environment(true, false), sql);
+    }
   }
 
   @Test
@@ -220,7 +252,11 @@ class FlinkVariableTopNSqlHarnessTest {
       prefix.add(Row.of(5L, 0L, (long) i));
     }
     NativeParity.assertFallbackReasonContains(
-        () -> environment(false, true, prefix),
+        () -> {
+          var table = environment(false, true, prefix);
+          table.getConfig().set("table.optimizer.agg-phase-strategy", "TWO_PHASE");
+          return table;
+        },
         sql.replace("ORDER BY n DESC", "ORDER BY n DESC, k ASC"),
         "changing bounds require unchanged upstream mini-batch changelog order");
   }
