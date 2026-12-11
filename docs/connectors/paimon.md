@@ -28,7 +28,8 @@ Native source and snapshot-reader admission remains limited to precision 6.
 
 Streaming Parquet append sinks with `write-only=true` accept top-level logical STRINGs
 carried in Arrow Binary arrays. This preserves Flink's raw STRING bytes through passthroughs
-and byte-compatible Calcs such as `CONCAT`, including malformed UTF-8, empty strings and NULLs.
+and byte-compatible Calcs such as `CONCAT` and direct `FROM_BASE64` projections, including
+malformed UTF-8, empty strings and NULLs.
 The native encoder uses the table's Parquet STRING annotation and field IDs without constructing
 an invalid Arrow Utf8 array or replacing bytes. Actual SQL BINARY columns remain unannotated
 Parquet BYTE_ARRAY. Bucket-unaware and fixed-bucket append routing retain the raw partition

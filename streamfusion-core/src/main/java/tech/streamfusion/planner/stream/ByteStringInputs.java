@@ -352,6 +352,7 @@ final class ByteStringInputs {
       case STRING_TRIM:
       case CALL:
       case CAST:
+      case BINARY_CAST:
       case CAST_NARROW:
       case CAST_DECIMAL:
       case DECIMAL_DIVIDE:
@@ -384,6 +385,7 @@ final class ByteStringInputs {
     }
     boolean byteResult =
         byteTrim || byteTrimSource || operation == ScalarOp.FROM_BASE64
+            || operation == ScalarOp.BYTE_STRING_CASE
             || hasByteInput && returnsByteString(operation);
     return new Expression(next, byteResult);
   }
@@ -397,6 +399,7 @@ final class ByteStringInputs {
       case REPRESENTED_STRING_LENGTH:
       case REPRESENTED_STRING_COMPARISON:
       case STRING_TRIM:
+      case BINARY_CAST:
         return true;
       default:
         return acceptsByteStringInput(operation);
@@ -407,6 +410,7 @@ final class ByteStringInputs {
     switch (operation) {
       case ScalarOp.IS_NULL:
       case ScalarOp.IS_NOT_NULL:
+      case ScalarOp.BYTE_STRING_CASE:
       case ScalarOp.ASCII:
       case ScalarOp.CHAR_LENGTH:
       case ScalarOp.POSITION:
@@ -422,6 +426,7 @@ final class ByteStringInputs {
       case ScalarOp.SHA384:
       case ScalarOp.SHA512:
       case ScalarOp.TO_BASE64:
+      case ScalarOp.TO_BASE64_BINARY:
       case ScalarOp.FROM_BASE64:
         return true;
       default:
@@ -430,7 +435,7 @@ final class ByteStringInputs {
   }
 
   private static boolean returnsByteString(int operation) {
-    return operation == ScalarOp.CONCAT || operation == ScalarOp.CONCAT_WS
+    return operation == ScalarOp.BYTE_STRING_CASE || operation == ScalarOp.CONCAT || operation == ScalarOp.CONCAT_WS
         || operation == ScalarOp.TRIM_WHITESPACE || operation == ScalarOp.LTRIM_WHITESPACE
         || operation == ScalarOp.RTRIM_WHITESPACE;
   }

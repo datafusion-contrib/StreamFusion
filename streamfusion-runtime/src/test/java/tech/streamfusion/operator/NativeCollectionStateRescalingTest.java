@@ -20,12 +20,15 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.ArrayType;
 import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.DoubleType;
 import org.apache.flink.table.types.logical.MultisetType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.planner.common.GroupAggregateKind;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
 import tech.streamfusion.state.RocksDBNativeStateBackendFactory;
 
@@ -33,6 +36,46 @@ import tech.streamfusion.state.RocksDBNativeStateBackendFactory;
 class NativeCollectionStateRescalingTest {
   private static final int MAX_PARALLELISM = 128;
   private static final RowType INPUT = RowType.of(new BigIntType(), new BigIntType());
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void percentileRetractionsUseTheRestoredRankStateAfterRescaling(boolean rocks) throws Exception {
+    long[] keys = {-1, -1};
+    for (long key = 0; keys[0] < 0 || keys[1] < 0; key++) keys[destination(key)] = key;
+    var inputType = RowType.of(new BigIntType(), new BigIntType(), new DoubleType());
+    OperatorSubtaskState snapshot;
+    try (var allocator = new RootAllocator();
+        var before = harness(GroupAggregateKind.PERCENTILE, new int[] {2}, rocks, 1, 0)) {
+      before.setup(new ArrowBatchSerializer());
+      before.open();
+      for (long key : keys) {
+        before.processElement(new StreamRecord<>(batch(allocator, 0, inputType,
+            GenericRowData.of(key, 1L, 0.5),
+            GenericRowData.of(key, 8L, 0.5),
+            GenericRowData.of(key, 12L, 0.5))));
+      }
+      snapshot = before.snapshot(1, 1);
+      drainPercentiles(before);
+    }
+    for (int subtask = 0; subtask < 2; subtask++) {
+      try (var allocator = new RootAllocator();
+          var restored = harness(GroupAggregateKind.PERCENTILE, new int[] {2}, rocks, 2, subtask)) {
+        restored.setup(new ArrowBatchSerializer());
+        restored.initializeState(
+            AbstractStreamOperatorTestHarness.repartitionOperatorState(
+                snapshot, MAX_PARALLELISM, 1, 2, subtask));
+        restored.open();
+        long key = keys[subtask];
+        var remove = GenericRowData.of(key, 8L, 0.5);
+        remove.setRowKind(RowKind.DELETE);
+        restored.processElement(new StreamRecord<>(batch(allocator, subtask, inputType, remove)));
+        assertEquals(
+            List.of(List.of(RowKind.UPDATE_BEFORE, key, 8.0),
+                List.of(RowKind.UPDATE_AFTER, key, 6.5)),
+            drainPercentiles(restored));
+      }
+    }
+  }
 
   @ParameterizedTest
   @CsvSource({"false,false", "false,true", "true,false", "true,true"})
@@ -107,14 +150,19 @@ class NativeCollectionStateRescalingTest {
 
   private static KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch> harness(
       boolean array, boolean rocks, int parallelism, int subtask) throws Exception {
+    return harness(array ? 50 : 48, new int[0], rocks, parallelism, subtask);
+  }
+
+  private static KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch> harness(
+      int kind, int[] countColumns, boolean rocks, int parallelism, int subtask) throws Exception {
     var op =
         new NativeColumnarGroupAggregateOperator(
-            new int[] {array ? 50 : 48},
+            new int[] {kind},
             new int[] {0},
             new int[] {1},
             new int[] {0},
             new int[0],
-            new int[0],
+            countColumns,
             new int[0],
             -1,
             true,
@@ -141,8 +189,28 @@ class NativeCollectionStateRescalingTest {
   }
 
   private static ArrowBatch batch(RootAllocator allocator, int destination, RowData... rows) {
+    return batch(allocator, destination, INPUT, rows);
+  }
+
+  private static ArrowBatch batch(
+      RootAllocator allocator, int destination, RowType type, RowData... rows) {
     return new ArrowBatch(
-        RowDataArrowConverter.write(Arrays.asList(rows), INPUT, allocator, true), destination);
+        RowDataArrowConverter.write(Arrays.asList(rows), type, allocator, true), destination);
+  }
+
+  private static List<List<Object>> drainPercentiles(
+      KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch> harness) {
+    var type = RowType.of(new BigIntType(), new DoubleType());
+    var result = new ArrayList<List<Object>>();
+    for (Object item; (item = harness.getOutput().poll()) != null; ) {
+      if (!(item instanceof StreamRecord<?>)) continue;
+      try (var root = ((ArrowBatch) ((StreamRecord<?>) item).getValue()).root()) {
+        for (var row : RowDataArrowConverter.read(root, type)) {
+          result.add(List.of(row.getRowKind(), row.getLong(0), row.getDouble(1)));
+        }
+      }
+    }
+    return result;
   }
 
   private static List<List<Object>> drain(

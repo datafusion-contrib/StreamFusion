@@ -37,6 +37,8 @@ mod json_agg;
 mod local_single;
 mod ordered_retention;
 mod ordered_value;
+mod percentile;
+use percentile::{is_percentile, PercentileState};
 mod single_append;
 mod string_input;
 use json_agg::{is_json_agg, JsonAggState, JsonAggregateError};
@@ -352,6 +354,7 @@ fn group_partial_map(column: &ArrayRef) -> &arrow::array::ListArray {
 pub(crate) enum GroupAggState {
     Mapped(Box<MappedExtreme>),
     Collection(Box<CollectionState>),
+    Percentile(Box<PercentileState>),
     Json(Box<JsonAggState>),
     List(ListAggState),
     Ordered(OrderedValueState),
@@ -434,6 +437,9 @@ pub(crate) fn emit_running(agg: &RunningAgg, count: i64, result_type: &DataType)
 impl GroupAggState {
     fn new(kind: i64, value_type: &DataType) -> Self {
         match kind {
+            group_aggregate_kind::PERCENTILE | group_aggregate_kind::PERCENTILE_ARRAY => {
+                Self::Percentile(Box::default())
+            }
             group_aggregate_kind::COLLECT
                 ..=group_aggregate_kind::ARRAY_AGG_DISTINCT_IGNORE_NULLS => {
                 Self::Collection(Box::new(CollectionState::new(kind, value_type)))
@@ -738,6 +744,7 @@ impl GroupAggState {
             GroupAggState::Mapped(_)
             | GroupAggState::Collection(_)
             | GroupAggState::Json(_)
+            | GroupAggState::Percentile(_)
             | GroupAggState::List(_)
             | GroupAggState::Ordered(_)
             | GroupAggState::Distinct { .. }
@@ -813,6 +820,7 @@ impl GroupAggState {
             GroupAggState::Mapped(_)
             | GroupAggState::Collection(_)
             | GroupAggState::Json(_)
+            | GroupAggState::Percentile(_)
             | GroupAggState::List(_)
             | GroupAggState::Ordered(_)
             | GroupAggState::Distinct { .. }
@@ -897,7 +905,7 @@ impl GroupAggState {
     fn emit(&self, result_type: &DataType) -> ScalarValue {
         match self {
             Self::Mapped(state) => state.emit(result_type),
-            Self::Json(_) => unreachable!("JSON output uses fallible materialization"),
+            Self::Json(_) | Self::Percentile(_) => unreachable!("fallible aggregate output"),
             Self::Collection(state) => state.emit(result_type),
             Self::List(state) => state.emit(),
             Self::Ordered(state) => state.emit(),
@@ -943,7 +951,7 @@ impl GroupAggState {
     fn import_multiset_entry(&mut self, value: ScalarValue, count: i64) {
         match self {
             Self::Mapped(state) => state.import_legacy(value, count),
-            Self::Collection(_) | Self::Json(_) | Self::List(_) => {
+            Self::Collection(_) | Self::Json(_) | Self::List(_) | Self::Percentile(_) => {
                 unreachable!("string aggregate has no element side table")
             }
             Self::Ordered(state) => state.restore_entry(value, count),
@@ -1000,6 +1008,7 @@ impl GroupAggState {
             GroupAggState::Mapped(mapped) => mapped.arm_journal(),
             GroupAggState::Collection(_)
             | GroupAggState::Json(_)
+            | GroupAggState::Percentile(_)
             | GroupAggState::List(_)
             | GroupAggState::Ordered(_)
             | GroupAggState::Running { .. } => {}
@@ -1019,6 +1028,7 @@ impl GroupAggState {
             GroupAggState::Mapped(_)
             | GroupAggState::Collection(_)
             | GroupAggState::Json(_)
+            | GroupAggState::Percentile(_)
             | GroupAggState::List(_)
             | GroupAggState::Ordered(_)
             | GroupAggState::Running { .. } => {
@@ -1054,6 +1064,7 @@ impl GroupAggState {
             GroupAggState::Mapped(mapped) => mapped.drain_changes(element_type),
             GroupAggState::Collection(_)
             | GroupAggState::Json(_)
+            | GroupAggState::Percentile(_)
             | GroupAggState::List(_)
             | GroupAggState::Ordered(_)
             | GroupAggState::Running { .. } => {
@@ -1463,6 +1474,7 @@ impl crate::state::RocksStateCodec for GroupStateCodec {
                 }
                 GroupAggState::Collection(collection) => collection.restore(scalar)?,
                 GroupAggState::Json(json) => json.restore(scalar)?,
+                GroupAggState::Percentile(state) => state.restore(scalar)?,
                 GroupAggState::List(list) => list.restore(scalar)?,
                 GroupAggState::Ordered(ordered) => ordered.restore_value(scalar, count(2 + 2 * i)),
                 GroupAggState::Running { agg, non_null } => {
@@ -1527,6 +1539,7 @@ pub(crate) fn group_state_types(kinds: &[i64], value_types: &[DataType]) -> Vec<
             if is_collection(kind)
                 || is_list_agg(kind)
                 || is_json_agg(kind)
+                || is_percentile(kind)
                 || matches!(
                     kind,
                     group_aggregate_kind::MIN_MAPPED_PARTIAL
@@ -1552,6 +1565,7 @@ impl GroupAggState {
             Self::Mapped(mapped) => mapped.header(),
             Self::Collection(state) => state.snapshot(),
             Self::Json(state) => state.snapshot(),
+            Self::Percentile(state) => state.snapshot(),
             Self::List(state) => state.snapshot(),
             Self::Ordered(state) => state.snapshot_value(),
             Self::Running { agg, .. } | Self::DistinctRunning { agg, .. } => agg.emit(),
@@ -1568,7 +1582,7 @@ impl GroupAggState {
     fn persisted_count(&self) -> i64 {
         match self {
             Self::Mapped(_) => 0,
-            Self::Collection(_) | Self::Json(_) | Self::List(_) => 0,
+            Self::Collection(_) | Self::Json(_) | Self::List(_) | Self::Percentile(_) => 0,
             Self::Ordered(state) => state.count(),
             Self::Running { non_null, .. } => *non_null,
             Self::DistinctRunning { live, .. } => *live,
@@ -1819,6 +1833,7 @@ pub(crate) fn group_agg_state_bytes(state: &GroupAggState) -> usize {
     let inner = match state {
         GroupAggState::Collection(collection) => collection.bytes(),
         GroupAggState::Json(json) => json.bytes(),
+        GroupAggState::Percentile(state) => state.bytes(),
         GroupAggState::List(list) => list.bytes() - std::mem::size_of::<ListAggState>(),
         GroupAggState::Ordered(ordered) => {
             ordered.bytes() - std::mem::size_of::<OrderedValueState>()
@@ -1925,6 +1940,7 @@ fn output_of(
         .zip(result_types)
         .map(|(agg, rt)| match agg {
             GroupAggState::Json(json) => json.emit(),
+            GroupAggState::Percentile(state) => state.emit(matches!(rt, DataType::List(_))),
             other => Ok(other.emit(rt)),
         })
         .collect()
@@ -1967,6 +1983,8 @@ impl GroupAggregator {
             .map(|(&kind, vt)| {
                 if is_collection(kind) {
                     collection_agg::result_type(kind, vt)
+                } else if is_percentile(kind) {
+                    percentile::result_type(kind == group_aggregate_kind::PERCENTILE_ARRAY)
                 } else if kind == group_aggregate_kind::SINGLE_VALUE_COUNT {
                     DataType::Int32
                 } else if is_list_agg(kind) || is_json_agg(kind) {
@@ -2495,6 +2513,23 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
                 })
             })
             .collect();
+        let percentiles = self.kinds.iter().any(|&kind| is_percentile(kind)).then(|| {
+            self.kinds
+                .iter()
+                .enumerate()
+                .map(|(i, &kind)| {
+                    is_percentile(kind).then(|| percentile::Arguments {
+                        value_type: batch.column(self.value_columns[i] as usize).data_type(),
+                        fractions: batch.column(self.count_columns[i] as usize),
+                        frequency: self
+                            .count_columns
+                            .get(num_agg + i)
+                            .filter(|&&column| column >= 0)
+                            .map(|&column| batch.column(column as usize)),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
         // Keys are encoded on the fly into the encoder's reused buffer: state probes borrow the
         // bytes, and a key is copied into an owned `ByteKey` only when it first enters the map.
         let mut key_encoder =
@@ -2691,7 +2726,8 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
                 (self.count_columns[i] >= 0
                     && self.kinds[i] != group_aggregate_kind::SINGLE_VALUE
                     && !is_list_agg(self.kinds[i])
-                    && !is_json_agg(self.kinds[i]))
+                    && !is_json_agg(self.kinds[i])
+                    && !is_percentile(self.kinds[i]))
                 .then(|| {
                     batch
                         .column(self.count_columns[i] as usize)
@@ -3264,6 +3300,21 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
                                 state.last_write_ms,
                             );
                         }
+                        continue;
+                    }
+                    if let GroupAggState::Percentile(state) = &mut state.aggs[i] {
+                        let arguments = percentiles
+                            .as_ref()
+                            .and_then(|slots| slots[i].as_ref())
+                            .expect("PERCENTILE argument columns");
+                        if state.needs_percentages(retract) {
+                            state.set_percentages(arguments.percentages(row)?)?;
+                        }
+                        let value = value_columns[i]
+                            .as_ref()
+                            .and_then(|column| column.at(row))
+                            .map(|value| percentile::to_double(value, arguments.value_type));
+                        result_changed[i] = state.update(value, arguments.frequency(row), retract);
                         continue;
                     }
                     if let GroupAggState::Collection(collection) = &mut state.aggs[i] {
@@ -4173,6 +4224,10 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
                         state_columns[i].push(json.snapshot());
                         non_null_columns[i].push(0);
                     }
+                    GroupAggState::Percentile(state) => {
+                        state_columns[i].push(state.snapshot());
+                        non_null_columns[i].push(0);
+                    }
                     GroupAggState::List(list) => {
                         state_columns[i].push(list.snapshot());
                         non_null_columns[i].push(0);
@@ -4578,6 +4633,14 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
                                 .expect("collection snapshot column"),
                         )
                         .expect("collection snapshot state");
+                }
+                if let GroupAggState::Percentile(percentile) = &mut state.aggs[i] {
+                    percentile
+                        .restore(
+                            ScalarValue::try_from_array(main.column(2 + 2 * i), row)
+                                .expect("PERCENTILE snapshot column"),
+                        )
+                        .expect("PERCENTILE snapshot state");
                 }
                 if let GroupAggState::Json(json) = &mut state.aggs[i] {
                     json.restore(
@@ -6252,6 +6315,9 @@ pub extern "system" fn Java_tech_streamfusion_Native_configureLocalGroupAggregat
 
 fn throw_group_update_error(env: &mut JNIEnv, error: DataFusionError) {
     if let DataFusionError::External(error) = &error {
+        if let Some(error) = error.downcast_ref::<crate::bridge::FlinkException>() {
+            std::panic::resume_unwind(Box::new(error.clone()));
+        }
         if let Some(error) = error.downcast_ref::<JsonAggregateError>() {
             if let Ok(message) = env.new_string(error.to_string()) {
                 let _ = env.call_static_method(

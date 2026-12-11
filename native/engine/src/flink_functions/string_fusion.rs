@@ -65,14 +65,82 @@ pub(crate) fn represented_edit(operation: i64, count: usize) -> ScalarUDF {
 
 pub(crate) fn represented_comparison(operation: i64) -> ScalarUDF {
     ScalarUDF::new_from_impl(RepresentedComparison {
-        negate: operation == scalar_op::NOT_EQUAL,
+        operation: operation & 0xff,
+        decoded_inputs: [(operation & 0x100) != 0, (operation & 0x200) != 0],
         signature: Signature::any(4, Volatility::Immutable),
     })
 }
 
+pub(crate) fn padding_source_equality(negate: bool) -> ScalarUDF {
+    ScalarUDF::new_from_impl(PaddingSourceEquality {
+        negate,
+        signature: Signature::any(6, Volatility::Immutable),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PaddingSourceEquality {
+    negate: bool,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for PaddingSourceEquality {
+    fn name(&self) -> &str {
+        "flink_padding_source_equality"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let invalid = || exec_datafusion_err!("Invalid padding comparison operands");
+        let source = Strings::new(&args.args[0], args.args.get(3)).ok_or_else(invalid)?;
+        let width = Integers::new(&args.args[1]).ok_or_else(invalid)?;
+        let pattern = Strings::new(&args.args[2], args.args.get(5)).ok_or_else(invalid)?;
+        let mut result = BooleanBuilder::with_capacity(args.number_rows);
+        let mut decoded = String::new();
+        for row in 0..args.number_rows {
+            let matches = width
+                .value(row)
+                .filter(|&width| width >= 0)
+                .and_then(|width| {
+                    let pattern = pattern.comparison_value(row)?;
+                    if pattern
+                        .utf16
+                        .map_or_else(|| pattern.text.as_bytes().is_empty(), |s| s.is_empty())
+                    {
+                        return None;
+                    }
+                    let source_value = source.comparison_value(row)?;
+                    let length = width as usize;
+                    if let Some(units) = source_value.utf16 {
+                        return Some(units.len() == length);
+                    }
+                    if let TextValue::Utf8(value) = source_value.text {
+                        if length < value.len().div_ceil(3) || length > value.len() {
+                            return Some(false);
+                        }
+                    }
+                    let source = text_as_java(source_value.text, &mut decoded);
+                    // Padding returns exactly this many Java UTF-16 units. Equal lengths
+                    // leave the original units intact, including isolated surrogates.
+                    Some(Span::Utf8(source).len() == length)
+                });
+            result.append_option(matches.map(|equal| equal ^ self.negate));
+        }
+        Ok(ColumnarValue::Array(Arc::new(result.finish())))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct RepresentedComparison {
-    negate: bool,
+    operation: i64,
+    decoded_inputs: [bool; 2],
     signature: Signature,
 }
 
@@ -94,11 +162,25 @@ impl ScalarUDFImpl for RepresentedComparison {
         let left = Strings::new(&args.args[0], args.args.get(2)).ok_or_else(invalid)?;
         let right = Strings::new(&args.args[1], args.args.get(3)).ok_or_else(invalid)?;
         let mut result = BooleanBuilder::with_capacity(args.number_rows);
+        let mut decoded = [String::new(), String::new()];
         for row in 0..args.number_rows {
             result.append_option(
                 left.comparison_value(row)
                     .zip(right.comparison_value(row))
-                    .map(|(left, right)| left.equal(right) ^ self.negate),
+                    .map(|(mut left, mut right)| {
+                        left.warm |= self.decoded_inputs[0];
+                        right.warm |= self.decoded_inputs[1];
+                        let order = left.compare(right, &mut decoded);
+                        match self.operation {
+                            scalar_op::EQUAL => order.is_eq(),
+                            scalar_op::NOT_EQUAL => order.is_ne(),
+                            scalar_op::LESS_THAN => order.is_lt(),
+                            scalar_op::LESS_OR_EQUAL => order.is_le(),
+                            scalar_op::GREATER_THAN => order.is_gt(),
+                            scalar_op::GREATER_OR_EQUAL => order.is_ge(),
+                            _ => unreachable!("verified STRING comparison"),
+                        }
+                    }),
             );
         }
         Ok(ColumnarValue::Array(Arc::new(result.finish())))
@@ -112,17 +194,34 @@ struct ComparisonValue<'a> {
 }
 
 impl ComparisonValue<'_> {
-    fn equal(self, other: Self) -> bool {
+    fn compare(self, other: Self, decoded: &mut [String; 2]) -> std::cmp::Ordering {
         if !self.warm || !other.warm {
-            return self.text.as_bytes() == other.text.as_bytes();
+            return self.text.as_bytes().cmp(other.text.as_bytes());
         }
+        let [left_decoded, right_decoded] = decoded;
         match (self.utf16, other.utf16) {
-            (Some(left), Some(right)) => left == right,
-            (Some(left), None) => matches!(other.text, TextValue::Utf8(right)
-                if left.iter().copied().eq(right.encode_utf16())),
-            (None, Some(right)) => matches!(self.text, TextValue::Utf8(left)
-                if left.encode_utf16().eq(right.iter().copied())),
-            (None, None) => self.text.as_bytes() == other.text.as_bytes(),
+            (Some(left), Some(right)) => left.cmp(right),
+            (Some(left), None) => left
+                .iter()
+                .copied()
+                .cmp(text_as_java(other.text, right_decoded).encode_utf16()),
+            (None, Some(right)) => text_as_java(self.text, left_decoded)
+                .encode_utf16()
+                .cmp(right.iter().copied()),
+            (None, None) => text_as_java(self.text, left_decoded)
+                .encode_utf16()
+                .cmp(text_as_java(other.text, right_decoded).encode_utf16()),
+        }
+    }
+}
+
+fn text_as_java<'a>(value: TextValue<'a>, scratch: &'a mut String) -> &'a str {
+    match value {
+        TextValue::Utf8(value) => value,
+        TextValue::Malformed(bytes) => {
+            scratch.clear();
+            super::scalar::append_java_utf8(bytes, scratch);
+            scratch
         }
     }
 }
@@ -375,12 +474,12 @@ fn represented_replace(
         let source = source.borrow_units(source_units);
         let old = old.borrow_units(old_units);
         let replacement = replacement.borrow_units(replacement_units);
+        if old == replacement || source.len() < old.len() {
+            result.append(Some(source))?;
+            continue;
+        }
         text.clear();
         if old.is_empty() {
-            if replacement.is_empty() {
-                result.append(Some(source))?;
-                continue;
-            }
             for &unit in source {
                 super::check_string_capacity(text.len(), replacement.len() + 1)?;
                 text.extend_from_slice(replacement);
@@ -389,26 +488,52 @@ fn represented_replace(
             super::check_string_capacity(text.len(), replacement.len())?;
             text.extend_from_slice(replacement);
         } else {
-            let mut rest = source;
-            while let Some(position) = rest
-                .windows(old.len())
-                .position(|candidate| candidate == old)
-            {
-                super::check_string_capacity(text.len(), position + replacement.len())?;
-                text.extend_from_slice(&rest[..position]);
-                text.extend_from_slice(replacement);
-                rest = &rest[position + old.len()..];
-            }
-            if rest.len() == source.len() {
+            if !replace_utf16(source, old, replacement, &mut text)? {
                 result.append(Some(source))?;
                 continue;
             }
-            super::check_string_capacity(text.len(), rest.len())?;
-            text.extend_from_slice(rest);
         }
         result.append(Some(&text))?;
     }
     result.finish()
+}
+
+fn utf16_bytes(units: &[u16]) -> &[u8] {
+    // SAFETY: u8 has no alignment or validity constraints. The original slice
+    // bounds all reads, and both the source and needle use the host byte order.
+    unsafe { std::slice::from_raw_parts(units.as_ptr().cast(), std::mem::size_of_val(units)) }
+}
+
+fn replace_utf16(
+    source: &[u16],
+    old: &[u16],
+    replacement: &[u16],
+    text: &mut Vec<u16>,
+) -> Result<bool> {
+    let bytes = utf16_bytes(source);
+    let needle = memchr::memmem::Finder::new(utf16_bytes(old));
+    let mut read = 0;
+    let mut start = 0;
+    while let Some(position) = needle.find(&bytes[start..]) {
+        let position = start + position;
+        // An odd offset crosses UTF-16 code units, even if the two byte sequences agree.
+        if position % 2 != 0 {
+            start = position + 1;
+            continue;
+        }
+        let position = position / 2;
+        super::check_string_capacity(text.len(), position - read + replacement.len())?;
+        text.extend_from_slice(&source[read..position]);
+        text.extend_from_slice(replacement);
+        read = position + old.len();
+        start = read * 2;
+    }
+    if read == 0 {
+        return Ok(false);
+    }
+    super::check_string_capacity(text.len(), source.len() - read)?;
+    text.extend_from_slice(&source[read..]);
+    Ok(true)
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +555,16 @@ mod tests {
     }
     fn number(value: i64) -> ColumnarValue {
         ColumnarValue::Scalar(ScalarValue::Int64(Some(value)))
+    }
+
+    #[test]
+    fn replacement_skips_matches_that_cross_code_unit_boundaries() {
+        let ascii = u16::from_ne_bytes([b'a', 0]);
+        let crossing = [u16::from_ne_bytes([0, b'a']), u16::from_ne_bytes([0, 0])];
+        let source = [crossing[0], crossing[1], ascii, ascii];
+        let mut output = Vec::new();
+        assert!(replace_utf16(&source, &[ascii], &[0xd800], &mut output).unwrap());
+        assert_eq!(output, &[crossing[0], crossing[1], 0xd800, 0xd800]);
     }
 
     #[test]

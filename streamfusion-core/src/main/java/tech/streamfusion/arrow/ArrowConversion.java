@@ -220,6 +220,15 @@ public final class ArrowConversion {
 
   private static Field toArrowField(
       String fieldName, LogicalType logicalType, boolean nested, boolean preserve) {
+    // The worker only has Flink's runtime types. VARIANT was added after Flink 1.18.
+    if (logicalType.getTypeRoot().name().equals("VARIANT")) {
+      return new Field(
+          fieldName,
+          new FieldType(logicalType.isNullable(), ArrowType.Struct.INSTANCE, null),
+          List.of(
+              Field.notNullable("value", ArrowType.Binary.INSTANCE),
+              Field.notNullable("metadata", ArrowType.Binary.INSTANCE)));
+    }
     if (nested
         && preserve
         && (logicalType instanceof VarCharType || logicalType instanceof CharType))
@@ -492,6 +501,16 @@ public final class ArrowConversion {
           carrier == null ? null : (TinyIntVector) carrier.getChild("array_copy_class"));
     } else if (vector instanceof StructVector) {
       StructVector structVector = (StructVector) vector;
+      if (fieldType.getTypeRoot().name().equals("VARIANT")) {
+        // Flink 2.2's ColumnarRowData reads a Variant from a row of value and metadata bytes.
+        return new ArrowRowColumnVector(
+            structVector,
+            new ColumnVector[] {
+              new ArrowVarBinaryColumnVector(structVector.getChild("value", VarBinaryVector.class)),
+              new ArrowVarBinaryColumnVector(
+                  structVector.getChild("metadata", VarBinaryVector.class))
+            });
+      }
       if (NestedRepresentation.isString(vector.getField()))
         return new NestedStringColumnVector(structVector);
       ColumnVector[] fieldColumns = new ColumnVector[LogicalTypeChecks.getFieldCount(fieldType)];

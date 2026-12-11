@@ -178,7 +178,7 @@ fn clear_row_transports(row: &StructArray) -> Vec<ArrayRef> {
         .collect()
 }
 
-fn represented_element(data_type: &DataType) -> bool {
+pub(crate) fn represented_element(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Struct(fields)
         if fields.len() == 2 && fields[0].name() == "value"
             && fields[1].metadata().get("streamfusion.array-element").is_some_and(|v| v == "1"))

@@ -62,6 +62,34 @@ call and layout derivation does not broaden the canonical whitelist or change pe
 
 ## Single-phase
 
+### PERCENTILE {#percentile}
+
+Flink 2.2's exact `PERCENTILE(value, percentage [, frequency])` runs in the immediate
+native group aggregate. Both scalar DOUBLE and ARRAY&lt;DOUBLE&gt; percentages are supported.
+The accumulator retains the first non-nullable percentage argument and a sorted map of
+observations with signed weights. It uses Flink's double conversion and interpolation
+order, including for DECIMAL inputs. NULL values and nonpositive or NULL frequencies
+contribute no observations.
+
+The native checkpoint codec carries the percentages and the signed weights for both
+memory and RocksDB. Mini-batch layouts and per-value TTL use Flink's grouped aggregation.
+The Flink 1.18 SQL catalog has no PERCENTILE aggregate.
+
+The release `GroupedValueBenchmark` ran `PERCENTILE(v, 0.5)` on 300,000
+nullable BIGINT inputs, 64 keys and a 2,048-value source domain in parallelism
+one. It timed submission, grouped state, both native transposes and blackhole
+completion on Flink 2.2.1, Temurin 17.0.17 and an Apple M4. After two warmups,
+three alternating trials measured 0.471 [0.461–0.484] seconds on stock Flink
+and 0.125 [0.125–0.127] seconds in the native group aggregate. The preceding
+implementation, which used Flink for the aggregate, took 0.484 [0.481–0.489]
+seconds alongside a 0.491 [0.485–0.501] second stock control.
+
+With `ARRAY[0.75, 0.25, 0.5]` and the same source settings, the native job took
+0.264 [0.262–0.266] seconds and the paired stock job took 0.455 [0.447–0.461].
+The preceding fallback took 0.554 [0.546–0.559] seconds alongside a 0.559
+[0.553–0.567] second stock control. Both native profiles verified that the
+group aggregate consumed input.
+
 Flink's internal `SUM0` admits nullable TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE and DECIMAL,
 including global aggregation and per-aggregate FILTER. This lets shared `COUNT(v)`,
 `AVG(v)` and `SUM(v)` reductions keep their native aggregate and outer Calc. SUM0 starts

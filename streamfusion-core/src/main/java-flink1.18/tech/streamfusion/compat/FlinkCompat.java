@@ -8,6 +8,14 @@ import org.apache.flink.table.planner.plan.logical.WindowSpec;
 
 /** Planner constructs selected at build time for the target Flink line. */
 public final class FlinkCompat {
+  public static int variantJsonOperation(org.apache.calcite.sql.SqlOperator operator) {
+    return -1;
+  }
+
+  public static boolean isBuiltinPercentile(org.apache.calcite.sql.SqlAggFunction function) {
+    return false;
+  }
+
   public static boolean supportsNotNullBinaryMapLeaves() {
     return false;
   }

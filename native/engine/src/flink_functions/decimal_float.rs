@@ -15,6 +15,16 @@ pub(crate) fn function(single_precision: bool) -> ScalarUDF {
     })
 }
 
+pub(crate) fn decimal_double(value: i128, precision: u8, scale: i8) -> f64 {
+    if precision <= 18 {
+        // Compact DecimalData divides its rounded long by an exact power of ten.
+        value as f64 / 10_u64.pow(scale as u32) as f64
+    } else {
+        // Non-compact DecimalData delegates to BigDecimal.doubleValue().
+        format!("{value}e-{scale}").parse().expect("valid decimal")
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DecimalFloat {
     single_precision: bool,
@@ -59,21 +69,8 @@ impl DecimalFloat {
         }
         self.output_type(input.data_type())?;
         let decimals = input.as_any().downcast_ref::<Decimal128Array>().unwrap();
-        let factor = 10_u64
-            .checked_pow(decimals.scale() as u32)
-            .map(|n| n as f64);
-        let double_value = |value: i128| {
-            if decimals.precision() <= 18 {
-                // Compact DecimalData divides its rounded long by an exact power of ten.
-                value as f64 / factor.unwrap()
-            } else {
-                // Non-compact DecimalData delegates to BigDecimal.doubleValue(). Parse the
-                // exact decimal into f64 before narrowing: direct f32 parsing can differ.
-                format!("{value}e-{}", decimals.scale())
-                    .parse::<f64>()
-                    .expect("valid decimal coefficient and scale")
-            }
-        };
+        let double_value =
+            |value: i128| decimal_double(value, decimals.precision(), decimals.scale());
         if self.single_precision {
             Ok(Arc::new(
                 decimals

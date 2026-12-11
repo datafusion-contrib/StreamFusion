@@ -603,17 +603,35 @@ released SIMD decoder; the last group and invalid-input diagnostics follow Flink
 
 Decoded STRING values may contain arbitrary bytes. Final scalar STRING projections therefore
 travel as Arrow Binary and are read as Flink StringData without UTF-8 normalization. Direct
-`CHAR_LENGTH`, `TO_BASE64`, casts to `BYTES`, and all six comparisons against another decode or
-a verified STRING literal consume the Binary result natively. Lexicographic byte comparison follows
-Flink's freshly decoded STRING representation. Terminal `UNION ALL` of verified branches can
+`CHAR_LENGTH`, `TO_BASE64`, null checks, binary casts, and all six comparisons against another decode,
+a verified STRING literal, or a runtime STRING column consume the Binary result natively. A
+freshly decoded value has no Java string cache, so Flink compares the encoded bytes even when
+the other value has a cache. Terminal `UNION ALL` of verified branches can
 forward the decoded bytes through the Arrow-to-RowData transpose to a row sink. A terminal
 single-phase `COUNT(*)` can also group those results by raw bytes. Other consumers
-use generated evaluation. Native columnar sinks, other relational boundaries and whole-Calc
+use generated evaluation. Unverified relational boundaries and whole-Calc
 complex outputs use fallback. A searched CASE over direct BOOLEAN conditions, integer literals
 and decoded lengths evaluates only the selected arm. Those conditions also admit verified
 failure-free Boolean expressions over integer inputs and literals, such as `n > 0`.
-Other conditional compositions use lazy generated evaluation. An all-filtered batch never invokes the decoder. These restrictions are tracked in
+Searched CASE also carries decoded bytes when its branches are decodes, verified character
+literals or NULL. It evaluates only the selected branch, including when a binary cast,
+null check, length, or re-encoding consumes the result.
+An all-filtered batch never invokes the decoder. Other conditional compositions use lazy
+generated evaluation. Remaining boundaries are tracked in
 [#498](https://github.com/datafusion-contrib/StreamFusion/issues/498).
+
+Direct decoded projections may also reach a verified write-only Paimon Parquet append sink.
+The writer uses STRING annotations and preserves the Flink bytes. Other columnar sinks still
+require a verified representation and writer contract.
+
+A release Flink 2.2.1 job measured
+`TO_BASE64(CASE WHEN chosen THEN FROM_BASE64(v) ELSE '?' END)` over one million
+rows with 16 decoded bytes per input. The row source, both native transposes and
+blackhole sink were timed on an Apple M4 with Temurin 17.0.17. After two warmups,
+three measured jobs took 0.300 [0.292–0.333] seconds on stock Flink,
+0.358 [0.357–0.383] seconds with the previous JVM expression in native Calc and
+0.207 [0.204–0.209] seconds with the native composition. The latter verified
+native Calc consumption and an empty JVM evaluator list.
 
 ### IS_DECIMAL, IS_DIGIT and IS_ALPHA {#is_decimal-is_digit-and-is_alpha}
 
@@ -1054,6 +1072,43 @@ rejected replacing the measured native fast paths wholesale. The [nested-boundar
 also measured slower row-fed execution (0.85× array serialization and 0.54× a nested result).
 The following function sections
 describe those retained fast paths and call out when the generated Calc extends them.
+
+### PARSE_JSON and TRY_PARSE_JSON {#parse_json}
+
+Streaming Calc on Flink 2.2 can return VARIANT from these two built-ins. Each Arrow
+value carries Flink's Parquet Variant value and metadata bytes. The parent validity
+bitmap distinguishes SQL NULL from the JSON value `null`. Runtime Boolean duplicate
+options choose duplicate-key rejection or the last value. A NULL duplicate option raises
+the released Boolean unboxing error. Numbers retain Flink's integer,
+decimal, and double selection. The parser reads the first JSON value, as Flink does.
+`PARSE_JSON` raises a table runtime error for malformed input. `TRY_PARSE_JSON`
+returns SQL NULL. Supported CASE projections evaluate only their selected branch.
+
+This representation exits through the row boundary. Native state, columnar sinks and
+unverified VARIANT consumers use host evaluation. Flink 2.2 provides both functions.
+
+Paired release measurements used Flink 2.2.1, JDK 17 and arm64 macOS. Each document
+contains four named arrays with an integer, Unicode text and a Boolean. Every seventh
+row is NULL. The benchmark starts with prepared Arrow and Flink RowData, times parsed
+value and metadata consumption inside each runtime, and alternates engines after five
+warmups. Times are median nanoseconds per row with the range across five timed trials.
+
+| Batch and Flink input | Flink | Native |
+| --- | ---: | ---: |
+| 1,024 rows, Java strings cached | 593 [590–597] | 559 [555–569] |
+| 1,024 rows, binary rows | 687 [684–699] | 558 [542–560] |
+| 16 rows, Java strings cached | 875 [708–1,208] | 604 [598–622] |
+
+The `variant_json` release example takes batch rows, fields, loops, warmups, trials
+and `cached` or `bytes`. Its Java classpath includes the Flink 2.2 benchmark classes
+with `-Pbench,benchmarks`.
+
+The separate 250,000-row `PARSE_JSON_VARIANT` job timed submission through
+blackhole completion, including both native transposes. After two warmups and
+three alternating measured trials, stock Flink took 0.322 [0.321–0.324] seconds
+and native Calc took 0.223 [0.221–0.229]. The preceding StreamFusion path ran the
+query through Flink in 0.332 [0.328–0.335] seconds, alongside a 0.336
+[0.331–0.336] second stock control on the same host.
 
 ### JSON_QUERY {#json_query}
 
@@ -1867,7 +1922,17 @@ can join surrogate halves before encoding. `CHAR_LENGTH` traverses the resulting
 bytes as Flink does. Verified padding and overlay projections can forward through a
 final `UNION ALL` into a row sink, where Flink serializes the UTF-16 result.
 Padding and overlay with ASCII literal text can compare against a runtime string.
-Their runtime width or position cannot create an isolated surrogate. A terminal
+Their runtime width or position cannot create an isolated surrogate. Direct padding, overlay,
+and replacement edits also compare with a runtime STRING column using its captured Java cache.
+Replacement after an edit supports empty, multi-unit, non-ASCII and runtime search and
+replacement values. The substring search checks UTF-16 unit boundaries before replacing and
+preserves isolated units through the final encoder.
+An input reused by the edit is compared in the decoded representation that Flink would see
+after executing the edit. Other runtime comparisons use the stored byte ordering when at least
+one value has no cache. If LPAD or RPAD compares for equality or inequality with its source,
+the kernel can compare the Java UTF-16 lengths without materializing the edited value.
+See the [release measurements](../optimizations/native-string-fusion.md#padding-source-comparison).
+A terminal
 single-phase `COUNT(*)` can group verified edits over runtime STRINGs because
 Flink's binary row key serializer observes their encoded bytes. Other stateful
 consumers of sensitive edits and native columnar sinks use the STRING representation
