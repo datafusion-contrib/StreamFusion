@@ -49,6 +49,10 @@ changelog tailing. ORC uses the same file lifecycle through its separate [ORC mo
 
 ## Sink
 
+Statement `OPTIONS` hints override declared table options before native matching and writer
+construction. The destination path, format settings and writer parallelism match the stock
+factory on both Flink lines; the shared resolver keeps the catalog table unchanged.
+
 The sink accepts **any filesystem Flink has a plugin for** (`file:`/`s3:`/`gs:`/`abfs:`/`hdfs:`/…).
 The native side only encodes Parquet bytes; Flink's own recoverable output streams do the I/O, so
 filesystem plugins, credentials, exactly-once commit, bucket assignment, file naming, and partition

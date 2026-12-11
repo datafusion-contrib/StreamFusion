@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.graph.StreamGraph;
 import org.apache.flink.streaming.api.graph.StreamNode;
@@ -51,6 +52,30 @@ class PaimonAppendRoutingPlanTest {
     assertEquals(expected, jobParallelisms(graph));
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "paimon.,*.*.*",
+    "paimon.,*.*.output_rows",
+    "paimon.,p.default.output_rows",
+    "table.dynamic.option.,*.*.*",
+    "table.dynamic.option.,*.*.output_rows",
+    "table.dynamic.option.,p.default.output_rows"
+  })
+  void jobOptionsOverrideHintsWithTheStockWriterTopology(String prefix, String selector) {
+    Map<String, String> options = Map.of(prefix + selector + ".sink.parallelism", "5");
+    String hint = "/*+ OPTIONS('sink.parallelism'='2') */";
+    StreamGraph stock = plan(false, 3, 3, true, 3, options, hint);
+    StreamGraph nativeGraph = plan(true, 3, 3, true, 3, options, hint);
+    boolean additional =
+        java.util.Arrays.stream(org.apache.paimon.flink.FlinkConnectorOptions.class.getFields())
+            .anyMatch(field -> field.getName().equals("TABLE_DYNAMIC_OPTION_PREFIX_ANT"));
+    int writers = prefix.equals("paimon.") || additional ? 5 : 2;
+    assertEquals(writers, writer(stock).getParallelism());
+    assertEquals(writers, writer(nativeGraph).getParallelism());
+    assertRouting(nativeGraph, 3, writers);
+    assertEquals(jobParallelisms(stock), jobParallelisms(nativeGraph));
+  }
+
   private static void assertRouting(StreamGraph nativeGraph, int upstreamParallelism, int writers) {
     StreamNode writer = writer(nativeGraph);
     assertEquals(writers, writer.getParallelism());
@@ -87,9 +112,28 @@ class PaimonAppendRoutingPlanTest {
       int configuredWriters,
       boolean partitioned,
       int environmentParallelism) {
+    return plan(
+        accelerated,
+        parallelism,
+        configuredWriters,
+        partitioned,
+        environmentParallelism,
+        Map.of(),
+        "");
+  }
+
+  private StreamGraph plan(
+      boolean accelerated,
+      int parallelism,
+      int configuredWriters,
+      boolean partitioned,
+      int environmentParallelism,
+      Map<String, String> options,
+      String hint) {
     var execution = StreamExecutionEnvironment.getExecutionEnvironment();
     execution.setParallelism(environmentParallelism);
     var table = StreamTableEnvironment.create(execution);
+    options.forEach((key, value) -> table.getConfig().getConfiguration().setString(key, value));
     var scan = accelerated ? NativePlanner.install(table) : null;
     table.executeSql(
         "CREATE CATALOG p WITH ('type'='paimon', 'warehouse'='"
@@ -114,7 +158,7 @@ class PaimonAppendRoutingPlanTest {
             + ")");
     table
         .createStatementSet()
-        .addInsertSql("INSERT INTO output_rows SELECT * FROM input_rows")
+        .addInsertSql("INSERT INTO output_rows " + hint + " SELECT * FROM input_rows")
         .attachAsDataStream();
     StreamGraph graph = execution.getStreamGraph();
     if (accelerated) {
