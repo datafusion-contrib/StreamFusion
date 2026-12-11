@@ -44,6 +44,12 @@
             <version>3.3.4</version>
             <scope>provided</scope>
         </dependency>
+        <dependency>
+            <groupId>tech.streamfusion</groupId>
+            <artifactId>streamfusion-test-utils${streamfusion.artifact.suffix}</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
     <build>
         <resources combine.self="override">
@@ -108,11 +114,6 @@
         <profile>
             <id>hudi-nexmark</id>
             <dependencies>
-                <dependency>
-                    <groupId>tech.streamfusion</groupId>
-                    <artifactId>streamfusion-test-utils${streamfusion.artifact.suffix}</artifactId>
-                    <version>${project.version}</version><scope>test</scope>
-                </dependency>
                 <dependency>
                     <groupId>tech.streamfusion</groupId>
                     <artifactId>streamfusion-core${streamfusion.artifact.suffix}</artifactId>

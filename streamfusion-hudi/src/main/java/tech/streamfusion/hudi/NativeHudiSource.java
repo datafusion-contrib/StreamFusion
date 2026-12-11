@@ -1,13 +1,16 @@
 package tech.streamfusion.hudi;
 
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
+import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.streaming.api.transformations.SourceTransformation;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.hudi.common.model.HoodieFileFormat;
@@ -22,6 +25,7 @@ import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
 import org.apache.hudi.table.HoodieTableSource;
 import tech.streamfusion.operator.ArrowBatch;
+import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 import tech.streamfusion.parquet.NativeParquet;
 
@@ -67,10 +71,40 @@ public final class NativeHudiSource
       return morSchema != null;
     }
 
+    public Transformation<ArrowBatch> readBatch(Transformation<RowData> input, int rows) {
+      if (!(input instanceof SourceTransformation)) return null;
+      var original = (SourceTransformation<?, ?, ?>) input;
+      if (!(original.getSource() instanceof HoodieSource)
+          || original.getBoundedness() != Boundedness.BOUNDED) return null;
+      var source = create(rows, original.getParallelism());
+      var result =
+          new SourceTransformation<>(
+              "NativeHudiBatchSource",
+              source,
+              WatermarkStrategy.noWatermarks(),
+              ArrowBatchTypeInformation.INSTANCE,
+              original.getParallelism(),
+              original.isParallelismConfigured());
+      if (original.getMaxParallelism() > 0) result.setMaxParallelism(original.getMaxParallelism());
+      result.setDescription(original.getDescription());
+      result.setUid(original.getUid());
+      if (original.getUserProvidedNodeHash() != null)
+        result.setUidHash(original.getUserProvidedNodeHash());
+      result.setResources(original.getMinResources(), original.getPreferredResources());
+      result.setChainingStrategy(original.getChainingStrategy());
+      original.getSlotSharingGroup().ifPresent(result::setSlotSharingGroup);
+      return result;
+    }
+
     public NativeHudiSource create(int batchRows, int parallelism) {
       var copy = (HoodieTableSource) table.copy();
       OptionsInference.setupSourceTasks(copy.getConf(), parallelism);
       try {
+        // Hudi 1.2.1 captures a non-serializable bucket predicate for primary-key equality.
+        // The SQL filter is still evaluated above the scan.
+        var bucketPruner = HoodieTableSource.class.getDeclaredField("dataBucketFunc");
+        bucketPruner.setAccessible(true);
+        bucketPruner.set(copy, org.apache.hudi.common.util.Option.empty());
         var factory = HoodieTableSource.class.getDeclaredMethod("createHoodieSource");
         factory.setAccessible(true);
         @SuppressWarnings("unchecked")

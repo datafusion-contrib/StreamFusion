@@ -1,0 +1,412 @@
+// Licensed under the Apache License, Version 2.0.
+
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::{Arc, OnceLock};
+
+use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, Int64Builder, StructArray};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::ffi::{from_ffi, to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow::record_batch::RecordBatch;
+use futures::{stream::BoxStream, StreamExt};
+use hudi_core::file_group::reader::FileGroupReader;
+use hudi_core::table::ReadOptions;
+use hudi_core::write::{AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder};
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jlong, jstring};
+use jni::JNIEnv;
+use serde::Deserialize;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
+
+fn runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(tokio::runtime::Runtime::new)
+        .as_ref()
+        .map_err(|error| error.to_string().into())
+}
+
+fn invoke<T: Default>(mut env: JNIEnv, f: impl FnOnce(&mut JNIEnv) -> Result<T>) -> T {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut env)));
+    let message = match result {
+        Ok(Ok(value)) => return value,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "hudi-rs native operation panicked".to_owned(),
+    };
+    let _ = env.throw_new("java/io/IOException", message);
+    T::default()
+}
+
+fn request<T: serde::de::DeserializeOwned>(env: &mut JNIEnv, json: JString) -> Result<T> {
+    let json: String = env.get_string(&json)?.into();
+    Ok(serde_json::from_str(&json)?)
+}
+
+fn schema(address: jlong) -> Result<Arc<Schema>> {
+    Ok(Arc::new(Schema::try_from(unsafe {
+        &*(address as *const FFI_ArrowSchema)
+    })?))
+}
+
+fn batch(array: jlong, schema: jlong) -> Result<RecordBatch> {
+    let array = unsafe { FFI_ArrowArray::from_raw(array as *mut FFI_ArrowArray) };
+    let schema = unsafe { &*(schema as *const FFI_ArrowSchema) };
+    let data = unsafe { from_ffi(array, schema) }?;
+    let batch: RecordBatch = StructArray::from(data).into();
+    let schema = write_schema(batch.schema());
+    if batch.schema().as_ref() == schema.as_ref() {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(array, field)| write_column(array, field.data_type()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+fn write_schema(schema: Arc<Schema>) -> Arc<Schema> {
+    if !schema
+        .fields()
+        .iter()
+        .any(|field| field.metadata().contains_key("streamfusion:timestamp_unit"))
+    {
+        return schema;
+    }
+    Arc::new(Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if let Some(unit) = field.metadata().get("streamfusion:timestamp_unit") {
+                    let unit = if unit == "millis" {
+                        TimeUnit::Millisecond
+                    } else {
+                        TimeUnit::Microsecond
+                    };
+                    let DataType::Struct(children) = field.data_type() else {
+                        return field.clone();
+                    };
+                    let timezone = children[0]
+                        .metadata()
+                        .get("streamfusion.timestamp.timezone")
+                        .map(|value| Arc::from(value.as_str()));
+                    Arc::new(Field::new(
+                        field.name(),
+                        DataType::Timestamp(unit, timezone),
+                        field.is_nullable(),
+                    ))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn write_column(array: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    if array.data_type() == target {
+        return Ok(array.clone());
+    }
+    let input = array
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or("StreamFusion timestamp must be a component array")?;
+    let millis = input
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("StreamFusion timestamp millis must be Int64")?;
+    let nanos = input
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("StreamFusion timestamp remainder must be Int32")?;
+    let DataType::Timestamp(unit, _) = target else {
+        return Err("expected an Arrow timestamp".into());
+    };
+    let mut values = Int64Builder::with_capacity(array.len());
+    for row in 0..array.len() {
+        if array.is_null(row) {
+            values.append_null();
+        } else if *unit == TimeUnit::Millisecond {
+            values.append_value(millis.value(row));
+        } else {
+            let micros =
+                i128::from(millis.value(row)) * 1_000 + i128::from(nanos.value(row)) / 1_000;
+            values.append_value(i64::try_from(micros)?);
+        }
+    }
+    Ok(arrow::compute::cast(&values.finish(), target)?)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteRequest {
+    base_uri: String,
+    options: HashMap<String, String>,
+    instant: String,
+    partition: String,
+    file_id: String,
+    token: String,
+    task: u32,
+    base_file: Option<String>,
+    logs: Vec<String>,
+    mode: String,
+    version: i32,
+    precombine: bool,
+}
+
+impl WriteRequest {
+    fn configure<H>(
+        &self,
+        builder: WriteHandleBuilder<H>,
+        schema: Arc<Schema>,
+    ) -> WriteHandleBuilder<H> {
+        builder
+            .with_resolved_options(self.options.iter())
+            .with_data_schema(schema)
+            .with_instant_time(&self.instant)
+            .with_partition_path(&self.partition)
+            .with_file_id(&self.file_id)
+            .with_write_token(&self.token)
+            .with_task_partition_id(self.task)
+    }
+}
+
+enum Writer {
+    Create(CreateHandle),
+    Merge(MergeHandle),
+    Append(AppendHandle),
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_openWriter(
+    env: JNIEnv,
+    _: JClass,
+    description: JString,
+    data_schema: jlong,
+) -> jlong {
+    invoke(env, |env| {
+        let request: WriteRequest = request(env, description)?;
+        let schema = write_schema(schema(data_schema)?);
+        let logs: Vec<&str> = request.logs.iter().map(String::as_str).collect();
+        let writer = match request.mode.as_str() {
+            "create" => Writer::Create(
+                request
+                    .configure(CreateHandle::builder(&request.base_uri), schema)
+                    .build()?,
+            ),
+            "merge-empty" => Writer::Merge(
+                request
+                    .configure(MergeHandle::builder(&request.base_uri), schema)
+                    .with_empty_file_group()
+                    .build()?,
+            ),
+            "merge" => Writer::Merge(
+                request
+                    .configure(MergeHandle::builder(&request.base_uri), schema)
+                    .with_file_slice(request.base_file.as_deref(), &logs)
+                    .build()?,
+            ),
+            "append" => Writer::Append(
+                request
+                    .configure(AppendHandle::builder(&request.base_uri), schema)
+                    .with_file_slice(request.base_file.as_deref(), &logs)
+                    .with_log_version(request.version)
+                    .with_precombine(request.precombine)
+                    .build()?,
+            ),
+            mode => return Err(format!("unknown Hudi writer mode {mode}").into()),
+        };
+        Ok(Box::into_raw(Box::new(writer)) as jlong)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_writerPath(
+    env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) -> jstring {
+    invoke(env, |env| {
+        let writer = unsafe { &*(handle as *const Writer) };
+        let path = match writer {
+            Writer::Create(handle) => handle.path(),
+            Writer::Merge(handle) => handle.path(),
+            Writer::Append(handle) => handle.path(),
+        };
+        Ok(env.new_string(path)?.into_raw())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_writerWrite(
+    env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    input: jlong,
+    input_schema: jlong,
+) {
+    invoke(env, |_| {
+        let batch = batch(input, input_schema)?;
+        let writer = unsafe { &mut *(handle as *mut Writer) };
+        runtime()?.block_on(async {
+            match writer {
+                Writer::Create(writer) => writer.write(&batch).await,
+                Writer::Merge(writer) => writer.write(&batch).await,
+                Writer::Append(writer) => writer.write(&batch).await,
+            }
+        })?;
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_finishWriter(
+    env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) -> jstring {
+    invoke(env, |env| {
+        let writer = unsafe { Box::from_raw(handle as *mut Writer) };
+        let status = runtime()?.block_on(async {
+            match *writer {
+                Writer::Create(writer) => writer.close().await.map(Some),
+                Writer::Merge(writer) => writer.close().await,
+                Writer::Append(writer) => writer.close().await.map(Some),
+            }
+        })?;
+        match status {
+            Some(status) => Ok(env
+                .new_string(serde_json::to_string(status.stat())?)?
+                .into_raw()),
+            None => Ok(ptr::null_mut()),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_abortWriter(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) {
+    unsafe { drop(Box::from_raw(handle as *mut Writer)) };
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadRequest {
+    base_uri: String,
+    options: HashMap<String, String>,
+    base_file: String,
+    logs: Vec<String>,
+    instants: Option<Vec<String>>,
+    projection: Vec<String>,
+    rows: usize,
+    read_optimized: bool,
+}
+
+struct Reader {
+    stream: BoxStream<'static, hudi_core::error::Result<RecordBatch>>,
+    pending: Option<RecordBatch>,
+    rows: usize,
+}
+
+impl Reader {
+    fn next(&mut self) -> Result<Option<RecordBatch>> {
+        let batch = match self.pending.take() {
+            Some(batch) => batch,
+            None => match runtime()?.block_on(self.stream.next()) {
+                Some(batch) => batch?,
+                None => return Ok(None),
+            },
+        };
+        if batch.num_rows() <= self.rows {
+            return Ok(Some(batch));
+        }
+        self.pending = Some(batch.slice(self.rows, batch.num_rows() - self.rows));
+        Ok(Some(batch.slice(0, self.rows)))
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_openReader(
+    env: JNIEnv,
+    _: JClass,
+    description: JString,
+    data_schema: jlong,
+) -> jlong {
+    invoke(env, |env| {
+        let request: ReadRequest = request(env, description)?;
+        let mut reader = FileGroupReader::builder(request.base_uri)
+            .with_resolved_options(request.options)
+            .with_data_schema(schema(data_schema)?)
+            .build()?;
+        if let Some(instants) = request.instants {
+            reader = reader.with_incremental_instant_times(instants)?;
+        }
+        let options = ReadOptions::new()
+            .with_projection(request.projection)
+            .with_batch_size(request.rows)?
+            .with_hudi_option(
+                "hoodie.read.use.read_optimized.mode",
+                request.read_optimized.to_string(),
+            );
+        let stream = runtime()?.block_on(reader.read_file_slice_from_paths_stream(
+            &request.base_file,
+            request.logs,
+            &options,
+        ))?;
+        Ok(Box::into_raw(Box::new(Reader {
+            stream,
+            pending: None,
+            rows: request.rows,
+        })) as jlong)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_readNext(
+    env: JNIEnv,
+    _: JClass,
+    reader: jlong,
+    array: jlong,
+    schema: jlong,
+) -> jboolean {
+    invoke(env, |_| {
+        let reader = unsafe { &mut *(reader as *mut Reader) };
+        let Some(batch) = reader.next()? else {
+            return Ok(0);
+        };
+        let (ffi_array, ffi_schema) = to_ffi(&StructArray::from(batch).to_data())?;
+        unsafe {
+            ptr::write(array as *mut FFI_ArrowArray, ffi_array);
+            ptr::write(schema as *mut FFI_ArrowSchema, ffi_schema);
+        }
+        Ok(1)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_closeReader(
+    _: JNIEnv,
+    _: JClass,
+    reader: jlong,
+) {
+    unsafe { drop(Box::from_raw(reader as *mut Reader)) };
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_nativeBuildVersion(
+    env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    invoke(env, |env| {
+        Ok(env.new_string(env!("CARGO_PKG_VERSION"))?.into_raw())
+    })
+}

@@ -4,17 +4,22 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ConfigurationUtils;
 import org.apache.flink.configuration.CoreOptions;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.hudi.common.table.log.InstantRange;
+import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.source.reader.BatchRecords;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.util.HoodieSchemaConverter;
 import org.apache.hudi.util.StreamerUtil;
 import tech.streamfusion.operator.ArrowBatch;
 
@@ -27,6 +32,7 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
   private final String morSchema;
   private final Configuration task;
   private transient HudiParquetReader reader;
+  private transient HudiRs.Reader nativeReader;
   private transient HudiMorFileGroup merged;
   private transient tech.streamfusion.planner.HudiCommitFilter filter;
   private long skip;
@@ -55,6 +61,7 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
     closeCurrentSplit();
     try {
       skip = split.getConsumed();
+      if (openNative(split)) return;
       if (morSchema != null) {
         merged =
             new HudiMorFileGroup(
@@ -97,12 +104,57 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
     }
   }
 
+  private boolean openNative(HoodieSourceSplit split) throws IOException {
+    String base = conf.get(FlinkOptions.PATH);
+    boolean streaming = conf.get(FlinkOptions.READ_AS_STREAMING);
+    var range = split.getInstantRange();
+    if (base == null
+        || morSchema != null && streaming
+        || range.isPresent() && !(range.get() instanceof InstantRange.ExactMatchRange)
+        || !HudiRs.supportsStorage(base)
+        || !HudiRs.supportsArrowTypes(output)) return false;
+    var meta = StreamerUtil.metaClientForReader(conf, HadoopConfigurations.getHadoopConf(conf));
+    base = meta.getBasePath().toString();
+    final String root = base;
+    var options = HudiRs.options(meta.getTableConfig());
+    if (split.getLatestCommit() != null && !split.getLatestCommit().isEmpty()) {
+      options.put("hoodie.read.end.timestamp", split.getLatestCommit());
+    }
+    var request =
+        new java.util.HashMap<String, Object>(
+            Map.of(
+                "baseUri", meta.getBasePath().toUri().toASCIIString(),
+                "options", options,
+                "baseFile", split.getBasePath().map(path -> HudiRs.relative(root, path)).orElse(""),
+                "logs",
+                    split.getLogPaths().orElse(java.util.Collections.emptyList()).stream()
+                        .map(path -> HudiRs.relative(root, path))
+                        .collect(Collectors.toList()),
+                "projection", output.getFieldNames(),
+                "rows", rows,
+                "readOptimized",
+                    FlinkOptions.QUERY_TYPE_READ_OPTIMIZED.equals(
+                        conf.get(FlinkOptions.QUERY_TYPE))));
+    range.ifPresent(
+        value -> request.put("instants", ((InstantRange.ExactMatchRange) value).getInstants()));
+    var physical =
+        morSchema == null
+            ? output
+            : HoodieSchemaConverter.convertToRowType(
+                org.apache.hudi.common.schema.HoodieSchema.parse(morSchema));
+    nativeReader = new HudiRs.Reader(request, HudiTypes.encoderSchema(physical));
+    return true;
+  }
+
   @Override
   public BatchRecords<ArrowBatch> readBatch(
       HoodieSourceSplit split, int batchSize, BooleanSupplier wakeup) {
     try {
       while (!wakeup.getAsBoolean()) {
-        VectorSchemaRoot root = merged == null ? reader.next() : merged.next();
+        VectorSchemaRoot root =
+            nativeReader != null
+                ? nativeReader.next()
+                : merged != null ? merged.next() : reader.next();
         if (root == null) {
           if (skip != 0)
             throw new IOException("Invalid restored Hudi row offset " + split.getConsumed());
@@ -137,12 +189,13 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
   @Override
   public void closeCurrentSplit() {
     try {
-      org.apache.flink.util.IOUtils.closeAll(reader, merged);
+      org.apache.flink.util.IOUtils.closeAll(reader, merged, nativeReader);
     } catch (Exception failure) {
       throw new org.apache.hudi.exception.HoodieException(
           "Cannot close Hudi split reader", failure);
     } finally {
       reader = null;
+      nativeReader = null;
       merged = null;
       if (filter != null) {
         filter.close();

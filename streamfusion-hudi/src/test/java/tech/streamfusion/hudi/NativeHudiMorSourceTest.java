@@ -885,7 +885,8 @@ class NativeHudiMorSourceTest {
         config.setString("streamfusion.operator.hudiSource.enabled", Boolean.toString(engine == 2));
         String plan = tech.streamfusion.planner.NativePlanner.explain(sql, query);
         assertEquals(engine == 2, plan.contains("Java Hudi"), plan);
-        if (engine > 0) assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
+        // The stock scan does not establish the UTF-8 contract for COUNT(name).
+        if (engine == 2) assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
         long start = System.nanoTime();
         Row last = null;
         try (var rows = sql.executeSql(query).collect()) {
@@ -907,7 +908,7 @@ class NativeHudiMorSourceTest {
             + updates
             + " stock_ms="
             + times.get(0)
-            + " previous_sf_ms="
+            + " stock_source_ms="
             + times.get(1)
             + " native_ms="
             + times.get(2));

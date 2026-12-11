@@ -24,8 +24,14 @@ public final class NativeHudiMorSink {
 
   public static void validate(HoodieTableSink table, RowType type) {
     var conf = table.getConf();
-    if (!"MERGE_ON_READ".equals(conf.get(FlinkOptions.TABLE_TYPE))
-        || !"upsert".equals(conf.get(FlinkOptions.OPERATION))
+    boolean mor = "MERGE_ON_READ".equals(conf.get(FlinkOptions.TABLE_TYPE));
+    String operation = conf.get(FlinkOptions.OPERATION);
+    if (!HudiRs.supportsStorage(conf.get(FlinkOptions.PATH))
+        || !Set.of("MERGE_ON_READ", "COPY_ON_WRITE").contains(conf.get(FlinkOptions.TABLE_TYPE))
+        || (mor
+            ? !Set.of("upsert", "delete").contains(operation)
+            : !Set.of("upsert", "delete", "insert_overwrite", "insert_overwrite_table")
+                .contains(operation))
         || !"BUCKET".equals(conf.get(FlinkOptions.INDEX_TYPE))
         || !"SIMPLE".equals(conf.get(FlinkOptions.BUCKET_INDEX_ENGINE_TYPE))
         || conf.getOptional(FlinkOptions.WRITE_TASKS).orElse(-1) <= 0
@@ -38,12 +44,13 @@ public final class NativeHudiMorSink {
         || conf.get(FlinkOptions.CLUSTERING_ASYNC_ENABLED)
         || OptionsResolver.isManagedMemoryBufferEnabled(conf)
         || conf.get(FlinkOptions.WRITE_RATE_LIMIT) != 0
-        || !"parquet".equalsIgnoreCase(conf.toMap().get("hoodie.logfile.data.block.format"))
+        || (mor
+            && !"parquet".equalsIgnoreCase(conf.toMap().get("hoodie.logfile.data.block.format")))
         || !Double.isFinite(conf.get(FlinkOptions.WRITE_BATCH_SIZE))
         || conf.get(FlinkOptions.WRITE_BATCH_SIZE) <= 0
         || OptionsResolver.getWriteBufferSizeInBytes(conf) <= 0)
       throw new IllegalArgumentException(
-          "MOR Arrow writes require explicit SIMPLE bucket writers, Parquet logs, "
+          "Staged Hudi writes require local SIMPLE bucket writers, Parquet files, "
               + "no metadata table, changelog storage or rewrite services");
     var effective = HudiWriteAdmission.validateFormat(table, type);
     for (var field : type.getFields()) HudiTypes.validate(field.getType(), false);
@@ -62,7 +69,7 @@ public final class NativeHudiMorSink {
             .contains(effective.getRecordMerger().getClass().getName())
         || !standardPayload(conf.get(FlinkOptions.PAYLOAD_CLASS_NAME)))
       throw new IllegalArgumentException(
-          "Only standard full-row version-9 MOR writes are admitted");
+          "Only standard full-row version-9 bucket writes are admitted");
     var declared = HudiWriteAdmission.declaredType(table);
     if ("EVENT_TIME_ORDERING".equals(effective.getRecordMergeMode().name())) {
       var fields = OptionsResolver.getOrderingFieldsStr(conf);
@@ -88,7 +95,7 @@ public final class NativeHudiMorSink {
             Arrays.stream(conf.get(FlinkOptions.RECORD_KEY_FIELD).split(","))
                 .map(String::trim)
                 .collect(Collectors.toList());
-        if (!"MERGE_ON_READ".equals(meta.getTableType().name())
+        if (!conf.get(FlinkOptions.TABLE_TYPE).equals(meta.getTableType().name())
             || actual.getTableVersion().versionCode() != 9
             || !actual.populateMetaFields()
             || actual.isCDCEnabled()
@@ -171,7 +178,9 @@ public final class NativeHudiMorSink {
 
     @Override
     public String writeMode() {
-      return "MOR upsert";
+      var conf = table.getConf();
+      return ("MERGE_ON_READ".equals(conf.get(FlinkOptions.TABLE_TYPE)) ? "MOR " : "COW ")
+          + conf.get(FlinkOptions.OPERATION);
     }
   }
 }
