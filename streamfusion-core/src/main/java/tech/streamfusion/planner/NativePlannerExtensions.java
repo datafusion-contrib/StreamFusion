@@ -5,6 +5,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
+import org.apache.calcite.plan.RelOptTable;
+import org.apache.flink.table.planner.plan.schema.TableSourceTable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tech.streamfusion.planner.common.StreamRule;
@@ -29,6 +31,17 @@ public final class NativePlannerExtensions {
 
   public static NativePlannerExtensions load(ClassLoader loader) {
     return load(ServiceLoader.load(NativePlannerExtension.class, providerLoader(loader)).iterator());
+  }
+
+  public static RelOptTable prepareLookupTable(
+      RelOptTable original, List<NativePlannerExtension> providers) {
+    if (!(original instanceof TableSourceTable)) return original;
+    var table = (TableSourceTable) original;
+    for (var provider : providers) {
+      var source = provider.planLookupSource(table);
+      if (source != null) return table.copy(source, table.getRowType(), table.abilitySpecs());
+    }
+    return original;
   }
 
   private static ClassLoader providerLoader(ClassLoader loader) {

@@ -2,7 +2,7 @@
 
 **Status: experimental, partial sources and Parquet append/MOR upsert sinks.**
 
-An opt-in [hudi-rs integration preview](hudi-rs-preview.md) exercises the staged write handles and local file-group reads.
+The opt-in [hudi-rs integration preview](hudi-rs-preview.md) reports 18 of 20 SQL workload families with a batch and streaming coverage matrix.
 
 The optional `streamfusion-hudi-flink1.18` module targets the released Hudi 1.2.1
 Flink 1.18 bundle. There is no released Hudi Flink 2.2 bundle. Build with

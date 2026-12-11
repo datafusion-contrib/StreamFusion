@@ -28,6 +28,17 @@ public class HudiPlannerExtension implements NativePlannerExtension {
   private static final Logger LOG = LoggerFactory.getLogger(HudiPlannerExtension.class);
 
   @Override
+  public org.apache.flink.table.connector.source.LookupTableSource planLookupSource(
+      TableSourceTable table) {
+    if (!NativeConfig.operatorEnabled("hudiSource")
+        || !(table.tableSource() instanceof HoodieTableSource)
+        || HudiSourceMatcher.unsupportedAbility(table) != null) return null;
+    return tech.streamfusion.hudi.NativeHudiLookup.forTable(
+        (HoodieTableSource) table.tableSource(),
+        FlinkTypeFactory$.MODULE$.toLogicalRowType(table.getRowType()));
+  }
+
+  @Override
   public BatchSource planBatchSource(BatchPhysicalTableSourceScan scan, ReadableConfig config) {
     if (!NativeConfig.operatorEnabled("hudiSource")) return null;
     var table = scan.getTable().unwrap(TableSourceTable.class);
@@ -54,10 +65,14 @@ public class HudiPlannerExtension implements NativePlannerExtension {
     var table = (HoodieTableSink) sink.tableSink();
     var inputType = FlinkTypeFactory$.MODULE$.toLogicalRowType(sink.getInput().getRowType());
     try {
-      HudiSinkPlan plan =
-          OptionsResolver.isAppendMode(table.getConf())
-              ? NativeHudiAppendSink.plan(table, inputType)
-              : NativeHudiMorSink.plan(table, inputType);
+      HudiSinkPlan plan;
+      if (OptionsResolver.isBulkInsertOperation(table.getConf())) {
+        plan = NativeHudiAppendSink.planBulk(table, inputType);
+      } else if (OptionsResolver.isAppendMode(table.getConf())) {
+        plan = NativeHudiAppendSink.plan(table, inputType);
+      } else {
+        plan = NativeHudiMorSink.plan(table, inputType);
+      }
       return (planner, input, description) ->
           plan.append(
                   new DataStream<>(planner.getExecEnv(), input),

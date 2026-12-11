@@ -98,6 +98,10 @@ final class HudiRs {
       return writerPath(handle);
     }
 
+    boolean canWrite() {
+      return writerCanWrite(handle);
+    }
+
     void write(VectorSchemaRoot root) throws IOException {
       try (var array = ArrowArray.allocateNew(NativeAllocator.SHARED);
           var schema = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
@@ -164,6 +168,8 @@ final class HudiRs {
   private static native long openWriter(String options, long schema) throws IOException;
 
   private static native String writerPath(long handle) throws IOException;
+
+  private static native boolean writerCanWrite(long handle);
 
   private static native void writerWrite(long handle, long array, long schema) throws IOException;
 

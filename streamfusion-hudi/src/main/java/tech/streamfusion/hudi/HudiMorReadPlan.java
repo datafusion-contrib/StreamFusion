@@ -1,9 +1,11 @@
 package tech.streamfusion.hudi;
 
+import java.util.List;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.table.HoodieTableSource;
 import org.apache.hudi.util.HoodieSchemaConverter;
 
@@ -12,7 +14,9 @@ final class HudiMorReadPlan {
   private HudiMorReadPlan() {}
 
   static String validate(
-      HoodieTableSource source, org.apache.flink.table.types.logical.RowType output) {
+      HoodieTableSource source,
+      org.apache.flink.table.types.logical.RowType output,
+      List<HoodieSourceSplit> boundedSplits) {
     var conf = source.getConf();
     var table = source.getMetaClient().getTableConfig();
     if (table.getTableVersion().versionCode() != 9
@@ -47,7 +51,11 @@ final class HudiMorReadPlan {
           throw new IllegalArgumentException("MOR ordering requires a verified integer field");
       }
       var storage = source.getMetaClient().getStorage();
-      for (var split : source.buildHoodieSplits(source.getMetaClient(), conf)) {
+      var splits =
+          boundedSplits == null
+              ? source.buildHoodieSplits(source.getMetaClient(), conf)
+              : boundedSplits;
+      for (var split : splits) {
         if (split.getBasePath().isPresent()) {
           var base =
               HudiTypes.fileSchema(

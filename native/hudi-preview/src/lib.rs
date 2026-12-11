@@ -244,6 +244,22 @@ pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_writerPath(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_writerCanWrite(
+    env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) -> jboolean {
+    invoke(env, |_| {
+        let writer = unsafe { &*(handle as *const Writer) };
+        Ok(u8::from(match writer {
+            Writer::Create(writer) => writer.can_write(),
+            Writer::Merge(_) => true,
+            Writer::Append(writer) => writer.can_write(),
+        }))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_writerWrite(
     env: JNIEnv,
     _: JClass,

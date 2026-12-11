@@ -3,6 +3,9 @@ package tech.streamfusion.compat;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import org.apache.calcite.plan.RelOptTable;
+import org.apache.calcite.plan.RelTraitSet;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelWriter;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexProgram;
 import org.apache.flink.api.common.functions.*;
@@ -18,7 +21,9 @@ import org.apache.flink.table.functions.*;
 import org.apache.flink.table.planner.codegen.LookupJoinCodeGenerator;
 import org.apache.flink.table.planner.delegation.PlannerBase;
 import org.apache.flink.table.planner.plan.nodes.exec.utils.TransformationMetadata;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalLookupJoin;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalLookupJoin;
+import org.apache.flink.table.planner.plan.schema.TableSourceTable;
 import org.apache.flink.table.planner.plan.utils.*;
 import org.apache.flink.table.runtime.collector.*;
 import org.apache.flink.table.runtime.generated.*;
@@ -29,6 +34,37 @@ import org.apache.flink.table.types.logical.RowType;
 /** The released host's lookup code generation and lifecycle APIs, selected at build time. */
 public final class FlinkLookupCompat {
   private FlinkLookupCompat() {}
+
+  public static BatchPhysicalLookupJoin withBatchLookupSource(
+      BatchPhysicalLookupJoin original, TableSourceTable table, RelTraitSet traits, RelNode input) {
+    return new BatchPhysicalLookupJoin(
+        original.getCluster(),
+        traits,
+        input,
+        table,
+        original.calcOnTemporalTable(),
+        original.joinInfo(),
+        original.joinType(),
+        original.lookupHint(),
+        original.enableLookupShuffle(),
+        original.preferCustomShuffle()) {
+      @Override
+      public String getRelTypeName() {
+        return BatchPhysicalLookupJoin.class.getSimpleName();
+      }
+
+      @Override
+      public RelWriter explainTerms(RelWriter writer) {
+        return super.explainTerms(writer)
+            .item("lookupSource", table.tableSource().asSummaryString());
+      }
+
+      @Override
+      public RelNode copy(RelTraitSet newTraits, List<RelNode> inputs) {
+        return withBatchLookupSource(original, table, newTraits, inputs.get(0));
+      }
+    };
+  }
 
   public static boolean supportsTable(org.apache.calcite.plan.RelOptTable table) {
     return table instanceof org.apache.flink.table.planner.plan.schema.TableSourceTable;

@@ -570,8 +570,9 @@ class NativeHudiSourceTest {
         "metadata-bearing sink must stay stock");
   }
 
-  @Test
-  void appendRestoresTheOriginalCoordinatorAfterCommittedFailure() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"COPY_ON_WRITE", "MERGE_ON_READ"})
+  void appendRestoresTheOriginalCoordinatorAfterCommittedFailure(String mode) throws Exception {
     var env = StreamExecutionEnvironment.createLocalEnvironment(1, memoryConfiguration());
     env.enableCheckpointing(100);
     env.setRestartStrategy(
@@ -592,7 +593,7 @@ class NativeHudiSourceTest {
                 "path",
                 path,
                 "table.type",
-                "COPY_ON_WRITE",
+                mode,
                 "write.operation",
                 "insert",
                 "metadata.enabled",
@@ -604,6 +605,8 @@ class NativeHudiSourceTest {
                 "read.source-v2.enabled",
                 "true"));
     conf.set(FlinkOptions.TABLE_NAME, "recovered");
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
     conf.set(FlinkOptions.RECORD_KEY_FIELD, "id");
     conf.set(
         FlinkOptions.SOURCE_AVRO_SCHEMA,
@@ -622,8 +625,9 @@ class NativeHudiSourceTest {
         "CREATE TABLE recovered (name STRING,id BIGINT, PRIMARY KEY(id) NOT ENFORCED)"
             + " WITH ('connector'='hudi','path'='"
             + path
-            + "','table.type'='COPY_ON_WRITE',"
-            + "'metadata.enabled'='false','hoodie.populate.meta.fields'='false','read.source-v2.enabled'='true')");
+            + "','table.type'='"
+            + mode
+            + "','metadata.enabled'='false','hoodie.populate.meta.fields'='false','read.source-v2.enabled'='true')");
     var ids = new java.util.TreeSet<Long>();
     int count = 0;
     try (var rows = read.executeSql("SELECT id FROM recovered").collect()) {

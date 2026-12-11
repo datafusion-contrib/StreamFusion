@@ -1,6 +1,6 @@
 # hudi-rs integration preview
 
-The preview pairs StreamFusion's `codex/hudi-rs-preview` with the hudi-rs
+The preview pairs StreamFusion's `codex/hudi-18-families` with the hudi-rs
 `codex/streamfusion-staged-handles` branch at `2d3b838`. It is an opt-in
 local-filesystem build for Hudi 1.2.1 and Flink 1.18.1. The Rust branch
 adds two compatibility options, stable in-memory replay, and a copy reduction on top of
@@ -11,23 +11,63 @@ markers, runs recovery, and commits. The preview sends Arrow batches
 to the Rust file-group reader and staged write handles. Arrow C Data
 bridges the two Arrow versions without a row conversion.
 
-## Coverage
+## SQL coverage
 
-| Path | Preview |
-|---|---|
-| Bounded SQL reads | Local COW and MOR snapshot splits with supported Arrow projections |
-| Continuous SQL reads | COW exact-instant ranges use the Rust reader. The existing Java MOR reader emits delete RowKinds. |
-| COW writes | SIMPLE BUCKET create and rewrite, ordered upserts and deletes, partition and table overwrite, including an empty table replacement |
-| MOR writes | SIMPLE BUCKET Parquet log append, ordered deletes, and Flink's precombine setting |
-| Recovery | Flink's original coordinator, index bootstrap, and marker rollback |
+The preview covers **18 of the original 20 workload families** on Flink 1.18.1
+and Hudi 1.2.1. A covered family has an eligible SQL path with native Arrow
+file I/O or lookup cache loading and stock-equivalent results. Each family
+uses the runtime modes below. The matrix has 16 verified families in batch
+and 14 in streaming, with 18 distinct families overall.
 
-The two additions are `MergeHandle::with_empty_file_group()` for precombined
-COW upserts into a fresh bucket and `AppendHandle::with_precombine(false)`
-for MOR flushes that retain every mutation. The existing COW plain-insert
-writer continues to use the StreamFusion Parquet bridge. The reader build
-uses the in-memory merge path. Cloud storage,
-metadata-table writes, partial updates, CDC, and native MOR changelog
-reads are outside the preview scope.
+| Source family | Batch runtime | Streaming runtime |
+|---|---|---|
+| COW snapshot | Arrow scan | Bounded Arrow scan |
+| MOR snapshot | Arrow scan | Bounded Arrow scan |
+| Continuous COW | — | Exact-instant Arrow scan |
+| Continuous MOR | — | Arrow scan with Hudi's Java merger and key deletes |
+| MOR read-optimized | Base files only | Bounded base-file scan |
+| Bounded COW incremental | Completion-time window | Bounded completion-time window |
+| Bounded MOR incremental | Completion-time window | Bounded completion-time window |
+| Lookup | Arrow cache loading | Arrow cache loading |
+| Stored intermediate changelog | Stock | Stock |
+| Full CDC | Stock | Stock |
+
+| Sink family | Batch runtime | Streaming runtime |
+|---|---|---|
+| COW insert | Arrow append | Arrow append with checkpoint recovery |
+| MOR insert | Arrow append | Arrow append with checkpoint recovery |
+| COW upsert | Staged base-file mutations | Staged base-file mutations with checkpoint recovery |
+| MOR upsert | Staged log writes | Staged log writes with checkpoint recovery |
+| COW bulk insert | Staged base files | Batch-only operation |
+| MOR bulk insert | Staged base files | Batch-only operation |
+| Partition overwrite | Staged base files | Finite input |
+| Table overwrite | Staged base files, including empty replacements | Finite input |
+| SQL UPDATE | COW and MOR | Upsert changelog input |
+| SQL DELETE | COW and MOR | Delete changelog input |
+
+The bounded incremental scans reuse the released Flink source's split
+enumerator and check the selected file schemas during admission.
+Read-optimized queries take its base-file-only path. The lookup reader
+loads local COW Arrow batches into the released Hudi lookup cache,
+which handles refresh and sync/async lookup behavior in both runtimes.
+Plain insert reuses the unbuffered append path with metadata fields
+disabled. Bulk insert stages Parquet for unpartitioned local tables with
+the FLINK_STATE index and v9 metadata. Staged upserts and overwrites use
+the SIMPLE BUCKET index. Standalone SQL UPDATE and DELETE are batch DML,
+while streaming jobs express the same mutations with RowKinds.
+
+The staged handles use `MergeHandle::with_empty_file_group()` for
+precombined COW upserts into a fresh bucket and
+`AppendHandle::with_precombine(false)` for MOR flushes that retain
+every mutation. The reader build uses the in-memory merge path. Cloud
+storage, metadata-table writes, partial updates, and native MOR changelog
+payload reads remain outside the preview scope.
+
+`HudiFamilyCoverageTest` compares the added paths against stock reads,
+checks native plan selection, and exercises standalone DML on both table
+types. `NativeHudiSourceTest`, `NativeHudiMorSourceTest`, and
+`HudiMorSinkTest` cover the original scan, append, and mutation recovery
+contracts.
 
 ## Local build
 
@@ -41,7 +81,7 @@ HUDI_RS_PATCH="patch.\"https://github.com/jordepic/hudi-rs.git\".hudi-core.path=
 cargo --config "$HUDI_RS_PATCH" build --locked --manifest-path native/hudi-preview/Cargo.toml
 cargo build --locked --manifest-path native/Cargo.toml --no-default-features -p streamfusion -p streamfusion-parquet
 mvn -Phudi,flink-1.18 -pl streamfusion-hudi -am test \
-  -Dtest=HudiMorSinkTest,NativeHudiMorSourceTest,NativeHudiSourceTest \
+  -Dtest=HudiFamilyCoverageTest,HudiMorSinkTest,NativeHudiMorSourceTest,NativeHudiSourceTest \
   -Dsurefire.failIfNoSpecifiedTests=false \
   -Dnative.build.skip=true -Dnative.test.resource.skip=true \
   "-Dsf.extraJvmArgs=-Djava.library.path=$PWD/native/target/debug:$PWD/native/hudi-preview/target/debug"
@@ -80,9 +120,9 @@ hudi-rs reader for the other. Median job times were 564 ms with the Java
 reader and 568 ms with hudi-rs. The measured ranges overlapped
 at 548–685 ms and 533–693 ms, respectively.
 
-The integration removed 371 production Java lines and added 583, a net
-increase of 212 lines for the new planner and staging boundary. The
-preview JNI library adds 412 Rust lines. Extending the existing hudi-rs
+The initial staged-handle integration removed 371 production Java lines and added 583, a net
+increase of 212 lines for the new planner and staging boundary. That
+initial JNI library added 412 Rust lines. Extending the existing hudi-rs
 Arrow C API to stream Flink-planned splits and stage writes would let both
 engines share more of that boundary. A reader that emits MOR deletes
 with record keys and RowKinds would let StreamFusion retire the current

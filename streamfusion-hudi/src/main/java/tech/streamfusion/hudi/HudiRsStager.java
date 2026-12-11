@@ -103,34 +103,10 @@ final class HudiRsStager {
     var creating = !mor && baseFile == null;
     var insertOnly = creating && !precombine;
     int version = previous == null ? 1 : previous.version + 1;
-    var request = new HashMap<String, Object>();
-    request.put("baseUri", new StoragePath(base).toUri().toASCIIString());
-    request.put("options", options);
-    request.put("instant", time);
-    request.put("partition", partition);
-    request.put("fileId", fileId);
-    request.put("token", token);
-    request.put("task", task);
-    request.put("baseFile", baseFile);
-    request.put("logs", mor && previous != null ? List.of(previous.path) : List.of());
-    request.put(
-        "mode", mor ? "append" : insertOnly ? "create" : creating ? "merge-empty" : "merge");
-    request.put("precombine", precombine);
-    request.put("version", version);
-    try (var writer = new HudiRs.Writer(request, schema)) {
+    var mode = mor ? "append" : insertOnly ? "create" : creating ? "merge-empty" : "merge";
+    var logs = mor && previous != null ? List.of(previous.path) : List.<String>of();
+    try (var writer = open(time, partition, fileId, mode, baseFile, logs, version)) {
       var path = writer.path();
-      var meta = table.getMetaClient();
-      var storage = meta.getStorage();
-      var basePath = meta.getBasePath();
-      var partitionPath = FSUtils.constructAbsolutePath(basePath, partition);
-      storage.createDirectory(partitionPath);
-      var file = new StoragePath(basePath, path).getName();
-      var markerType = client.getConfig().getMarkersType();
-      WriteMarkersFactory.get(markerType, table, time)
-          .createIfNotExists(partition, file, mor || creating ? IOType.CREATE : IOType.MERGE);
-      new HoodiePartitionMetadata(
-              storage, time, basePath, partitionPath, table.getPartitionMetafileFormat())
-          .trySave();
       if (!payload.write(writer, insertOnly)) return List.of();
       HoodieWriteStat stat =
           mor ? writer.finish(HoodieDeltaWriteStat.class) : writer.finish(HoodieWriteStat.class);
@@ -141,9 +117,60 @@ final class HudiRsStager {
         stat.setNumUpdateWrites(inserting ? 0 : stat.getNumWrites());
       }
       outputs.put(group, new Staged(path, version));
-      var status = new WriteStatus();
-      status.setStat(stat);
-      return List.of(status);
+      return List.of(status(stat));
+    }
+  }
+
+  HudiRs.Writer openCreate(String time, String partition, String fileId) throws IOException {
+    return open(time, partition, fileId, "create", null, List.of(), 1);
+  }
+
+  static WriteStatus status(HoodieWriteStat stat) {
+    var status = new WriteStatus();
+    status.setStat(stat);
+    return status;
+  }
+
+  private HudiRs.Writer open(
+      String time,
+      String partition,
+      String fileId,
+      String mode,
+      String baseFile,
+      List<String> logs,
+      int version)
+      throws IOException {
+    var request = new HashMap<String, Object>();
+    request.put("baseUri", new StoragePath(base).toUri().toASCIIString());
+    request.put("options", options);
+    request.put("instant", time);
+    request.put("partition", partition);
+    request.put("fileId", fileId);
+    request.put("token", token);
+    request.put("task", task);
+    request.put("baseFile", baseFile);
+    request.put("logs", logs);
+    request.put("mode", mode);
+    request.put("precombine", precombine);
+    request.put("version", version);
+    var writer = new HudiRs.Writer(request, schema);
+    try {
+      var table = client.getHoodieTable();
+      var meta = table.getMetaClient();
+      var storage = meta.getStorage();
+      var basePath = meta.getBasePath();
+      var partitionPath = FSUtils.constructAbsolutePath(basePath, partition);
+      storage.createDirectory(partitionPath);
+      var file = new StoragePath(basePath, writer.path()).getName();
+      WriteMarkersFactory.get(client.getConfig().getMarkersType(), table, time)
+          .createIfNotExists(partition, file, "merge".equals(mode) ? IOType.MERGE : IOType.CREATE);
+      new HoodiePartitionMetadata(
+              storage, time, basePath, partitionPath, table.getPartitionMetafileFormat())
+          .trySave();
+      return writer;
+    } catch (Throwable failure) {
+      writer.close();
+      throw failure;
     }
   }
 }

@@ -173,7 +173,11 @@ public final class NativeHudiMorSink {
     public DataStreamSink<?> append(
         DataStream<ArrowBatch> input, DynamicTableSink.Context context) {
       return HudiSinkGraph.appendValidated(
-          HudiWriteAdmission.constrainInput(input, declared), table, declared, context, true);
+          HudiWriteAdmission.constrainInput(input, declared),
+          table,
+          declared,
+          context,
+          HudiSinkGraph.Mode.BUCKET);
     }
 
     @Override
