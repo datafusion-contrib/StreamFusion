@@ -79,6 +79,10 @@ are not retried. Failed dependency setup can retry through Maven Central's alter
 endpoint while retaining repository IDs, cache metadata and custom repository routes. A
 checksum-pinned Maven Wrapper retains its distribution version and SHA-256 when using that
 endpoint through `MVNW_REPOURL`; explicit custom wrapper repositories remain in force.
+If a checksum-pinned shell wrapper cannot bootstrap from Central, dependency retries
+can prewarm its original version and URL-derived cache from the Apache release archive.
+The archive must match the wrapper's SHA-256 before extraction, and the wrapper source
+and properties remain unchanged. Custom wrapper repositories are not replaced.
 The lake matrix uses `fail-fast: false`, so one transport failure cannot cancel
 an unrelated module and force its complete rerun at the end of qualification. Cold producers may
 still encounter provider/shared-egress throttling; the cache prevents consumers amplifying it.

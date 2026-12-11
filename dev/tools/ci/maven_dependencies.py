@@ -12,8 +12,12 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-
 ROOT = Path(__file__).resolve().parents[3]
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+from dev.tools.ci import maven_wrapper
+
+
 ARTIFACT_POM = ROOT / "dev/flink-suite/runtime-dependencies/pom.xml"
 GOAL = "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline"
 PROJECT_GOAL = "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:resolve"
@@ -198,7 +202,8 @@ def resolve_command(command, *, offline_first=False):
             try:
                 # Only failed dependency setup uses the alternate Central endpoint and refresh.
                 invocation = [retry[0], "-U", *retry[1:]] if attempt else command
-                options = {"env": wrapper_environment} if attempt and wrapper_environment else {}
+                prepared = attempt and maven_wrapper.prepare(command)
+                options = {"env": wrapper_environment} if attempt and wrapper_environment and not prepared else {}
                 status = subprocess.run(invocation, timeout=TIMEOUT_SECONDS, **options).returncode
             except subprocess.TimeoutExpired:
                 status = 124
