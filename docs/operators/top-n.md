@@ -328,10 +328,14 @@ Reproduce with `SF_BENCHMARK=true mvn -Pbench -pl :streamfusion-runtime -am test
 
 ## Gaps
 
-- Hidden-rank retracting OFFSET after an upstream mini-batch aggregate, rank or other operator
-  that can change intermediate changelog order. Source changelogs through projections, filters,
-  exchanges and batch markers remain native. Preserving the upstream bundle order is the
-  remaining composition work in [#102](https://github.com/datafusion-contrib/StreamFusion/issues/102).
+- Hidden-rank retracting OFFSET after an upstream operator whose mini-batch order has no
+  native execution contract. Source changes through row-local projections, filters, exchanges
+  and batch markers remain native. Verified single-phase integral SUM/SUM0 and COUNT
+  groups and two-phase integral SUM groups use Flink's bundle order. The native rank sees
+  each collapsed change with its original kind. SQL recovery checks restore both engines at
+  the same logical bundle boundaries on heap and RocksDB. Upsert and full-changelog consumers
+  both retain their released row kinds. Unverified upstream stateful shapes use the
+  `retracting OFFSET requires unchanged upstream mini-batch changelog order` fallback.
 
 - Nullable variable bounds, changing update-fast bounds with positive state TTL, and changing
   bounds after upstream stateful mini-batch operators that can reorder proposals.

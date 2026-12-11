@@ -52,10 +52,10 @@ abstract class FlinkEpochLtzRoundSqlHarness {
   }
 
   @Test
-  void unprovenZonesAndFallibleEpochInputsRetainTheirRoutes() throws Exception {
+  void verifiedZonesAndFallibleEpochInputsRetainTheirRoutes() throws Exception {
     for (String zone : List.of("Asia/Shanghai", "GMT+05:30", "America/New_York", "Europe/London")) {
       verify("BIGINT", true, zone,
-          "SELECT id,$FN(TO_TIMESTAMP_LTZ(n,3) TO DAY) FROM src", false);
+          "SELECT id,$FN(TO_TIMESTAMP_LTZ(n,3) TO DAY) FROM src", true);
     }
     verify("BIGINT", true, "UTC",
         "SELECT id,$FN(TO_TIMESTAMP_LTZ(n/0,3) TO DAY) FROM src WHERE id<0", false);

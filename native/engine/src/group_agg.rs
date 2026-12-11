@@ -4871,6 +4871,7 @@ impl GroupAggregator<RocksGroupStore> {
 /// other partials follow first appearance across buffered batches.
 pub(crate) struct LocalGroupAggregator {
     stock_append_distinct: bool,
+    stock_mini_batch_order: bool,
     single: Option<local_single::LocalSingleValue>,
     kinds: Vec<i64>,
     retracting_extremes: Vec<bool>,
@@ -5087,6 +5088,7 @@ impl LocalGroupAggregator {
         let auxiliary_columns = vec![-1; kinds.len()];
         LocalGroupAggregator {
             stock_append_distinct: false,
+            stock_mini_batch_order: false,
             single: local_single::LocalSingleValue::for_aggregates(
                 &kinds,
                 &value_columns,
@@ -5411,10 +5413,20 @@ impl LocalGroupAggregator {
         let mut binary_keys = (key_mode == LocalKeyMode::FlinkBinary).then(|| {
             BinaryRowBatchEncoder::new(batch, &self.key_columns, &self.key_timestamp_precisions)
         });
-        let mut group_hashes = (!self.ordered_view_groups.is_empty()
+        let mut group_hashes = (self.stock_mini_batch_order
+            || !self.ordered_view_groups.is_empty()
             || self.kinds.iter().any(|&kind| list_agg::is_merge(kind)))
         .then(|| {
-            BinaryRowBatchEncoder::new(batch, &self.key_columns, &self.key_timestamp_precisions)
+            let encoder = BinaryRowBatchEncoder::new(
+                batch,
+                &self.key_columns,
+                &self.key_timestamp_precisions,
+            );
+            if self.stock_mini_batch_order {
+                encoder.projected()
+            } else {
+                encoder
+            }
         });
         let key_batch = self.key_batches.len();
         let mut retained_key_batch = false;

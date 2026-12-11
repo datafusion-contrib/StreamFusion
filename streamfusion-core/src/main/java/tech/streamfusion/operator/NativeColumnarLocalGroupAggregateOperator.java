@@ -30,6 +30,7 @@ import tech.streamfusion.operator.stream.MiniBatchMetrics.FlushReason;
  */
 public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch> {
+  private static final long serialVersionUID = 6057537904823758500L;
 
   private final int[] aggregateKinds;
   private final int[] valueTypes;
@@ -120,12 +121,15 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
           if (closing != 0) Native.closeLocalGroupAggregator(closing);
         });
     if (stockAppendDistinct) Native.configureLocalGroupStockAppendCanonical(handle);
+    configureMiniBatchOrder(handle);
     if (auxiliaryColumns.length > 0) {
       Native.configureLocalGroupAggregateArguments(handle, auxiliaryColumns);
     }
     boundary = new MiniBatchBoundary(miniBatchSize);
     miniBatchMetrics = new MiniBatchMetrics(getMetricGroup(), true);
   }
+
+  protected void configureMiniBatchOrder(long target) {}
 
   public NativeColumnarLocalGroupAggregateOperator withStockAppendDistinct() {
     this.stockAppendDistinct = true;

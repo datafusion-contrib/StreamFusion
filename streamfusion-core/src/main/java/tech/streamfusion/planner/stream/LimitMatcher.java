@@ -133,7 +133,10 @@ final class LimitMatcher {
       return new StreamPhysicalNativeColumnarTopN(
           sort.getCluster(),
           sort.getTraitSet(),
-          ctx.columnarInput(sort.getInput(), partitionColumns),
+          ctx.columnarInput(
+              offset > 0 && rowKeyColumns == null
+                  ? TopNMatcher.prepareRetractingOffsetInput(sort.getInput()) : sort.getInput(),
+              partitionColumns),
           sort.getRowType(),
           partitionColumns,
           LimitMatcher.sortIndices(sort),

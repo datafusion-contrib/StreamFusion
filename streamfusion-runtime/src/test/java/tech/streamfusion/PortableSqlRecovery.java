@@ -245,16 +245,23 @@ final class PortableSqlRecovery implements Supplier<TableEnvironment>, AutoClose
   }
 
   void verifyRepeatedRecovery() {
+    verifyRepeatedRecovery(false);
+  }
+
+  void verifyRepeatedRecovery(boolean referenceAlsoRestores) {
     org.junit.jupiter.api.Assertions.assertEquals(2, runIds.size());
-    Proof reference = PROOFS.get(runIds.get(0));
-    Proof recovered = PROOFS.get(runIds.get(1));
     List<Integer> expected =
         java.util.Arrays.stream(boundaries).boxed().collect(ListCollectors.toList());
-    org.junit.jupiter.api.Assertions.assertTrue(reference.injected.isEmpty());
-    org.junit.jupiter.api.Assertions.assertEquals(expected, recovered.restoredOffsets);
-    org.junit.jupiter.api.Assertions.assertEquals(
-        java.util.Set.copyOf(expected), recovered.injected);
-    org.junit.jupiter.api.Assertions.assertTrue(recovered.completedOffsets.containsAll(expected));
+    for (int i = 0; i < runIds.size(); i++) {
+      Proof proof = PROOFS.get(runIds.get(i));
+      if (i == 0 && !referenceAlsoRestores) {
+        org.junit.jupiter.api.Assertions.assertTrue(proof.injected.isEmpty());
+      } else {
+        org.junit.jupiter.api.Assertions.assertEquals(expected, proof.restoredOffsets);
+        org.junit.jupiter.api.Assertions.assertEquals(java.util.Set.copyOf(expected), proof.injected);
+        org.junit.jupiter.api.Assertions.assertTrue(proof.completedOffsets.containsAll(expected));
+      }
+    }
     for (String id : runIds) {
       org.junit.jupiter.api.Assertions.assertEquals(
           new java.util.TreeMap<>(watermarks).values().stream().collect(ListCollectors.toList()),

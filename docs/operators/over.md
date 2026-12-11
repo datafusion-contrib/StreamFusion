@@ -563,16 +563,37 @@ The builtin-only Rust matcher declines:
   constant preceding offset or UNBOUNDED PRECEDING).
 - A bounded-RANGE frame over a proctime order.
 
-`LAG` over signed integers, floating point, DECIMAL, BOOLEAN, DATE, TIME and
-TIMESTAMP/TIMESTAMP_LTZ uses the unbounded frame chosen by the streaming planner.
-The implicit offset is one. Literal offsets 0 through 64 also run natively with
-an omitted or NULL default or a default with the same resolved value type.
-Checkpoints retain the offset's input history, including NULLs, and its initial
-length when a default column is present. Dynamic and larger offsets, character/
-collection inputs and stock-compatible LAG savepoint projection use Flink's route.
+`LAG` over signed integers, floating point, DECIMAL, BOOLEAN, DATE, TIME,
+TIMESTAMP/TIMESTAMP_LTZ and character values uses the unbounded frame chosen by the streaming
+planner. Both released lines reject explicit `ROWS` and `RANGE` clauses for `LAG`. The implicit
+offset is one. Verified INT offsets can come from literals or input columns.
+The default may be omitted, NULL or supplied by a matching input or literal. Character defaults
+can have a different declared length.
+
+Checkpoints retain the original layout for previously supported short literal offsets. Longer and
+runtime offsets store a variable-length history that preserves the row returned by the previous
+step until the next offset is applied. Character history retains NULLs and original Java UTF-16
+caches. Collection inputs and stock-compatible LAG savepoint projection retain their Flink route.
 A declared NOT NULL result over a nullable value also uses the released evaluator
 to preserve its nullability handling.
 [Issue #512](https://github.com/datafusion-contrib/StreamFusion/issues/512)
+
+A release comparison on macOS arm64 used Flink 2.2.1, Temurin 17, mimalloc, 200,000
+runtime rows and 64 partitions. `LAG(v, 65)` ran with a row source and sink, including both
+transposes on the native route. The preceding planner sent offsets over 64 to Flink. The
+benchmark uses that fallback as its third control. Two warmups and three alternating trials
+per engine gave the following median elapsed times in seconds.
+
+| Value | Stock Flink | Native | Preceding fallback |
+| --- | ---: | ---: | ---: |
+| DECIMAL(12,2) | 0.317 | 0.143 | 0.302 |
+| STRING | 0.354 | 0.157 | 0.371 |
+| TIMESTAMP_LTZ(9) | 0.316 | 0.153 | 0.305 |
+
+The native ranges were 0.135–0.149 s, 0.152–0.163 s and 0.149–0.159 s respectively.
+Reproduce with `SF_BENCHMARK=true`, `-Pbench,benchmarks` and `-Dtest=OverBasicValuesBenchmark`.
+Select `-Dover.values.frames=0 -Dover.values.lagOffset=65 -Dover.values.rows=200000` and
+`-Dover.values.types=decimal,string,ltz`.
 
 Flink's streaming plan restrictions still apply to multiple window groups, decimal-valued
 frame offsets, `FOLLOWING` frames, non-time or descending order, and `LEAD`.

@@ -32,7 +32,7 @@ class FlinkUtcLtzCalendarCeilSqlHarnessTest {
     var type = ROW(FIELD("id", INT().notNull()), FIELD("ts", TIMESTAMP_LTZ(precision)));
     long[] millis = {Long.MIN_VALUE, Long.MIN_VALUE + 1, -62135596800000L, -12219292800000L,
         -2208988800000L, -86400001, -86400000, -86399999, -1000, -1, 0, 1, 1000,
-        951827696123L, 1706659200000L, 1710037800000L, 253402300799999L,
+        951827696123L, 1706659200000L, 1710037800000L, 13575884400000L, 13575888000000L, 253402300799999L,
         Long.MAX_VALUE - 1, Long.MAX_VALUE};
     int count = 5003;
     String sql = "SELECT id,CEIL(ts TO MONTH),CEIL(ts TO YEAR),"
@@ -69,8 +69,7 @@ class FlinkUtcLtzCalendarCeilSqlHarnessTest {
           }
           assertTrue(scan.fallbackReasons().isEmpty(), scan.explainSummary());
           assertFalse(scan.functionExecutions().isEmpty(), scan.explainSummary());
-          boolean pure = ZoneId.of(zone).normalized().equals(java.time.ZoneOffset.UTC);
-          assertEquals(pure, scan.functionExecutions().stream().allMatch(s -> s.contains("jvm=[]")),
+          assertTrue(scan.functionExecutions().stream().allMatch(s -> s.contains("jvm=[]")),
               scan.explainSummary());
           RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
         } else expected = actual;

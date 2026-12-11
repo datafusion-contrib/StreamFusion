@@ -66,7 +66,7 @@ class NumericClassificationEncodingTest {
   }
 
   @Test
-  void floatingDecimalUsesTheNativeKernelForInputsAndLiterals() {
+  void floatingPredicatesUseNativeKernelsForInputsAndLiterals() {
     var types = new FlinkTypeFactory(getClass().getClassLoader(), FlinkTypeSystem.INSTANCE);
     var rex = new RexBuilder(types);
     for (var name : List.of(SqlTypeName.FLOAT, SqlTypeName.DOUBLE)) {
@@ -80,10 +80,13 @@ class NumericClassificationEncodingTest {
           var call = rex.makeCall(types.createSqlType(SqlTypeName.BOOLEAN), function, List.of(operand));
           var encoded = RexExpression.encodeProjections(List.of(call), List.of("v"));
           assertNotNull(encoded, call.toString());
-          if (function == FlinkSqlOperatorTable.IS_DECIMAL && operand != computed) {
+          if (operand != computed) {
             assertTrue(encoded.jvmFunctionCalls().isEmpty(), call.toString());
             assertTrue(encoded.nativeFunctionCalls().contains(function.getName()), call.toString());
-            assertEquals(ScalarOp.NUMERIC_TO_DECIMAL, encoded.payload()[0], call.toString());
+            int opcode = function == FlinkSqlOperatorTable.IS_ALPHA ? ScalarOp.NUMERIC_IS_ALPHA
+                : function == FlinkSqlOperatorTable.IS_DIGIT ? ScalarOp.NUMERIC_IS_DIGIT
+                : ScalarOp.NUMERIC_TO_DECIMAL;
+            assertEquals(opcode, encoded.payload()[0], call.toString());
           } else {
             assertTrue(encoded.jvmFunctionCalls().contains(function.getName()), call.toString());
           }

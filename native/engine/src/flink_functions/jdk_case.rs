@@ -107,7 +107,28 @@ impl CaseMapping {
                 };
             }
         }
-        let mut output = BinaryBuilder::with_capacity(source.len(), 0);
+        self.evaluate_rows(source.len(), binary, represented, |row| {
+            if parent.is_some_and(|parent| parent.is_null(row)) {
+                return None;
+            }
+            text.get(row).map(|input| {
+                (
+                    input,
+                    cache.and_then(|cache| cache.value(row)),
+                    literal || decoded_rows.is_some_and(|rows| rows.value(row)),
+                )
+            })
+        })
+    }
+
+    fn evaluate_rows<'a>(
+        &self,
+        rows: usize,
+        binary: bool,
+        represented: bool,
+        mut read: impl FnMut(usize) -> Option<(TextValue<'a>, Option<&'a [u16]>, bool)>,
+    ) -> Option<ArrayRef> {
+        let mut output = BinaryBuilder::with_capacity(rows, 0);
         let value_type = super::collection_string::represented_type();
         let DataType::Struct(fields) = value_type else {
             unreachable!()
@@ -123,13 +144,8 @@ impl CaseMapping {
         let mut value = Vec::new();
         let mut context = Vec::new();
         let mut break_text = Vec::new();
-        for row in 0..source.len() {
-            let input = if parent.is_some_and(|parent| parent.is_null(row)) {
-                None
-            } else {
-                text.get(row)
-            };
-            let Some(input) = input else {
+        for row in 0..rows {
+            let Some((input, original, wants_cache)) = read(row) else {
                 output.append_null();
                 if let Some(caches) = &mut output_caches {
                     caches.append(false);
@@ -138,42 +154,47 @@ impl CaseMapping {
             };
             encoded.clear();
             value.clear();
-            let original = cache.and_then(|cache| cache.value(row));
             let bytes = input.as_bytes();
-            let requires_java = match input {
-                TextValue::Utf8(value) => !value.is_ascii(),
-                TextValue::Malformed(bytes) => bytes.iter().any(|&byte| flink_char_width(byte) > 1),
-            };
             let cached = original.is_some()
-                || requires_java
-                || literal
-                || decoded_rows.is_some_and(|rows| rows.value(row));
-            if let Some(units) = original {
-                self.map_text(
-                    char::decode_utf16(units.iter().copied()).map(|point| {
-                        point.map_or_else(|err| err.unpaired_surrogate() as u32, u32::from)
-                    }),
-                    &mut value,
-                    &mut context,
-                    &mut break_text,
-                )?;
-            } else if cached {
-                let input = match input {
-                    TextValue::Utf8(input) => input,
+                || wants_cache
+                || match input {
+                    TextValue::Utf8(value) => !value.is_ascii(),
                     TextValue::Malformed(bytes) => {
-                        decoded.clear();
-                        super::scalar::append_java_utf8(bytes, &mut decoded);
-                        &decoded
+                        bytes.iter().any(|&byte| flink_char_width(byte) > 1)
                     }
                 };
-                self.map_text(
-                    input.chars().map(u32::from),
-                    &mut value,
-                    &mut context,
-                    &mut break_text,
-                )?;
+            let mapped_ascii =
+                cached && self.map_ascii_cache(original, bytes, &mut value, &mut binary_case);
+            if cached && !mapped_ascii {
+                if let Some(units) = original {
+                    self.map_text(
+                        char::decode_utf16(units.iter().copied()).map(|point| {
+                            point.map_or_else(|error| error.unpaired_surrogate() as u32, u32::from)
+                        }),
+                        &mut value,
+                        &mut context,
+                        &mut break_text,
+                    )?;
+                } else {
+                    let text = match input {
+                        TextValue::Utf8(input) => input,
+                        TextValue::Malformed(bytes) => {
+                            decoded.clear();
+                            super::scalar::append_java_utf8(bytes, &mut decoded);
+                            &decoded
+                        }
+                    };
+                    self.map_text(
+                        text.chars().map(u32::from),
+                        &mut value,
+                        &mut context,
+                        &mut break_text,
+                    )?;
+                }
             }
-            let result = if cached {
+            let result = if mapped_ascii {
+                &binary_case[..]
+            } else if cached {
                 encoded.extend(
                     char::decode_utf16(value.iter().copied()).map(|point| point.unwrap_or('?')),
                 );
@@ -209,6 +230,39 @@ impl CaseMapping {
         } else {
             Some(output)
         }
+    }
+
+    fn map_ascii_cache(
+        &self,
+        units: Option<&[u16]>,
+        bytes: &[u8],
+        value: &mut Vec<u16>,
+        mapped_bytes: &mut Vec<u8>,
+    ) -> bool {
+        let special = if self.upper { b'i' } else { b'I' };
+        if let Some(units) = units {
+            if units
+                .iter()
+                .any(|&unit| unit >= 128 || self.locale == 1 && unit == u16::from(special))
+            {
+                return false;
+            }
+            mapped_bytes.clear();
+            mapped_bytes.extend(units.iter().map(|&unit| unit as u8));
+        } else {
+            if !bytes.is_ascii() || self.locale == 1 && bytes.contains(&special) {
+                return false;
+            }
+            mapped_bytes.clear();
+            mapped_bytes.extend_from_slice(bytes);
+        }
+        if self.upper {
+            mapped_bytes.make_ascii_uppercase();
+        } else {
+            mapped_bytes.make_ascii_lowercase();
+        }
+        value.extend(mapped_bytes.iter().copied().map(u16::from));
+        true
     }
 
     fn map_text(
@@ -431,6 +485,14 @@ fn ascii_case_values(
 }
 
 pub(crate) fn represented_case(words: Option<&[i64]>) -> ScalarUDF {
+    represented_case_udf(words, false)
+}
+
+pub(crate) fn represented_case_select(words: Option<&[i64]>) -> ScalarUDF {
+    represented_case_udf(words, true)
+}
+
+fn represented_case_udf(words: Option<&[i64]>, select: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(RepresentedCase {
         mapping: words.and_then(|words| {
             let [upper, mappings, word_break, rest @ ..] = words else {
@@ -448,24 +510,33 @@ pub(crate) fn represented_case(words: Option<&[i64]>) -> ScalarUDF {
                 dictionary_rules.map(Arc::new),
             )
         }),
-        signature: Signature::any(3, Volatility::Immutable),
+        select,
+        signature: Signature::any(if select { 5 } else { 3 }, Volatility::Immutable),
     })
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct RepresentedCase {
     mapping: Option<CaseMapping>,
+    select: bool,
     signature: Signature,
 }
 
 impl ScalarUDFImpl for RepresentedCase {
     fn name(&self) -> &str {
-        "flink_represented_string_case"
+        if self.select {
+            "flink_represented_string_case_select"
+        } else {
+            "flink_represented_string_case"
+        }
     }
     fn signature(&self) -> &Signature {
         &self.signature
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        if self.select {
+            return Ok(super::collection_string::represented_type());
+        }
         let source =
             super::collection_string::represented_byte_type(&types[0]).unwrap_or(&types[0]);
         Ok(super::collection_string::represented_type_for(
@@ -483,27 +554,54 @@ impl ScalarUDFImpl for RepresentedCase {
             .mapping
             .as_ref()
             .ok_or_else(|| exec_datafusion_err!("Missing worker JDK case mappings"))?;
-        let output =
-            if super::collection_string::represented_byte_type(arrays[0].data_type()).is_some() {
-                let value = arrays[0].as_any().downcast_ref::<StructArray>().unwrap();
-                let cache = JavaStringCacheColumn::new(value.column(1));
-                mapping.evaluate_output(
-                    value.column(0),
-                    value.nulls(),
-                    Some(&cache),
-                    None,
-                    true,
-                    false,
-                )
-            } else {
-                let cache = (arrays[1].data_type() != &DataType::Null)
-                    .then(|| JavaStringCacheColumn::new(&arrays[1]));
-                let decoded = arrays[2]
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .filter(|rows| rows.true_count() != 0);
-                mapping.evaluate_output(&arrays[0], None, cache.as_ref(), decoded, true, literal)
-            };
+        let output = if self.select {
+            let condition = arrays[0]
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| {
+                    exec_datafusion_err!("STRING choice requires a BOOLEAN condition")
+                })?;
+            let sources = [0, 1].map(|arm| {
+                let text = TextColumn::new(&arrays[arm + 1]);
+                let cache = (arrays[arm + 3].data_type() != &DataType::Null)
+                    .then(|| JavaStringCacheColumn::new(&arrays[arm + 3]));
+                text.map(|text| (text, cache))
+            });
+            let [yes, no] = sources;
+            let sources = [yes?, no?];
+            mapping.evaluate_rows(args.number_rows, false, true, |row| {
+                let arm = usize::from(condition.is_null(row) || !condition.value(row));
+                let (text, cache) = &sources[arm];
+                // The planner admits this only over Java-backed fields and literals. Arrow may
+                // shortcut the cache for ASCII whose original Java value equals its bytes.
+                text.get(row).map(|input| {
+                    (
+                        input,
+                        cache.as_ref().and_then(|cache| cache.value(row)),
+                        true,
+                    )
+                })
+            })
+        } else if super::collection_string::represented_byte_type(arrays[0].data_type()).is_some() {
+            let value = arrays[0].as_any().downcast_ref::<StructArray>().unwrap();
+            let cache = JavaStringCacheColumn::new(value.column(1));
+            mapping.evaluate_output(
+                value.column(0),
+                value.nulls(),
+                Some(&cache),
+                None,
+                true,
+                false,
+            )
+        } else {
+            let cache = (arrays[1].data_type() != &DataType::Null)
+                .then(|| JavaStringCacheColumn::new(&arrays[1]));
+            let decoded = arrays[2]
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .filter(|rows| rows.true_count() != 0);
+            mapping.evaluate_output(&arrays[0], None, cache.as_ref(), decoded, true, literal)
+        };
         output
             .map(ColumnarValue::Array)
             .ok_or_else(|| exec_datafusion_err!("Cannot apply worker JDK case mappings"))

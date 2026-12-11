@@ -1317,73 +1317,246 @@ pub(crate) enum RunningAgg {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum LagValue {
+    Number(Num),
+    Text {
+        text: Arc<str>,
+        cache: Option<Arc<[u16]>>,
+    },
+}
+
+impl LagValue {
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Number(_) => 0,
+            Self::Text { text, cache } => {
+                text.len() + cache.as_ref().map_or(0, |units| units.len() * 2)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct OverLag {
-    history: std::collections::VecDeque<Option<Num>>,
-    offset: usize,
+    history: std::collections::VecDeque<Option<LagValue>>,
+    offset: Option<usize>,
     has_default: bool,
-    current: Option<Num>,
+    current: Option<LagValue>,
+    history_bytes: usize,
     value_type: DataType,
 }
 
 impl OverLag {
-    pub(crate) fn advance(&mut self, input: Option<Num>, default: Option<Num>) {
-        if self.offset == 0 {
+    pub(crate) fn advance(
+        &mut self,
+        input: Option<LagValue>,
+        default: impl FnOnce() -> Option<LagValue>,
+    ) {
+        let offset = self.offset.expect("constant LAG offset");
+        if offset == 0 {
             self.current = input;
             return;
         }
-        self.current = if self.history.len() == self.offset {
-            self.history.pop_front().flatten()
+        self.current = if self.history.len() == offset {
+            self.remove_first()
         } else {
-            default
+            default()
         };
-        self.history.push_back(input);
+        self.push(input);
+    }
+
+    pub(crate) fn advance_variable(
+        &mut self,
+        input: Option<LagValue>,
+        offset: usize,
+        default: impl FnOnce() -> Option<LagValue>,
+    ) {
+        // Flink keeps the row it returned. A later larger offset can reach that row.
+        self.push(input);
+        while self.history.len() > offset + 1 {
+            self.remove_first();
+        }
+        self.current = if self.history.len() == offset + 1 {
+            self.history.front().and_then(Clone::clone)
+        } else {
+            default()
+        };
+    }
+
+    fn remove_first(&mut self) -> Option<LagValue> {
+        let value = self.history.pop_front().flatten();
+        self.history_bytes -= value.as_ref().map_or(0, LagValue::owned_bytes);
+        value
+    }
+
+    fn push(&mut self, value: Option<LagValue>) {
+        self.history_bytes += value.as_ref().map_or(0, LagValue::owned_bytes);
+        self.history.push_back(value);
+    }
+
+    fn has_text(&self) -> bool {
+        self.value_type == DataType::Utf8
+    }
+
+    fn history_field(value_type: DataType) -> Arc<Field> {
+        Arc::new(Field::new("item", value_type, true))
     }
 
     pub(crate) fn state_types(&self) -> Vec<DataType> {
-        let mut types = vec![self.value_type.clone(); self.offset.max(1)];
+        let Some(offset) = self.offset else {
+            let mut types = vec![DataType::List(Self::history_field(self.value_type.clone()))];
+            if self.has_text() {
+                types.push(DataType::List(Self::history_field(DataType::Binary)));
+            }
+            return types;
+        };
+        let width = offset.max(1);
+        let mut types = vec![self.value_type.clone(); width];
+        if self.has_text() {
+            types.extend(std::iter::repeat_n(DataType::Binary, width));
+        }
         if self.has_default {
             types.push(DataType::Int64);
         }
         types
     }
 
+    fn value_scalar(&self, value: Option<&LagValue>) -> ScalarValue {
+        match value {
+            Some(LagValue::Number(value)) => num_to_scalar(&self.value_type, Some(*value)),
+            Some(LagValue::Text { text, .. }) => ScalarValue::Utf8(Some(text.to_string())),
+            None if self.has_text() => ScalarValue::Utf8(None),
+            None => num_to_scalar(&self.value_type, None),
+        }
+    }
+
+    fn cache_scalar(value: Option<&LagValue>) -> ScalarValue {
+        let cache = match value {
+            Some(LagValue::Text {
+                cache: Some(cache), ..
+            }) => Some(cache.iter().flat_map(|unit| unit.to_le_bytes()).collect()),
+            _ => None,
+        };
+        ScalarValue::Binary(cache)
+    }
+
+    fn list(values: Vec<ScalarValue>, element: DataType) -> ScalarValue {
+        let offsets = arrow::buffer::OffsetBuffer::from_lengths([values.len()]);
+        let field = Self::history_field(element.clone());
+        let array = scalars_to_array(values, &element);
+        ScalarValue::List(Arc::new(ListArray::new(field, offsets, array, None)))
+    }
+
     pub(crate) fn snapshot(&self) -> Vec<ScalarValue> {
-        let leading_nulls = self.offset.max(1) - self.history.len();
-        let mut state = std::iter::repeat_n(None, leading_nulls)
-            .chain(self.history.iter().copied())
-            .map(|value| num_to_scalar(&self.value_type, value))
+        let Some(offset) = self.offset else {
+            let values = self
+                .history
+                .iter()
+                .map(|value| self.value_scalar(value.as_ref()));
+            let mut state = vec![Self::list(values.collect(), self.value_type.clone())];
+            if self.has_text() {
+                let caches = self
+                    .history
+                    .iter()
+                    .map(|value| Self::cache_scalar(value.as_ref()));
+                state.push(Self::list(caches.collect(), DataType::Binary));
+            }
+            return state;
+        };
+        let leading_nulls = offset.max(1) - self.history.len();
+        let slots = || {
+            std::iter::repeat_n(None, leading_nulls).chain(self.history.iter().map(Option::as_ref))
+        };
+        let mut state = slots()
+            .map(|value| self.value_scalar(value))
             .collect::<Vec<_>>();
+        if self.has_text() {
+            state.extend(slots().map(Self::cache_scalar));
+        }
         if self.has_default {
             state.push(ScalarValue::Int64(Some(self.history.len() as i64)));
         }
         state
     }
 
+    fn restore_value(value: &ScalarValue, cache: Option<&ScalarValue>) -> Option<LagValue> {
+        match value {
+            ScalarValue::Utf8(Some(text)) => {
+                let cache = match cache {
+                    Some(ScalarValue::Binary(Some(bytes))) => Some(
+                        bytes
+                            .chunks_exact(2)
+                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                Some(LagValue::Text {
+                    text: Arc::from(text.as_str()),
+                    cache,
+                })
+            }
+            ScalarValue::Utf8(None) => None,
+            _ => num_from_scalar(value).map(LagValue::Number),
+        }
+    }
+
+    fn list_values(state: &ScalarValue) -> ArrayRef {
+        let ScalarValue::List(list) = state else {
+            unreachable!("variable LAG history");
+        };
+        list.value(0)
+    }
+
     pub(crate) fn restore(&mut self, scalars: &[ScalarValue]) {
         self.history.clear();
+        self.history_bytes = 0;
+        self.current = None;
+        let Some(offset) = self.offset else {
+            let values = Self::list_values(&scalars[0]);
+            let caches = self.has_text().then(|| Self::list_values(&scalars[1]));
+            for index in 0..values.len() {
+                let value = ScalarValue::try_from_array(&values, index).expect("LAG history value");
+                let cache = caches.as_ref().map(|array| {
+                    ScalarValue::try_from_array(array, index).expect("LAG history cache")
+                });
+                self.push(Self::restore_value(&value, cache.as_ref()));
+            }
+            return;
+        };
+        let width = offset.max(1);
         let length = if self.has_default {
-            let ScalarValue::Int64(Some(length)) = scalars[self.offset.max(1)] else {
+            let ScalarValue::Int64(Some(length)) = scalars.last().expect("LAG state") else {
                 unreachable!("LAG history length");
             };
-            length as usize
+            *length as usize
         } else {
-            self.offset
+            offset
         };
-        self.history.extend(
-            scalars[self.offset - length..self.offset]
-                .iter()
-                .map(num_from_scalar),
-        );
-        self.current = None;
+        for index in offset - length..offset {
+            let cache = self.has_text().then(|| &scalars[width + index]);
+            self.push(Self::restore_value(&scalars[index], cache));
+        }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.history.capacity() * std::mem::size_of::<Option<Num>>()
+        std::mem::size_of::<Self>()
+            + self.history.capacity() * std::mem::size_of::<Option<LagValue>>()
+            + self.history_bytes
+            + self.current.as_ref().map_or(0, LagValue::owned_bytes)
+    }
+
+    pub(crate) fn text(&self) -> (Option<Arc<str>>, Option<Arc<[u16]>>) {
+        match &self.current {
+            Some(LagValue::Text { text, cache }) => (Some(text.clone()), cache.clone()),
+            None => (None, None),
+            _ => unreachable!("string LAG result"),
+        }
     }
 
     pub(crate) fn timestamp(&self) -> Option<streamfusion_bridge::timestamp::TimestampValue> {
         match self.current {
-            Some(Num::Timestamp(value)) => Some(value),
+            Some(LagValue::Number(Num::Timestamp(value))) => Some(value),
             None => None,
             _ => unreachable!("timestamp LAG result"),
         }
@@ -1392,12 +1565,13 @@ impl OverLag {
 
 impl RunningAgg {
     pub(crate) fn new_over(kind: i64, value_type: &DataType) -> Self {
-        if let Some((offset, default_column)) = crate::over_agg::lag_arguments(kind) {
+        if let Some(arguments) = crate::over_agg::lag_arguments(kind) {
             return Self::OverLag(Box::new(OverLag {
                 history: std::collections::VecDeque::new(),
-                offset,
-                has_default: default_column.is_some(),
+                offset: arguments.offset,
+                has_default: arguments.default_column.is_some(),
                 current: None,
+                history_bytes: 0,
                 value_type: value_type.clone(),
             }));
         }
@@ -1797,7 +1971,7 @@ impl RunningAgg {
     pub(crate) fn emit(&self) -> ScalarValue {
         use RunningAgg::*;
         match self {
-            OverLag(lag) => num_to_scalar(&lag.value_type, lag.current),
+            OverLag(lag) => lag.value_scalar(lag.current.as_ref()),
             OverStringValue { value, .. } => ScalarValue::Utf8(value.as_deref().map(str::to_owned)),
             OverTimestampValue { value, .. } => {
                 ScalarValue::Struct(Arc::new(streamfusion_bridge::timestamp::timestamp_array([

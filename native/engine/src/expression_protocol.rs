@@ -57,6 +57,8 @@ pub(crate) enum ExpressionKind {
     RepresentedStringLength = 53,
     RepresentedStringComparison = 54,
     StringTrim = 55,
+    ZonedRound = 56,
+    RepresentedStringCaseSelect = 57,
 }
 
 impl ExpressionKind {
@@ -116,6 +118,8 @@ impl ExpressionKind {
             53 => Self::RepresentedStringLength,
             54 => Self::RepresentedStringComparison,
             55 => Self::StringTrim,
+            56 => Self::ZonedRound,
+            57 => Self::RepresentedStringCaseSelect,
             _ => return None,
         })
     }

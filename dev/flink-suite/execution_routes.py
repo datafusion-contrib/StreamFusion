@@ -67,6 +67,12 @@ BOUNDED_PROJECTION_CALC = 'tech.streamfusion.operator.NativeBoundedProjectionCal
 OPERATOR_WORK_KINDS = {
     ALIASED_FILTER_OPERATOR: 'NativeFilterOperator',
     BOUNDED_PROJECTION_CALC: 'NativeCalcOperator',
+    'tech.streamfusion.operator.NativeColumnarStockMiniBatchGroupAggregateOperator':
+        'NativeColumnarGroupAggregateOperator',
+    'tech.streamfusion.operator.NativeColumnarStockMiniBatchLocalGroupAggregateOperator':
+        'NativeColumnarLocalGroupAggregateOperator',
+    'tech.streamfusion.operator.NativeColumnarStockRetractingTopNOperator':
+        'NativeColumnarTopNOperator',
 }
 NATIVE_OPERATORS = {
     'tech.streamfusion.operator.' + name for name in (

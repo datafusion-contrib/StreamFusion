@@ -118,7 +118,10 @@ final class TopNMatcher {
   }
 
   static String retractingOffsetInputReason(RelNode input) {
-    if (mayReorderMiniBatchChangelog(input)) {
+    if (!ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) input)
+        && ShortcutUtils.unwrapTableConfig(input)
+            .get(ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ENABLED)
+        && !preservesMiniBatchChangelog(input, true)) {
       return "retracting OFFSET requires unchanged upstream mini-batch changelog order";
     }
     return null;
@@ -128,10 +131,10 @@ final class TopNMatcher {
     return !ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) input)
         && ShortcutUtils.unwrapTableConfig(input)
             .get(ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ENABLED)
-        && !preservesMiniBatchChangelog(input);
+        && !preservesMiniBatchChangelog(input, false);
   }
 
-  private static boolean preservesMiniBatchChangelog(RelNode input) {
+  private static boolean preservesMiniBatchChangelog(RelNode input, boolean allowGroup) {
     if (input.getInputs().isEmpty()) return true;
     // First bounds and retained row kinds depend on input order, not just the final materialization.
     // Admit source changes through row-local projections, filters, exchanges and batch markers.
@@ -140,10 +143,36 @@ final class TopNMatcher {
         || input instanceof StreamPhysicalNativeFilter
         || input instanceof StreamPhysicalNativeColumnarExchange
         || input instanceof StreamPhysicalNativeMiniBatchAssigner
-        || input instanceof StreamPhysicalMiniBatchAssigner)) {
+        || input instanceof StreamPhysicalMiniBatchAssigner
+        || allowGroup && input instanceof StreamPhysicalNativeColumnarLocalGroupAggregate
+        || allowGroup && input instanceof StreamPhysicalNativeColumnarGroupAggregate
+            && ((StreamPhysicalNativeColumnarGroupAggregate) input).supportsStockMiniBatchOrder())) {
       return false;
     }
-    return input.getInputs().stream().allMatch(TopNMatcher::preservesMiniBatchChangelog);
+    return input.getInputs().stream()
+        .allMatch(child -> preservesMiniBatchChangelog(child, allowGroup));
+  }
+
+  static RelNode prepareRetractingOffsetInput(RelNode input) {
+    if (ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) input)
+        || !ShortcutUtils.unwrapTableConfig(input)
+            .get(ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ENABLED)) return input;
+    return withStockMiniBatchOrder(input);
+  }
+
+  private static RelNode withStockMiniBatchOrder(RelNode input) {
+    var inputs = input.getInputs();
+    if (inputs.isEmpty()) return input;
+    var children = inputs.stream().map(TopNMatcher::withStockMiniBatchOrder)
+        .collect(java.util.stream.Collectors.toList());
+    if (!children.equals(inputs)) input = input.copy(input.getTraitSet(), children);
+    if (input instanceof StreamPhysicalNativeColumnarGroupAggregate) {
+      return ((StreamPhysicalNativeColumnarGroupAggregate) input).withStockMiniBatchOrder();
+    }
+    if (input instanceof StreamPhysicalNativeColumnarLocalGroupAggregate) {
+      return ((StreamPhysicalNativeColumnarLocalGroupAggregate) input).withStockMiniBatchOrder();
+    }
+    return input;
   }
 
   static int[] partitionColumns(StreamPhysicalRank rank) {
@@ -313,7 +342,10 @@ final class TopNMatcher {
     return new StreamPhysicalNativeColumnarTopN(
         rank.getCluster(),
         rank.getTraitSet(),
-        ctx.columnarInput(rank.getInput(), partitionColumns),
+        ctx.columnarInput(
+            offset > 0 && !rank.outputRankNumber()
+                ? prepareRetractingOffsetInput(rank.getInput()) : rank.getInput(),
+            partitionColumns),
         rank.getRowType(),
         partitionColumns,
         TopNMatcher.sortIndices(rank),

@@ -59,7 +59,7 @@ impl SharedBuffer {
 ///
 /// This adapter forwards ArrowWriter's output through a reusable Java array as soon as one MiB is
 /// available. It bounds JNI transfer buffering without taking ownership of filesystem behavior.
-struct JniParquetOutput {
+pub(crate) struct JniParquetOutput {
     vm: jni::JavaVM,
     output: jni::objects::GlobalRef,
     chunk: jni::objects::GlobalRef,
@@ -69,7 +69,11 @@ struct JniParquetOutput {
 impl JniParquetOutput {
     const CHUNK_BYTES: usize = 1024 * 1024;
 
-    fn new(env: &mut JNIEnv, output: JObject, chunk: JByteArray) -> jni::errors::Result<Self> {
+    pub(crate) fn new(
+        env: &mut JNIEnv,
+        output: JObject,
+        chunk: JByteArray,
+    ) -> jni::errors::Result<Self> {
         let vm = env.get_java_vm()?;
         let output = env.new_global_ref(output)?;
         let chunk = env.new_global_ref(JObject::from(chunk))?;
@@ -1056,6 +1060,29 @@ impl<W: std::io::Write + Send> ParquetEncoder<W> {
         self.write(&selected);
     }
 
+    pub(crate) fn write_with_variable_binary_schema(
+        &mut self,
+        batch: &RecordBatch,
+        selected_rows: &[usize],
+        row_offset: usize,
+        row_count: Option<usize>,
+    ) {
+        let declared = self.input_schema_for_columns(batch.num_columns());
+        for (field, column) in declared.fields().iter().zip(batch.columns()) {
+            assert!(
+                field.data_type() == column.data_type()
+                    || matches!(
+                        (field.data_type(), column.data_type()),
+                        (DataType::FixedSizeBinary(_), DataType::Binary),
+                    ),
+                "unexpected Parquet input type for {}: {}",
+                field.name(),
+                column.data_type(),
+            );
+        }
+        self.write_selected_range(batch, selected_rows, row_offset, row_count);
+    }
+
     fn write_selected_range(
         &mut self,
         batch: &RecordBatch,
@@ -1205,6 +1232,31 @@ pub extern "system" fn Java_tech_streamfusion_parquet_NativeParquet_parquetEncod
         let row_count = (row_count >= 0)
             .then(|| usize::try_from(row_count).expect("invalid Parquet row count"));
         encoder.write_selected_range(&batch, &selected_rows, row_offset, row_count);
+    })
+}
+
+/// Imports the actual input layout when a declared fixed-width binary field carries raw bytes.
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_parquet_NativeParquet_parquetEncoderWriteWithSchema<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    in_array_address: jlong,
+    in_schema_address: jlong,
+    selected_rows: JIntArray<'local>,
+    row_offset: jint,
+    row_count: jint,
+) {
+    crate::bridge::jni_guard(env, move |env| {
+        let encoder = unsafe { &mut *(handle as *mut ParquetEncoder<JniParquetOutput>) };
+        let batch = crate::bridge::import_record_batch(in_array_address, in_schema_address);
+        let selected_rows = read_columns(&env, &selected_rows);
+        let row_offset = usize::try_from(row_offset).expect("negative Parquet row offset");
+        let row_count = (row_count >= 0)
+            .then(|| usize::try_from(row_count).expect("invalid Parquet row count"));
+        encoder.write_with_variable_binary_schema(&batch, &selected_rows, row_offset, row_count);
     })
 }
 

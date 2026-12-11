@@ -72,6 +72,12 @@ public class NativeColumnarGroupAggregateOperator extends AbstractNativeStateful
     this.stateTtlMillis = stateTtlMillis;
   }
 
+  protected final void configureStockMiniBatchOrder(
+      long target, boolean persistent, boolean appendOnly, boolean mergePartials) {
+    if (mergePartials) Native.configureGroupTypedGlobalCanonical(target, persistent);
+    Native.configureGroupTypedCanonical(target, persistent, aggregateKinds, appendOnly);
+  }
+
   @Override
   protected java.util.function.LongConsumer memoryStateCopier() {
     final long source = handle;

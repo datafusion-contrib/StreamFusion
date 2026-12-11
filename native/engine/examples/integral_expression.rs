@@ -125,8 +125,8 @@ fn string_checksum(logical: &ArrayRef, text: &ArrayRef) -> i64 {
             } else {
                 let value = text.value(row);
                 value.len() as i64
-                    + value.as_bytes().first().map_or(0, |v| i64::from(*v))
-                    + value.as_bytes().last().map_or(0, |v| i64::from(*v))
+                    + value.as_bytes().first().map_or(0, |v| i64::from(*v as i8))
+                    + value.as_bytes().last().map_or(0, |v| i64::from(*v as i8))
             }
         })
         .sum()
@@ -396,6 +396,17 @@ fn main() {
         };
         fields.push(Field::new("n", input.data_type().clone(), nullable));
         columns.push(input);
+    }
+    if std::env::var("SF_INTEGRAL_JAVA_STRINGS").as_deref() == Ok("1") {
+        use streamfusion_bridge::string_cache::{string_cache_array, string_cache_field};
+        let values = columns[0].as_any().downcast_ref::<StringArray>().unwrap();
+        let units: Vec<Option<Vec<u16>>> = values
+            .iter()
+            .map(|value| value.map(|text| text.encode_utf16().collect()))
+            .collect();
+        let cache = string_cache_array(units.iter().map(Option::as_deref));
+        fields.push(string_cache_field(0, cache.data_type().clone()));
+        columns.push(cache);
     }
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
     let output_names = (0..program.output_count)

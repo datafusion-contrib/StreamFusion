@@ -3,14 +3,21 @@ package tech.streamfusion;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.flink.api.common.RuntimeExecutionMode;
+import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.types.Row;
+import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.planner.NativePlanner;
@@ -94,6 +101,53 @@ class FlinkHiddenRankTop1ChangelogSqlHarnessTest {
       recovery.verifyRepeatedRecovery();
       RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeColumnarTopN");
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"hashmap,ONE_PHASE", "hashmap,TWO_PHASE",
+      "tech.streamfusion.state.RocksDBNativeStateBackendFactory,ONE_PHASE",
+      "tech.streamfusion.state.RocksDBNativeStateBackendFactory,TWO_PHASE"})
+  void groupedRetractingOffsetPreservesOrderedChangesAfterRecovery(String backend, String phase)
+      throws Exception {
+    var rows = List.of(
+        Row.of(1, 5L), Row.of(2, 5L),
+        Row.of(3, 1L), Row.of(null, null),
+        Row.of(2, 9L), Row.of(3, 8L),
+        Row.of(3, 8L), Row.of(1, -4L),
+        Row.ofKind(RowKind.DELETE, 3, 8L),
+        Row.ofKind(RowKind.DELETE, 3, 8L),
+        Row.ofKind(RowKind.DELETE, 3, 1L),
+        Row.of(4, 20L));
+    var info = Types.ROW_NAMED(
+        new String[] {"k", "v"}, Types.INT,
+        Types.LONG);
+    var schema = Schema.newBuilder()
+        .column("k", DataTypes.INT())
+        .column("v", DataTypes.BIGINT()).build();
+    String sql = "SELECT k, SUM(v) AS total FROM recovery_input GROUP BY k "
+        + "ORDER BY total DESC NULLS LAST LIMIT 2 OFFSET 1";
+    try (var recovery = new PortableSqlRecovery(backend, rows, info, schema, true, 4, 8)
+        .withExecutionMetrics()) {
+      var runs = NativeFailureParity.runRecovery(
+          () -> miniBatch(recovery.get(), phase),
+          () -> miniBatch(recovery.get(), phase), sql);
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(runs.host().rows(), runs.nativeRun().rows(), runs::toString);
+      recovery.verifyRepeatedRecovery(true);
+      RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeColumnarGroupAggregate");
+      if (phase.equals("TWO_PHASE"))
+        RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeColumnarLocalGroupAggregate");
+      RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), "NativeColumnarTopN");
+    }
+  }
+
+  private static TableEnvironment miniBatch(TableEnvironment table, String phase) {
+    table.getConfig().set("table.optimizer.agg-phase-strategy", phase);
+    table.getConfig().set("table.exec.mini-batch.enabled", "true");
+    table.getConfig().set("table.exec.mini-batch.allow-latency",
+        Duration.ofMillis(System.currentTimeMillis()).plusDays(1).toMillis() + " ms");
+    table.getConfig().set("table.exec.mini-batch.size", "4");
+    return table;
   }
 
   private static TableEnvironment environment() {

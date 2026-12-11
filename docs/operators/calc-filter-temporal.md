@@ -114,8 +114,10 @@ Verified direct projections use the [native charset kernel](calc-filter-strings.
 The generated Flink evaluator handles other compositions and batches outside its verified scope.
 Both use Arrow Binary for affected scalar columns and retain the SQL schema and complete bytes.
 A final `UNION ALL` can forward the actual variable-width vectors to a row sink.
-Other relational consumers and native columnar sinks retain fallback. Casting the result to
-BYTES establishes a normal variable-length boundary.
+Verified adjacent Calcs, grouping that uses the actual bytes as keys, and the native Parquet
+writer preserve the stored byte lengths. The released Flink 1.18 ORC encoder requires
+BYTES for this expression. Casting the result to BYTES establishes a normal variable-length
+boundary for other consumers.
 
 
 ## Flink 1.18 mixed timestamp comparison compatibility {#flink-118-mixed-timestamp-comparison-compatibility}

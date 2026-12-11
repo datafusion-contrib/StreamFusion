@@ -14,6 +14,7 @@ import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeColumnarLocalGroupAggregateOperator;
+import tech.streamfusion.operator.NativeColumnarStockMiniBatchLocalGroupAggregateOperator;
 
 /**
  * Wraps the stateless local two-phase GROUP BY pre-aggregate into the plan; Arrow batches in/out.
@@ -32,6 +33,7 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
   private final int[] distinctViewSources;
   private final int[] keyTimestampPrecisions;
   private boolean stockAppendDistinct;
+  private boolean stockMiniBatchOrder;
 
   public NativeColumnarLocalGroupAggExecNode(
       ReadableConfig tableConfig,
@@ -98,17 +100,28 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
         (Transformation<ArrowBatch>) getInputEdges().get(0).translateToPlan(planner);
     // The size trigger that caps the bundle, like Flink's CountBundleTrigger (mini-batch.size).
     long miniBatchSize = tech.streamfusion.compat.FlinkCompat.miniBatchSize(config);
-    var operator =
-        new NativeColumnarLocalGroupAggregateOperator(
-            aggregateKinds,
-            valueTypes,
-            valueColumns,
-            filterColumns,
-            keyColumns,
-            distinctViewSources,
-            keyTimestampPrecisions,
-            miniBatchSize,
-            auxiliaryColumns);
+    NativeColumnarLocalGroupAggregateOperator operator =
+        stockMiniBatchOrder
+            ? new NativeColumnarStockMiniBatchLocalGroupAggregateOperator(
+                aggregateKinds,
+                valueTypes,
+                valueColumns,
+                filterColumns,
+                keyColumns,
+                distinctViewSources,
+                keyTimestampPrecisions,
+                miniBatchSize,
+                auxiliaryColumns)
+            : new NativeColumnarLocalGroupAggregateOperator(
+                aggregateKinds,
+                valueTypes,
+                valueColumns,
+                filterColumns,
+                keyColumns,
+                distinctViewSources,
+                keyTimestampPrecisions,
+                miniBatchSize,
+                auxiliaryColumns);
     if (stockAppendDistinct) operator.withStockAppendDistinct();
     Transformation<ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
@@ -119,6 +132,11 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
             input.getParallelism(),
             false);
     return transformation;
+  }
+
+  NativeColumnarLocalGroupAggExecNode withStockMiniBatchOrder(boolean enabled) {
+    stockMiniBatchOrder = enabled;
+    return this;
   }
 
   public NativeColumnarLocalGroupAggExecNode withStockAppendDistinct() {

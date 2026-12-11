@@ -24,7 +24,7 @@ class FlinkFixedBinarySqlHarnessTest {
   }
 
   @Test
-  void countGroupsPreserveTheActualBinaryWidths() throws Exception {
+  void groupingKeysPreserveTheActualBinaryWidths() throws Exception {
     String sql =
         "SELECT TRY_CAST(s AS BINARY(4)), COUNT(*) FROM src GROUP BY TRY_CAST(s AS BINARY(4))";
     for (boolean legacy : new boolean[] {false, true}) {
@@ -33,9 +33,15 @@ class FlinkFixedBinarySqlHarnessTest {
       org.junit.jupiter.api.Assertions.assertTrue(
           runs.nativeRun().plan().contains("NativeColumnarGroupAggregate"), runs.nativeRun().plan());
     }
-    NativeParity.assertFallbackReasonContains(() -> strings(true),
-        "SELECT TRY_CAST(s AS BINARY(4)), SUM(id) FROM src GROUP BY TRY_CAST(s AS BINARY(4))",
-        "legacy binary variable bytes");
+    for (String projection : List.of("b", "TO_BASE64(b)")) {
+      var grouped = NativeFailureParity.run(() -> strings(true),
+          "SELECT " + projection + ", total FROM (SELECT TRY_CAST(s AS BINARY(4)) AS b,"
+              + " SUM(id) AS total FROM src GROUP BY TRY_CAST(s AS BINARY(4)))");
+      grouped.assertSuccess(NativeFailureParity.Route.NATIVE);
+      org.junit.jupiter.api.Assertions.assertTrue(
+          grouped.nativeRun().plan().contains("NativeColumnarGroupAggregate"),
+          grouped.nativeRun().plan());
+    }
   }
 
   @ParameterizedTest
@@ -47,6 +53,14 @@ class FlinkFixedBinarySqlHarnessTest {
     runs.assertSuccess(NativeFailureParity.Route.NATIVE);
     org.junit.jupiter.api.Assertions.assertTrue(
         runs.nativeRun().plan().contains("NativeUnion"), runs.nativeRun().plan());
+  }
+
+  @Test
+  void adjacentCalcsForwardLegacyBinaryAndCanEncodeTheActualBytes() throws Exception {
+    var runs = NativeFailureParity.run(() -> strings(true),
+        "SELECT id, b, TO_BASE64(b), r >= 0 AND r < 1 FROM ("
+            + "SELECT id, CAST(s AS BINARY(4)) AS b, RAND() AS r FROM src)");
+    runs.assertSuccess(NativeFailureParity.Route.NATIVE);
   }
 
   @ParameterizedTest

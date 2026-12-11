@@ -1,14 +1,33 @@
+use crate::aggregates::LagValue;
 use crate::*;
 
-/// Negative kind codes carry a bounded LAG offset and an optional default input column.
-/// The JVM planner uses 65 slots per column, with column code zero meaning a NULL default.
-pub(crate) fn lag_arguments(kind: i64) -> Option<(usize, Option<usize>)> {
+/// The original negative codes encode a bounded offset and optional default column.
+const EXTENDED_LAG_END: i64 = -(1 << 30);
+const LAG_COLUMN_LIMIT: i64 = 1 << 15;
+
+pub(crate) struct LagArguments {
+    pub(crate) offset: Option<usize>,
+    offset_column: Option<usize>,
+    pub(crate) default_column: Option<usize>,
+}
+
+pub(crate) fn lag_arguments(kind: i64) -> Option<LagArguments> {
     (kind < 0).then(|| {
-        let encoded = -1 - kind;
-        (
-            (encoded % 65) as usize,
-            usize::try_from(encoded / 65 - 1).ok(),
-        )
+        if kind < EXTENDED_LAG_END {
+            let encoded = kind - i64::from(i32::MIN);
+            LagArguments {
+                offset: None,
+                offset_column: Some((encoded / LAG_COLUMN_LIMIT) as usize),
+                default_column: usize::try_from(encoded % LAG_COLUMN_LIMIT - 1).ok(),
+            }
+        } else {
+            let encoded = -1 - kind;
+            LagArguments {
+                offset: Some((encoded % 65) as usize),
+                offset_column: None,
+                default_column: usize::try_from(encoded / 65 - 1).ok(),
+            }
+        }
     })
 }
 
@@ -139,14 +158,13 @@ impl OverResultColumn {
         match self {
             Self::Scalars(values) => values[row] = state.emit(),
             Self::Strings { values, caches } => {
-                let RunningAgg::OverStringValue {
-                    value, java_utf16, ..
-                } = &state.agg
-                else {
-                    unreachable!("string OVER result accumulator");
+                (values[row], caches[row]) = match &state.agg {
+                    RunningAgg::OverStringValue {
+                        value, java_utf16, ..
+                    } => (value.clone(), java_utf16.clone()),
+                    RunningAgg::OverLag(lag) => lag.text(),
+                    _ => unreachable!("string OVER result accumulator"),
                 };
-                values[row] = value.clone();
-                caches[row] = java_utf16.clone();
             }
             Self::Timestamps(values) => {
                 values[row] = match &state.agg {
@@ -215,9 +233,31 @@ impl OverValueColumn<'_> {
         }
     }
 
-    fn fold(&self, row: usize, state: &mut OverAggState, default: Option<&OverValueColumn<'_>>) {
+    fn lag_value(&self, row: usize) -> Option<LagValue> {
+        match self {
+            Self::Primitive(column) => column.at(row).map(LagValue::Number),
+            Self::Text(..) => self.text(row).map(|text| LagValue::Text {
+                text: Arc::from(text),
+                cache: self.java_cache(row).map(Arc::from),
+            }),
+        }
+    }
+
+    fn fold(
+        &self,
+        row: usize,
+        state: &mut OverAggState,
+        default: Option<&OverValueColumn<'_>>,
+        offset: Option<&Int32Array>,
+    ) {
         if let RunningAgg::OverLag(lag) = &mut state.agg {
-            lag.advance(self.at(row), default.and_then(|column| column.at(row)));
+            let input = self.lag_value(row);
+            let default = || default.and_then(|column| column.lag_value(row));
+            if let Some(offset) = offset {
+                lag.advance_variable(input, lag_offset(offset, row), default);
+            } else {
+                lag.advance(input, default);
+            }
         } else if let Some(text) = self.text(row) {
             let cache = match self {
                 Self::Text(_, Some(cache)) => cache.value(row),
@@ -232,6 +272,25 @@ impl OverValueColumn<'_> {
             state.fold(value);
         }
     }
+}
+
+fn lag_offset(column: &Int32Array, row: usize) -> usize {
+    use streamfusion_bridge::FlinkException;
+    if column.is_null(row) {
+        std::panic::resume_unwind(Box::new(FlinkException::null_pointer(
+            "LAG offset is NULL".into(),
+        )));
+    }
+    let offset = column.value(row);
+    if offset < 0 {
+        std::panic::resume_unwind(Box::new(FlinkException::table(format!(
+            "Offset({offset}) should be positive."
+        ))));
+    }
+    if offset == i32::MAX {
+        std::panic::resume_unwind(Box::new(FlinkException::no_such_element()));
+    }
+    offset as usize
 }
 
 /// Downcasts a projected OVER value column (`value{a}`) to its typed per-row reader.
@@ -675,22 +734,35 @@ impl OverAggregator {
                 }
             })
             .collect();
-        let lag_defaults = if self
-            .kinds
-            .iter()
-            .any(|&kind| lag_arguments(kind).is_some_and(|(_, default)| default.is_some()))
-        {
+        let has_lag = self.kinds.iter().any(|&kind| kind < 0);
+        let lag_arguments = if has_lag {
             self.kinds
                 .iter()
                 .enumerate()
                 .map(|(a, &kind)| {
-                    let (_, default) = lag_arguments(kind)?;
-                    default.map(|_| {
+                    let arguments = lag_arguments(kind)?;
+                    let default = arguments.default_column.map(|_| {
                         let column = batch
                             .column_by_name(&format!("lag_default{a}"))
                             .expect("lag default");
-                        over_value_column(column, &self.value_types[a], kind)
-                    })
+                        match over_value_column(column, &self.value_types[a], kind) {
+                            OverValueColumn::Text(values, _) => OverValueColumn::Text(
+                                values,
+                                string_cache_column(batch, a + 1 + num_agg)
+                                    .map(JavaStringCacheColumn::new),
+                            ),
+                            other => other,
+                        }
+                    });
+                    let offset = arguments.offset_column.map(|_| {
+                        batch
+                            .column_by_name(&format!("lag_offset{a}"))
+                            .expect("lag offset")
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .expect("INT lag offset")
+                    });
+                    Some((default, offset))
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -729,7 +801,13 @@ impl OverAggregator {
                     0
                 };
                 for (a, state) in states.iter_mut().enumerate() {
-                    value_columns[a].fold(row, state, lag_defaults.get(a).and_then(Option::as_ref));
+                    let arguments = lag_arguments.get(a).and_then(Option::as_ref);
+                    value_columns[a].fold(
+                        row,
+                        state,
+                        arguments.and_then(|(default, _)| default.as_ref()),
+                        arguments.and_then(|(_, offset)| *offset),
+                    );
                 }
                 let after = if track && dynamic_state {
                     states.iter().map(OverAggState::heap_bytes).sum::<usize>()
@@ -4893,13 +4971,27 @@ impl OverWindowAggregator {
         }
         if let OverInner::Aggregates(inner) = &self.inner {
             for (a, &kind) in inner.kinds.iter().enumerate() {
-                if let Some((_, Some(default))) = lag_arguments(kind) {
+                let Some(arguments) = lag_arguments(kind) else {
+                    continue;
+                };
+                if let Some(offset) = arguments.offset_column {
+                    fields.push(Field::new(format!("lag_offset{a}"), DataType::Int32, true));
+                    columns.push(complete.column(offset).clone());
+                }
+                if let Some(default) = arguments.default_column {
                     fields.push(Field::new(
                         format!("lag_default{a}"),
                         complete.column(default).data_type().clone(),
                         true,
                     ));
                     columns.push(complete.column(default).clone());
+                    if let Some(cache) = string_cache_column(complete, default) {
+                        fields.push(string_cache_field(
+                            a + 1 + self.value_columns.len(),
+                            cache.data_type().clone(),
+                        ));
+                        columns.push(cache.clone());
+                    }
                 }
             }
         }

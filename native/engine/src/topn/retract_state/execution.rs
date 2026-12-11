@@ -92,7 +92,10 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
         let mut rows = Vec::new();
         let mut row_kinds = Vec::new();
         let mut ranks = Vec::new();
-        let track = self.memory.tracking();
+        let track = self.memory.tracking() && !self.groups.owns_memory();
+        // The operator charges the whole physical batch at once. Measure each changed
+        // partition once instead of walking all retained rows around every input mutation.
+        let mut previous_bytes = HashMap::<ByteKey, usize>::default();
         let mut delta = 0isize;
         let result = (|| {
             for row in 0..batch.num_rows() {
@@ -112,14 +115,13 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                         "cannot infer stock retracting maps from a legacy buffer",
                     ));
                 }
-                let previous_bytes = if track {
-                    partition
+                if track && !previous_bytes.contains_key(key) {
+                    let bytes = partition
                         .retract
                         .as_ref()
-                        .map_or(0, |state| state.resident_bytes())
-                } else {
-                    0
-                };
+                        .map_or(0, |state| state.resident_bytes());
+                    previous_bytes.insert(ByteKey::from(key), bytes);
+                }
                 let state = partition.retract.get_or_insert_with(Default::default);
                 let proposed = self.first_bound.then(|| ends.as_ref().unwrap().value(row));
                 let mut options = options;
@@ -135,9 +137,6 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                     options,
                 )?;
                 self.invalid_top_size += u64::from(step.invalid_bound);
-                if track {
-                    delta += state.resident_bytes() as isize - previous_bytes as isize;
-                }
                 for event in step.events {
                     rows.push(event.payload);
                     row_kinds.push(event.kind);
@@ -146,6 +145,14 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
             }
             Ok(())
         })();
+        for (key, before) in previous_bytes {
+            let after = self
+                .groups
+                .get(&key.0)
+                .and_then(|partition| partition.retract.as_ref())
+                .map_or(0, |state| state.resident_bytes());
+            delta += after as isize - before as isize;
+        }
         let accounted = self.account(delta);
         let cleanup = self.groups.end_bundle();
         let released = self.account(0);

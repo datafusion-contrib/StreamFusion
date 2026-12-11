@@ -644,10 +644,11 @@ evaluating unused intermediates. Division, remainder,
 narrowing, UDFs and unverified producers retain generated evaluation of the complete call,
 so exceptions and state changes are not discarded. Folded results are not evidence
 of executed predicate-kernel work. Conditional branches and empty filtered batches retain
-their existing guards. Direct FLOAT and DOUBLE inputs and literals also run natively for `IS_DECIMAL`.
-The released evaluator tests the boxed numeric type, so finite values, NaN, infinities
-and nullable primitive defaults all yield TRUE. Other floating classifiers and unqualified
-object overloads retain generated evaluation.
+their existing guards. Direct FLOAT and DOUBLE inputs and literals also run natively for all
+three classifiers. The released evaluator tests the boxed numeric type, so finite values, NaN,
+infinities and nullable primitive defaults all yield TRUE for `IS_DECIMAL` and FALSE for
+`IS_ALPHA` and `IS_DIGIT`. Computed floating-point inputs and unqualified object overloads
+retain generated evaluation.
 The [classification measurements](../benchmarks/scalar-functions.md#string-is_alpha)
 include stock Flink and the actual previous callback as well as complete row-source jobs.
 The [digit measurements](../benchmarks/scalar-functions.md#string-is_digit) cover the separate
@@ -2019,8 +2020,9 @@ retains separate stock, actual-prior and native controls.
 **Direct text and UTF-16 edits.** Qualified `UPPER` and `LOWER` projections run in Rust
 and carry their optional Java UTF-16 result. ASCII batches case-convert the contiguous
 value buffer and reuse its Arrow validity and offsets when each Java cache fits the
-corresponding byte span. Other batches select the representation for each row. The
-worker supplies its JDK Unicode tables and word-break rules when the operator opens.
+corresponding byte span. Other batches select the representation for each row.
+For a searched `CASE` with one `WHEN` over Java-backed input fields and literals, the kernel
+selects and converts the chosen value together and preserves its Java UTF-16 in the Calc output. The worker supplies its JDK Unicode tables and word-break rules when the operator opens.
 They cover Turkish, Azerbaijani and Lithuanian casing and final sigma under OpenJDK's
 standard word-break providers. The default worker locale is captured at operator open.
 For native string MIN and MAX in captured Flink plans, the stock producer and its

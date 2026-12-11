@@ -5,6 +5,7 @@ import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelTraitSet;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNode;
 import org.apache.flink.table.planner.plan.nodes.exec.InputProperty;
@@ -172,8 +173,18 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
         nonTimeRowNumber);
   }
 
+  private static boolean followsStockMiniBatchGroup(RelNode node) {
+    if (node instanceof StreamPhysicalNativeColumnarGroupAggregate
+        && ((StreamPhysicalNativeColumnarGroupAggregate) node).usesStockMiniBatchOrder()) return true;
+    return node.getInputs().stream().anyMatch(StreamPhysicalNativeColumnarTopN::followsStockMiniBatchGroup);
+  }
+
   @Override
   public ExecNode<?> translateToExecNode() {
+    boolean stockRetractingState = retracting && offset > 0 && !outputRankNumber
+        && rowKeyColumns == null && followsStockMiniBatchGroup(getInput())
+        && java.util.Arrays.stream(sortIndices).noneMatch(index -> SqlTypeFamily.APPROXIMATE_NUMERIC
+            .contains(getInput().getRowType().getFieldList().get(index).getType()));
     return new NativeColumnarTopNExecNode(
         ShortcutUtils.unwrapTableConfig(this),
         InputProperty.DEFAULT,
@@ -195,6 +206,6 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
             : FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), rowKeyColumns),
         FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), partitionColumns),
         firstBound,
-        nonTimeRowNumber);
+        nonTimeRowNumber).withStockRetractingState(stockRetractingState);
   }
 }

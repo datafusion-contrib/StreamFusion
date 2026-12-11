@@ -252,6 +252,55 @@ fn assert_lag_restores_history(
 }
 
 #[test]
+fn lag_checkpoint_retains_the_original_string_cache_and_null_slots() {
+    let mut original = OverAggState::new(-1 - 2 - 3 * 65, &DataType::Utf8);
+    let RunningAgg::OverLag(lag) = &mut original.agg else {
+        unreachable!()
+    };
+    lag.advance(
+        Some(LagValue::Text {
+            text: Arc::from("?"),
+            cache: Some(Arc::from([0xd800])),
+        }),
+        || None,
+    );
+    lag.advance(None, || None);
+
+    let mut restored = OverAggState::new(-1 - 2 - 3 * 65, &DataType::Utf8);
+    restored.restore_state(&original.state());
+    let RunningAgg::OverLag(lag) = &mut restored.agg else {
+        unreachable!()
+    };
+    lag.advance(None, || panic!("history is full"));
+    assert_eq!(
+        lag.text(),
+        (Some(Arc::from("?")), Some(Arc::from([0xd800])))
+    );
+    lag.advance(None, || panic!("history is full"));
+    assert_eq!(lag.text(), (None, None));
+}
+
+#[test]
+fn variable_lag_keeps_the_returned_row_until_the_next_offset_and_restores_it() {
+    let kind = i64::from(i32::MIN) + 2 * LAG_COLUMN_LIMIT + 3;
+    let mut state = OverAggState::new(kind, &DataType::Int64);
+    let RunningAgg::OverLag(lag) = &mut state.agg else {
+        unreachable!()
+    };
+    lag.advance_variable(Some(LagValue::Number(Num::I64(41))), 0, || None);
+    assert_eq!(state.emit(), ScalarValue::Int64(Some(41)));
+    let mut restored = OverAggState::new(kind, &DataType::Int64);
+    restored.restore_state(&state.state());
+    let RunningAgg::OverLag(lag) = &mut restored.agg else {
+        unreachable!()
+    };
+    lag.advance_variable(None, 1, || {
+        panic!("the earlier offset-zero row was retained")
+    });
+    assert_eq!(restored.emit(), ScalarValue::Int64(Some(41)));
+}
+
+#[test]
 fn running_mixed_reductions_restore_raw_sums_counts_and_result_scales() {
     for frame in [0, 3] {
         for proctime in [false, true] {

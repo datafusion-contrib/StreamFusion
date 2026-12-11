@@ -462,6 +462,35 @@ pub(crate) fn build_expr(
             crate::flink_functions::string_fusion::literal_comparison(payload[node], count)
                 .call(children)
         }
+        ExpressionKind::RepresentedStringCaseSelect => {
+            let condition = build_expr(
+                schema,
+                kinds,
+                payload,
+                child_counts,
+                longs,
+                doubles,
+                strings,
+                cursor,
+            );
+            let mut arms = (0..2)
+                .map(|_| {
+                    build_expr(
+                        schema,
+                        kinds,
+                        payload,
+                        child_counts,
+                        longs,
+                        doubles,
+                        strings,
+                        cursor,
+                    )
+                })
+                .collect();
+            append_string_caches(schema, &mut arms, 2);
+            crate::flink_functions::jdk_case::represented_case_select(longs.get(arg..))
+                .call(std::iter::once(condition).chain(arms).collect())
+        }
         ExpressionKind::RepresentedStringCase => {
             let mut children = vec![build_expr(
                 schema,
@@ -576,6 +605,22 @@ pub(crate) fn build_expr(
             }
             crate::flink_functions::certified::trim::function(payload[node], literal).call(operands)
         }
+        ExpressionKind::ZonedRound => crate::flink_functions::calendar_round::zoned(
+            strings[arg]
+                .as_deref()
+                .expect("calendar rounding zone history"),
+        )
+        .expect("verified calendar rounding zone history")
+        .call(vec![build_expr(
+            schema,
+            kinds,
+            payload,
+            child_counts,
+            longs,
+            doubles,
+            strings,
+            cursor,
+        )]),
         ExpressionKind::ZonedExtract => crate::flink_functions::calendar::zoned(
             strings[arg].as_deref().expect("calendar zone history"),
         )

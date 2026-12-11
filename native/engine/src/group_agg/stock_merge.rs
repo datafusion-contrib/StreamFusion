@@ -40,6 +40,18 @@ pub extern "system" fn Java_tech_streamfusion_Native_configureLocalGroupStockApp
     });
 }
 
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_configureLocalGroupMiniBatchOrder<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    crate::bridge::jni_guard(env, move |_| {
+        let owner = unsafe { &mut *(handle as *mut LocalGroupAggregator) };
+        owner.stock_mini_batch_order = true;
+    });
+}
+
 pub(super) fn append_group_string_caches(
     fields: &mut Vec<Field>,
     columns: &mut Vec<ArrayRef>,

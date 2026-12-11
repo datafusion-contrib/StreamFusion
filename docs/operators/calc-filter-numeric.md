@@ -521,9 +521,11 @@ A scalar JVM function with a top-level fixed BINARY argument using the default
 `byte[]` conversion and a BYTES result receives the actual bytes in either cast
 mode. The callback reads the fixed or variable Arrow representation directly.
 A final `UNION ALL` forwards the physical batches and their actual byte lengths to a row sink.
-Terminal single-phase `COUNT(*)` can group these values by their actual bytes.
-Other stateful consumers and native columnar sinks use the explicit
-`legacy binary variable bytes` fallback.
+Verified adjacent Calcs can forward these columns and pass their actual bytes to TO_BASE64.
+Terminal single-phase groups retain the actual bytes of a binary key when aggregate arguments
+and ordering do not consume that key. The native filesystem Parquet writer accepts the actual
+Arrow Binary buffers and writes Parquet BYTE_ARRAY. Stateful consumers and native sinks without
+a verified byte-width contract retain the `legacy binary variable bytes` fallback.
 
 Runtime-source tests cover widths 1/2/4/16, NULLs, zero padding, truncation, non-text bytes,
 typed literals, ELT selection, short-circuiting, and 5,003-row inputs. Bridge tests cover

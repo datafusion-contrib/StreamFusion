@@ -134,6 +134,12 @@ class StatefulSqlRescaleTest {
         rocks, directory, jvm, savepoint, typedTable, typedJvm, miniBatch, twoPhase, null);
   }
 
+  @ParameterizedTest(name = "lag-rescale-rocks={0}")
+  @ValueSource(booleans = {false, true})
+  void lagHistoryAcrossBothDirections(boolean rocks, @TempDir Path directory) throws Exception {
+    groupedScenario(rocks, directory, false, false, false, false, false, false, "LAG");
+  }
+
   @ParameterizedTest(name = "jvm-over-rescale-rocks={0}-savepoint={1}-frame={2}")
   @CsvSource({
     "false,false,ROWS UNBOUNDED PRECEDING",
@@ -189,6 +195,13 @@ class StatefulSqlRescaleTest {
         for (int k = 0; k < 128; k++)
           for (int peer = 0; peer < 2; peer++) {
             input.add(Row.of(k, new BigDecimal((stage + 1) * 1000), "key-" + k));
+            if ("LAG".equals(overFrame)) {
+              int rowsSeen = stage * 2 + peer;
+              String textHistory = rowsSeen >= k % 3 ? "key-" + k : "null";
+              String amountHistory = stage == 0 ? "null" : stage * 1000 + ".00";
+              expected.merge(k + "|" + textHistory + "|" + amountHistory, 1L, Long::sum);
+              continue;
+            }
             String bounds = overFrame.replace("pt:", "");
             long count =
                 (bounds.startsWith("ROWS UNBOUNDED")
@@ -387,6 +400,7 @@ class StatefulSqlRescaleTest {
     var type =
         Types.ROW_NAMED(
             new String[] {"k", "amount", "text_value"}, Types.INT, Types.BIG_DEC, Types.STRING);
+    boolean lag = "LAG".equals(overFrame);
     var schemaBuilder =
         Schema.newBuilder()
             .column("k", DataTypes.INT())
@@ -396,7 +410,7 @@ class StatefulSqlRescaleTest {
       schemaBuilder
           .columnByExpression("rt", "TO_TIMESTAMP_LTZ(CAST(amount AS BIGINT),3)")
           .watermark("rt", "SOURCE_WATERMARK()");
-    if (overFrame != null && overFrame.startsWith("pt:"))
+    if (lag || overFrame != null && overFrame.startsWith("pt:"))
       schemaBuilder.columnByExpression("pt", "PROCTIME()");
     var schema = schemaBuilder.build();
     try (var recovery =
@@ -404,11 +418,12 @@ class StatefulSqlRescaleTest {
             .withExecutionMetrics()
             .holdAfterInput()
             .withRescaleDeployment(parallelism, checkpoints, restore)) {
-      if (overFrame != null) recovery.withWatermarks(Map.of(256, 999L, 512, 1999L, 768, 3000L));
+      if (!lag && overFrame != null)
+        recovery.withWatermarks(Map.of(256, 999L, 512, 1999L, 768, 3000L));
       var table = (StreamTableEnvironment) recovery.uninterrupted();
       if (typedTable) recovery.executionEnvironment().enableCheckpointing(1000);
       table.getConfig().set("streamfusion.transpose.batchRows", "5");
-      table.getConfig().set("table.exec.mini-batch.enabled", Boolean.toString(!jvm || miniBatch));
+      table.getConfig().set("table.exec.mini-batch.enabled", Boolean.toString(!lag && (!jvm || miniBatch)));
       table.getConfig().set("table.exec.mini-batch.size", "3");
       table.getConfig().set("table.exec.mini-batch.allow-latency", "1 h");
       if (twoPhase) table.getConfig().set("table.optimizer.agg-phase-strategy", "TWO_PHASE");
@@ -449,7 +464,10 @@ class StatefulSqlRescaleTest {
             "SELECT s.k, SUM(t.v), COUNT(DISTINCT s.text_value) FROM recovery_input s, LATERAL"
                 + " TABLE(typed_rows(2, s.amount)) AS t(v, pos) WHERE t.pos = 0 GROUP BY s.k";
       }
-      if (overFrame != null)
+      if (lag) {
+        sql = "SELECT k, LAG(text_value, MOD(k, 3)) OVER w, LAG(amount, 2) OVER w "
+            + "FROM recovery_input WINDOW w AS (PARTITION BY k ORDER BY pt)";
+      } else if (overFrame != null)
         sql =
             "SELECT k,test_aggregate(CAST(k AS BIGINT)) OVER w,COUNT(text_value) OVER"
                 + " w,view_aggregate(CAST(k AS BIGINT)) OVER w FROM recovery_input WINDOW w AS"
@@ -459,8 +477,7 @@ class StatefulSqlRescaleTest {
                 + ")";
       var query = table.sqlQuery(sql);
       String plan = query.explain();
-      String operatorPrefix =
-          overFrame != null
+      String operatorPrefix = lag ? "NativeOverAggregate" : overFrame != null
               ? "NativeJvmOver"
               : twoPhase
                   ? "NativeJvmTwoPhaseGroup"
@@ -506,11 +523,9 @@ class StatefulSqlRescaleTest {
                   n ->
                       n.getOperatorName()
                           .contains(
-                              overFrame != null
-                                  ? "NativeJvmOver"
-                                  : twoPhase
-                                      ? "NativeJvmGlobalGroup"
-                                      : jvm ? "NativeJvmGroup" : "NativeColumnarGroupAggExecNode"))
+                              lag ? "NativeOverAggExecNode" : twoPhase ? "NativeJvmGlobalGroup"
+                                  : overFrame == null && !jvm ? "NativeColumnarGroupAggExecNode"
+                                  : operatorPrefix))
               .map(n -> new OperatorID(hashes.get(n.getId())))
               .collect(ListCollectors.toList());
       if (nativeRun) assertEquals(1, aggregateIds.size(), graph.getStreamNodes().toString());

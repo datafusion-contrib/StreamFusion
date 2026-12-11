@@ -71,6 +71,13 @@ impl FlinkException {
         }
     }
 
+    pub fn no_such_element() -> Self {
+        Self {
+            class: "java/util/NoSuchElementException",
+            message: String::new(),
+        }
+    }
+
     pub fn null_pointer(message: String) -> Self {
         Self {
             class: "java/lang/NullPointerException",

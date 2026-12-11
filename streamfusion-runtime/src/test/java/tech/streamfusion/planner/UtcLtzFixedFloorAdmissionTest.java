@@ -16,7 +16,7 @@ import tech.streamfusion.compat.FlinkCompat;
 
 class UtcLtzFixedFloorAdmissionTest {
   @Test
-  void onlyVerifiedUnitsInputsAndZeroOffsetZonesLoseTheirEvaluator() throws Exception {
+  void verifiedUnitsAndJdkOffsetHistoriesLoseTheirEvaluator() throws Exception {
     var constructor = RexExpression.class.getDeclaredConstructor();
     constructor.setAccessible(true);
     var configure = RexExpression.class.getDeclaredMethod("configure", TableConfig.class);
@@ -47,14 +47,20 @@ class UtcLtzFixedFloorAdmissionTest {
           continue;
         }
         assertTrue(admitted, expression);
-        boolean pure = ZoneId.of(zone).normalized().equals(java.time.ZoneOffset.UTC)
-            && fixedUnitSupported;
+        var zoneId = ZoneId.of(zone);
+        boolean utc = zoneId.normalized().equals(java.time.ZoneOffset.UTC);
+        boolean pure = fixedUnitSupported;
         assertEquals(pure, encoder.jvmFunctionCalls().isEmpty(), zone + " " + expression);
         if (pure) {
           boolean ceiling = expression.startsWith("CEIL");
           assertTrue(encoder.nativeFunctionCalls().contains(ceiling ? "CEIL" : "FLOOR"));
-          assertEquals(ceiling && !expression.contains("TO_TIMESTAMP_LTZ") ? 246 : 154,
-              encoder.payload()[0]);
+          if (utc) {
+            assertEquals(ceiling && !expression.contains("TO_TIMESTAMP_LTZ") ? 246 : 154,
+                encoder.payload()[0]);
+          } else {
+            assertEquals(tech.streamfusion.planner.common.ExpressionKind.ZONED_ROUND.code(),
+                encoder.kinds()[0]);
+          }
         }
       }
     }

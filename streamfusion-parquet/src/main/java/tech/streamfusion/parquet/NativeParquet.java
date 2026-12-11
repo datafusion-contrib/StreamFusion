@@ -76,6 +76,10 @@ public final class NativeParquet {
   public static native void parquetEncoderWrite(
       long handle, long inArrayAddress, int[] selectedRows, int rowOffset, int rowCount);
 
+  public static native void parquetEncoderWriteWithSchema(
+      long handle, long inArrayAddress, long inSchemaAddress,
+      int[] selectedRows, int rowOffset, int rowCount);
+
   public static native long parquetEncoderEstimatedBytes(long handle);
 
   public static native long parquetEncoderBufferedBytes(long handle);

@@ -216,6 +216,14 @@
     {
       "name": "STRING_TRIM",
       "code": 55
+    },
+    {
+      "name": "ZONED_ROUND",
+      "code": 56
+    },
+    {
+      "name": "REPRESENTED_STRING_CASE_SELECT",
+      "code": 57
     }
   ],
   "reservedNodeKinds": [

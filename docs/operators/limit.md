@@ -38,9 +38,8 @@ row-kind mutations through shared references; RocksDB retains only mutations in 
 written source-sort-group lists. Later full-row equality follows that selected-backend history.
 Sort-key counts advance independently of successful payload removals. Checkpoints and
 memory/RocksDB transitions preserve the recorded kinds and counts; see the
-[Top-N state compatibility note](top-n.md) for old native RocksDB history. The
-single-phase aggregate is used where a retracting two-phase SUM still has its own admission
-gap; enabling LIMIT does not bypass an upstream aggregate's gate.
+[Top-N state compatibility note](top-n.md) for old native RocksDB history. The upstream
+aggregate must also qualify for the same mini-batch order.
 
 Checkpoint and memory/RocksDB savepoint tests cover the singleton partition for all three modes:
 unique-key replacement, ordered retractions and arrival-ordered retractions. The general
@@ -79,12 +78,27 @@ coverage and composition work, not a standalone throughput improvement. Reproduc
 -Dtest=UpdatingLimitBenchmark -Dlimit.retract=true -Dlimit.rows=20000 -Dlimit.keys=64
 -Dlimit.offset=1 -Dsurefire.failIfNoSpecifiedTests=false`.
 
+The mini-batch `SUM` comparison uses 200,000 rows, 2,048 keys, 512-row bundles and
+`LIMIT 100 OFFSET 25`. An initial version took 10.01 s at the median. Samples concentrated in
+sort-key comparisons and moves of retained rows. The qualified grouped path uses the existing
+stock-compatible sorted counts and retained lists. It walks counts without copying the full
+key set and accounts for each touched partition once per physical batch. Final medians were
+**0.769 s stock, 0.769 s preceding fallback and 0.533 s native**, with three measured trials
+per engine after two warmups. The respective ranges were 0.768–0.769 s, 0.769–0.781 s and
+0.531–0.537 s. These jobs retain both perimeter transposes. Add
+`-Dlimit.miniBatchRows=512 -Dlimit.offset=25 -Dlimit.rows=200000 -Dlimit.keys=2048`
+to the retracting `UpdatingLimitBenchmark` with the `bench,benchmarks` profiles.
+
 ## Gap
 
-- Hidden-rank retracting OFFSET after an upstream mini-batch aggregate, rank or other operator
-  that can change intermediate changelog order. Source changelogs through projections, filters,
-  exchanges and batch markers remain native. Preserving the upstream bundle order is the
-  remaining composition work in [#102](https://github.com/datafusion-contrib/StreamFusion/issues/102).
+- Hidden-rank retracting OFFSET after an upstream operator whose mini-batch order has no
+  native execution contract. Source changes through row-local projections, filters, exchanges
+  and batch markers remain native. Verified single-phase integral SUM/SUM0 and COUNT
+  groups and two-phase integral SUM groups use Flink's bundle order. The native rank sees
+  each collapsed change with its original kind. SQL recovery checks restore both engines at
+  the same logical bundle boundaries on heap and RocksDB. Upsert and full-changelog consumers
+  both retain their released row kinds. Unverified upstream stateful shapes use the
+  `retracting OFFSET requires unchanged upstream mini-batch changelog order` fallback.
 
 - Any updating input with MAP/MULTISET descendants: retained-row equality remains unverified
   ([#437](https://github.com/datafusion-contrib/StreamFusion/issues/437)). Insert-only payloads use

@@ -16,6 +16,7 @@ import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeColumnarGroupAggregateOperator;
+import tech.streamfusion.operator.NativeColumnarStockMiniBatchGroupAggregateOperator;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
 
 /** Wraps the columnar non-windowed GROUP BY operator into the plan; Arrow batches in and out. */
@@ -38,6 +39,15 @@ public class NativeColumnarGroupAggExecNode extends ExecNodeBase<ArrowBatch>
   private final long stateTtlHintMillis;
   private final int[] keyTimestampPrecisions;
   private Integer stateMaxParallelism;
+  private Boolean stockMiniBatchAppendOnly;
+
+  private boolean stockMergePartials;
+
+  NativeColumnarGroupAggExecNode withStockMiniBatchOrder(Boolean appendOnly, boolean mergePartials) {
+    stockMiniBatchAppendOnly = appendOnly;
+    stockMergePartials = mergePartials;
+    return this;
+  }
 
   public int groupingKeyCount() {
     return keyColumns.length;
@@ -136,11 +146,9 @@ public class NativeColumnarGroupAggExecNode extends ExecNodeBase<ArrowBatch>
         miniBatch ? tech.streamfusion.compat.FlinkCompat.miniBatchSize(config) : -1;
     long stateTtlMillis =
         stateTtlHintMillis >= 0 ? stateTtlHintMillis : config.getStateRetentionTime();
-    OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
-        ExecNodeUtil.createOneInputTransformation(
-            input,
-            createTransformationMeta(TRANSFORMATION, config),
-            new NativeColumnarGroupAggregateOperator(
+    NativeColumnarGroupAggregateOperator operator =
+        stockMiniBatchAppendOnly == null
+            ? new NativeColumnarGroupAggregateOperator(
                 aggregateKinds,
                 valueTypes,
                 valueColumns,
@@ -154,7 +162,29 @@ public class NativeColumnarGroupAggExecNode extends ExecNodeBase<ArrowBatch>
                 miniBatchSize,
                 stateTtlMillis,
                 keyTimestampPrecisions,
-                maxParallelism),
+                maxParallelism)
+            : new NativeColumnarStockMiniBatchGroupAggregateOperator(
+                aggregateKinds,
+                valueTypes,
+                valueColumns,
+                keyColumns,
+                filterColumns,
+                countColumns,
+                distinctViewColumns,
+                recordCountColumn,
+                generateUpdateBefore,
+                miniBatch,
+                miniBatchSize,
+                stateTtlMillis,
+                keyTimestampPrecisions,
+                maxParallelism,
+                stockMiniBatchAppendOnly,
+                stockMergePartials);
+    OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
+        ExecNodeUtil.createOneInputTransformation(
+            input,
+            createTransformationMeta(TRANSFORMATION, config),
+            operator,
             ArrowBatchTypeInformation.INSTANCE,
             input.getParallelism(),
             false);

@@ -1,5 +1,7 @@
 package tech.streamfusion;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
 import java.nio.file.Files;
@@ -7,6 +9,7 @@ import java.nio.file.Path;
 import java.util.Locale;
 import java.util.function.Supplier;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.configuration.Configuration;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.DataTypes;
@@ -18,6 +21,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.planner.NativePlanner;
+import tech.streamfusion.planner.PhysicalPlanScan;
 import tech.streamfusion.runtime.common.NativeParity;
 
 /**
@@ -81,6 +86,33 @@ class FlinkStringCaseSqlHarnessTest {
           () -> TextTimeFunctionTestInputs.textRows("I", "i", "", null),
           "SELECT LOWER(s), UPPER(s), r >= 0 AND r <= 1 "
               + "FROM (SELECT s, RAND() AS r FROM inputs)");
+    } finally {
+      Locale.setDefault(previous);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"tr-TR", "lt-LT", "en-US"})
+  void caseMappingOfSelectedStringsPreservesTheirJavaRepresentation(String language)
+      throws Exception {
+    Locale previous = Locale.getDefault();
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      Locale.setDefault(Locale.forLanguageTag(language));
+      String[] values = {"I", "i", "I\u0301", "ß", "ΟΣ", "", null, "\ud800", "😀"};
+      var nativeTable = TextTimeFunctionTestInputs.textRowsIn(
+          metrics.environment(new Configuration(), 1, 0), values);
+      nativeTable.getConfig().set("streamfusion.transpose.batchRows", "2");
+      PhysicalPlanScan scan = NativePlanner.install(nativeTable);
+      var runs = NativeFailureParity.run(
+          () -> TextTimeFunctionTestInputs.textRows(values),
+          () -> nativeTable,
+          "SELECT id, LOWER(CASE WHEN MOD(id,2)=0 THEN s ELSE 'I' END), "
+              + "UPPER(CASE WHEN s IS NULL THEN 'İ' ELSE s END) FROM inputs");
+      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertFalse(scan.functionExecutions().isEmpty());
+      assertTrue(scan.functionExecutions().stream().allMatch(route -> route.contains("jvm=[]")),
+          scan.functionExecutions().toString());
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
     } finally {
       Locale.setDefault(previous);
     }

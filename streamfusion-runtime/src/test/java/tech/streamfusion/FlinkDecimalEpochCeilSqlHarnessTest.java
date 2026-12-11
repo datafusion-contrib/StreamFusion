@@ -76,10 +76,10 @@ class FlinkDecimalEpochCeilSqlHarnessTest {
   }
 
   @Test
-  void unverifiedZonesAndProducersKeepGeneratedEvaluation() throws Exception {
+  void verifiedZonesAndRemainingProducerRoutes() throws Exception {
     for (String zone : List.of("America/New_York", "Europe/London", "GMT+05:30")) {
       verify(38, 0, true, zone,
-          "SELECT id,CEIL(TO_TIMESTAMP_LTZ(d,3) TO DAY) FROM src", false);
+          "SELECT id,CEIL(TO_TIMESTAMP_LTZ(d,3) TO DAY) FROM src", true);
     }
     for (String sql : List.of(
         "SELECT id,CEIL(TO_TIMESTAMP_LTZ(d+d,3) TO DAY) FROM src",

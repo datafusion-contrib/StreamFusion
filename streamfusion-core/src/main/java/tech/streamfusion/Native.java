@@ -941,6 +941,8 @@ public final class Native {
 
   public static native void configureLocalGroupStockAppendCanonical(long handle);
 
+  public static native void configureLocalGroupMiniBatchOrder(long handle);
+
   /** Folds a batch into the buffered per-key accumulators; emits nothing. */
   public static native void updateLocalGroupAggregator(
       long handle, long inArrayAddress, long inSchemaAddress);
@@ -992,6 +994,7 @@ public final class Native {
       int conditionRoot,
       String[] outputNames) {
     int caseKind = ExpressionKind.REPRESENTED_STRING_CASE.code();
+    int caseSelectKind = ExpressionKind.REPRESENTED_STRING_CASE_SELECT.code();
     int upperOffset = -1;
     int lowerOffset = -1;
     boolean copiedPayload = false;
@@ -1012,7 +1015,7 @@ public final class Native {
         }
         payload[i] |= runtimeFlag;
       }
-      if (kinds[i] != caseKind) continue;
+      if (kinds[i] != caseKind && kinds[i] != caseSelectKind) continue;
       if (!copiedPayload) {
         payload = payload.clone();
         copiedPayload = true;

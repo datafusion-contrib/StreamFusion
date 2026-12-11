@@ -294,3 +294,48 @@ through completion. The interval in brackets is the observed minimum to maximum.
 
 The prepared gains for `SQRT` and `ABS` accompany slightly higher native elapsed times
 in these complete jobs. The nested JSON object cuts the complete-job median by 52.6%.
+
+## Floating classification and regional LTZ operations
+
+The prepared release driver uses Flink 2.2.1, Temurin 17 and mimalloc on macOS arm64.
+It starts with matching binary RowData and Arrow values, including NULLs and signed
+millisecond extrema for LTZ. Each trial repeats the batch 512 times. There are 16 warmups
+and nine measured trials per process. Stock Flink and the chosen native path alternate
+within a process. The preceding route uses the encoder from `1f16db1d5` and runs the
+production generated evaluator through the native Calc bridge. All timed paths consume
+and compare the results.
+
+| Expression | Batch rows | Stock with candidate | Stock with preceding | Candidate | Preceding |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `IS_ALPHA(v), IS_DIGIT(v)` over DOUBLE | 16 | 48.65 | 5.32 | 25.49 | 1395.13 |
+| `IS_ALPHA(v), IS_DIGIT(v)` over DOUBLE | 1024 | 4.55 | 5.52 | 0.87 | 24.53 |
+| `FLOOR(v TO DAY)` in `America/New_York` | 16 | 26.07 | 27.33 | 57.45 | 1537.44 |
+| `FLOOR(v TO DAY)` in `America/New_York` | 1024 | 22.69 | 22.50 | 15.77 | 42.27 |
+| `EXTRACT(HOUR FROM v)` in `America/New_York` | 16 | 70.99 | 25.98 | 39.18 | 1166.66 |
+| `EXTRACT(HOUR FROM v)` in `America/New_York` | 1024 | 23.49 | 23.24 | 10.72 | 34.83 |
+
+Values are median nanoseconds per row. The 16-row FLOOR batch loses to both stock
+controls, and the other tiny comparisons vary with JVM warmup. Across the three 1,024-row
+cells the observed native ranges were 0.87–0.90, 15.68–15.87 and 10.69–10.96 ns/row,
+respectively. Reproduce with the release `integral_expression` example, using
+`SF_INTEGRAL_WHOLE_CALC=1`, the expression from the table in `SF_INTEGRAL_EXPRESSION`,
+`DOUBLE` or `TIMESTAMP_LTZ(3)` and the arguments `true true <batch rows> 512 16 9`.
+Set `-Dsf.integral.zone=America/New_York` via `JAVA_TOOL_OPTIONS` for the LTZ runs.
+
+### Case conversion after selecting a Java string
+
+The stock control starts with Java-backed `GenericRowData`, and the native control starts with
+matching Arrow text and UTF-16 caches. Both evaluate `UPPER(CASE WHEN MOD(n,2)=0 THEN v ELSE
+'I' END)` and consume the selected output. The 1,024-row batch measured **68.84 ns/row stock,
+50.01 ns/row native and 179.07 ns/row preceding**. The native range was 49.70–51.63 ns/row.
+The stock control paired with the preceding encoder measured 117.24 ns/row. The 16-row
+batch took 51.96 ns/row for stock and 192.27 ns/row for native. The original native prototype
+materialized both CASE paths and took 481.17 ns/row at 1,024 rows. Selecting and casing in one
+kernel removes those intermediate arrays.
+
+The complete 200,000-row comparison retains both transposes. The initial native CASE
+implementation took 0.226 s versus 0.132 s for stock at the median. After fusion the medians
+were **0.127 s native and 0.138 s stock**. Their measured ranges were 0.119–0.132 s and
+0.134–0.141 s respectively. The prepared example uses
+`SF_INTEGRAL_JAVA_STRINGS=1`, `SF_INTEGRAL_SECONDARY_TYPE=INT`, `SF_INTEGRAL_WHOLE_CALC=1` and
+arguments `VARCHAR(4096) true false <batch rows> 512 16 9`.
