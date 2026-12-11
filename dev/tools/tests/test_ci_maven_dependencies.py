@@ -21,6 +21,91 @@ from dev.tools.tests import maven_fixtures
 
 
 class MavenDependenciesTest(unittest.TestCase):
+    @staticmethod
+    def without_settings(command):
+        return [argument for index, argument in enumerate(command)
+                if argument != "-U" and (index == 0 or command[index - 1] not in ("-s", "-gs"))]
+
+    def test_retry_preserves_central_identity_and_other_repositories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / "settings.xml"
+            settings.write_text('<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">'
+                                '<profiles><profile><id>vendor</id></profile></profiles></settings>')
+            command = ["mvn", "-s", str(settings), "-gs", str(settings), PREPARE.GOAL]
+            retry = PREPARE.central_retry_command(command, root)
+            self.assertEqual(self.without_settings(command), self.without_settings(retry))
+            self.assertEqual(retry[2], retry[4])
+            ns = {"s": "http://maven.apache.org/SETTINGS/1.0.0"}
+            tree = ET.parse(retry[2])
+            mirror = tree.find("s:mirrors/s:mirror", ns)
+            self.assertEqual("central", mirror.findtext("s:id", namespaces=ns))
+            self.assertEqual("central", mirror.findtext("s:mirrorOf", namespaces=ns))
+            self.assertEqual(PREPARE.CENTRAL_ENDPOINTS[1], mirror.findtext("s:url", namespaces=ns))
+            self.assertEqual("vendor", tree.findtext("s:profiles/s:profile/s:id", namespaces=ns))
+            self.assertFalse(ET.parse(settings).findall("s:mirrors", ns))
+
+    def test_retry_keeps_custom_mirrors_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for scope in ("central", "*", "external:*"):
+                with self.subTest(scope=scope):
+                    settings = root / "settings.xml"
+                    settings.write_text('<settings><mirrors><mirror><id>custom</id>'
+                                        f'<mirrorOf>{scope}</mirrorOf><url>file:///cache</url>'
+                                        '</mirror></mirrors></settings>')
+                    command = ["mvn", "-s", str(settings), PREPARE.GOAL]
+                    self.assertEqual(command, PREPARE.central_retry_command(command, root))
+                    global_settings = root / "global.xml"
+                    global_settings.write_text("<settings/>")
+                    paired = ["mvn", "-gs", str(global_settings), "-s", str(settings), PREPARE.GOAL]
+                    self.assertEqual(paired, PREPARE.central_retry_command(paired, root))
+
+    def test_wrapper_retry_requires_a_pinned_central_distribution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            properties = root / ".mvn/wrapper/maven-wrapper.properties"
+            properties.parent.mkdir(parents=True)
+            wrapper = root / "mvnw"
+            properties.write_text('distributionUrl=' + PREPARE.CENTRAL_ENDPOINTS[0]
+                                  + '/org/apache/maven/apache-maven/3.8.6/apache-maven-3.8.6-bin.zip\n')
+            with patch.dict(PREPARE.os.environ, {}, clear=True):
+                self.assertIsNone(PREPARE.wrapper_retry_environment([str(wrapper)]))
+                properties.write_text(properties.read_text() + 'distributionSha256Sum=' + 'a' * 64 + '\n')
+                environment = PREPARE.wrapper_retry_environment([str(wrapper)])
+                self.assertEqual(PREPARE.CENTRAL_ENDPOINTS[1], environment['MVNW_REPOURL'])
+            with patch.dict(PREPARE.os.environ, {'MVNW_REPOURL': 'https://custom.example'}, clear=True):
+                self.assertIsNone(PREPARE.wrapper_retry_environment([str(wrapper)]))
+
+    def test_alternate_endpoint_is_used_only_after_failed_dependency_setup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / "settings.xml"
+            settings.write_text("<settings/>")
+            properties = root / ".mvn/wrapper/maven-wrapper.properties"
+            properties.parent.mkdir(parents=True)
+            properties.write_text('distributionUrl=' + PREPARE.CENTRAL_ENDPOINTS[0]
+                                  + '/org/apache/maven/apache-maven/3.8.6/apache-maven-3.8.6-bin.zip\n'
+                                  + 'distributionSha256Sum=' + 'a' * 64 + '\n')
+            command = [str(root / "mvnw"), "-s", str(settings), PREPARE.GOAL]
+            observations = []
+            def run(arguments, **options):
+                path = Path(arguments[arguments.index("-s") + 1])
+                observations.append((arguments, ET.parse(path).findtext('mirrors/mirror/url'),
+                                     options.get('env', {}).get('MVNW_REPOURL')))
+                return subprocess.CompletedProcess(arguments, 0 if len(observations) > 1 else 1)
+            with patch.object(PREPARE.subprocess, 'run', side_effect=run), \
+                    patch.object(PREPARE.time, 'sleep'), \
+                    patch.dict(PREPARE.os.environ, {}, clear=True):
+                self.assertEqual(0, PREPARE.resolve_command(command))
+            self.assertEqual((None, None), observations[0][1:])
+            self.assertEqual((PREPARE.CENTRAL_ENDPOINTS[1], PREPARE.CENTRAL_ENDPOINTS[1]),
+                             observations[1][1:])
+            self.assertEqual(self.without_settings(command), self.without_settings(observations[1][0]))
+            self.assertIn('-U', observations[1][0])
+            self.assertFalse({'test', 'verify', 'install'} & set(observations[1][0]))
+            self.assertFalse(Path(observations[1][0][observations[1][0].index('-s') + 1]).exists())
+
     @unittest.skipUnless(shutil.which("mvn"), "Maven is required for repository routing")
     def test_central_artifacts_avoid_vendor_requests_and_vendor_only_parents_still_resolve(self):
         namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
@@ -193,7 +278,7 @@ class MavenDependenciesTest(unittest.TestCase):
                 patch.object(PREPARE.time, "sleep"):
             self.assertEqual(0, PREPARE.resolve(options))
         command = run.call_args_list[0].args[0]
-        self.assertEqual([x for x in command if x != "-U"], [x for x in run.call_args_list[1].args[0] if x != "-U"])
+        self.assertEqual(self.without_settings(command), self.without_settings(run.call_args_list[1].args[0]))
         self.assertIn(PREPARE.MODEL_GOAL, command)
         self.assertIn("-Dexpression=project.id", command)
         self.assertIn("streamfusion-runtime", command)
@@ -258,7 +343,7 @@ class MavenDependenciesTest(unittest.TestCase):
             self.assertEqual(0, PREPARE.resolve(options))
         offline, online, retry = [call.args[0] for call in run.call_args_list]
         self.assertEqual(["mvn", "-o", *online[1:]], offline)
-        self.assertEqual(["mvn", "-U", *online[1:]], retry)
+        self.assertEqual(self.without_settings(online), self.without_settings(retry))
         sleep.assert_called_once()
 
     def test_persistent_failure_and_timeout_remain_blocking(self):
@@ -378,7 +463,7 @@ class MavenDependenciesTest(unittest.TestCase):
         self.assertIn("-Dartifact=" + options.artifact[1], commands[1])
         self.assertNotIn("-U", commands[1])
         self.assertIn("-U", commands[2])
-        self.assertEqual(commands[1], [x for x in commands[2] if x != "-U"])
+        self.assertEqual(self.without_settings(commands[1]), self.without_settings(commands[2]))
         self.assertTrue(15 <= sleep.call_args_list[0].args[0] <= 22.5)
         for command in commands:
             self.assertIn(PREPARE.ARTIFACT_GOAL, command)

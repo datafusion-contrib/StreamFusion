@@ -96,7 +96,18 @@ class PaimonAppendRoutingRecoveryTest {
       try {
         long deadline = System.nanoTime() + Duration.ofSeconds(40).toNanos();
         while (committed.size() != ROWS || !RESTORED.get()) {
-          assertTrue(System.nanoTime() < deadline, "all rows must be committed after recovery");
+          assertTrue(
+              System.nanoTime() < deadline,
+              "all rows must be committed after recovery: accelerated="
+                  + accelerated
+                  + ", partitions="
+                  + partitions
+                  + ", committed="
+                  + committed.size()
+                  + ", failed="
+                  + FAILED.get()
+                  + ", restored="
+                  + RESTORED.get());
           Thread.sleep(50);
           committed = readRows(table);
         }

@@ -75,7 +75,11 @@ its isolated repository, and primes the test-specific Surefire/resources plugin 
 by the connector suites. This closes the observed cold format POM/plugin misses at fan-out.
 Only dependency resolution retries: ordinary attempts do not force updates, retries refresh
 cached failed lookups, HTTP retries are bounded and outer delays include jitter. Test lifecycles
-are not retried. The lake matrix uses `fail-fast: false`, so one transport failure cannot cancel
+are not retried. Failed dependency setup can retry through Maven Central's alternate HTTPS
+endpoint while retaining repository IDs, cache metadata and custom repository routes. A
+checksum-pinned Maven Wrapper retains its distribution version and SHA-256 when using that
+endpoint through `MVNW_REPOURL`; explicit custom wrapper repositories remain in force.
+The lake matrix uses `fail-fast: false`, so one transport failure cannot cancel
 an unrelated module and force its complete rerun at the end of qualification. Cold producers may
 still encounter provider/shared-egress throttling; the cache prevents consumers amplifying it.
 
