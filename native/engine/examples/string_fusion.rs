@@ -81,6 +81,23 @@ fn projection_plan(operation: i64, represented: bool) -> CalcProgram {
     )
 }
 
+fn alias_comparison_plan(operation: i64) -> CalcProgram {
+    let (scalar, row) = match operation {
+        20 => (128, [0, 1, 2]),
+        21 => (129, [0, 1, 2]),
+        22 => (116, [0, 2, 1]),
+        _ => unreachable!("Unsupported producer for alias comparison"),
+    };
+    CalcProgram::new(
+        vec![54, 52, 0, 0, 0, 0],
+        vec![14 | 0x200, scalar, row[0], row[1], row[2], 0],
+        vec![2, 3, 0, 0, 0, 0],
+        vec![],
+        vec![],
+        vec![],
+    )
+}
+
 fn result_values(batch: &RecordBatch) -> &ArrayRef {
     let value = batch.column(0);
     value
@@ -121,8 +138,9 @@ fn main() {
     let growth: usize = args.get(10).map_or(0, |s| s.parse().unwrap());
     let matching = args.get(11).is_some_and(|s| s == "true");
     let projection = args.get(12).is_some_and(|s| s == "projection");
+    let alias = args.get(12).is_some_and(|s| s == "alias");
     assert!((20..=28).contains(&operation));
-    assert!(!projection || (20..=22).contains(&operation));
+    assert!(!(projection || alias) || (20..=22).contains(&operation));
     assert!(growth == 0 || (operation - 20) % 3 != 2);
     let classpath = format!(
         "-Djava.class.path={}",
@@ -239,7 +257,9 @@ fn main() {
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
     let class = "tech/streamfusion/planner/StringFusionBenchmarkFunctions";
     let mut env = vm.attach_current_thread().unwrap();
-    let target_java = env.new_string(&target).unwrap();
+    let target_java = env
+        .new_string(if alias { "input-alias" } else { &target })
+        .unwrap();
     let corpus_java = env.new_string(corpus).unwrap();
     let id = if projection {
         None
@@ -280,7 +300,7 @@ fn main() {
         plan(
             id,
             operation,
-            if engine_filter == "baseline" {
+            if engine_filter == "baseline" && !alias {
                 operation
             } else {
                 0
@@ -291,7 +311,9 @@ fn main() {
         projection_plan(operation, false)
     };
     let admitted = !(operation >= 26 && cached && corpus != "ascii");
-    let mut candidate = if let Some(id) = id {
+    let mut candidate = if alias {
+        alias_comparison_plan(operation)
+    } else if let Some(id) = id {
         plan(
             if admitted { -1 } else { id },
             operation,
@@ -342,7 +364,7 @@ fn main() {
             };
             assert_eq!(digest, checksum(&reference) * loops as i64);
             println!("{},{operation},{corpus},{width},{cached},{batch_rows},{},{trial},{},{},{nanos},{digest},{growth},{matching}",
-                if projection { "projection" } else { "fusion" },
+                if alias { "alias" } else if projection { "projection" } else { "fusion" },
                 loops * batch_rows, trial < warmups, ["flink", "previous", if admitted { "native" } else { "retained" }][engine]);
         }
     }

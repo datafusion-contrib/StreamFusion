@@ -941,6 +941,9 @@ class ScalarFunctionBenchmark {
         case "TEXT_TIME":
           matches = TextTimeFunctions.QUERIES;
           break;
+        case "PARSE_JSON_VARIANT":
+          matches = List.of(new Query("PARSE_JSON_VARIANT", "tt_json", "PARSE_JSON(s)", "VARIANT"));
+          break;
         default:
           matches =
               FUNCTIONS.stream()

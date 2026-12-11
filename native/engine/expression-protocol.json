@@ -1116,6 +1116,18 @@
     {
       "name": "JSON_ARRAY_OBJECT",
       "code": 257
+    },
+    {
+      "name": "PARSE_JSON",
+      "code": 258
+    },
+    {
+      "name": "TRY_PARSE_JSON",
+      "code": 259
+    },
+    {
+      "name": "BYTE_STRING_CASE",
+      "code": 260
     }
   ],
   "groupAggregateKinds": [
@@ -1322,6 +1334,14 @@
     {
       "name": "ARRAY_AGG_DISTINCT_IGNORE_NULLS",
       "code": 53
+    },
+    {
+      "name": "PERCENTILE",
+      "code": 54
+    },
+    {
+      "name": "PERCENTILE_ARRAY",
+      "code": 55
     }
   ],
   "windowAggregateKinds": [

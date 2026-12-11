@@ -60,7 +60,8 @@ public final class StringFusionBenchmarkFunctions {
                     ? FlinkSqlOperatorTable.LPAD
                     : FlinkSqlOperatorTable.RPAD,
             overlay ? List.of(source, pattern, count) : List.of(source, count, pattern));
-    RexNode literal = rex.makeCharLiteral(new NlsString(target, "UTF-8", SqlCollation.IMPLICIT));
+    RexNode comparison = target.equals("input-alias")
+        ? source : rex.makeCharLiteral(new NlsString(target, "UTF-8", SqlCollation.IMPLICIT));
     RexNode call =
         projection ? producer : operation >= 26
             ? rex.makeCall(
@@ -69,7 +70,7 @@ public final class StringFusionBenchmarkFunctions {
                 List.of(producer, rex.makeLiteral("?"), rex.makeLiteral("Z")))
             : rex.makeCall(
                 operation < 23 ? SqlStdOperatorTable.EQUALS : SqlStdOperatorTable.NOT_EQUALS,
-                List.of(producer, literal));
+                List.of(producer, comparison));
     var result =
         FlinkExpressionGenerator.generate(
             call,

@@ -279,6 +279,27 @@ public final class JsonStringIdentity {
     return node.getInputs().stream().anyMatch(JsonStringIdentity::projectsBinaryString);
   }
 
+  /** A verified decoder at the final sink edge produces raw bytes without a Java string cache. */
+  public static boolean hasOnlyDirectDecodedByteOutputs(RelNode node) {
+    if (!(node instanceof StreamPhysicalCalc)) return false;
+    var program = ((StreamPhysicalCalc) node).getProgram();
+    boolean hasDecode = false;
+    for (var projection : program.getProjectList()) {
+      var expression = program.expandLocalRef(projection);
+      if (!containsCharacter(expression.getType())) continue;
+      if (!containsBinaryString(expression)) {
+        if (containsSensitiveString(expression) || containsRepresentedCase(expression)
+            || containsDecodedBinaryCast(expression)) return false;
+        continue;
+      }
+      var decoded = unwrapWideningVarchar(expression);
+      if (!(decoded instanceof RexCall) || !ScalarFunctionSemantics.nativeFromBase64((RexCall) decoded))
+        return false;
+      hasDecode = true;
+    }
+    return hasDecode;
+  }
+
   public static boolean containsCharacter(RelDataType type) {
     if (SqlTypeFamily.CHARACTER.contains(type)) return true;
     if (type.getComponentType() != null && containsCharacter(type.getComponentType())) return true;

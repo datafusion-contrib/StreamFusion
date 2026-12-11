@@ -49,7 +49,7 @@ class PaimonByteStringSinkTest {
     sql.createStatementSet().addInsertSql(INSERT).attachAsDataStream();
     String graph = env.getStreamGraph().getStreamingPlanAsJSON();
     assertTrue(graph.contains("NativeCalc("), scan.explainSummary() + graph);
-    assertTrue(graph.contains("native-paimon-bucket-route"), graph);
+    assertTrue(graph.contains("native-paimon-bucket-route"), scan.explainSummary() + graph);
     assertFalse(graph.contains("ArrowToRowData"), graph);
     assertTrue(scan.fallbackReasons().isEmpty(), scan.explainSummary());
   }
@@ -91,16 +91,18 @@ class PaimonByteStringSinkTest {
 
   @ParameterizedTest
   @CsvSource({
-    "-1,false,false",
-    "-1,true,false",
-    "2,false,false",
-    "2,true,false",
-    "-1,false,true",
-    "2,true,true"
+    "-1,false,false,false",
+    "-1,true,false,false",
+    "2,false,false,false",
+    "2,true,false,false",
+    "-1,false,true,false",
+    "2,true,true,false",
+    "-1,false,false,true",
+    "2,false,true,true"
   })
   @Timeout(120)
   void bytesAndParquetSchemaMatchTheStockWriter(
-      int buckets, boolean concatWs, boolean malformedPartitions) throws Exception {
+      int buckets, boolean concatWs, boolean malformedPartitions, boolean decode) throws Exception {
     List<List<String>> results = new ArrayList<>();
     List<List<String>> schemas = new ArrayList<>();
     List<java.util.Map<String, Long>> destinations = new ArrayList<>();
@@ -110,9 +112,9 @@ class PaimonByteStringSinkTest {
         Path warehouse = directory.resolve(accelerated ? "native" : "stock");
         var sql = source(env, warehouse, "parquet", false, buckets, malformedPartitions);
         var scan = accelerated ? NativePlanner.install(sql) : null;
-        sql.executeSql(
-                concatWs ? INSERT.replace("CONCAT(s, '!')", "CONCAT_WS(',', s, '!')") : INSERT)
-            .await();
+        String expression = decode ? "FROM_BASE64(TO_BASE64(bin))"
+            : concatWs ? "CONCAT_WS(',', s, '!')" : "CONCAT(s, '!')";
+        sql.executeSql(INSERT.replace("CONCAT(s, '!')", expression)).await();
         FileStoreTable table =
             FileStoreTableFactory.create(
                 LocalFileIO.create(),
@@ -148,7 +150,8 @@ class PaimonByteStringSinkTest {
                 PaimonTestCompat.parquetReader(table.fileIO(), path, file.fileSize())) {
               var metadata = reader.getFooter().getFileMetaData();
               descriptors.add(metadata.getSchema().toString());
-              if (accelerated) assertTrue(metadata.getCreatedBy().contains("parquet-rs"));
+              if (accelerated)
+                assertTrue(metadata.getCreatedBy().contains("parquet-rs"), scan.explainSummary());
             }
             files++;
           }
@@ -164,7 +167,8 @@ class PaimonByteStringSinkTest {
       }
     }
     assertEquals(ROWS, results.get(0).size());
-    assertTrue(results.get(0).contains("0:/w==:" + (concatWs ? "/ywh" : "/yE=") + ":/w==:cDA="));
+    assertTrue(results.get(0).contains("0:/w==:"
+        + (decode ? "/w==" : concatWs ? "/ywh" : "/yE=") + ":/w==:cDA="));
     assertEquals(results.get(0), results.get(1));
     assertEquals(schemas.get(0), schemas.get(1), "STRING annotations and Paimon field ids");
     assertEquals(destinations.get(0), destinations.get(1), "raw partition and STRING bucket keys");

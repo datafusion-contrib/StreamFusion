@@ -8,12 +8,36 @@ import org.apache.flink.table.planner.plan.logical.WindowSpec;
 
 /** Planner constructs selected at build time for the target Flink line. */
 public final class FlinkCompat {
+  public static boolean isVariant(org.apache.flink.table.types.logical.LogicalType type) {
+    return type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.VARIANT);
+  }
+
+  public static int variantJsonOperation(org.apache.calcite.sql.SqlOperator operator) {
+    if (!(operator instanceof org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction))
+      return -1;
+    var definition =
+        ((org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction) operator)
+            .getDefinition();
+    if (definition == org.apache.flink.table.functions.BuiltInFunctionDefinitions.PARSE_JSON)
+      return tech.streamfusion.planner.common.ScalarOp.PARSE_JSON;
+    if (definition == org.apache.flink.table.functions.BuiltInFunctionDefinitions.TRY_PARSE_JSON)
+      return tech.streamfusion.planner.common.ScalarOp.TRY_PARSE_JSON;
+    return -1;
+  }
+
   public static boolean supportsNotNullBinaryMapLeaves() {
     return true;
   }
 
   public static boolean isBuiltinArrayAgg(org.apache.calcite.sql.SqlAggFunction function) {
     return function == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.ARRAY_AGG;
+  }
+
+  public static boolean isBuiltinPercentile(org.apache.calcite.sql.SqlAggFunction function) {
+    return function instanceof org.apache.flink.table.planner.functions.bridging.BridgingSqlAggFunction
+        && ((org.apache.flink.table.planner.functions.bridging.BridgingSqlAggFunction) function)
+                .getDefinition()
+            == org.apache.flink.table.functions.BuiltInFunctionDefinitions.PERCENTILE;
   }
 
   private FlinkCompat() {}

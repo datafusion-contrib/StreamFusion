@@ -553,6 +553,57 @@ pub(crate) fn build_expr(
             build_typed_call(schema, scalar_op::CHAR_LENGTH, vec![bytes])
         }
         ExpressionKind::RepresentedStringComparison => {
+            let first = *cursor;
+            let is_padding = |index: usize| {
+                kinds.get(index).copied() == Some(ExpressionKind::RepresentedStringEdit as i64)
+                    && matches!(payload[index], scalar_op::LPAD | scalar_op::RPAD)
+                    && child_counts[index] == 3
+                    && child_counts
+                        .get(index + 1..index + 4)
+                        .is_some_and(|children| children.iter().all(|&count| count == 0))
+            };
+            let input = ExpressionKind::InputRef as i64;
+            let comparison = payload[node] & 0xff;
+            if matches!(comparison, scalar_op::EQUAL | scalar_op::NOT_EQUAL) {
+                let padding = if payload[node] & 0x200 != 0
+                    && is_padding(first)
+                    && kinds.get(first + 4) == Some(&input)
+                {
+                    Some((first, first + 4))
+                } else if payload[node] & 0x100 != 0
+                    && kinds[first] == input
+                    && is_padding(first + 1)
+                {
+                    Some((first + 1, first))
+                } else {
+                    None
+                };
+                if let Some((padding, target)) = padding.filter(|&(padding, target)| {
+                    kinds[padding + 1] == input && payload[padding + 1] == payload[target]
+                }) {
+                    *cursor = padding + 1;
+                    let mut children = (0..3)
+                        .map(|_| {
+                            build_expr(
+                                schema,
+                                kinds,
+                                payload,
+                                child_counts,
+                                longs,
+                                doubles,
+                                strings,
+                                cursor,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    *cursor = (*cursor).max(target + 1);
+                    append_string_caches(schema, &mut children, 3);
+                    return crate::flink_functions::string_fusion::padding_source_equality(
+                        comparison == scalar_op::NOT_EQUAL,
+                    )
+                    .call(children);
+                }
+            }
             let mut children = (0..2)
                 .map(|_| {
                     build_expr(
@@ -988,6 +1039,9 @@ fn build_typed_call(
     args: Vec<datafusion::prelude::Expr>,
 ) -> datafusion::prelude::Expr {
     use datafusion::logical_expr::ExprSchemable;
+    if op == scalar_op::BYTE_STRING_CASE {
+        return build_call(scalar_op::CASE, args);
+    }
     if op == scalar_op::CASE {
         if let Some(fused) = build_case_concat(schema, &args) {
             return fused;

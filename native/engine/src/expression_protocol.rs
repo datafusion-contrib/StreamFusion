@@ -403,6 +403,9 @@ pub(crate) mod scalar_op {
     pub(crate) const BINARY_CHARACTER_EQUALITY: i64 = 255;
     pub(crate) const HALF_POWER: i64 = 256;
     pub(crate) const JSON_ARRAY_OBJECT: i64 = 257;
+    pub(crate) const PARSE_JSON: i64 = 258;
+    pub(crate) const TRY_PARSE_JSON: i64 = 259;
+    pub(crate) const BYTE_STRING_CASE: i64 = 260;
 }
 
 #[allow(dead_code)]
@@ -458,6 +461,8 @@ pub(crate) mod group_aggregate_kind {
     pub(crate) const ARRAY_AGG_DISTINCT: i64 = 51;
     pub(crate) const ARRAY_AGG_IGNORE_NULLS: i64 = 52;
     pub(crate) const ARRAY_AGG_DISTINCT_IGNORE_NULLS: i64 = 53;
+    pub(crate) const PERCENTILE: i64 = 54;
+    pub(crate) const PERCENTILE_ARRAY: i64 = 55;
 }
 
 #[allow(dead_code)]
