@@ -739,6 +739,12 @@ Supported:
   the resolved catalog table retains its original options. They affect both admission and the
   writer destination: a `branch` hint must leave the main branch unchanged. Table-scoped job
   configuration overrides the hinted options, matching Paimon's factory precedence.
+  When the installed runtime also declares `TABLE_DYNAMIC_OPTION_PREFIX_ANT`, native sinks
+  accept its `table.dynamic.option.<catalog>.<db>.<table>.<option>` prefix with the same wildcard
+  and global-option rules. Resolution covers all option names before the existing native
+  admission checks. Released Paimon runtimes without that capability retain their own prefix
+  policy. Differential tests compare complete option maps with the installed stock factory;
+  conflicting selectors retain that factory's resolution order.
 - `sink.writer-refresh-detectors`: the writer re-reads the refreshed option groups (external data
   paths) after each checkpoint's commit preparation, exactly when the stock operator does.
 - Any insert-only query shape: columns bind to the table by position as in Flink's own sink, so
