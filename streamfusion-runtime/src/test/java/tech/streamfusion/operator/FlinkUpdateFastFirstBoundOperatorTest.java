@@ -2,6 +2,8 @@ package tech.streamfusion.operator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -178,6 +180,67 @@ class FlinkUpdateFastFirstBoundOperatorTest {
       assertEquals(List.of(List.of(org.apache.flink.types.RowKind.INSERT, 1L, 14L, 20L, 100L, 3L)),
           output);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void rocksRestorePreservesTheVisibleAndShadowedTiedRows(boolean rank) throws Exception {
+    OperatorSubtaskState candidateState;
+    OperatorSubtaskState stockState;
+    try (var candidate = nativeHarness(rank, true, true, 1, 0, 1000, 10000);
+        var stock = flinkRocksHarness(rank)) {
+      candidate.open();
+      stock.open();
+      compare(candidate, stock, rank, 5000,
+          row(1, 10, 10, 100), row(1, 11, 10, 100), row(1, 12, 10, 100));
+      candidate.snapshot(1, 5000).discardState();
+      stock.snapshot(1, 5000).discardState();
+      compare(candidate, stock, rank, 5500, row(1, 11, 10, 101), row(1, 12, 10, 101));
+      candidateState = canonical(candidate, 2, 5500);
+      stockState = canonical(stock, 2, 5500);
+    }
+    try (var candidate = nativeHarness(rank, true, true, 1, 0, 1000, 10000);
+        var stock = flinkRocksHarness(rank)) {
+      candidate.setProcessingTime(6000);
+      stockRows(stock, 6000);
+      candidate.initializeState(candidateState);
+      stock.initializeState(stockState);
+      candidate.open();
+      stock.open();
+      compare(candidate, stock, rank, 6000, row(1, 13, 10, 100));
+      candidateState = canonical(candidate, 3, 6000);
+      stockState = canonical(stock, 3, 6000);
+    }
+    try (var candidate = nativeHarness(rank, true, true, 1, 0, 1000, 10000);
+        var stock = flinkRocksHarness(rank)) {
+      candidate.setProcessingTime(6200);
+      stockRows(stock, 6200);
+      candidate.initializeState(candidateState);
+      stock.initializeState(stockState);
+      candidate.open();
+      stock.open();
+      compare(candidate, stock, rank, 6200, row(1, 14, 20, 100));
+      compare(candidate, stock, rank, 6200, row(1, 13, 9, 100));
+      if (rank) {
+        RowData hidden = row(1, 12, 10, 100);
+        var stockFailure = assertThrows(RuntimeException.class, () -> stockRows(stock, 6250, hidden));
+        assertTrue(stockFailure.getMessage().contains("Failed to find the sortKey"));
+        try (var allocator = new RootAllocator()) {
+          var nativeFailure = assertThrows(RuntimeException.class, () -> candidate.processElement(
+              new StreamRecord<>(new ArrowBatch(
+                  RowDataArrowConverter.write(List.of(hidden), INPUT, allocator, true), 0))));
+          assertTrue(nativeFailure.getMessage().contains("Failed to find the sortKey"),
+              nativeFailure.toString());
+        }
+      } else {
+        compare(candidate, stock, false, 6250, row(1, 12, 10, 100), row(1, 12, 5, 100));
+      }
+    }
+  }
+
+  private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData>
+      flinkRocksHarness(boolean rank) throws Exception {
+    return flinkHarness(rank, true, 1000, 10000, true);
   }
 
   private static void stockRows(
@@ -431,8 +494,13 @@ class FlinkUpdateFastFirstBoundOperatorTest {
 
   private static OperatorSubtaskState canonical(AbstractStreamOperatorTestHarness<?> harness)
       throws Exception {
+    return canonical(harness, 1, 1);
+  }
+
+  private static OperatorSubtaskState canonical(
+      AbstractStreamOperatorTestHarness<?> harness, long checkpoint, long now) throws Exception {
     return harness
-        .snapshotWithLocalState(1, 1, SavepointType.savepoint(SavepointFormatType.CANONICAL))
+        .snapshotWithLocalState(checkpoint, now, SavepointType.savepoint(SavepointFormatType.CANONICAL))
         .getJobManagerOwnedState();
   }
 
@@ -555,15 +623,17 @@ class FlinkUpdateFastFirstBoundOperatorTest {
             parallelism,
             task);
     if (rocks) {
-      var config = new Configuration();
-      config.set(CheckpointingOptions.INCREMENTAL_CHECKPOINTS, true);
-      harness.setStateBackend(
-          new RocksDBNativeStateBackendFactory()
-              .createFromConfig(
-                  config, FlinkUpdateFastFirstBoundOperatorTest.class.getClassLoader()));
+      harness.setStateBackend(rocksBackend());
     }
     harness.setup(new ArrowBatchSerializer());
     return harness;
+  }
+
+  private static org.apache.flink.runtime.state.StateBackend rocksBackend() throws Exception {
+    var config = new Configuration();
+    config.set(CheckpointingOptions.INCREMENTAL_CHECKPOINTS, true);
+    return new RocksDBNativeStateBackendFactory().createFromConfig(
+        config, FlinkUpdateFastFirstBoundOperatorTest.class.getClassLoader());
   }
 
   private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> flinkHarness(
@@ -578,6 +648,11 @@ class FlinkUpdateFastFirstBoundOperatorTest {
 
   private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> flinkHarness(
       boolean rank, boolean updateBefore, long ttlMillis, long cacheSize) throws Exception {
+    return flinkHarness(rank, updateBefore, ttlMillis, cacheSize, false);
+  }
+
+  private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> flinkHarness(
+      boolean rank, boolean updateBefore, long ttlMillis, long cacheSize, boolean rocks) throws Exception {
     var comparator =
         new GeneratedRecordComparator("", "", new Object[0]) {
           @Override
@@ -603,6 +678,7 @@ class FlinkUpdateFastFirstBoundOperatorTest {
     var harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
             operator, key, key.getProducedType(), MAX_PARALLELISM, 1, 0);
+    if (rocks) harness.setStateBackend(rocksBackend());
     harness.setup(
         new RowDataSerializer(
             rank

@@ -22,6 +22,8 @@ Values are seconds, shown as median and observed minimum–maximum.
 | `CAST(CEIL(n) AS STRING)`, DECIMAL(38,9) | 0.127 (0.124–0.129) | 0.107 (0.107–0.109) | 0.147 (0.145–0.152) | 0.129 (0.127–0.132) |
 | Unicode LPAD grouping with SUM | 0.380 (0.378–0.394) | 0.355 (0.347–0.362) | 0.327 (0.318–0.334) | 0.326 (0.316–0.330) |
 | Dynamic JSON_VALUE null-safe join | 0.303 (0.300–0.335) | 0.262 (0.219–0.282) | 0.305 (0.293–0.354) | 0.297 (0.289–0.307) |
+| Runtime DECIMAL ROUND then CAST(38,8) | 0.117 (0.111–0.122) | 0.113 (0.106–0.120) | 0.131 (0.127–0.135) | 0.120 (0.115–0.121) |
+| Runtime DECIMAL TRUNCATE then CAST(38,8) | 0.115 (0.111–0.118) | 0.111 (0.107–0.118) | 0.133 (0.127–0.134) | 0.114 (0.113–0.115) |
 | Compact DECIMAL/INT IF with BOOLEAN consumer | 0.108 (0.104–0.108) | 0.111 (0.105–0.127) | 0.116 (0.111–0.121) | 0.106 (0.103–0.125) |
 | BIGINT identity | 0.105 (0.092–0.108) | 0.094 (0.088–0.097) | 0.093 (0.091–0.096) | 0.106 (0.101–0.124) |
 | DECIMAL identity | 0.104 (0.095–0.107) | 0.108 (0.098–0.111) | 0.105 (0.104–0.108) | 0.104 (0.090–0.106) |
@@ -32,6 +34,12 @@ and 0.368 s stock. The independent preceding control ran materially faster than
 the paired stock control, so these samples do not establish an absolute grouped
 LPAD gain over the preceding implementation. The JSON join measures the complete
 job, including released generated residual evaluation.
+
+For tied integral update-fast keys on native RocksDB, the 300,000-row job with
+positive TTL took 1.133 s (1.123–1.142) native and 6.783 s (6.603–8.300) on
+stock. Enable `-Dvariabletopn.tiedRocks=true` in addition to the changing-bound
+and TTL options below. Controlled recovery tests exercise expiry and restoration
+independently of this throughput comparison.
 
 The prepared dynamic `PRINTF` control uses 262,144 rows per trial, three warmups,
 and five measurements. Stock starts from prebuilt `BinaryRowData` and uses the
@@ -74,3 +82,7 @@ For the grouped string control select `-Dscalar.functions=LPAD_GROUPED_SUM` and
 `-Dscalar.unicode=true`. For the dynamic join use
 `NullSafeJoinBenchmark#nullSafeJoin` with `-Djoin.jsonResidual=true` and
 `-Djoin.rows=300000`.
+
+Select `-Dscalar.functions=DECIMAL_ROUND_RUNTIME_CAST,DECIMAL_TRUNCATE_RUNTIME_CAST`
+for the runtime-scale decimal casts. The stock and native ranges overlap in both
+comparisons. The prior planner uses generated Flink evaluation inside native Calc.

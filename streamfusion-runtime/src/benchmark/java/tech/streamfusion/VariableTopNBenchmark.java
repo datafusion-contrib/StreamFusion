@@ -22,6 +22,7 @@ class VariableTopNBenchmark {
   private static final boolean COMPUTED_PARTITION =
       Boolean.getBoolean("variabletopn.computedPartition");
   private static final boolean CHANGING_BOUND = Boolean.getBoolean("variabletopn.changingBound");
+  private static final boolean TIED_ROCKS = Boolean.getBoolean("variabletopn.tiedRocks");
   private static final long TTL_MILLIS = Long.getLong("variabletopn.ttlMillis", 0L);
   private static final int SOURCE_KEYS = COMPUTED_PARTITION ? 8192 : 4096;
   private static final String PARTITION = COMPUTED_PARTITION ? "MOD(k, 4096)" : "k";
@@ -34,7 +35,7 @@ class VariableTopNBenchmark {
               + " AS rank_end,"
               + " ROW_NUMBER() OVER (PARTITION BY "
               + PARTITION
-              + " ORDER BY n DESC, v ASC) AS rn"
+              + " ORDER BY n DESC" + (TIED_ROCKS ? "" : ", v ASC") + ") AS rn"
               + " FROM (SELECT k, v, COUNT(*) AS n FROM src GROUP BY k, v)) WHERE rn <= rank_end"
           : "INSERT INTO sink SELECT k, v, rn FROM (SELECT k, v, "
               + BOUND
@@ -99,6 +100,10 @@ class VariableTopNBenchmark {
     var env = StreamExecutionEnvironment.getExecutionEnvironment();
     env.setParallelism(1);
     var table = StreamTableEnvironment.create(env);
+    if (TIED_ROCKS) {
+      table.getConfig().set("state.backend.type",
+          tech.streamfusion.state.RocksDBNativeStateBackendFactory.class.getName());
+    }
     if (TTL_MILLIS > 0) {
       table.getConfig().setIdleStateRetention(java.time.Duration.ofMillis(TTL_MILLIS));
     }

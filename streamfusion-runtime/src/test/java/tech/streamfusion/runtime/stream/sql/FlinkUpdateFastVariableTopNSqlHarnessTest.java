@@ -110,6 +110,25 @@ class FlinkUpdateFastVariableTopNSqlHarnessTest {
         "changing update-fast bounds with TTL require a unique sort key");
   }
 
+  @Test
+  void changingBoundsWithTiedIntegralKeysUseNativeRocksRankState() throws Exception {
+    try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
+      Supplier<TableEnvironment> source = () -> {
+        var config = new org.apache.flink.configuration.Configuration();
+        config.setString("state.backend.type",
+            tech.streamfusion.state.RocksDBNativeStateBackendFactory.class.getName());
+        var env = metrics.environment(config, 1, 128L << 20);
+        var table = environment(env, false);
+        table.getConfig().setIdleStateRetention(java.time.Duration.ofHours(1));
+        return table;
+      };
+      String sql = query("MOD(n, 3) + 1", true, true);
+      NativeParity.assertOrderedKindedParity(source, sql);
+      tech.streamfusion.RecoveryExecutionMetrics.assertConsumed(
+          metrics.nativeOperators(), "NativeColumnarTopN");
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void nullableChangingUpdateFastBoundsReadTheSerializedPrimitiveSlot(boolean ttl)

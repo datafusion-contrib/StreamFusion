@@ -4,18 +4,21 @@ use jni::objects::{GlobalRef, JLongArray, JValue};
 pub(super) struct CachedPartition {
     pub(super) key: ByteKey,
     pub(super) working: UpdatableTopNPartition,
+    pub(super) shadowed: Vec<UpdatableRow>,
 }
 
 pub(super) struct UpdateCache {
     policy: GlobalRef,
+    serialized_order: bool,
     pub(super) partitions: HashMap<i64, CachedPartition>,
     pub(super) bytes: usize,
 }
 
 impl UpdateCache {
-    pub(super) fn new(policy: GlobalRef) -> Self {
+    pub(super) fn new(policy: GlobalRef, serialized_order: bool) -> Self {
         Self {
             policy,
+            serialized_order,
             partitions: HashMap::default(),
             bytes: 0,
         }
@@ -113,9 +116,9 @@ impl UpdateCache {
             if track {
                 *cache_delta -= removed.bytes() as isize;
             }
-            if signed_token > 0 && removed.working.iter().any(|row| row.dirty) {
+            if signed_token > 0 && removed.is_dirty() {
                 let durable = durable_partition(groups, &removed.key, delta, track);
-                publish(&mut removed.working, durable, stamp, delta, track);
+                removed.publish(durable, stamp, delta, track);
             }
         }
     }
@@ -128,25 +131,15 @@ impl UpdateCache {
         ttl: StateTtl,
         cache_delta: &mut isize,
         track: bool,
-    ) -> &mut UpdatableTopNPartition {
-        let entry = self.partitions.entry(token).or_insert_with(|| {
-            let mut working = UpdatableTopNPartition::default();
-            working.rows.extend(
-                durable
-                    .iter()
-                    .filter(|row| !ttl.expired(row.ts_ms))
-                    .cloned(),
-            );
-            let cached = CachedPartition {
-                key: ByteKey::from(part),
-                working,
-            };
+    ) -> &mut CachedPartition {
+        let serialized_order = self.serialized_order;
+        self.partitions.entry(token).or_insert_with(|| {
+            let cached = CachedPartition::restore(part, durable, ttl, serialized_order);
             if track {
                 *cache_delta += cached.bytes() as isize;
             }
             cached
-        });
-        &mut entry.working
+        })
     }
 
     pub(super) fn checkpoint(
@@ -169,7 +162,7 @@ impl UpdateCache {
         let mut dirty = self
             .partitions
             .values_mut()
-            .filter(|partition| partition.working.iter().any(|row| row.dirty));
+            .filter(|partition| partition.is_dirty());
         loop {
             let chunk: Vec<_> = dirty.by_ref().take(512).collect();
             if chunk.is_empty() {
@@ -182,7 +175,7 @@ impl UpdateCache {
             groups.prepare_canonical_import(&keys.finish())?;
             for partition in chunk {
                 let durable = durable_partition(groups, &partition.key, &mut delta, track);
-                publish(&mut partition.working, durable, stamp, &mut delta, track);
+                partition.publish(durable, stamp, &mut delta, track);
             }
             groups.end_bundle()?;
         }
@@ -205,50 +198,105 @@ fn durable_partition<'a>(
 }
 
 impl CachedPartition {
+    fn restore(
+        part: &[u8],
+        durable: &UpdatableTopNPartition,
+        ttl: StateTtl,
+        serialized_order: bool,
+    ) -> Self {
+        let mut cached = Self {
+            key: ByteKey::from(part),
+            working: UpdatableTopNPartition::default(),
+            shadowed: Vec::new(),
+        };
+        for row in durable.iter().filter(|row| !ttl.expired(row.ts_ms)) {
+            if serialized_order {
+                if let Some(previous) = cached.working.last_mut() {
+                    if previous.inner_rank == row.inner_rank
+                        && previous.sort.row() == row.sort.row()
+                    {
+                        // Stock first indexes each sort group by saved inner rank. The last
+                        // durable MapState entry at a duplicate rank wins in the visible buffer.
+                        // RocksDB orders the serialized row-key length before its payload bytes.
+                        if previous
+                            .row_key
+                            .0
+                            .len()
+                            .cmp(&row.row_key.0.len())
+                            .then(previous.row_key.0.cmp(&row.row_key.0))
+                            .is_lt()
+                        {
+                            cached
+                                .shadowed
+                                .push(std::mem::replace(previous, row.clone()));
+                        } else {
+                            cached.shadowed.push(row.clone());
+                        }
+                        continue;
+                    }
+                }
+            }
+            cached.working.push(row.clone());
+        }
+        cached
+    }
+
     fn bytes(&self) -> usize {
         self.key.len()
             + GROUP_ENTRY_OVERHEAD
             + self
                 .working
                 .iter()
+                .chain(&self.shadowed)
                 .map(updatable_entry_bytes)
                 .sum::<usize>()
     }
-}
 
-fn publish(
-    working: &mut UpdatableTopNPartition,
-    durable: &mut UpdatableTopNPartition,
-    stamp: i64,
-    delta: &mut isize,
-    track: bool,
-) {
-    for row in working.iter_mut().filter(|row| row.dirty) {
-        row.dirty = false;
-        let mut saved = row.clone();
-        saved.ts_ms = stamp;
-        if let Some(previous) = durable
-            .iter_mut()
-            .find(|previous| previous.row_key == row.row_key)
-        {
-            if track {
-                *delta -= updatable_entry_bytes(previous) as isize;
-                *delta += updatable_entry_bytes(&saved) as isize;
-            }
-            *previous = saved;
-        } else {
-            if track {
-                *delta += updatable_entry_bytes(&saved) as isize;
-            }
-            durable.push(saved);
-        }
+    fn is_dirty(&self) -> bool {
+        self.working
+            .iter()
+            .chain(&self.shadowed)
+            .any(|row| row.dirty)
     }
-    durable.sort_by(|left, right| {
-        left.sort
-            .row()
-            .cmp(&right.sort.row())
-            .then(left.inner_rank.cmp(&right.inner_rank))
-    });
+
+    fn publish(
+        &mut self,
+        durable: &mut UpdatableTopNPartition,
+        stamp: i64,
+        delta: &mut isize,
+        track: bool,
+    ) {
+        for row in self
+            .working
+            .iter_mut()
+            .chain(&mut self.shadowed)
+            .filter(|row| row.dirty)
+        {
+            row.dirty = false;
+            let mut saved = row.clone();
+            saved.ts_ms = stamp;
+            if track {
+                *delta += updatable_entry_bytes(&saved) as isize;
+            }
+            if let Some(previous) = durable
+                .iter_mut()
+                .find(|previous| previous.row_key == row.row_key)
+            {
+                if track {
+                    *delta -= updatable_entry_bytes(previous) as isize;
+                }
+                *previous = saved;
+            } else {
+                durable.push(saved);
+            }
+        }
+        durable.sort_by(|left, right| {
+            left.sort
+                .row()
+                .cmp(&right.sort.row())
+                .then(left.inner_rank.cmp(&right.inner_rank))
+        });
+    }
 }
 
 pub(super) fn remove_durable(

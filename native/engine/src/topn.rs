@@ -3557,9 +3557,9 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         self
     }
 
-    fn enable_stock_ttl_cache(&mut self, policy: jni::objects::GlobalRef) {
+    fn enable_stock_ttl_cache(&mut self, policy: jni::objects::GlobalRef, serialized_order: bool) {
         assert!(self.first_bound && self.ttl_ms > 0);
-        self.ttl_cache = Some(update_cache::UpdateCache::new(policy));
+        self.ttl_cache = Some(update_cache::UpdateCache::new(policy, serialized_order));
     }
 
     fn flush_stock_ttl_cache(&mut self, now_ms: i64) -> Result<(), DataFusionError> {
@@ -3725,15 +3725,17 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 delta -= prune_expired_updatable_rows(durable, ttl, track);
                 pruned.insert(ByteKey::from(part));
             }
-            let (buffer, mut durable, row_delta) =
+            let (buffer, mut durable, row_delta, mut shadowed) =
                 if let (Some(cache), Some(token)) = (self.ttl_cache.as_mut(), cache_token) {
+                    let cached = cache.working(token, part, durable, ttl, &mut cache_delta, track);
                     (
-                        cache.working(token, part, durable, ttl, &mut cache_delta, track),
+                        &mut cached.working,
                         Some(durable),
                         &mut cache_delta,
+                        Some(&mut cached.shadowed),
                     )
                 } else {
-                    (durable, None, &mut delta)
+                    (durable, None, &mut delta, None)
                 };
             // Retain the skipped prefix so a later update can move one of its keys into view.
             let old_top: Vec<Arc<OwnedRow>> = buffer[offset.min(buffer.len())..]
@@ -3787,6 +3789,53 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 }
             } else {
                 let row_key = row_keys.encode(row);
+                if let Some(shadowed) = shadowed.as_mut() {
+                    if let Some(index) = shadowed
+                        .iter()
+                        .position(|entry| &*entry.row_key.0 == row_key)
+                    {
+                        // Flink retains the duplicate in rowKeyMap even when the sorted cache
+                        // lost that inner rank. Projected-rank updates require a visible position.
+                        if positional_updates {
+                            return Err(DataFusionError::Execution(
+                                "Failed to find the sortKey, rowkey in the buffer. This should never happen"
+                                    .into(),
+                            ));
+                        }
+
+                        let old = Arc::clone(&shadowed[index].payload);
+                        let new = Arc::new(payloads.row(row).owned());
+                        let stored_kind = input_kinds.map_or(0, |kinds| kinds.value(row));
+                        if track {
+                            *row_delta += new.row().as_ref().len() as isize
+                                - old.row().as_ref().len() as isize;
+                        }
+                        shadowed[index].payload = Arc::clone(&new);
+                        shadowed[index].stored_kind = stored_kind;
+                        shadowed[index].dirty = true;
+                        if shadowed[index].sort.row() != key_row {
+                            let mut entry = shadowed.remove(index);
+                            update_cache::refresh_peers(buffer, &entry.sort);
+                            if track {
+                                *row_delta += key_row.as_ref().len() as isize
+                                    - entry.sort.row().as_ref().len() as isize;
+                            }
+                            entry.sort = key_row.owned();
+                            let position =
+                                buffer.partition_point(|peer| peer.sort.row() <= key_row);
+                            buffer.insert(position, entry);
+                            buffer[position].inner_rank =
+                                update_cache::inner_rank(buffer, position);
+                        }
+                        if self.generate_update_before {
+                            out_rows.push(old);
+                            out_kinds.push(1);
+                        }
+                        out_rows.push(new);
+                        out_kinds.push(2);
+                        continue;
+                    }
+                }
                 match buffer.iter().position(|e| &*e.row_key.0 == row_key) {
                     Some(index) => {
                         trim_overflow = positional_updates
@@ -5717,12 +5766,12 @@ pub extern "system" fn Java_tech_streamfusion_Native_enableTopNTtlCache<'local>(
             if let RocksTopNHandle::UpdateFast(ranker) =
                 unsafe { &mut *(handle as *mut RocksTopNHandle) }
             {
-                ranker.enable_stock_ttl_cache(cache);
+                ranker.enable_stock_ttl_cache(cache, true);
                 return;
             }
         } else if let TopNHandle::UpdateFast(ranker) = unsafe { &mut *(handle as *mut TopNHandle) }
         {
-            ranker.enable_stock_ttl_cache(cache);
+            ranker.enable_stock_ttl_cache(cache, false);
             return;
         }
         panic!("Flink partition TTL cache requires an update-fast Top-N");

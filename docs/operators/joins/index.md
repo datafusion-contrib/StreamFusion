@@ -18,6 +18,7 @@ Regular, interval, window, temporal, bounded hash and bounded sort-merge joins c
 complete SQL/JSON residual on batches of candidate pairs when both inputs cross a verified serialization boundary.
 This uses Flink's generated evaluation for dynamic paths, JSON errors and nested values with
 supported Arrow representations, including tested ARRAY and STRING-valued MAP inputs.
-A NULL residual excludes the pair. Interval joins apply their time bounds before evaluating
-the JSON residual. Loaded stock streaming plans can use the same generated predicate when
+Dynamic JSON_QUERY follows the released line's support. Flink 1.18 rejects its dynamic path
+during code generation. A NULL residual excludes the pair. Interval joins apply their time
+bounds before evaluating the JSON residual. Loaded stock streaming plans can use the same generated predicate when
 both original inputs have materializing exchanges.

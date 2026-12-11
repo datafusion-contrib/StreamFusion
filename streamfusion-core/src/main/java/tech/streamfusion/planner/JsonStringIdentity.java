@@ -253,7 +253,7 @@ public final class JsonStringIdentity {
     if (boundary instanceof StreamPhysicalRank || boundary instanceof StreamPhysicalSortLimit
         || boundary instanceof StreamPhysicalJoin) {
       // The comparators and retained rows observe the serialized StringData after the exchange.
-      return expression instanceof RexCall && representedPaddingOrOverlay((RexCall) expression);
+      return serializedStringProducer(expression);
     }
     if (!(boundary instanceof StreamPhysicalGroupAggregate)) return false;
     var group = (StreamPhysicalGroupAggregate) boundary;
@@ -262,10 +262,10 @@ public final class JsonStringIdentity {
     }
     if (decodedBase64Leaf(expression)) return terminalBoundary && LegacyBinaryResults.countsRows(group);
     if (!serializesInput(group.getInput(0))
-        || !(expression instanceof RexCall) || !representedPaddingOrOverlay((RexCall) expression)) {
+        || !serializedStringProducer(expression)) {
       return false;
     }
-    // Group keys use Flink's serialized bytes. The accumulators must not consume the edited text.
+    // Group keys use Flink's serialized bytes. The accumulators use independent inputs.
     var input = group.getInput().getRowType().getFieldList();
     var calls = group.aggCalls();
     if (calls.isEmpty()) return false;
@@ -289,6 +289,12 @@ public final class JsonStringIdentity {
       }
     }
     return true;
+  }
+
+  private static boolean serializedStringProducer(RexNode expression) {
+    if (!(expression instanceof RexCall)) return false;
+    var call = (RexCall) expression;
+    return representedPaddingOrOverlay(call) || NumericExpressionSemantics.nativePrintf(call, true) != 0;
   }
 
   private static boolean representedPaddingOrOverlay(RexCall call) {

@@ -163,14 +163,16 @@ class FlinkIntegerPrintfSqlHarnessTest {
       BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows),
           "SELECT id,PRINTF('%s/%1$H/%1$b',t),PRINTF('%s/%1$h/%1$B',z) FROM src");
     }));
-    cases.add(DynamicTest.dynamicTest("pure ASCII formats feed relational operators", () -> {
+    cases.add(DynamicTest.dynamicTest("verified formats feed serialized group keys", () -> {
       var type = DataTypes.ROW(DataTypes.FIELD("id", DataTypes.INT()), DataTypes.FIELD("n", DataTypes.INT()));
       var rows = List.of(Row.of(0, -5), Row.of(1, -5), Row.of(2, null), Row.of(3, 450));
-      String sql = "SELECT v,COUNT(*) FROM (SELECT PRINTF('%(08d',n) AS v FROM src) GROUP BY v";
-      var runs = NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows), sql);
-      runs.assertSuccess(NativeFailureParity.Route.NATIVE);
-      String plan = NativePlanner.explain(BuiltinFunctionParity.environment(type, rows), sql);
-      assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
+      for (String format : List.of("%(08d", "中%1$(08d😀")) {
+        String sql = "SELECT v,COUNT(*) FROM (SELECT PRINTF('" + format + "',n) AS v FROM src) GROUP BY v";
+        var runs = NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows), sql);
+        runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+        String plan = NativePlanner.explain(BuiltinFunctionParity.environment(type, rows), sql);
+        assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
+      }
     }));
     return cases.stream();
   }

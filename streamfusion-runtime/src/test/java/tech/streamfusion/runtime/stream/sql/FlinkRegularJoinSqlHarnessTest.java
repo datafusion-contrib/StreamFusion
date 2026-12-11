@@ -1,5 +1,6 @@
 package tech.streamfusion.runtime.stream.sql;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
@@ -161,6 +162,16 @@ class FlinkRegularJoinSqlHarnessTest {
         + "AND JSON_VALUE(JSON_QUERY(a.j,b.p WITH CONDITIONAL ARRAY WRAPPER "
         + "EMPTY ARRAY ON EMPTY NULL ON ERROR),'$[0]' RETURNING INT "
         + "DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected";
+    if (!tech.streamfusion.compat.FlinkTestCapabilities.DYNAMIC_JSON_QUERY) {
+      for (boolean nativeRun : new boolean[] {false, true}) {
+        var table = jsonPredicateEnvironment(false);
+        if (nativeRun) NativePlanner.install(table);
+        var error = assertThrows(org.apache.flink.table.planner.codegen.CodeGenException.class,
+            () -> table.executeSql(sql));
+        assertTrue(error.getMessage().contains("Unsupported call: JSON_QUERY"), error.toString());
+      }
+      return;
+    }
     try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
       NativeParity.assertParity(() -> jsonPredicateEnvironment(false, metrics), sql);
       tech.streamfusion.RecoveryExecutionMetrics.assertConsumed(

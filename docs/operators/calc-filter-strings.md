@@ -904,6 +904,10 @@ their existing representation guards. The
 records stock, actual-previous and native controls. Flink 1.18 still rejects PRINTF,
 which that release does not provide.
 
+Verified literal formats with non-ASCII text can supply group, ordering and join keys
+at a materializing exchange. The native consumer sees the bytes Flink's row serializer
+writes at the same boundary.
+
 Direct six-way built-in comparisons of qualified primitive formatter results against another
 such result or ASCII/NULL character literals also bind no JVM evaluator. ASCII compares
 identically under Flink's cached Java UTF-16 and serialized UTF-8 representations. At least

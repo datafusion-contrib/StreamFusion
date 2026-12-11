@@ -101,6 +101,23 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
         == org.apache.flink.streaming.api.CheckpointingMode.EXACTLY_ONCE;
   }
 
+  boolean usesNativeRocksRankState(RelNode rank) {
+    if (executionEnvironment == null) return false;
+    var explicit = tech.streamfusion.state.CanonicalStateBackend.unwrap(
+        tech.streamfusion.compat.FlinkStateBackendCompat.explicitStateBackend(executionEnvironment));
+    if (explicit != null) {
+      return explicit instanceof tech.streamfusion.state.RocksDBNativeStateBackend
+          && ((tech.streamfusion.state.RocksDBNativeStateBackend) explicit).usesSerializedMapKeyOrder();
+    }
+    var option = org.apache.flink.configuration.StateBackendOptions.STATE_BACKEND;
+    String nativeFactory = tech.streamfusion.state.RocksDBNativeStateBackendFactory.class.getName();
+    var environment = executionEnvironment.getConfiguration().getOptional(option);
+    var table = ShortcutUtils.unwrapTableConfig(rank).getOptional(option);
+    return (environment.isPresent() || table.isPresent())
+        && environment.map(nativeFactory::equals).orElse(true)
+        && table.map(nativeFactory::equals).orElse(true);
+  }
+
   private static final NativePlannerExtensions EXTENSIONS =
       NativePlannerExtensions.load(StreamPlanScan.class.getClassLoader());
   private static final List<Substitution<?>> REGISTRY = buildRegistry();
@@ -511,7 +528,7 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
     entries.add(
         Substitution.of(StreamPhysicalRank.class, "topN", TopNMatcher::substitute)
             .keyedState()
-            .matching(TopNMatcher::matches)
+            .matchingWithContext(TopNMatcher::matches)
             .reason(TopNMatcher::unsupportedReason)
             .changelogSafe());
 

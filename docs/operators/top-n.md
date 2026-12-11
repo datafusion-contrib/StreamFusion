@@ -168,14 +168,17 @@ hash or singleton shuffle. Flink's primitive getter reads zero from the serializ
 slot. The native ranker uses the same proposal and preserves the NULL in the row payload.
 Other nullable input representations use Flink's own row access.
 
-With positive TTL, changing update-fast bounds require the partition and sort columns to
-identify each updatable row. The ranker keeps working rows separate from durable rows. A batched
+With positive TTL, changing update-fast bounds can use a unique sort order on either backend.
+The configured native RocksDB backend also admits tied integral row and sort keys. The ranker
+keeps working rows separate from durable rows. A batched
 call to the released Flink cache policy supplies partition hits, expirations and size evictions.
 The native ranker writes only dirty rows at checkpoints or size evictions and removes retired
 row keys immediately. Expiration of a cache entry discards its dirty copies. A subsequent read can
 still load live durable rows, even when the bound has expired. The cache uses the worker's
 monotonic clock. The durable row ages and the first-bound age use the operator's processing clock
-and survive checkpoint restore, including savepoints restored with the other backend.
+and survive checkpoint restore. Savepoints can move between backends for the unique-order
+path. For tied integral keys on RocksDB, the last serialized map key wins when two saved
+entries have the same inner rank. Both entries remain available for unique-row-key lookup.
 The remaining work is tracked in
 [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
 
@@ -351,9 +354,9 @@ Reproduce with `SF_BENCHMARK=true mvn -Pbench -pl :streamfusion-runtime -am test
 
 - Changing bounds after unverified upstream stateful mini-batch shapes and nullable bounds
   without a verified physical carrier remain in [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
-  Positive-TTL update-fast rank still uses Flink when rows can tie. A partially expired tie group
-  can create duplicate saved inner ranks after the next write, and Flink resolves those ranks
-  using its state backend's map iteration order.
+  Positive-TTL update-fast ties on heap and ties with unverified order or row-key types still
+  use Flink. A partially expired tie group can create duplicate saved inner ranks after the next
+  write. Flink resolves those ranks using its state backend's map iteration order.
 - A row type the native converter can't carry.
 - Time-ordered ranks beyond the existing rank-1 dedup forms and the processing-time first-N
   form above: event-time N > 1, descending processing-time N > 1, updating first-N input,

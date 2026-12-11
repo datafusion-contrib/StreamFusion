@@ -42,12 +42,16 @@ import tech.streamfusion.planner.ArrowRowTypeSupport;
 final class TopNMatcher {
   private TopNMatcher() {}
 
-  static boolean matches(StreamPhysicalRank rank) {
-    return unsupportedReason(rank) == null;
+  static boolean matches(StreamPhysicalRank rank, PlanContext context) {
+    return unsupportedReason(rank, context.usesNativeRocksRankState(rank)) == null;
   }
 
   /** The specific reason this rank is not accelerable, or null if it is. */
   static String unsupportedReason(StreamPhysicalRank rank) {
+    return unsupportedReason(rank, false);
+  }
+
+  private static String unsupportedReason(StreamPhysicalRank rank, boolean nativeRocks) {
     if (rank.rankType() != RankType.ROW_NUMBER) {
       return "Top-N: only ROW_NUMBER ranks (RANK/DENSE_RANK fall back)";
     }
@@ -63,23 +67,16 @@ final class TopNMatcher {
         case SMALLINT:
         case INTEGER:
         case BIGINT:
-          {
-            {
-            }
-            break;
-          }
+          break;
         default:
-          {
-            {
-              return "Top-N: variable rank bounds require SMALLINT, INT or BIGINT";
-            }
-          }
+          return "Top-N: variable rank bounds require SMALLINT, INT or BIGINT";
       }
       if (!partitionInvariant(rank.getInput(), variable.getRankEndIndex(), rank.partitionKey())) {
         if (rank.rankStrategy() instanceof RankProcessStrategy.UpdateFastStrategy
             && ShortcutUtils.unwrapTableConfig(rank).getIdleStateRetention().toMillis() > 0
-            && !orderIdentifiesUpdatableRows(rank)) {
-          return "Top-N: changing update-fast bounds with TTL require a unique sort key";
+            && !orderIdentifiesUpdatableRows(rank)
+            && !(nativeRocks && fixedWidthRankKeys(rank))) {
+          return "Top-N: changing update-fast bounds with TTL require a unique sort key or verified RocksDB state";
         }
         if (needsMiniBatchOrder(rank.getInput())
             && !preservesMiniBatchChangelog(rank.getInput())) {
@@ -119,6 +116,16 @@ final class TopNMatcher {
       return "Top-N: a column type the boundary cannot carry";
     }
     return null;
+  }
+
+  private static boolean fixedWidthRankKeys(StreamPhysicalRank rank) {
+    var fields = rank.getInput().getRowType().getFieldList();
+    int[] primaryKey =
+        ((RankProcessStrategy.UpdateFastStrategy) rank.rankStrategy()).getPrimaryKeys();
+    return java.util.stream.IntStream.concat(java.util.Arrays.stream(primaryKey),
+            java.util.Arrays.stream(sortIndices(rank)))
+        .allMatch(index -> org.apache.calcite.sql.type.SqlTypeFamily.INTEGER.contains(
+            fields.get(index).getType()));
   }
 
   private static boolean hasSerializedInput(RelNode input) {

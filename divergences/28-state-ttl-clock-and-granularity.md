@@ -134,9 +134,11 @@ and first flushed by a checkpoint at 5750 remains in Flink's map state at 6000. 
 written at 5000 expires at 6000. The native ranker matches those separate clocks for changing
 bounds with a unique sort key, including when a checkpoint or a size eviction refreshes a dirty row.
 The cache itself expires on the worker's monotonic timer and can discard unflushed copies.
-Repeated restore of tied rows with partially expired state still uses Flink's map iteration
-order. Nullable fixed-width bounds use zero at a verified serialized input while retaining
-SQL NULL in the payload. The remaining carrier and tie cases are tracked in
+For tied integral keys on native RocksDB, the last serialized key wins at a duplicate inner
+rank after restore. Native state also retains each hidden row for unique-key lookup, matching
+Flink's separate row map. Heap tie recovery retains stock execution while its iteration order
+remains unverified. Nullable fixed-width bounds use zero at a verified serialized input while
+retaining SQL NULL in the payload. The remaining carrier and tie cases are tracked in
 [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
 
 ## Proctime keep-last dedup: which Flink to match
