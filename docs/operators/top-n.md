@@ -194,8 +194,8 @@ measured 0.222 s native and 0.811 s on Flink for 300,000 rows with both transpos
 
 With mini-batching, independently changing retracting or update-fast bounds require input whose per-record order
 is preserved: changelog sources through projections, filters, exchanges and batch markers qualify.
-Verified single-phase integral SUM/SUM0 and COUNT bundles and two-phase integral SUM
-bundles use Flink's emission order. Unverified stateful operators fall back because their
+Verified single-phase integral SUM/SUM0, COUNT, MIN and MAX bundles and two-phase
+integral SUM bundles use Flink's emission order. Unverified stateful operators fall back because their
 emission order can change which row establishes the first bound. Without mini-batching,
 grouped retractions are supported. Retracting row-state expiry still uses the whole-buffer model described above; the
 bound's independent clock does not add per-sort-key TTL to that model.

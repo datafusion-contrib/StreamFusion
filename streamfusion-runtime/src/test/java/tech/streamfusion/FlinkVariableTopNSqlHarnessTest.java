@@ -240,6 +240,27 @@ class FlinkVariableTopNSqlHarnessTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"MIN", "MAX"})
+  void retractingBoundsFollowOnePhaseIntegralExtrema(String aggregate) throws Exception {
+    Supplier<TableEnvironment> input = () -> {
+      var table = retractingEnvironment(true);
+      table.getConfig().set("table.optimizer.agg-phase-strategy", "ONE_PHASE");
+      table.getConfig().set("table.exec.mini-batch.allow-latency", "3600 s");
+      return table;
+    };
+    String sql = "SELECT k,v,id,rn FROM (SELECT k,v,id,MOD(v,5)+1 AS rank_end,"
+        + "ROW_NUMBER() OVER (PARTITION BY MOD(k,2) ORDER BY v DESC,k ASC,id ASC) AS rn "
+        + "FROM (SELECT k,id," + aggregate + "(v) AS v FROM src GROUP BY k,id)) "
+        + "WHERE rn <= rank_end";
+    String stock = input.get().explainSql(sql);
+    assertTrue(stock.contains("RetractStrategy"), stock);
+    String nativePlan = NativePlanner.explain(input.get(), sql);
+    assertTrue(nativePlan.contains("NativeColumnarGroupAggregate"), nativePlan);
+    assertTrue(nativePlan.contains("NativeColumnarTopN"), nativePlan);
+    NativeParity.assertOrderedKindedParity(input, sql);
+  }
+
   @Test
   void updatingBoundsUseTheFirstProposal() throws Exception {
     String sql =

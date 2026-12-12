@@ -1998,6 +1998,9 @@ public final class Native {
       long outArrayAddress,
       long outSchemaAddress);
 
+  public static native void configureGroupMiniBatchOrder(
+      long handle, boolean persistent, boolean appendOnly, boolean mergePartials);
+
   public static native void configureGroupTypedGlobalCanonical(long handle, boolean persistent);
 
   public static native void configureGroupTypedCanonical(

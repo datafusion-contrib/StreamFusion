@@ -74,8 +74,7 @@ public class NativeColumnarGroupAggregateOperator extends AbstractNativeStateful
 
   protected final void configureStockMiniBatchOrder(
       long target, boolean persistent, boolean appendOnly, boolean mergePartials) {
-    if (mergePartials) Native.configureGroupTypedGlobalCanonical(target, persistent);
-    Native.configureGroupTypedCanonical(target, persistent, aggregateKinds, appendOnly);
+    Native.configureGroupMiniBatchOrder(target, persistent, appendOnly, mergePartials);
   }
 
   @Override
