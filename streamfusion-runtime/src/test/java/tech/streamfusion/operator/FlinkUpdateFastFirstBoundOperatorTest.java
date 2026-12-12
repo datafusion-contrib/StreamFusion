@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.arrow.memory.RootAllocator;
@@ -476,68 +477,79 @@ class FlinkUpdateFastFirstBoundOperatorTest {
   @ParameterizedTest
   @MethodSource("ttlRescales")
   void dirtyRowTtlAgesSurviveScaleOutAndBack(Transition transition, boolean tied) throws Exception {
+    // The harness clock drives durable TTL. Keep the live cache far from wall-clock expiry
+    // while the native and stock harnesses take their snapshots at different times.
+    long ttlMillis = Duration.ofHours(1).toMillis();
+    long insertedAt = 5 * ttlMillis;
+    long updatedAt = insertedAt + ttlMillis / 2;
+    long initialSnapshotAt = insertedAt + 3 * ttlMillis / 4;
+    long scaleOutAt = insertedAt + ttlMillis;
+    long scaledSnapshotAt = scaleOutAt + 2 * ttlMillis / 5;
+    long scaleInAt = scaleOutAt + (tied ? 3 * ttlMillis / 5 : 3 * ttlMillis / 4);
     long[][] keys = keysForTwoSubtasks(1);
     OperatorSubtaskState initial;
     OperatorSubtaskState stockState;
-    try (var candidate = nativeHarness(true, transition.sourceRocks, true, 1, 0, 1000, 10000, tied);
-        var stock = flinkHarness(true, true, 1000, 10000, transition.sourceRocks)) {
+    try (var candidate =
+            nativeHarness(true, transition.sourceRocks, true, 1, 0, ttlMillis, 10000, tied);
+        var stock = flinkHarness(true, true, ttlMillis, 10000, transition.sourceRocks)) {
       candidate.open();
       stock.open();
       for (long[] task : keys) {
         long key = task[0];
         if (tied) {
-          compare(candidate, stock, true, 5000,
+          compare(candidate, stock, true, insertedAt,
               row(key, 10, 10, 100), row(key, 11, 10, 100), row(key, 255, 10, 100));
         } else {
-          compare(candidate, stock, true, 5000, row(key, 10, 10, 1));
+          compare(candidate, stock, true, insertedAt, row(key, 10, 10, 1));
         }
       }
       if (tied) {
-        candidate.snapshot(1, 5000).discardState();
-        stock.snapshot(1, 5000).discardState();
+        candidate.snapshot(1, insertedAt).discardState();
+        stock.snapshot(1, insertedAt).discardState();
         for (long[] task : keys) {
           long key = task[0];
-          compare(candidate, stock, true, 5500, row(key, 11, 10, 101), row(key, 255, 10, 101));
+          compare(candidate, stock, true, updatedAt, row(key, 11, 10, 101), row(key, 255, 10, 101));
         }
       }
-      candidate.setProcessingTime(5750);
-      stockRows(stock, 5750);
-      initial = canonical(candidate, 2, 5750);
-      stockState = canonical(stock, 2, 5750);
+      candidate.setProcessingTime(initialSnapshotAt);
+      stockRows(stock, initialSnapshotAt);
+      initial = canonical(candidate, 2, initialSnapshotAt);
+      stockState = canonical(stock, 2, initialSnapshotAt);
     }
     var scaledStates = new OperatorSubtaskState[2];
-    try (var stock = flinkHarness(true, true, 1000, 10000, transition.targetRocks)) {
-      stockRows(stock, 6000);
+    try (var stock = flinkHarness(true, true, ttlMillis, 10000, transition.targetRocks)) {
+      stockRows(stock, scaleOutAt);
       stock.initializeState(stockState);
       stock.open();
       for (int task = 0; task < 2; task++) {
         try (var candidate = nativeHarness(
-            true, transition.targetRocks, true, 2, task, 1000, 10000, tied)) {
-          candidate.setProcessingTime(6000);
+            true, transition.targetRocks, true, 2, task, ttlMillis, 10000, tied)) {
+          candidate.setProcessingTime(scaleOutAt);
           candidate.initializeState(AbstractStreamOperatorTestHarness.repartitionOperatorState(
               initial, MAX_PARALLELISM, 1, 2, task));
           candidate.open();
           long key = keys[task][0];
-          compare(candidate, stock, true, 6000, tied ? row(key, 256, 10, 100) : row(key, 20, 20, 4));
-          candidate.setProcessingTime(6400);
-          scaledStates[task] = canonical(candidate, 3, 6400);
+          compare(candidate, stock, true, scaleOutAt,
+              tied ? row(key, 256, 10, 100) : row(key, 20, 20, 4));
+          candidate.setProcessingTime(scaledSnapshotAt);
+          scaledStates[task] = canonical(candidate, 3, scaledSnapshotAt);
         }
       }
-      stockRows(stock, 6400);
-      stockState = canonical(stock, 3, 6400);
+      stockRows(stock, scaledSnapshotAt);
+      stockState = canonical(stock, 3, scaledSnapshotAt);
     }
-    try (var candidate = nativeHarness(true, transition.sourceRocks, true, 1, 0, 1000, 10000, tied);
-        var stock = flinkHarness(true, true, 1000, 10000, transition.sourceRocks)) {
-      long now = tied ? 6600 : 6750;
-      candidate.setProcessingTime(now);
-      stockRows(stock, now);
+    try (var candidate =
+            nativeHarness(true, transition.sourceRocks, true, 1, 0, ttlMillis, 10000, tied);
+        var stock = flinkHarness(true, true, ttlMillis, 10000, transition.sourceRocks)) {
+      candidate.setProcessingTime(scaleInAt);
+      stockRows(stock, scaleInAt);
       candidate.initializeState(AbstractStreamOperatorTestHarness.repartitionOperatorState(
           AbstractStreamOperatorTestHarness.repackageState(scaledStates), MAX_PARALLELISM, 2, 1, 0));
       stock.initializeState(stockState);
       candidate.open();
       stock.open();
       for (long[] task : keys) {
-        compare(candidate, stock, true, now, row(task[0], 30, 30, tied ? 100 : 4));
+        compare(candidate, stock, true, scaleInAt, row(task[0], 30, 30, tied ? 100 : 4));
       }
     }
   }
