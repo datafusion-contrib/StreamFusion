@@ -3331,6 +3331,11 @@ final class RexExpression implements EncodedExpression {
       case AND:
       case OR:
         if (operands.stream().anyMatch(this::requiresRowShortCircuit)) {
+          if ((call == projectionRoot || projectionRoot == null && writer.nodeCount() == conditionRoot)
+              && containsFloatingDecimalCast(call)) {
+            // Keep Flink's short-circuiting around casts that can throw on NaN and infinity.
+            return emitHostExpression(call, true);
+          }
           return reject("Fallible expressions under AND/OR require Flink's row short-circuiting");
         }
         if (operands.size() >= 16 && operands.stream().allMatch(RexExpression::pureBooleanOperand))
@@ -3799,6 +3804,19 @@ final class RexExpression implements EncodedExpression {
     return isExactDoubleTruncate(call)
         || mayFailOnRow(call)
         || call.getOperands().stream().anyMatch(this::requiresRowShortCircuit);
+  }
+
+  private static boolean containsFloatingDecimalCast(RexNode node) {
+    if (node instanceof RexFieldAccess) {
+      return containsFloatingDecimalCast(((RexFieldAccess) node).getReferenceExpr());
+    }
+    if (!(node instanceof RexCall)) return false;
+    var call = (RexCall) node;
+    return (call.getKind() == SqlKind.CAST || call.getOperator() == FlinkSqlOperatorTable.TRY_CAST)
+            && call.getType().getSqlTypeName() == SqlTypeName.DECIMAL
+            && call.getOperands().size() == 1
+            && ScalarCastRules.floating(call.getOperands().get(0).getType().getSqlTypeName())
+        || call.getOperands().stream().anyMatch(RexExpression::containsFloatingDecimalCast);
   }
 
   private boolean mayFailOnRow(RexCall call) {
@@ -4996,10 +5014,12 @@ final class RexExpression implements EncodedExpression {
                 && (operand instanceof RexInputRef || operand instanceof RexLiteral));
   }
 
-  private static boolean nativeMixedExactIf(RexCall call) {
+  private boolean nativeMixedExactIf(RexCall call) {
     return call.getType().getSqlTypeName() == SqlTypeName.DECIMAL
         && call.getOperands().size() == 3
         && (call.getType().getPrecision() > 18 || nativeCompactMixedExactIf(call))
+        // The decimal selector evaluates both arguments before choosing the value.
+        && call.getOperands().subList(1, 3).stream().noneMatch(this::requiresRowShortCircuit)
         && call.getOperands().subList(1, 3).stream()
             .anyMatch(
                 branch ->

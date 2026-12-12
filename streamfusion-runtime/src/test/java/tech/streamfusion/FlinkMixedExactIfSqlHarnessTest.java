@@ -144,6 +144,15 @@ class FlinkMixedExactIfSqlHarnessTest {
             NativeFailureParity.Route.NATIVE);
   }
 
+  @Test
+  void unselectedFallibleDecimalBranchDoesNotExecute() {
+    Supplier<TableEnvironment> factory = () -> BuiltinFunctionParity.environment(
+        inputType(32, 2, false, false),
+        List.of(Row.of(0, new BigDecimal("1.23"), 2), Row.of(1, new BigDecimal("2.34"), 0)));
+    NativeFailureParity.run(factory, "SELECT IF(n>=0,n,d/(n-n)) FROM src")
+        .assertSuccess(NativeFailureParity.Route.NATIVE);
+  }
+
   private static void assertPureNative(TableEnvironment table,
       tech.streamfusion.planner.PhysicalPlanScan scan, String sql) {
     assertTrue(table.explainSql(sql).contains("NativeCalc"));
