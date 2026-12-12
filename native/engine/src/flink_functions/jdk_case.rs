@@ -1,6 +1,6 @@
 mod word_break;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use word_break::WordBreak;
 
 use super::byte_string_text::{flink_char_width, utf8_view, TextColumn, TextValue};
@@ -23,6 +23,25 @@ struct CaseMapping {
     locale: u64,
     mappings: Arc<[(u32, u8, u64)]>,
     word_break: Option<Arc<WordBreak>>,
+}
+
+pub(super) fn printf_uppercase(value: &str) -> Option<String> {
+    static US_UPPER: OnceLock<CaseMapping> = OnceLock::new();
+    let table = match US_UPPER.get() {
+        Some(table) => table,
+        None => {
+            let words =
+                super::string_classification::load_character_words("printfUpperCaseMappings")
+                    .ok()?;
+            let mapping = CaseMapping::from_words(true, words.iter().copied(), None)?;
+            US_UPPER.get_or_init(|| mapping)
+        }
+    };
+    let mut units = Vec::with_capacity(value.len());
+    for point in value.chars() {
+        table.map_char(u32::from(point), &mut units);
+    }
+    String::from_utf16(&units).ok()
 }
 
 const ABOVE: u8 = 1;

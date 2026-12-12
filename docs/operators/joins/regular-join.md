@@ -28,6 +28,10 @@ append-only joins such as Nexmark q23; repeated keys remain independent rows acr
 bundle boundaries. Non-unique mini-batch inputs reject non-INSERT sidecars as a violated
 admission contract. Updating non-unique inputs continue to execute immediately.
 
+Projected LPAD, RPAD and OVERLAY results can feed a regular join across hash or singleton
+exchanges. The join uses the serialized string for equality and hashing, including Flink's
+replacement for isolated UTF-16 units.
+
 ## Retraction identity
 
 When the planner proves that a side's join key contains a unique key, retained state has Flink's

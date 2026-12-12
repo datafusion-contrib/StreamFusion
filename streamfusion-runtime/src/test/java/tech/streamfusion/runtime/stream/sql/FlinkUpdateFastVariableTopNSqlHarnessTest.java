@@ -6,6 +6,7 @@ import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.Configuration;
@@ -20,6 +21,7 @@ import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -88,24 +90,80 @@ class FlinkUpdateFastVariableTopNSqlHarnessTest {
   @ParameterizedTest
   @ValueSource(strings = {"MOD(id, 3) + 1", "MOD(n, 3) + 1"})
   void changingBoundsWithTtlKeepTheHostsBufferedStateClock(String bound) throws Exception {
-    NativeParity.assertFallbackReasonContains(
+    NativeParity.assertOrderedKindedParity(
         () -> {
           var table = environment(false);
           // Verify TTL admission without expiring rows at different wall times in the two jobs.
           table.getConfig().setIdleStateRetention(java.time.Duration.ofHours(1));
           return table;
         },
-        query(bound, true, false),
-        "changing update-fast bounds require disabled state TTL");
-    NativeParity.assertFallbackReasonContains(
-        () -> {
-          var table = environment(true);
-          // Count-triggered bundles must propose the same first bound in both host jobs.
-          table.getConfig().set("table.exec.mini-batch.allow-latency", "1 h");
-          return table;
-        },
-        query(bound, true, false),
-        "changing bounds require unchanged upstream mini-batch changelog order");
+        query(bound, true, false));
+  }
+
+  @Test
+  void changingBoundsWithTtlAndUnverifiedRowKeysStayOnFlink() throws Exception {
+    String sql = query("MOD(n, 3) + 1", true, true)
+        .replace("SUM(id)", "SUM(CAST(id AS BIGINT))")
+        .replace("FROM src GROUP BY k, id",
+            "FROM (SELECT k, CAST(id AS STRING) AS id, v FROM src) GROUP BY k, id");
+    NativeParity.assertFallbackReasonContains(() -> {
+      var table = environment(false);
+      table.getConfig().setIdleStateRetention(java.time.Duration.ofHours(1));
+      return table;
+    }, sql, "changing update-fast bounds with TTL require a unique sort key");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void changingBoundsWithTiedIntegralKeysUseVerifiedRankState(boolean rocks) throws Exception {
+    try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
+      Supplier<TableEnvironment> source = () -> {
+        var config = new org.apache.flink.configuration.Configuration();
+        if (rocks) {
+          config.setString("state.backend.type",
+              tech.streamfusion.state.RocksDBNativeStateBackendFactory.class.getName());
+        }
+        var env = metrics.environment(config, 1, 128L << 20);
+        var table = environment(env, false);
+        table.getConfig().setIdleStateRetention(java.time.Duration.ofHours(1));
+        return table;
+      };
+      String sql = query("MOD(n, 3) + 1", true, true);
+      NativeParity.assertOrderedKindedParity(source, sql);
+      tech.streamfusion.RecoveryExecutionMetrics.assertConsumed(
+          metrics.nativeOperators(), "NativeColumnarTopN");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void nullableChangingUpdateFastBoundsReadTheSerializedPrimitiveSlot(boolean ttl)
+      throws Exception {
+    Supplier<TableEnvironment> source = () -> {
+      var table = environment(false);
+      if (ttl) table.getConfig().setIdleStateRetention(java.time.Duration.ofHours(1));
+      return table;
+    };
+    String bound = "CASE WHEN MOD(id,2)=0 THEN CAST(NULL AS BIGINT) ELSE MOD(n,3)+1 END";
+    String sql = query(bound, true, false);
+    String plan = NativePlanner.explain(source.get(), sql);
+    assertTrue(plan.contains("NativeColumnarTopN"), plan);
+    NativeParity.assertOrderedKindedParity(source, sql);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"MOD(id, 3) + 1", "MOD(n, 3) + 1"})
+  void changingUpdateFastBoundsUseTheVerifiedMiniBatchOrder(String bound) throws Exception {
+    Supplier<TableEnvironment> input = () -> {
+      var table = environment(true);
+      // Let the count trigger, rather than the clock, determine the bundle boundaries.
+      table.getConfig().set("table.exec.mini-batch.allow-latency", "1 h");
+      return table;
+    };
+    String sql = query(bound, true, false);
+    String plan = NativePlanner.explain(input.get(), sql);
+    assertTrue(plan.contains("NativeColumnarTopN"), plan);
+    NativeParity.assertOrderedKindedParity(input, sql);
   }
 
   @ParameterizedTest

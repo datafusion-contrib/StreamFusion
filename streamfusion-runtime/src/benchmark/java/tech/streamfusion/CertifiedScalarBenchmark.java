@@ -210,7 +210,8 @@ class CertifiedScalarBenchmark {
                     FIELD("n", BIGINT()),
                     FIELD("u", STRING()),
                     FIELD("d", DATE()),
-                    FIELD("ts", TIMESTAMP(9)))
+                    FIELD("ts", TIMESTAMP(9)),
+                    FIELD("f", STRING()))
                 .getLogicalType();
     var serializer = new RowDataSerializer(type);
     RowData[] rows = new RowData[1024];
@@ -224,7 +225,8 @@ class CertifiedScalarBenchmark {
                       StringData.fromString(
                           urlCardinality == 1 ? url : url + "/" + (i % urlCardinality)),
                       10957 + i,
-                      TimestampData.fromEpochMillis((10957L + i) * 86400000 + 45296123, 456789)))
+                      TimestampData.fromEpochMillis((10957L + i) * 86400000 + 45296123, 456789),
+                      StringData.fromString(i < 512 ? "中%1$(020d" : "文%1$#020X")))
               .copy();
     var regexp = Pattern.compile("a");
     // Literal LIKE/SIMILAR patterns are compiled outside timing, as in generated stock Calc.
@@ -237,6 +239,7 @@ class CertifiedScalarBenchmark {
           "SIMILAR",
           "PARSE_URL",
           "PRINTF",
+          "PRINTF_RUNTIME_UNICODE",
           "YEAR_DATE",
           "FLOOR_MONTH",
           "ADD_MONTH",
@@ -267,6 +270,13 @@ class CertifiedScalarBenchmark {
                 formatter.format("n=%020d", row.getLong(1));
               }
               checksum += hash(builder.toString());
+              break;
+            case "PRINTF_RUNTIME_UNICODE":
+              var dynamic = new StringBuilder();
+              try (var formatter = new Formatter(dynamic, Locale.US)) {
+                formatter.format(row.getString(5).toString(), row.getLong(1));
+              }
+              checksum += hash(dynamic.toString());
               break;
             case "YEAR_DATE":
               checksum += DateTimeUtils.extractFromDate(TimeUnitRange.YEAR, row.getInt(3));

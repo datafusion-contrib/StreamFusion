@@ -230,6 +230,31 @@ public final class RocksDBNativeKeyedStateBackend<K>
     return new CanonicalRestore(restored.partitions, restored.timerDeadline);
   }
 
+  /** Removes state used only on heap when converting a canonical savepoint to native RocksDB. */
+  public <N, S extends State> void discardRestoredCanonicalState(
+      TypeSerializer<N> namespaceSerializer, StateDescriptor<S, ?> descriptor) throws Exception {
+    if (delegate == null) return;
+    var projection = canonicalDelegate();
+    K prior = projection.getCurrentKey();
+    try {
+      while (true) {
+        List<Tuple2<K, N>> batch;
+        try (var keys = projection.<N>getKeysAndNamespaces(descriptor.getName())) {
+          batch = keys.limit(512).collect(java.util.stream.Collectors.toList());
+        }
+        if (batch.isEmpty()) return;
+        for (var entry : batch) {
+          projection.setCurrentKey(entry.f0);
+          projection.getPartitionedState(entry.f1, namespaceSerializer, descriptor).clear();
+        }
+      }
+    } finally {
+      if (prior != null) projection.setCurrentKey(prior);
+      else if (projection instanceof AbstractKeyedStateBackend)
+        CanonicalNativeState.clearKeyContext((AbstractKeyedStateBackend<?>) projection);
+    }
+  }
+
   // ---- Snapshot ---------------------------------------------------------------------------------
 
   @Nonnull

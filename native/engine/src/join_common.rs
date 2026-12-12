@@ -238,22 +238,25 @@ pub(crate) fn residual_filter(
     let left_n = left_schema.fields().len();
     let right_n = right_schema.fields().len();
     let intermediate = joined_schema(left_schema, right_schema);
-    let mut conjuncts: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
-    if let Some(bounds) = interval {
-        conjuncts.push(bounds.expression(&intermediate, left_n));
-    }
-    if let Some(predicate) = predicate {
-        conjuncts.push(predicate.compiled(&intermediate));
-    }
-    if conjuncts.is_empty() {
-        return None;
-    }
-    let expression = conjuncts
-        .into_iter()
-        .reduce(|a, b| {
-            binary(a, Operator::And, b, &intermediate).expect("failed to AND residual filter")
-        })
-        .expect("at least one conjunct");
+    let bounds = interval.map(|bounds| bounds.expression(&intermediate, left_n));
+    let predicate = predicate.map(|predicate| predicate.compiled(&intermediate));
+    let expression = match (bounds, predicate) {
+        (None, None) => return None,
+        (Some(expression), None) | (None, Some(expression)) => expression,
+        (Some(bounds), Some(predicate)) => {
+            use datafusion::physical_expr::expressions::{CaseExpr, Literal};
+            // Flink probes only in-range candidates before evaluating the generated predicate.
+            // CASE preserves that boundary even when most candidates are in range.
+            Arc::new(
+                CaseExpr::try_new(
+                    None,
+                    vec![(bounds, predicate)],
+                    Some(Arc::new(Literal::new(ScalarValue::Boolean(Some(false))))),
+                )
+                .expect("build interval residual"),
+            )
+        }
+    };
     let column_indices = (0..left_n)
         .map(|i| ColumnIndex {
             index: i,

@@ -32,6 +32,14 @@ fn classifier<const DIGIT: bool>(
 }
 
 pub(super) fn load_table(method: &str, words: usize) -> std::result::Result<Arc<[u64]>, String> {
+    let table = load_character_words(method)?;
+    if table.len() != words {
+        return Err("Worker JDK character table has an invalid length".into());
+    }
+    Ok(table)
+}
+
+pub(super) fn load_character_words(method: &str) -> std::result::Result<Arc<[u64]>, String> {
     let vm = streamfusion_bridge::JVM
         .get()
         .ok_or_else(|| "JVM not captured for character-table initialization".to_owned())?;
@@ -51,9 +59,6 @@ pub(super) fn load_table(method: &str, words: usize) -> std::result::Result<Arc<
         Ok(table)
     });
     let table = table.map_err(|e| e.to_string())?;
-    if table.len() != words {
-        return Err("Worker JDK character table has an invalid length".into());
-    }
     Ok(table.into_iter().map(|word| word as u64).collect())
 }
 

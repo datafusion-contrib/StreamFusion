@@ -2,8 +2,10 @@ package tech.streamfusion.planner;
 
 import java.util.List;
 import java.util.Set;
+import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Calc;
+import org.apache.calcite.rel.core.Exchange;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
@@ -50,6 +52,7 @@ public final class ExpressionPlanning {
           || kind == ExpressionKind.STRING_FUSION.code()
           || kind == ExpressionKind.REPRESENTED_STRING_CASE.code()
           || kind == ExpressionKind.REPRESENTED_STRING_EDIT.code()
+          || kind == ExpressionKind.SERIALIZED_STRING_EDIT.code()
           || kind == ExpressionKind.STRING_TRIM.code()
           || kind == ExpressionKind.CERTIFIED_BUILTIN.code()
               && longs[payload[i] + 2] != CertifiedOp.HIVE_TRIM_EMPTY) {
@@ -77,6 +80,33 @@ public final class ExpressionPlanning {
 
   public static EncodedExpression encode(RexNode expression, RelNode context) {
     return RexExpression.encode(expression, context);
+  }
+
+  public static EncodedExpression encodeJoinPredicate(RexNode expression, RelNode context) {
+    EncodedExpression predicate = encode(expression, context);
+    if (predicate != null) return predicate;
+    return encodeSerializedJsonPredicate(expression, context);
+  }
+
+  public static EncodedExpression encodeSerializedJsonPredicate(RexNode expression, RelNode context) {
+    if (!context.getInputs().stream().allMatch(ExpressionPlanning::serializesRows)) return null;
+    return RexExpression.encodeSerializedJsonPredicate(expression, context);
+  }
+
+  public static EncodedExpression encodeSerializedJsonPredicate(
+      RexNode expression, org.apache.flink.table.api.TableConfig config, ClassLoader loader) {
+    return RexExpression.encodeSerializedJsonPredicate(expression, config, loader);
+  }
+
+  private static boolean serializesRows(RelNode input) {
+    if (input instanceof Calc && ((Calc) input).getProgram().projectsOnlyIdentity()) {
+      return serializesRows(input.getInput(0));
+    }
+    if (!(input instanceof Exchange)) return false;
+    var distribution = ((Exchange) input).getDistribution().getType();
+    return distribution == RelDistribution.Type.HASH_DISTRIBUTED
+        || distribution == RelDistribution.Type.BROADCAST_DISTRIBUTED
+        || distribution == RelDistribution.Type.SINGLETON;
   }
 
   public static EncodedExpression encodeHostCalc(Calc calc, String reason) {

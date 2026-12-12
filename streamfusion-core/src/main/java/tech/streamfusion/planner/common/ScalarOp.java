@@ -221,4 +221,10 @@ public final class ScalarOp {
   public static final int PARSE_JSON = 258;
   public static final int TRY_PARSE_JSON = 259;
   public static final int BYTE_STRING_CASE = 260;
+  public static final int DECIMAL_FLOOR_TEXT = 261;
+  public static final int DECIMAL_CEIL_TEXT = 262;
+  public static final int PRINTF_TEXT_PREFIX = 263;
+  public static final int PRINTF_CHARACTER = 264;
+  public static final int DECIMAL_FLOOR_INTEGER = 265;
+  public static final int DECIMAL_CEIL_INTEGER = 266;
 }

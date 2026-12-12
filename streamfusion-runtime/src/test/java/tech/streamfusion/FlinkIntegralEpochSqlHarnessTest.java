@@ -34,10 +34,11 @@ class FlinkIntegralEpochSqlHarnessTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"TINYINT", "SMALLINT", "INT"})
-  void unverifiedComputedOperandsKeepTheirGeneratedRoute(String type) throws Exception {
+  @CsvSource({"TINYINT,false", "SMALLINT,false", "INT,true", "BIGINT,true"})
+  void epochConversionOverLiteralDivisionMatchesReleasedValues(String type, boolean nativeDivision)
+      throws Exception {
     verify(type, true, "UTC", "SELECT id,TO_TIMESTAMP_LTZ(n/CAST(2 AS " + type + "),3),"
-        + "TO_TIMESTAMP_LTZ(n/CAST(2 AS " + type + "),0) FROM src", false);
+        + "TO_TIMESTAMP_LTZ(n/CAST(2 AS " + type + "),0) FROM src", nativeDivision);
   }
 
   static void verify(String name, boolean nullable, String zone, String sql, boolean pure)

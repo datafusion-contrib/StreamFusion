@@ -347,6 +347,7 @@ final class ByteStringInputs {
       case STRING_FUSION:
       case REPRESENTED_STRING_CASE:
       case REPRESENTED_STRING_EDIT:
+      case SERIALIZED_STRING_EDIT:
       case REPRESENTED_STRING_LENGTH:
       case REPRESENTED_STRING_COMPARISON:
       case STRING_TRIM:
@@ -396,6 +397,7 @@ final class ByteStringInputs {
       case STRING_FUSION:
       case REPRESENTED_STRING_CASE:
       case REPRESENTED_STRING_EDIT:
+      case SERIALIZED_STRING_EDIT:
       case REPRESENTED_STRING_LENGTH:
       case REPRESENTED_STRING_COMPARISON:
       case STRING_TRIM:

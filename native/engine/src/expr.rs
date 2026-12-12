@@ -519,7 +519,7 @@ pub(crate) fn build_expr(
             }
             crate::flink_functions::jdk_case::represented_case(longs.get(arg..)).call(children)
         }
-        ExpressionKind::RepresentedStringEdit => {
+        ExpressionKind::RepresentedStringEdit | ExpressionKind::SerializedStringEdit => {
             let count = child_counts[node] as usize;
             let mut children = Vec::with_capacity(count * 2);
             for _ in 0..count {
@@ -535,8 +535,12 @@ pub(crate) fn build_expr(
                 ));
             }
             append_string_caches(schema, &mut children, count);
-            crate::flink_functions::string_fusion::represented_edit(payload[node], count)
-                .call(children)
+            crate::flink_functions::string_fusion::represented_edit(
+                payload[node],
+                count,
+                kind == ExpressionKind::SerializedStringEdit,
+            )
+            .call(children)
         }
         ExpressionKind::RepresentedStringLength => {
             let string = build_expr(
@@ -691,6 +695,7 @@ pub(crate) fn build_expr(
         ExpressionKind::Udf
         | ExpressionKind::RowUdf
         | ExpressionKind::DecimalRoundText
+        | ExpressionKind::DecimalRuntimeRoundCast
         | ExpressionKind::NumericCast
         | ExpressionKind::CertifiedBuiltin => {
             let id = longs[arg] as i32;
@@ -740,8 +745,11 @@ pub(crate) fn build_expr(
                 // Retain Flink's generated Math.pow on workers with a different rounding path.
                 return datafusion::logical_expr::ScalarUDF::new_from_impl(function).call(children);
             }
-            if kind == ExpressionKind::DecimalRoundText {
-                function.decimal_round_text = Some(longs[arg + 2] != 0);
+            if matches!(
+                kind,
+                ExpressionKind::DecimalRoundText | ExpressionKind::DecimalRuntimeRoundCast
+            ) {
+                function.decimal_runtime_round = Some(longs[arg + 2] != 0);
             }
             function.numeric_cast = kind == ExpressionKind::NumericCast;
             if kind == ExpressionKind::CertifiedBuiltin {
@@ -3023,7 +3031,7 @@ pub(crate) struct JvmUdf {
     return_type: DataType,
     signature: datafusion::logical_expr::Signature,
     row_result: bool,
-    decimal_round_text: Option<bool>,
+    decimal_runtime_round: Option<bool>,
     numeric_cast: bool,
     certified_builtin: Option<(i64, usize)>,
 }
@@ -3034,7 +3042,7 @@ impl JvmUdf {
             id,
             return_type,
             row_result,
-            decimal_round_text: None,
+            decimal_runtime_round: None,
             numeric_cast: false,
             certified_builtin: None,
             signature: datafusion::logical_expr::Signature::variadic_any(if row_result {
@@ -3134,10 +3142,16 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
             }
             arrays.truncate(count);
         }
-        if let Some(truncate) = self.decimal_round_text {
-            if let Some(output) =
-                crate::flink_functions::decimal_round_text::evaluate(&arrays, truncate)
-            {
+        if let Some(truncate) = self.decimal_runtime_round {
+            use crate::flink_functions::decimal_round_text;
+            let output = match self.return_type {
+                DataType::Decimal128(precision, scale) => {
+                    decimal_round_text::normalize(&arrays, truncate, precision, scale)
+                }
+                DataType::Utf8 => decimal_round_text::evaluate(&arrays, truncate),
+                _ => decimal_round_text::cast_integral(&arrays, truncate, &self.return_type),
+            };
+            if let Some(output) = output {
                 return Ok(ColumnarValue::Array(output));
             }
         }

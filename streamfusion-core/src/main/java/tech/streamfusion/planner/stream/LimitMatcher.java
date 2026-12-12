@@ -135,7 +135,7 @@ final class LimitMatcher {
           sort.getTraitSet(),
           ctx.columnarInput(
               offset > 0 && rowKeyColumns == null
-                  ? TopNMatcher.prepareRetractingOffsetInput(sort.getInput()) : sort.getInput(),
+                  ? TopNMatcher.prepareOrderedInput(sort.getInput()) : sort.getInput(),
               partitionColumns),
           sort.getRowType(),
           partitionColumns,

@@ -100,6 +100,8 @@ tech.streamfusion.operator.PartitionedArrowBatchSerializer	columnar-transport	sh
 tech.streamfusion.operator.PartitionedArrowBatchTypeInformation	columnar-transport	shared	deployment-serialization
 tech.streamfusion.operator.PartitionedBatchBucketAssigner	columnar-transport	shared	deployment-serialization
 tech.streamfusion.operator.PrunedRowData	transpose	shared	implementation
+tech.streamfusion.operator.RankPartitionCache	rank	stream	jni-callback
+tech.streamfusion.operator.RankRowKeyOrder	rank	stream	deployment-serialization
 tech.streamfusion.operator.RawKeyedState	columnar-transport	stream	implementation
 tech.streamfusion.operator.RowDataArrowConverter	transpose	shared	implementation
 tech.streamfusion.operator.RowDataToArrowOperator	transpose	shared	deployment-serialization

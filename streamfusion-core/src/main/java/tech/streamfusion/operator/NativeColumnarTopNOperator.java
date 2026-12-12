@@ -215,9 +215,6 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
       throw new IllegalArgumentException(
           "first-bound state requires variable Top-N without OFFSET");
     }
-    if (firstBound && rowKeyColumns != null && stateTtlMillis > 0) {
-      throw new IllegalArgumentException("changing update-fast bounds require disabled state TTL");
-    }
     if (nonTimeRowNumber
         && (offset != 0
             || limit != Long.MAX_VALUE
@@ -248,6 +245,34 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   /** Whether this is Flink's UpdatableTopNFunction shape (a unique-keyed changelog input). */
   private boolean updateFast() {
     return rowKeyColumns != null;
+  }
+
+  private long rankCacheSize = org.apache.flink.table.api.config.ExecutionConfigOptions
+      .TABLE_EXEC_RANK_TOPN_CACHE_SIZE.defaultValue();
+  private boolean tiedRowKeyOrder;
+
+  public void setTiedRowKeyOrder(boolean enabled) {
+    tiedRowKeyOrder = enabled;
+  }
+
+  public void setRankCacheSize(long size) {
+    rankCacheSize = size;
+  }
+
+  private RowType keyType(int[] columns) {
+    return RowType.of(java.util.Arrays.stream(columns).mapToObj(rowType::getTypeAt)
+        .toArray(org.apache.flink.table.types.logical.LogicalType[]::new));
+  }
+
+  private boolean usesStockTtlCache() {
+    return firstBound && updateFast() && stateTtlMillis > 0;
+  }
+
+  private void flushStockTtlCache() {
+    if (usesStockTtlCache()) {
+      Native.flushTopNTtlCache(handle, directRocksDBState(),
+          getProcessingTimeService().getCurrentProcessingTime());
+    }
   }
 
   @Override
@@ -338,6 +363,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   @Override
   protected String[] checkpointRocksDBHandle(String snapshotDirectory) {
+    if (directRocksDBState()) flushStockTtlCache();
     return directRocksDBState()
         ? Native.checkpointRocksDBTopNRanker(handle, snapshotDirectory)
         : super.checkpointRocksDBHandle(snapshotDirectory);
@@ -345,6 +371,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   @Override
   protected byte[][] snapshotCanonicalPartitions() {
+    if (directRocksDBState()) flushStockTtlCache();
     return directRocksDBState()
         ? Native.snapshotRocksDBTopNRankerPartitions(handle)
         : snapshotRawPartitions();
@@ -428,6 +455,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   @Override
   protected byte[][] snapshotRawPartitions() {
+    flushStockTtlCache();
     return Native.snapshotTopNRankerPartitions(handle, maxParallelism(), keyTimestampPrecisions());
   }
 
@@ -479,6 +507,26 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   protected void configureStateHandle() {
     if (nonTimeRowNumber) Native.enableNonTimeRowNumber(handle, directRocksDBState());
     if (firstBound) Native.enableTopNFirstBound(handle, directRocksDBState(), generateUpdateBefore);
+    if (usesStockTtlCache()) {
+      if (tiedRowKeyOrder && directRocksDBState()) {
+        var backend = (tech.streamfusion.state.RocksDBNativeKeyedStateBackend<?>)
+            getKeyedStateBackend();
+        try {
+          backend.discardRestoredCanonicalState(
+              RankRowKeyOrder.NamespaceSerializer.INSTANCE,
+              RankRowKeyOrder.descriptor(keyType(rowKeyColumns), stateTtlMillis));
+        } catch (Exception e) {
+          throw new IllegalStateException("Cannot import Top-N heap row-key state into RocksDB", e);
+        }
+      }
+      RankRowKeyOrder rowKeyOrder = tiedRowKeyOrder && !directRocksDBState()
+          ? new RankRowKeyOrder(this.<Integer>getKeyedStateBackend(), partitionColumns.length,
+              keyType(rowKeyColumns), stateTtlMillis,
+              () -> getProcessingTimeService().getCurrentProcessingTime())
+          : null;
+      Native.enableTopNTtlCache(handle, directRocksDBState(),
+          new RankPartitionCache(partitionColumns.length, rankCacheSize, stateTtlMillis, rowKeyOrder));
+    }
   }
 
   @Override

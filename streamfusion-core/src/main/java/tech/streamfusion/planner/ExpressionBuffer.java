@@ -37,6 +37,10 @@ final class ExpressionBuffer {
     payload.set(index, value);
   }
 
+  void rewriteKind(int index, ExpressionKind kind) {
+    kinds.set(index, kind.code());
+  }
+
   boolean containsKind(int kind) {
     return kinds.contains(kind);
   }

@@ -4,4 +4,29 @@
           xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
     <!-- Keep the upstream compatibility run independent of developer-specific Maven mirrors.
          Flink's release POM declares the additional public repositories it requires. -->
+    <profiles>
+        <profile>
+            <id>apache-upstream-releases</id>
+            <activation>
+                <property>
+                    <name>env.FLINK_SUITE_APACHE_RELEASES</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <repositories>
+                <repository>
+                    <id>apache-releases</id>
+                    <url>https://repository.apache.org/content/repositories/releases</url>
+                    <snapshots><enabled>false</enabled></snapshots>
+                </repository>
+            </repositories>
+            <pluginRepositories>
+                <pluginRepository>
+                    <id>apache-releases</id>
+                    <url>https://repository.apache.org/content/repositories/releases</url>
+                    <snapshots><enabled>false</enabled></snapshots>
+                </pluginRepository>
+            </pluginRepositories>
+        </profile>
+    </profiles>
 </settings>

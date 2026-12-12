@@ -1,5 +1,5 @@
 use crate::*;
-use arrow::array::{Float32Array, Float64Array, Int8Builder};
+use arrow::array::{Float32Array, Float64Array, Int32Builder, Int8Builder};
 
 mod window_canonical;
 mod window_output;
@@ -16,6 +16,7 @@ mod retract_state;
 mod rocks_memory_tests;
 #[cfg(test)]
 mod stock_state_tests;
+mod update_cache;
 
 fn canonical_partition_input(
     batch: &RecordBatch,
@@ -802,6 +803,15 @@ fn integral_rank_ends(array: &ArrayRef) -> Int64Array {
         .clone()
 }
 
+fn rank_end_at(ends: &Int64Array, row: usize) -> i64 {
+    if ends.is_null(row) {
+        // The released rank's primitive getter reads the zeroed BinaryRow slot.
+        0
+    } else {
+        ends.value(row)
+    }
+}
+
 impl TopNRanker {
     pub(crate) fn new(
         partition_columns: Vec<usize>,
@@ -1111,7 +1121,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
         for row in 0..batch.num_rows() {
             let proposed = rank_ends
                 .as_ref()
-                .map_or(self.limit, |ends| ends.value(row));
+                .map_or(self.limit, |ends| rank_end_at(ends, row));
             // Compare the memcomparable sort key by borrow — no per-row `owned()` alloc until the row
             // is known to enter (the common case for a bounded Top-N is a row that does not).
             let key_row = keys.row(row);
@@ -1372,7 +1382,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
         for row in 0..batch.num_rows() {
             let limit = rank_ends
                 .as_ref()
-                .map_or(self.limit, |ends| ends.value(row))
+                .map_or(self.limit, |ends| rank_end_at(ends, row))
                 .max(0) as usize;
             let key_row = keys.row(row);
             let part = parts.encode(row);
@@ -2514,7 +2524,7 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
         for row in 0..batch.num_rows() {
             let proposed = rank_ends
                 .as_ref()
-                .map_or(self.limit, |ends| ends.value(row));
+                .map_or(self.limit, |ends| rank_end_at(ends, row));
             // Borrowed partition-key probe; the key bytes are copied only when a partition first
             // appears (a full retracting buffer never removes its partition entry).
             let part = parts.encode(row);
@@ -2738,7 +2748,7 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
         for row in 0..batch.num_rows() {
             let limit = rank_ends
                 .as_ref()
-                .map_or(self.limit, |ends| ends.value(row))
+                .map_or(self.limit, |ends| rank_end_at(ends, row))
                 .max(0) as usize;
             let part = parts.encode(row);
             let buffer = match groups.get_mut(part) {
@@ -2847,7 +2857,7 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                         .payload
                         .convert_rows(std::iter::once(row.payload.row()))
                         .expect("decode rank bound");
-                    integral_rank_ends(&values[column]).value(0).max(0) as usize
+                    rank_end_at(&integral_rank_ends(&values[column]), 0).max(0) as usize
                 })
             } else {
                 self.limit.max(0) as usize
@@ -3184,6 +3194,8 @@ pub(crate) struct UpdatableRow {
     /// Granularity is the row key (Flink's `MapState<rowKey, …>` / the top-1 `ValueState`):
     /// refreshed by an in-place replace, a move, or an insert.
     pub(crate) ts_ms: i64,
+    pub(crate) inner_rank: i32,
+    pub(crate) dirty: bool,
 }
 
 pub(crate) fn updatable_entry_bytes(entry: &UpdatableRow) -> usize {
@@ -3251,6 +3263,10 @@ impl crate::state::RocksStateCodec for UpdatableTopNStateCodec {
             8 + value.len()
         } else {
             0
+        } + if value.iter().any(|entry| entry.inner_rank != 0) {
+            8 + 4 * value.len()
+        } else {
+            0
         } + value
             .iter()
             .map(|entry| {
@@ -3284,6 +3300,12 @@ impl crate::state::RocksStateCodec for UpdatableTopNStateCodec {
             out.extend_from_slice(&bound.value.to_le_bytes());
             out.extend_from_slice(&bound.written_at.to_le_bytes());
         }
+        if value.iter().any(|entry| entry.inner_rank != 0) {
+            out.extend_from_slice(b"UPRANK01");
+            for entry in value.iter() {
+                out.extend_from_slice(&entry.inner_rank.to_le_bytes());
+            }
+        }
         if value.iter().any(|entry| entry.stored_kind != 0) {
             out.extend_from_slice(b"UPKIND01");
             out.extend(value.iter().map(|entry| entry.stored_kind as u8));
@@ -3312,6 +3334,8 @@ impl crate::state::RocksStateCodec for UpdatableTopNStateCodec {
                 row_key: ByteKey::from(cursor.bytes()),
                 stored_kind: 0,
                 ts_ms: cursor.i64(),
+                inner_rank: 0,
+                dirty: false,
             })
             .collect();
         let first_rank_end = if cursor.bytes.starts_with(FIRST_BOUND_MAGIC) {
@@ -3323,6 +3347,12 @@ impl crate::state::RocksStateCodec for UpdatableTopNStateCodec {
         } else {
             None
         };
+        if cursor.bytes.starts_with(b"UPRANK01") {
+            cursor.bytes = &cursor.bytes[8..];
+            for row in &mut rows {
+                row.inner_rank = cursor.u32() as i32;
+            }
+        }
         if !cursor.bytes.is_empty() {
             assert_eq!(
                 cursor.bytes.len(),
@@ -3389,6 +3419,7 @@ pub(crate) struct UpdatableTopNRanker<
     generate_update_before: bool,
     // Idle-state retention millis (0 = off); per-row-key entry expiry, like Flink's MapState TTL.
     ttl_ms: i64,
+    ttl_cache: Option<update_cache::UpdateCache>,
     last_sweep_ms: i64,
     schema: Option<SchemaRef>,
     converters: Option<TopNConverters>,
@@ -3426,6 +3457,7 @@ impl UpdatableTopNRanker {
             output_rank_number,
             generate_update_before,
             ttl_ms: 0,
+            ttl_cache: None,
             last_sweep_ms: 0,
             schema: None,
             converters: None,
@@ -3479,6 +3511,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             output_rank_number: self.output_rank_number,
             generate_update_before: self.generate_update_before,
             ttl_ms: self.ttl_ms,
+            ttl_cache: self.ttl_cache,
             last_sweep_ms: self.last_sweep_ms,
             schema: self.schema,
             converters: self.converters,
@@ -3522,6 +3555,28 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
     pub(crate) fn with_state_ttl(mut self, ttl_ms: i64) -> Self {
         self.ttl_ms = ttl_ms.max(0);
         self
+    }
+
+    fn enable_stock_ttl_cache(
+        &mut self,
+        policy: jni::objects::GlobalRef,
+        serialized_order: bool,
+        heap_order: Option<jni::objects::GlobalRef>,
+    ) {
+        assert!(self.first_bound && self.ttl_ms > 0);
+        self.ttl_cache = Some(update_cache::UpdateCache::new(
+            policy,
+            serialized_order,
+            heap_order,
+        ));
+    }
+
+    fn flush_stock_ttl_cache(&mut self, now_ms: i64) -> Result<(), DataFusionError> {
+        if let Some(cache) = self.ttl_cache.as_mut() {
+            let delta = cache.checkpoint(&mut self.groups, now_ms, self.memory.tracking())?;
+            account_topn_state(&mut self.memory, &mut self.groups, delta, || cache.bytes)?;
+        }
+        Ok(())
     }
 
     /// Reclaims every entry whose TTL elapsed with no further touch of its partition. Silent,
@@ -3610,7 +3665,23 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         let positional_updates = self.output_rank_number || offset > 0;
         let track = self.memory.tracking();
         let mut delta = 0isize;
+        let mut cache_delta = 0isize;
+        let mut removal_delta = 0isize;
         let groups = &mut self.groups;
+        let cache_mode = self.ttl_cache.is_some();
+        let heap_tracking = self
+            .ttl_cache
+            .as_ref()
+            .is_some_and(update_cache::UpdateCache::tracks_heap_order);
+        let mut touched_heap_keys = HashSet::default();
+        let mut actions = match self.ttl_cache.as_ref() {
+            Some(cache) => {
+                let actions = cache.plan(&mut parts, batch.num_rows())?;
+                cache.prepare_evictions(&actions, groups)?;
+                actions.into_iter()
+            }
+            None => Vec::new().into_iter(),
+        };
         // Partitions already pruned by this call (see the append-only push).
         let mut pruned: HashSet<ByteKey> = HashSet::default();
         // Every state write (replace, move, insert) stamps the entry's clock; 0 with TTL off so
@@ -3619,18 +3690,47 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         let mut out_rows: Vec<Arc<OwnedRow>> = Vec::new();
         let mut out_kinds: Vec<i8> = Vec::new();
         let mut out_ranks: Vec<i64> = Vec::new();
+        let mut old_top = Vec::new();
+        let mut new_top = Vec::new();
+        let capture_top = |buffer: &[UpdatableRow], limit: usize, rows: &mut Vec<Arc<OwnedRow>>| {
+            rows.extend(
+                buffer[offset.min(buffer.len())..]
+                    .iter()
+                    .take(limit.saturating_sub(offset))
+                    .map(|entry| Arc::clone(&entry.payload)),
+            );
+        };
 
         for row in 0..batch.num_rows() {
+            old_top.clear();
+            new_top.clear();
             let proposed = rank_ends
                 .as_ref()
-                .map_or(self.limit, |ends| ends.value(row));
+                .map_or(self.limit, |ends| rank_end_at(ends, row));
             // Flink's projected-rank iteration never visits a sort-key group for negative N.
             if proposed < 0 && positional_updates && !self.first_bound {
                 continue;
             }
             let key_row = keys.row(row);
             let part = parts.encode(row);
-            let buffer = match groups.get_mut(part) {
+            let cache_token = if let Some(cache) = self.ttl_cache.as_mut() {
+                let token = actions.next().expect("active Top-N cache token");
+                let removed = actions.next().expect("Top-N cache eviction count");
+                for _ in 0..removed {
+                    cache.remove(
+                        actions.next().expect("evicted Top-N cache token"),
+                        groups,
+                        stamp,
+                        &mut delta,
+                        &mut cache_delta,
+                        track,
+                    )?;
+                }
+                Some(token)
+            } else {
+                None
+            };
+            let durable = match groups.get_mut(part) {
                 Some(buffer) => buffer,
                 None => {
                     if track {
@@ -3640,7 +3740,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 }
             };
             let rank_end = if self.first_bound {
-                buffer.rank_end(proposed, ttl, &mut self.invalid_top_size)
+                durable.rank_end(proposed, ttl, &mut self.invalid_top_size)
             } else {
                 proposed
             };
@@ -3648,21 +3748,30 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             // Per-row-key expiry, enforced before the preimage capture: an expired entry reads as
             // absent, so its row key's next record takes the fresh-insert path below.
             if ttl.enabled() && !pruned.contains(part) {
-                delta -= prune_expired_updatable_rows(buffer, ttl, track);
+                delta -= prune_expired_updatable_rows(durable, ttl, track);
                 pruned.insert(ByteKey::from(part));
             }
-            // Retain the skipped prefix so a later update can move one of its keys into view.
-            let old_top: Vec<Arc<OwnedRow>> = buffer[offset.min(buffer.len())..]
-                .iter()
-                .take(limit.saturating_sub(offset))
-                .map(|e| Arc::clone(&e.payload))
-                .collect();
+            let (buffer, mut durable, row_delta, mut shadowed, mut key_edits) =
+                if let (Some(cache), Some(token)) = (self.ttl_cache.as_mut(), cache_token) {
+                    let cached =
+                        cache.working(token, part, durable, ttl, &mut cache_delta, track)?;
+                    (
+                        &mut cached.working,
+                        Some(durable),
+                        &mut cache_delta,
+                        Some(&mut cached.shadowed),
+                        heap_tracking.then_some(&mut cached.key_edits),
+                    )
+                } else {
+                    (durable, None, &mut delta, None, None)
+                };
             // UpdatableTopNFunction treats a new version of an already-buffered unique key as an
             // UPDATE, even when its sort position changes. Preserve that changelog identity instead
             // of reducing the transition to an anonymous membership delete/insert pair.
             let mut direct_update: Option<(Arc<OwnedRow>, Arc<OwnedRow>, i64)> = None;
             let mut trim_overflow = false;
             if top1 {
+                capture_top(buffer, limit, &mut old_top);
                 // FastTop1Function: only a strict improvement replaces the buffered row.
                 match buffer.first() {
                     None => {
@@ -3672,16 +3781,18 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                             row_key: ByteKey::from(row_keys.encode(row)),
                             stored_kind: input_kinds.map_or(0, |kinds| kinds.value(row)),
                             ts_ms: stamp,
+                            inner_rank: 0,
+                            dirty: false,
                         };
                         if track {
-                            delta += updatable_entry_bytes(&entry) as isize;
+                            *row_delta += updatable_entry_bytes(&entry) as isize;
                         }
                         buffer.push(entry);
                     }
                     Some(current) if key_row < current.sort.row() => {
                         let old_payload = Arc::clone(&current.payload);
                         if track {
-                            delta -= updatable_entry_bytes(&buffer[0]) as isize;
+                            *row_delta -= updatable_entry_bytes(&buffer[0]) as isize;
                         }
                         buffer[0] = UpdatableRow {
                             sort: key_row.owned(),
@@ -3689,9 +3800,11 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                             row_key: ByteKey::from(row_keys.encode(row)),
                             stored_kind: input_kinds.map_or(0, |kinds| kinds.value(row)),
                             ts_ms: stamp,
+                            inner_rank: 0,
+                            dirty: false,
                         };
                         if track {
-                            delta += updatable_entry_bytes(&buffer[0]) as isize;
+                            *row_delta += updatable_entry_bytes(&buffer[0]) as isize;
                         }
                         direct_update = Some((old_payload, Arc::clone(&buffer[0].payload), 1));
                     }
@@ -3699,28 +3812,84 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 }
             } else {
                 let row_key = row_keys.encode(row);
+                if let Some(shadowed) = shadowed.as_mut() {
+                    if let Some(index) = shadowed
+                        .iter()
+                        .position(|entry| &*entry.row_key.0 == row_key)
+                    {
+                        // Flink retains the duplicate in rowKeyMap even when the sorted cache
+                        // lost that inner rank. Projected-rank updates require a visible position.
+                        if positional_updates {
+                            return Err(DataFusionError::Execution(
+                                "Failed to find the sortKey, rowkey in the buffer. This should never happen"
+                                    .into(),
+                            ));
+                        }
+
+                        let old = Arc::clone(&shadowed[index].payload);
+                        let new = Arc::new(payloads.row(row).owned());
+                        let stored_kind = input_kinds.map_or(0, |kinds| kinds.value(row));
+                        if track {
+                            *row_delta += new.row().as_ref().len() as isize
+                                - old.row().as_ref().len() as isize;
+                        }
+                        shadowed[index].payload = Arc::clone(&new);
+                        shadowed[index].stored_kind = stored_kind;
+                        shadowed[index].dirty = true;
+                        if shadowed[index].sort.row() != key_row {
+                            let mut entry = shadowed.remove(index);
+                            update_cache::refresh_peers(buffer, &entry.sort);
+                            if track {
+                                *row_delta += key_row.as_ref().len() as isize
+                                    - entry.sort.row().as_ref().len() as isize;
+                            }
+                            entry.sort = key_row.owned();
+                            let position =
+                                buffer.partition_point(|peer| peer.sort.row() <= key_row);
+                            buffer.insert(position, entry);
+                            buffer[position].inner_rank =
+                                update_cache::inner_rank(buffer, position);
+                        }
+                        if self.generate_update_before {
+                            out_rows.push(old);
+                            out_kinds.push(1);
+                        }
+                        out_rows.push(new);
+                        out_kinds.push(2);
+                        continue;
+                    }
+                }
                 match buffer.iter().position(|e| &*e.row_key.0 == row_key) {
                     Some(index) => {
+                        capture_top(buffer, limit, &mut old_top);
                         trim_overflow = positional_updates
                             && index >= limit
                             && key_row < buffer[index].sort.row();
                         let old_payload = Arc::clone(&buffer[index].payload);
-                        if buffer[index].sort.row() == key_row {
+                        let updated = if buffer[index].sort.row() == key_row {
                             // Same sort key: replace the payload in place, preserving the row's
                             // position among sort-key ties (Flink's innerRank).
                             let payload = Arc::new(payloads.row(row).owned());
                             if track {
-                                delta += payload.row().as_ref().len() as isize
+                                *row_delta += payload.row().as_ref().len() as isize
                                     - buffer[index].payload.row().as_ref().len() as isize;
                             }
                             buffer[index].payload = payload;
                             buffer[index].stored_kind =
                                 input_kinds.map_or(0, |kinds| kinds.value(row));
                             buffer[index].ts_ms = stamp;
+                            if cache_mode {
+                                if positional_updates {
+                                    buffer[index].inner_rank =
+                                        update_cache::inner_rank(buffer, index);
+                                }
+                                buffer[index].dirty = true;
+                            }
+                            index
                         } else {
                             let previous = buffer.remove(index);
                             if track {
-                                delta -= updatable_entry_bytes(&previous) as isize;
+                                *row_delta -= updatable_entry_bytes(&previous) as isize;
                             }
                             let pos = buffer.partition_point(|e| e.sort.row() <= key_row);
                             buffer.insert(
@@ -3731,27 +3900,34 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                                     row_key: previous.row_key,
                                     stored_kind: input_kinds.map_or(0, |kinds| kinds.value(row)),
                                     ts_ms: stamp,
+                                    inner_rank: 0,
+                                    dirty: cache_mode,
                                 },
                             );
                             if track {
-                                delta += updatable_entry_bytes(&buffer[pos]) as isize;
+                                *row_delta += updatable_entry_bytes(&buffer[pos]) as isize;
                             }
-                        }
-                        let updated = buffer
-                            .iter()
-                            .find(|entry| &*entry.row_key.0 == row_key)
-                            .expect("updated top-n row remains buffered");
-                        direct_update =
-                            Some((old_payload, Arc::clone(&updated.payload), index as i64 + 1));
+                            if cache_mode {
+                                buffer[pos].inner_rank = update_cache::inner_rank(buffer, pos);
+                                update_cache::refresh_peers(buffer, &previous.sort);
+                            }
+                            pos
+                        };
+                        direct_update = Some((
+                            old_payload,
+                            Arc::clone(&buffer[updated].payload),
+                            index as i64 + 1,
+                        ));
                     }
                     None => {
-                        let pos = buffer.partition_point(|e| e.sort.row() <= key_row);
                         let admission = if rank_ends.is_some() { 100 } else { limit };
                         if buffer.len() >= admission
                             && buffer.last().is_some_and(|last| key_row >= last.sort.row())
                         {
                             continue;
                         }
+                        capture_top(buffer, limit, &mut old_top);
+                        let pos = buffer.partition_point(|e| e.sort.row() <= key_row);
                         let input = Arc::new(payloads.row(row).owned());
                         buffer.insert(
                             pos,
@@ -3761,22 +3937,63 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                                 row_key: ByteKey::from(row_key),
                                 stored_kind: input_kinds.map_or(0, |kinds| kinds.value(row)),
                                 ts_ms: stamp,
+                                inner_rank: 0,
+                                dirty: cache_mode,
                             },
                         );
                         if track {
-                            delta += updatable_entry_bytes(&buffer[pos]) as isize;
+                            *row_delta += updatable_entry_bytes(&buffer[pos]) as isize;
+                        }
+                        if cache_mode {
+                            buffer[pos].inner_rank = update_cache::inner_rank(buffer, pos);
+                        }
+                        if let Some(key_edits) = key_edits.as_mut() {
+                            let edit = update_cache::KeyEdit {
+                                key: buffer[pos].row_key.clone(),
+                                insert: true,
+                            };
+                            if track {
+                                *row_delta += edit.bytes() as isize;
+                            }
+                            key_edits.push(edit);
+                            if key_edits.len() == update_cache::MAX_PENDING_KEY_EDITS {
+                                touched_heap_keys
+                                    .insert(cache_token.expect("heap rank cache token"));
+                            }
                         }
                         if positional_updates {
                             trim_overflow = true;
                         } else {
                             if buffer.len() > limit {
                                 let evicted = buffer.pop().expect("buffer over limit is non-empty");
+                                if let Some(key_edits) = key_edits.as_mut() {
+                                    let edit = update_cache::KeyEdit {
+                                        key: evicted.row_key.clone(),
+                                        insert: false,
+                                    };
+                                    if track {
+                                        *row_delta += edit.bytes() as isize;
+                                    }
+                                    key_edits.push(edit);
+                                    if key_edits.len() == update_cache::MAX_PENDING_KEY_EDITS {
+                                        touched_heap_keys
+                                            .insert(cache_token.expect("heap rank cache token"));
+                                    }
+                                }
+                                if cache_mode {
+                                    update_cache::remove_durable(
+                                        &mut durable,
+                                        &evicted.row_key,
+                                        &mut removal_delta,
+                                        track,
+                                    );
+                                }
                                 if rank_ends.is_some() {
                                     out_rows.push(Arc::clone(&evicted.payload));
                                     out_kinds.push(3);
                                 }
                                 if track {
-                                    delta -= updatable_entry_bytes(&evicted) as isize;
+                                    *row_delta -= updatable_entry_bytes(&evicted) as isize;
                                 }
                             }
                             if rank_ends.is_some() {
@@ -3800,16 +4017,32 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                     buffer.partition_point(|entry| entry.sort.row() <= boundary)
                 };
                 for evicted in buffer.drain(keep..) {
+                    if let Some(key_edits) = key_edits.as_mut() {
+                        let edit = update_cache::KeyEdit {
+                            key: evicted.row_key.clone(),
+                            insert: false,
+                        };
+                        if track {
+                            *row_delta += edit.bytes() as isize;
+                        }
+                        key_edits.push(edit);
+                        if key_edits.len() == update_cache::MAX_PENDING_KEY_EDITS {
+                            touched_heap_keys.insert(cache_token.expect("heap rank cache token"));
+                        }
+                    }
+                    if cache_mode {
+                        update_cache::remove_durable(
+                            &mut durable,
+                            &evicted.row_key,
+                            &mut removal_delta,
+                            track,
+                        );
+                    }
                     if track {
-                        delta -= updatable_entry_bytes(&evicted) as isize;
+                        *row_delta -= updatable_entry_bytes(&evicted) as isize;
                     }
                 }
             }
-            let new_top: Vec<Arc<OwnedRow>> = buffer[offset.min(buffer.len())..]
-                .iter()
-                .take(limit.saturating_sub(offset))
-                .map(|e| Arc::clone(&e.payload))
-                .collect();
             if !positional_updates {
                 if let Some((old, new, _)) = &direct_update {
                     if self.generate_update_before {
@@ -3821,6 +4054,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                     continue;
                 }
             }
+            capture_top(buffer, limit, &mut new_top);
             let output_start = out_rows.len();
             diff_top(
                 positional_updates,
@@ -3879,7 +4113,19 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 }
             }
         }
-        account_topn_state(&mut self.memory, &mut self.groups, delta, || 0)?;
+        let cache_bytes = if let Some(cache) = self.ttl_cache.as_mut() {
+            cache.limit_pending_edits(touched_heap_keys, stamp, &mut cache_delta, track)?;
+            cache.bytes = cache.bytes.saturating_add_signed(cache_delta);
+            cache.bytes
+        } else {
+            0
+        };
+        account_topn_state(
+            &mut self.memory,
+            &mut self.groups,
+            delta + cache_delta + removal_delta,
+            || cache_bytes,
+        )?;
         let output = emit_changelog(
             self.schema.as_ref(),
             self.converters.as_ref(),
@@ -3889,7 +4135,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             out_ranks,
         );
         self.groups.end_bundle()?;
-        account_topn_state(&mut self.memory, &mut self.groups, 0, || 0)?;
+        account_topn_state(&mut self.memory, &mut self.groups, 0, || cache_bytes)?;
         Ok(output)
     }
 }
@@ -3909,7 +4155,11 @@ fn write_raw_updatable_snapshot_partition<'a>(
     let has_kinds = entries
         .iter()
         .any(|(_, state)| state.iter().any(|row| row.stored_kind != 0));
+    let has_inner_ranks = entries
+        .iter()
+        .any(|(_, state)| state.iter().any(|row| row.inner_rank != 0));
     let mut stored_kinds = Int8Builder::new();
+    let mut inner_ranks = Int32Builder::new();
     let mut bounds = Int64Builder::new();
     let mut bound_timestamps = Int64Builder::new();
     let mut keys = BinaryBuilder::new();
@@ -3920,6 +4170,7 @@ fn write_raw_updatable_snapshot_partition<'a>(
     for (key, buffer) in entries {
         if buffer.is_empty() && buffer.first_rank_end.is_some() {
             stored_kinds.append_value(0);
+            inner_ranks.append_value(0);
             keys.append_value(&key.0);
             sorts.append_null();
             row_keys.append_null();
@@ -3930,6 +4181,7 @@ fn write_raw_updatable_snapshot_partition<'a>(
         }
         for (index, entry) in buffer.iter().enumerate() {
             stored_kinds.append_value(entry.stored_kind);
+            inner_ranks.append_value(entry.inner_rank);
             let bound = buffer.first_rank_end.filter(|_| index == 0);
             bounds.append_option(bound.map(|bound| bound.value));
             bound_timestamps.append_option(bound.map(|bound| bound.written_at));
@@ -3948,6 +4200,9 @@ fn write_raw_updatable_snapshot_partition<'a>(
     ];
     if has_kinds {
         fields.push(Field::new("$stored_kind$", DataType::Int8, false));
+    }
+    if has_inner_ranks {
+        fields.push(Field::new("$inner_rank$", DataType::Int32, false));
     }
     if ttl_on {
         fields.push(Field::new(TTL_TS_COLUMN, DataType::Int64, false));
@@ -3971,6 +4226,9 @@ fn write_raw_updatable_snapshot_partition<'a>(
     ];
     if has_kinds {
         columns.push(Arc::new(stored_kinds.finish()));
+    }
+    if has_inner_ranks {
+        columns.push(Arc::new(inner_ranks.finish()));
     }
     if ttl_on {
         columns.push(Arc::new(write_timestamps.finish()));
@@ -4119,6 +4377,12 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                     .downcast_ref::<Int8Array>()
                     .expect("update row kind")
             });
+            let inner_ranks = batch.column_by_name("$inner_rank$").map(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("update inner rank")
+            });
             let write_timestamps = batch
                 .column_by_name(TTL_TS_COLUMN)
                 .is_some()
@@ -4161,6 +4425,8 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                     ts_ms: write_timestamps
                         .as_ref()
                         .map_or(restored_at_ms, |ts| ts.value(row)),
+                    inner_rank: inner_ranks.map_or(0, |ranks| ranks.value(row)),
+                    dirty: false,
                 });
             }
         }
@@ -5547,6 +5813,83 @@ pub extern "system" fn Java_tech_streamfusion_Native_enableTopNFirstBound<'local
     })
 }
 
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_enableTopNTtlCache<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    persistent: jboolean,
+    cache: jni::objects::JObject<'local>,
+) {
+    crate::bridge::jni_guard(env, move |env| {
+        let order = env
+            .call_method(
+                &cache,
+                "rowKeyOrder",
+                "()Ltech/streamfusion/operator/RankRowKeyOrder;",
+                &[],
+            )
+            .expect("read Flink heap row-key state")
+            .l()
+            .expect("heap row-key state");
+        let heap_order = (!order.is_null()).then(|| {
+            env.new_global_ref(order)
+                .expect("retain Flink heap row-key state")
+        });
+        let cache = env
+            .new_global_ref(cache)
+            .expect("retain Flink partition cache");
+        if persistent != 0 {
+            #[cfg(feature = "rocksdb-state")]
+            if let RocksTopNHandle::UpdateFast(ranker) =
+                unsafe { &mut *(handle as *mut RocksTopNHandle) }
+            {
+                ranker.enable_stock_ttl_cache(cache, true, None);
+                return;
+            }
+        } else if let TopNHandle::UpdateFast(ranker) = unsafe { &mut *(handle as *mut TopNHandle) }
+        {
+            ranker.enable_stock_ttl_cache(cache, false, heap_order);
+            return;
+        }
+        panic!("Flink partition TTL cache requires an update-fast Top-N");
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_flushTopNTtlCache<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    persistent: jboolean,
+    now_ms: jlong,
+) {
+    crate::bridge::jni_guard(env, move |mut env| {
+        let result = if persistent != 0 {
+            #[cfg(feature = "rocksdb-state")]
+            {
+                match unsafe { &mut *(handle as *mut RocksTopNHandle) } {
+                    RocksTopNHandle::UpdateFast(ranker) => {
+                        ranker.store_mut().set_clock(now_ms);
+                        ranker.flush_stock_ttl_cache(now_ms)
+                    }
+                    _ => unreachable!("expected update-fast RocksDB Top-N"),
+                }
+            }
+            #[cfg(not(feature = "rocksdb-state"))]
+            panic!("native RocksDB support is unavailable");
+        } else {
+            match unsafe { &mut *(handle as *mut TopNHandle) } {
+                TopNHandle::UpdateFast(ranker) => ranker.flush_stock_ttl_cache(now_ms),
+                _ => unreachable!("expected update-fast Top-N"),
+            }
+        };
+        if let Err(error) = result {
+            throw_memory_limit(&mut env, &error.to_string());
+        }
+    })
+}
+
 /// Selects independent released retracting maps before canonical state import or new input.
 #[no_mangle]
 pub extern "system" fn Java_tech_streamfusion_Native_enableStockRetractingTopNState<'local>(
@@ -5901,6 +6244,18 @@ pub extern "system" fn Java_tech_streamfusion_Native_closeTopNRanker<'local>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nullable_rank_end_uses_zero_without_reading_arrow_null_payload() {
+        use super::*;
+        let ends = Int64Array::new(
+            vec![5, -99, 7].into(),
+            Some(arrow::buffer::NullBuffer::from(vec![true, false, true])),
+        );
+        assert_eq!(rank_end_at(&ends, 0), 5);
+        assert_eq!(rank_end_at(&ends, 1), 0);
+        assert_eq!(rank_end_at(&ends, 2), 7);
+    }
+
     #[test]
     fn variable_update_fast_improvement_trims_overflow_tie_keys() {
         use super::*;

@@ -46,7 +46,7 @@ pub(crate) fn evaluate(
         let [input, position] = arrays else {
             return None;
         };
-        return super::integral_round::positioned_array(
+        return super::integral_round::certified_array(
             input,
             position,
             operation == certified_op::TRUNCATE_INTEGER,
@@ -55,6 +55,11 @@ pub(crate) fn evaluate(
     }
     if (certified_op::TRIM..=certified_op::RTRIM).contains(&operation) {
         return trim::evaluate(operation, arrays, caches, target);
+    }
+    if operation == certified_op::PRINTF {
+        return utf16_cache_matches(arrays, caches)
+            .then(|| printf::evaluate(arrays))
+            .flatten();
     }
     if operation == certified_op::PARSE_URL
         || (certified_op::ENCODE_CHARSET..=certified_op::DECODE_CHARSET_LEGACY_BOM)
@@ -92,7 +97,6 @@ pub(crate) fn evaluate(
         certified_op::REGEXP..=certified_op::SIMILAR => {
             patterns::evaluate(operation, arrays, target)
         }
-        certified_op::PRINTF => printf::evaluate(arrays),
         _ => None,
     }
 }
@@ -193,8 +197,24 @@ mod tests {
 
     #[test]
     fn integer_rounding_certifies_only_positions_with_native_semantics() {
-        let values: ArrayRef = Arc::new(Int64Array::from(vec![Some(155), Some(155), None]));
-        let safe: ArrayRef = Arc::new(Int32Array::from(vec![Some(-1), None, Some(i32::MIN)]));
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(155),
+            Some(155),
+            None,
+            Some(0),
+            Some(0),
+            Some(i64::MAX),
+            Some(i64::MIN),
+        ]));
+        let safe: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(-1),
+            None,
+            Some(i32::MIN),
+            Some(i32::MIN),
+            Some(i32::MAX),
+            Some(-1000),
+            Some(1000),
+        ]));
         for (operation, expected) in [
             (certified_op::ROUND_INTEGER, 160),
             (certified_op::TRUNCATE_INTEGER, 150),
@@ -208,14 +228,22 @@ mod tests {
             .unwrap();
             assert_eq!(
                 output.as_any().downcast_ref::<Int64Array>().unwrap(),
-                &Int64Array::from(vec![Some(expected), None, None]),
+                &Int64Array::from(vec![
+                    Some(expected),
+                    None,
+                    None,
+                    Some(0),
+                    Some(0),
+                    Some(0),
+                    Some(i64::MIN),
+                ]),
             );
-            let extreme: ArrayRef = Arc::new(Int32Array::from(vec![Some(i32::MIN), None, None]));
+            let extreme: ArrayRef = Arc::new(Int32Array::from(vec![Some(i32::MIN); 7]));
             assert!(
                 evaluate(operation, &[values.clone(), extreme], &[], &DataType::Int64).is_none()
             );
         }
-        let large: ArrayRef = Arc::new(Int32Array::from(vec![Some(i32::MAX), None, None]));
+        let large: ArrayRef = Arc::new(Int32Array::from(vec![Some(i32::MAX); 7]));
         assert!(evaluate(
             certified_op::TRUNCATE_INTEGER,
             &[values, large],
@@ -234,6 +262,40 @@ mod tests {
         let cache = streamfusion_bridge::string_cache::string_cache_array([Some(&[0xd800][..])]);
         assert!(evaluate(1, &args, &[cache], &DataType::Boolean).is_none());
         assert!(evaluate(1, &args, &[], &DataType::Boolean).is_some());
+    }
+
+    #[test]
+    fn dynamic_printf_preserves_observable_utf16() {
+        let formats = Arc::new(StringArray::from(vec!["é[%5.2s]"])) as ArrayRef;
+        let args = [formats.clone(), Arc::new(StringArray::from(vec!["😀"]))];
+        let format_cache = streamfusion_bridge::string_cache::string_cache_array([Some(
+            &[0xe9, 0x5b, 0x25, 0x35, 0x2e, 0x32, 0x73, 0x5d][..],
+        )]);
+        let valid = evaluate(
+            certified_op::PRINTF,
+            &args,
+            &[format_cache],
+            &DataType::Utf8,
+        )
+        .unwrap();
+        assert_eq!(
+            valid
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "é[   😀]"
+        );
+        let normalized = [formats, Arc::new(StringArray::from(vec!["?"])) as ArrayRef];
+        let original = streamfusion_bridge::string_cache::string_cache_array([Some(&[0xd800][..])]);
+        let no_cache = Arc::new(arrow::array::NullArray::new(1)) as ArrayRef;
+        assert!(evaluate(
+            certified_op::PRINTF,
+            &normalized,
+            &[no_cache, original],
+            &DataType::Utf8
+        )
+        .is_none());
     }
 
     #[test]

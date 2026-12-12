@@ -25,6 +25,8 @@ final class BatchJoinSpec {
   final boolean nestedLoop;
   final boolean mergeJoin;
   final EncodedPredicate predicate;
+  private final EncodedExpression encoded;
+  private final boolean serializedJson;
 
   BatchJoinSpec(BatchPhysicalJoinBase join) {
     var spec = join.joinSpec();
@@ -61,7 +63,13 @@ final class BatchJoinSpec {
                 : ((BatchPhysicalHashJoin) join).leftIsBuild());
     broadcast =
         !mergeJoin && (nestedLoop ? kind != 3 : ((BatchPhysicalHashJoin) join).isBroadcast());
-    predicate = ExpressionPlanning.predicate(encodePredicate(join));
+    var condition = nestedLoop ? join.getCondition() : spec.getNonEquiCondition().orElse(null);
+    var direct = condition == null ? null : ExpressionPlanning.encodePredicate(condition, join);
+    var json = direct == null && condition != null
+        ? ExpressionPlanning.encodeSerializedJsonPredicate(condition, join) : null;
+    serializedJson = json != null;
+    encoded = serializedJson ? json : direct;
+    predicate = ExpressionPlanning.predicate(encoded);
     nullEquals = spec.getFilterNulls().length != 0 && !spec.getFilterNulls()[0];
   }
 
@@ -81,12 +89,12 @@ final class BatchJoinSpec {
         join instanceof BatchPhysicalNestedLoopJoin
             ? join.getCondition()
             : spec.getNonEquiCondition().orElse(null);
-    var encoded = encodePredicate(join);
+    var encoded = candidate.encoded;
     if (condition != null && encoded == null) return "predicate expression is unsupported";
     if (encoded != null
         && (encoded.requiresOriginalStringInputs()
             || encoded.requiresCollectionRepresentation()
-            || !encoded.udfBinding().isEmpty()))
+            || !candidate.serializedJson && !encoded.udfBinding().isEmpty()))
       return "predicate representation or JVM function is unverified";
     if (!(join instanceof BatchPhysicalNestedLoopJoin) && spec.getLeftKeys().length == 0)
       return "equijoin keys are required";
@@ -94,14 +102,6 @@ final class BatchJoinSpec {
     for (boolean flag : flags)
       if (flag != flags[0]) return "mixed null-equality keys are unverified";
     return null;
-  }
-
-  private static EncodedExpression encodePredicate(BatchPhysicalJoinBase join) {
-    var condition =
-        join instanceof BatchPhysicalNestedLoopJoin
-            ? join.getCondition()
-            : join.joinSpec().getNonEquiCondition().orElse(null);
-    return condition == null ? null : ExpressionPlanning.encodePredicate(condition, join);
   }
 
   boolean nativeSupported(BatchPhysicalJoinBase join) {
@@ -127,17 +127,17 @@ final class BatchJoinSpec {
               FlinkTypeFactory$.MODULE$.toLogicalRowType(join.getRowType())),
           null,
           output);
-      long filter =
-          predicate.kinds.length == 0
-              ? 0
-              : Native.createFilterExpression(
-                  predicate.kinds,
-                  predicate.payload,
-                  predicate.childCounts,
-                  predicate.longs,
-                  predicate.doubles,
-                  predicate.strings);
+      var planning = predicate.binding.planningCopy(null);
+      long filter = 0;
       try {
+        if (predicate.kinds.length != 0) {
+          filter = Native.createFilterExpression(predicate.kinds, predicate.payload,
+              predicate.childCounts, planning.bind(predicate.longs,
+                  new org.apache.flink.table.functions.FunctionContext(null,
+                      org.apache.flink.table.planner.utils.ShortcutUtils.unwrapClassLoader(join), null)),
+              predicate.doubles,
+              predicate.strings);
+        }
         if (mergeJoin)
           return Native.supportsBoundedMergeJoin(
               left.memoryAddress(),
@@ -161,6 +161,7 @@ final class BatchJoinSpec {
             filter);
       } finally {
         if (filter != 0) Native.closeFilterExpression(filter);
+        planning.unbind();
         left.release();
         right.release();
         output.release();

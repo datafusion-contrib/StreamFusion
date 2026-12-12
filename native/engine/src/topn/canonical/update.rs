@@ -264,6 +264,8 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 row_key: ByteKey::from(row_keys.value(row)),
                 stored_kind: kinds.value(row),
                 ts_ms: times.value(row),
+                inner_rank: 0,
+                dirty: false,
             };
             delta += updatable_entry_bytes(&entry) as isize;
             partition.insert(position, entry);

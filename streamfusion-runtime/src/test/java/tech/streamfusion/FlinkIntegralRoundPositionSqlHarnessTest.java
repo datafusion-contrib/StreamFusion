@@ -134,17 +134,31 @@ class FlinkIntegralRoundPositionSqlHarnessTest {
   }
 
   @Test
+  void roundingOverNonzeroLiteralDivisionKeepsReleasedIntegerWidths() throws Exception {
+    for (String type : List.of("INT", "BIGINT")) {
+      String one = "CAST(-1 AS " + type + ")";
+      String three = "CAST(3 AS " + type + ")";
+      BuiltinFunctionParity.assertParity(() -> environment(type, true),
+          "SELECT ROUND((v/" + one + ")/" + three + ",-2),TRUNCATE(v/" + one + ",-2) FROM src");
+    }
+  }
+
+  @Test
   void arbitraryPositionColumnsRetainExtremeFailuresAndNullShortCircuiting() throws Exception {
     DataType type = ROW(FIELD("id", INT()), FIELD("v", BIGINT()), FIELD("digits", INT()));
     List<Row> rows = List.of(
         Row.of(0, Long.MIN_VALUE, -19), Row.of(1, 155L, -1), Row.of(2, null, Integer.MIN_VALUE),
         Row.of(3, 155L, null), Row.of(4, 0L, -39), Row.of(5, 155L, Integer.MIN_VALUE),
-        Row.of(6, 155L, Integer.MAX_VALUE));
+        Row.of(6, 155L, Integer.MAX_VALUE), Row.of(7, 0L, Integer.MIN_VALUE),
+        Row.of(8, 0L, Integer.MAX_VALUE), Row.of(9, Long.MAX_VALUE, -1000),
+        Row.of(10, Long.MIN_VALUE, 1000));
     for (String function : List.of("ROUND", "TRUNCATE")) {
+      for (String position : List.of("digits", "digits+1", "CASE WHEN id=5 THEN -1 ELSE digits END")) {
+        NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows),
+                "SELECT id, " + function + "(v," + position + ") FROM src WHERE id < 5")
+            .assertSuccess(NativeFailureParity.Route.NATIVE);
+      }
       String expression = function + "(v, digits)";
-      NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows),
-              "SELECT id, " + expression + " FROM src WHERE id < 5")
-          .assertSuccess(NativeFailureParity.Route.NATIVE);
       NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows),
               "SELECT " + expression + " FROM src WHERE id = 5")
           .assertFailure(ArithmeticException.class, "Underflow",
@@ -158,6 +172,8 @@ class FlinkIntegralRoundPositionSqlHarnessTest {
             NativeFailureParity.Phase.ROW_EVALUATION, NativeFailureParity.Route.NATIVE);
     BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows),
         "SELECT TRUNCATE(v, digits) FROM src WHERE id = 6");
+    BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows),
+        "SELECT id,ROUND(v,digits),TRUNCATE(v,digits) FROM src WHERE id >= 7");
   }
 
   private static TableEnvironment environment(String type, boolean nullable) {

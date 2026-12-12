@@ -14,8 +14,8 @@ import summarize
 
 class ExecutionAuditTest(unittest.TestCase):
     CALC = "org.apache.flink.table.planner.runtime.stream.sql.CalcITCase#testLongProjectionList"
-    FALLBACK = "org.apache.flink.table.planner.runtime.stream.sql.RankITCase#testTopNWithVariableTopSize"
-    REASON = "Top-N: nullable variable rank bounds require Flink's row-access semantics"
+    FALLBACK = "org.apache.flink.table.planner.runtime.stream.table.OverAggregateITCase#testRowTimeBoundedDistinctPartitionedRangeOver"
+    REASON = "OVER: expected COUNT(*) or one supported argument per aggregate; direct AVG requires DECIMAL"
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

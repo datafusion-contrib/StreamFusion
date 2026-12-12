@@ -75,10 +75,16 @@ class FlinkEpochDateFormatSqlHarnessTest {
   }
 
   @Test
+  void totalIntegerDivisionAndNarrowingFeedNativeDateFormat() throws Exception {
+    FlinkIntegralEpochSqlHarnessTest.verify("BIGINT", true, "UTC",
+        "SELECT id,DATE_FORMAT(TO_TIMESTAMP_LTZ(n/CAST(2 AS BIGINT),3),'yyyy-MM-dd'),"
+            + "DATE_FORMAT(TO_TIMESTAMP_LTZ(CAST(n AS TINYINT),3),'yyyy-MM-dd') FROM src",
+        true);
+  }
+
+  @Test
   void unverifiedProducersAndPatternsRetainGeneratedEvaluation() throws Exception {
     for (String expression : List.of(
-        "DATE_FORMAT(TO_TIMESTAMP_LTZ(n/CAST(2 AS BIGINT),3),'yyyy-MM-dd')",
-        "DATE_FORMAT(TO_TIMESTAMP_LTZ(CAST(n AS TINYINT),3),'yyyy-MM-dd')",
         "DATE_FORMAT(TO_TIMESTAMP_LTZ(CAST(n AS DECIMAL(38,0)),3),'yyyy-MM-dd')",
         "DATE_FORMAT(CASE WHEN MOD(id,3)=0 THEN TO_TIMESTAMP_LTZ(n,3) "
             + "ELSE CAST(NULL AS TIMESTAMP_LTZ(3)) END,'yyyy-MM-dd')",

@@ -1004,7 +1004,8 @@ public final class Native {
           && (payload[i] & (1 << 9)) != 0
           && org.apache.flink.table.data.binary.BinaryStringData.EMPTY_UTF8.getJavaObject() != null) {
         runtimeFlag = 1 << 10;
-      } else if (kinds[i] == ExpressionKind.REPRESENTED_STRING_EDIT.code()
+      } else if ((kinds[i] == ExpressionKind.REPRESENTED_STRING_EDIT.code()
+              || kinds[i] == ExpressionKind.SERIALIZED_STRING_EDIT.code())
           && payload[i] == ScalarOp.OVERLAY && OverlayIndexMessage.LEGACY) {
         runtimeFlag = LEGACY_OVERLAY_INDEX_MESSAGE;
       }
@@ -1996,6 +1997,9 @@ public final class Native {
       long nowMillis,
       long outArrayAddress,
       long outSchemaAddress);
+
+  public static native void configureGroupMiniBatchOrder(
+      long handle, boolean persistent, boolean appendOnly, boolean mergePartials);
 
   public static native void configureGroupTypedGlobalCanonical(long handle, boolean persistent);
 
@@ -3491,6 +3495,11 @@ public final class Native {
   /** Retains each partition's first variable bound independently of its ranked rows. */
   public static native void enableTopNFirstBound(
       long handle, boolean persistent, boolean generateUpdateBefore);
+
+  public static native void enableTopNTtlCache(
+      long handle, boolean persistent, tech.streamfusion.operator.RankPartitionCache cache);
+
+  public static native void flushTopNTtlCache(long handle, boolean persistent, long nowMillis);
 
   /** Selects independent retracting data lists, counters and TTL clocks before state transfer. */
   public static native void enableStockRetractingTopNState(long handle, boolean persistent);

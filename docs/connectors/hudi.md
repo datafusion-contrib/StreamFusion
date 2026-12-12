@@ -362,6 +362,8 @@ invocations, bringing its count to 120 of the 349 enabled invocations. The audit
 checks stock results and records increased native Calc work in 14 invocations.
 The connector records its own source and sink admission decisions. Two Debezium
 JSON invocations can retain native UPDATE_BEFORE filtering over Binary strings.
+The streaming read with deletes keeps the stock Hudi source and requires positive
+work from the downstream native group aggregate over serialized STRING keys.
 
 A full native replay after the earlier batch-admission change passed all 349
 enabled upstream cases. The change added 99 requirements for positive native
