@@ -1,24 +1,37 @@
 use super::*;
 use jni::objects::{GlobalRef, JLongArray, JValue};
 
+mod heap_order;
+use heap_order::HeapOrder;
+pub(super) use heap_order::KeyEdit;
+
+pub(super) const MAX_PENDING_KEY_EDITS: usize = 128;
+
 pub(super) struct CachedPartition {
     pub(super) key: ByteKey,
     pub(super) working: UpdatableTopNPartition,
     pub(super) shadowed: Vec<UpdatableRow>,
+    pub(super) key_edits: Vec<KeyEdit>,
 }
 
 pub(super) struct UpdateCache {
     policy: GlobalRef,
     serialized_order: bool,
+    heap_order: Option<HeapOrder>,
     pub(super) partitions: HashMap<i64, CachedPartition>,
     pub(super) bytes: usize,
 }
 
 impl UpdateCache {
-    pub(super) fn new(policy: GlobalRef, serialized_order: bool) -> Self {
+    pub(super) fn new(
+        policy: GlobalRef,
+        serialized_order: bool,
+        heap_order: Option<GlobalRef>,
+    ) -> Self {
         Self {
             policy,
             serialized_order,
+            heap_order: heap_order.map(HeapOrder),
             partitions: HashMap::default(),
             bytes: 0,
         }
@@ -111,16 +124,50 @@ impl UpdateCache {
         delta: &mut isize,
         cache_delta: &mut isize,
         track: bool,
-    ) {
-        if let Some(mut removed) = self.partitions.remove(&signed_token.abs()) {
+    ) -> Result<(), DataFusionError> {
+        let token = signed_token.abs();
+        if let Some(mut removed) = self.partitions.remove(&token) {
             if track {
                 *cache_delta -= removed.bytes() as isize;
             }
-            if signed_token > 0 && removed.is_dirty() {
+            let publish_rows = signed_token > 0 && removed.is_dirty();
+            removed.save_heap_order(self.heap_order.as_ref(), token, stamp, publish_rows, true)?;
+            if publish_rows {
                 let durable = durable_partition(groups, &removed.key, delta, track);
                 removed.publish(durable, stamp, delta, track);
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn tracks_heap_order(&self) -> bool {
+        self.heap_order.is_some()
+    }
+
+    pub(super) fn limit_pending_edits(
+        &mut self,
+        touched: HashSet<i64>,
+        stamp: i64,
+        cache_delta: &mut isize,
+        track: bool,
+    ) -> Result<(), DataFusionError> {
+        for token in touched {
+            if let Some(partition) = self.partitions.get_mut(&token) {
+                if partition.key_edits.len() >= MAX_PENDING_KEY_EDITS {
+                    if track {
+                        *cache_delta -= partition.edit_bytes() as isize;
+                    }
+                    partition.save_heap_order(
+                        self.heap_order.as_ref(),
+                        token,
+                        stamp,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn working(
@@ -131,15 +178,24 @@ impl UpdateCache {
         ttl: StateTtl,
         cache_delta: &mut isize,
         track: bool,
-    ) -> &mut CachedPartition {
-        let serialized_order = self.serialized_order;
-        self.partitions.entry(token).or_insert_with(|| {
-            let cached = CachedPartition::restore(part, durable, ttl, serialized_order);
-            if track {
-                *cache_delta += cached.bytes() as isize;
+    ) -> Result<&mut CachedPartition, DataFusionError> {
+        match self.partitions.entry(token) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let cached = CachedPartition::restore(
+                    part,
+                    durable,
+                    ttl,
+                    self.serialized_order,
+                    self.heap_order.as_ref(),
+                    token,
+                )?;
+                if track {
+                    *cache_delta += cached.bytes() as isize;
+                }
+                Ok(entry.insert(cached))
             }
-            cached
-        })
+        }
     }
 
     pub(super) fn checkpoint(
@@ -148,37 +204,57 @@ impl UpdateCache {
         stamp: i64,
         track: bool,
     ) -> Result<isize, DataFusionError> {
-        let live: HashSet<i64> = self.live_tokens()?.into_iter().collect();
+        let live_tokens = self.live_tokens()?;
+        let live: HashSet<_> = live_tokens.iter().copied().collect();
+        let expired: Vec<_> = self
+            .partitions
+            .keys()
+            .filter(|id| !live.contains(id))
+            .copied()
+            .collect();
         let mut discarded = 0;
-        self.partitions.retain(|id, partition| {
-            let live = live.contains(id);
-            if !live && track {
+        for token in expired {
+            let mut partition = self.partitions.remove(&token).expect("expired rank cache");
+            if track {
                 discarded += partition.bytes();
             }
-            live
-        });
+            partition.save_heap_order(self.heap_order.as_ref(), token, stamp, false, true)?;
+        }
         self.bytes -= discarded;
         let mut delta = -(discarded as isize);
-        let mut dirty = self
-            .partitions
-            .values_mut()
-            .filter(|partition| partition.is_dirty());
-        loop {
-            let chunk: Vec<_> = dirty.by_ref().take(512).collect();
-            if chunk.is_empty() {
-                return Ok(delta);
-            }
+        // Stock visits the Guava cache in this order. Heap TTL state cleanup can reshape
+        // the durable map, which is observable when equal sort keys share an inner rank.
+        let dirty: Vec<_> = live_tokens
+            .into_iter()
+            .filter(|token| {
+                self.partitions.get(token).is_some_and(|partition| {
+                    partition.is_dirty() || !partition.key_edits.is_empty()
+                })
+            })
+            .collect();
+        for chunk in dirty.chunks(512) {
             let mut keys = BinaryBuilder::new();
-            for partition in &chunk {
-                keys.append_value(&partition.key.0);
+            for token in chunk {
+                keys.append_value(&self.partitions[token].key.0);
             }
             groups.prepare_canonical_import(&keys.finish())?;
-            for partition in chunk {
+            for &token in chunk {
+                let partition = self
+                    .partitions
+                    .get_mut(&token)
+                    .expect("dirty rank cache token");
                 let durable = durable_partition(groups, &partition.key, &mut delta, track);
+                if track {
+                    let edits = partition.edit_bytes();
+                    self.bytes -= edits;
+                    delta -= edits as isize;
+                }
+                partition.save_heap_order(self.heap_order.as_ref(), token, stamp, true, false)?;
                 partition.publish(durable, stamp, &mut delta, track);
             }
             groups.end_bundle()?;
         }
+        Ok(delta)
     }
 }
 
@@ -203,47 +279,102 @@ impl CachedPartition {
         durable: &UpdatableTopNPartition,
         ttl: StateTtl,
         serialized_order: bool,
-    ) -> Self {
+        heap_order: Option<&HeapOrder>,
+        token: i64,
+    ) -> Result<Self, DataFusionError> {
         let mut cached = Self {
             key: ByteKey::from(part),
             working: UpdatableTopNPartition::default(),
             shadowed: Vec::new(),
+            key_edits: Vec::new(),
         };
-        for row in durable.iter().filter(|row| !ttl.expired(row.ts_ms)) {
-            if serialized_order {
-                if let Some(previous) = cached.working.last_mut() {
-                    if previous.inner_rank == row.inner_rank
-                        && previous.sort.row() == row.sort.row()
-                    {
-                        // Stock first indexes each sort group by saved inner rank. The last
-                        // durable MapState entry at a duplicate rank wins in the visible buffer.
-                        // RocksDB orders the serialized row-key length before its payload bytes.
-                        if previous
+        let live = durable.iter().filter(|row| !ttl.expired(row.ts_ms));
+        if let Some(order) = heap_order {
+            let live: Vec<_> = live.collect();
+            let restored = order.restore(token, &cached.key, &live, ttl.now())?;
+            let duplicate = live.windows(2).any(|pair| {
+                pair[0].inner_rank == pair[1].inner_rank && pair[0].sort.row() == pair[1].sort.row()
+            });
+            if duplicate {
+                let mut ordered: Vec<_> = restored.into_iter().map(|index| live[index]).collect();
+                // Stable sort keeps the backend's iterator order at duplicate inner ranks.
+                ordered.sort_by(|left, right| {
+                    left.sort
+                        .row()
+                        .cmp(&right.sort.row())
+                        .then(left.inner_rank.cmp(&right.inner_rank))
+                });
+                for row in ordered {
+                    cached.restore_row(row, true, false);
+                }
+            } else {
+                for row in live {
+                    cached.working.push(row.clone());
+                }
+            }
+        } else {
+            for row in live {
+                cached.restore_row(row, serialized_order, serialized_order);
+            }
+        }
+        Ok(cached)
+    }
+
+    fn restore_row(&mut self, row: &UpdatableRow, resolve_ties: bool, serialized_order: bool) {
+        // The last MapState entry at a duplicate rank wins in Flink's sorted cache.
+        if resolve_ties {
+            if let Some(previous) = self.working.last_mut() {
+                if previous.inner_rank == row.inner_rank && previous.sort.row() == row.sort.row() {
+                    // RocksDB compares the serialized row-key length before the payload bytes.
+                    let replaces_previous = !serialized_order
+                        || previous
                             .row_key
                             .0
                             .len()
                             .cmp(&row.row_key.0.len())
                             .then(previous.row_key.0.cmp(&row.row_key.0))
-                            .is_lt()
-                        {
-                            cached
-                                .shadowed
-                                .push(std::mem::replace(previous, row.clone()));
-                        } else {
-                            cached.shadowed.push(row.clone());
-                        }
-                        continue;
+                            .is_lt();
+                    if replaces_previous {
+                        self.shadowed.push(std::mem::replace(previous, row.clone()));
+                    } else {
+                        self.shadowed.push(row.clone());
                     }
+                    return;
                 }
             }
-            cached.working.push(row.clone());
         }
-        cached
+        self.working.push(row.clone());
+    }
+
+    fn save_heap_order(
+        &mut self,
+        heap_order: Option<&HeapOrder>,
+        token: i64,
+        stamp: i64,
+        publish_rows: bool,
+        retire: bool,
+    ) -> Result<(), DataFusionError> {
+        if let Some(order) = heap_order {
+            let dirty = self
+                .working
+                .iter()
+                .chain(&self.shadowed)
+                .filter(|row| publish_rows && row.dirty)
+                .map(|row| &row.row_key);
+            order.save(token, &self.key, &self.key_edits, dirty, stamp, retire)?;
+            self.key_edits.clear();
+        }
+        Ok(())
+    }
+
+    fn edit_bytes(&self) -> usize {
+        self.key_edits.iter().map(KeyEdit::bytes).sum()
     }
 
     fn bytes(&self) -> usize {
         self.key.len()
             + GROUP_ENTRY_OVERHEAD
+            + self.edit_bytes()
             + self
                 .working
                 .iter()

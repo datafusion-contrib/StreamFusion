@@ -21,15 +21,21 @@ public final class RankPartitionCache {
 
   private final Partitions partitions;
   private final int keyArity;
+  private final RankRowKeyOrder rowKeyOrder;
   private final List<Long> removed = new ArrayList<>();
   private long nextToken = 1;
 
-  RankPartitionCache(int keyArity, long cacheSize, long ttlMillis) {
+  RankPartitionCache(int keyArity, long cacheSize, long ttlMillis, RankRowKeyOrder rowKeyOrder) {
     this.keyArity = keyArity;
+    this.rowKeyOrder = rowKeyOrder;
     int maxPartitions = Math.max(1, (int) (cacheSize / 100));
     BiConsumer<Long, Boolean> onRemoval =
         (token, sizeEviction) -> removed.add(sizeEviction ? token : -token);
     partitions = FlinkRankCache.create(maxPartitions, ttlMillis, onRemoval);
+  }
+
+  RankRowKeyOrder rowKeyOrder() {
+    return rowKeyOrder;
   }
 
   // Each record contributes the active token, eviction count and signed evicted tokens.

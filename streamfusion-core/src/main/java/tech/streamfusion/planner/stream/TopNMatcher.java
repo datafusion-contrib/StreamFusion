@@ -43,7 +43,7 @@ final class TopNMatcher {
   private TopNMatcher() {}
 
   static boolean matches(StreamPhysicalRank rank, PlanContext context) {
-    return unsupportedReason(rank, context.usesNativeRocksRankState(rank)) == null;
+    return unsupportedReason(rank, context.usesVerifiedRankMapState(rank)) == null;
   }
 
   /** The specific reason this rank is not accelerable, or null if it is. */
@@ -51,7 +51,7 @@ final class TopNMatcher {
     return unsupportedReason(rank, false);
   }
 
-  private static String unsupportedReason(StreamPhysicalRank rank, boolean nativeRocks) {
+  private static String unsupportedReason(StreamPhysicalRank rank, boolean verifiedMapState) {
     if (rank.rankType() != RankType.ROW_NUMBER) {
       return "Top-N: only ROW_NUMBER ranks (RANK/DENSE_RANK fall back)";
     }
@@ -75,8 +75,8 @@ final class TopNMatcher {
         if (rank.rankStrategy() instanceof RankProcessStrategy.UpdateFastStrategy
             && ShortcutUtils.unwrapTableConfig(rank).getIdleStateRetention().toMillis() > 0
             && !orderIdentifiesUpdatableRows(rank)
-            && !(nativeRocks && fixedWidthRankKeys(rank))) {
-          return "Top-N: changing update-fast bounds with TTL require a unique sort key or verified RocksDB state";
+            && !(verifiedMapState && canTrackTiedRows(rank))) {
+          return "Top-N: changing update-fast bounds with TTL require a unique sort key or verified rank state";
         }
         if (needsMiniBatchOrder(rank.getInput())
             && !preservesMiniBatchChangelog(rank.getInput())) {
@@ -118,7 +118,8 @@ final class TopNMatcher {
     return null;
   }
 
-  private static boolean fixedWidthRankKeys(StreamPhysicalRank rank) {
+  private static boolean canTrackTiedRows(StreamPhysicalRank rank) {
+    if (rank.partitionKey().isEmpty()) return false;
     var fields = rank.getInput().getRowType().getFieldList();
     int[] primaryKey =
         ((RankProcessStrategy.UpdateFastStrategy) rank.rankStrategy()).getPrimaryKeys();
@@ -354,7 +355,9 @@ final class TopNMatcher {
           false,
           ((RankProcessStrategy.UpdateFastStrategy) rank.rankStrategy()).getPrimaryKeys(),
           ChangelogPlanUtils.generateUpdateBefore(rank),
-          changingBound);
+          changingBound)
+          .withTiedRowKeyOrder(changingBound && !orderIdentifiesUpdatableRows(rank)
+              && ShortcutUtils.unwrapTableConfig(rank).getIdleStateRetention().toMillis() > 0);
     }
     int[] partitionColumns = TopNMatcher.partitionColumns(rank);
     // A changelog input or an OFFSET routes to the retracting ranker (full buffer + rank window);

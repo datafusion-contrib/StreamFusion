@@ -17,6 +17,7 @@ Values are seconds, shown as median and observed minimum–maximum.
 | Workload | Stock Flink | Current native | Previous native-enabled | Previous stock |
 | --- | ---: | ---: | ---: | ---: |
 | Changing update-fast bound with TTL, unique sort order | 0.811 (0.787–0.825) | 0.222 (0.214–0.224) | 0.798 (0.791–0.815) | 0.802 (0.796–0.820) |
+| Changing update-fast bound with TTL, tied heap keys | 3.861 (3.678–4.338) | 3.698 (3.498–4.294) | 3.900 (3.789–4.066) | 3.841 (3.683–4.443) |
 | Dynamic Unicode `PRINTF` | 0.200 (0.200–0.205) | 0.119 (0.116–0.125) | 0.205 (0.197–0.208) | 0.203 (0.198–0.208) |
 | Unicode `PRINTF('%6.1s', value)` | 0.218 (0.215–0.228) | 0.197 (0.192–0.202) | 0.262 (0.259–0.269) | 0.218 (0.214–0.224) |
 | `CAST(FLOOR(n) AS STRING)`, DECIMAL(38,9) | 0.124 (0.123–0.134) | 0.111 (0.106–0.117) | 0.147 (0.144–0.150) | 0.127 (0.124–0.147) |
@@ -39,9 +40,21 @@ job, including released generated residual evaluation.
 
 For tied integral update-fast keys on native RocksDB, the 300,000-row job with
 positive TTL took 1.133 s (1.123–1.142) native and 6.783 s (6.603–8.300) on
-stock. Enable `-Dvariabletopn.tiedRocks=true` in addition to the changing-bound
-and TTL options below. Controlled recovery tests exercise expiry and restoration
-independently of this throughput comparison.
+stock. The preceding whole-query fallback took 7.046 s (6.321–9.346), with
+independent stock at 6.164 s (5.872–7.433). Enable `-Dvariabletopn.tiedRocks=true`
+in addition to the changing-bound and TTL options below. Controlled recovery tests
+exercise expiry and restoration independently of throughput.
+
+For the equivalent heap workload use `-Dvariabletopn.tiedSort=true`. The initial
+implementation issued separate JVM calls for edit, publish and eviction of row-key
+metadata. It measured 4.287 s (4.003–5.240) against 3.828 s (3.778–3.949) on stock.
+The combined call measured 3.691 s (3.564–4.251), against 3.861 s (3.815–3.903)
+on stock. The final route also matches Flink's heap partition hash during incremental
+TTL cleanup. Its timing range overlaps stock and the preceding fallback.
+
+Select `-Dscalar.functions=INTEGRAL_TRUNCATE_COMPOSED` for the composed integer
+workload. The previous native-enabled planner evaluates the full expression using
+released Flink generation within native Calc.
 
 Select `-Dscalar.functions=PRINTF_TEXT_PREFIX` with `-Dscalar.unicode=true` for the
 literal single-argument precision comparison. Its data includes precision cuts in

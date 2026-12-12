@@ -161,25 +161,28 @@ This changing-bound path honors the plan's UPDATE_BEFORE setting and emits per-r
 transitions even with mini-batching enabled. This matters because
 naive net diffs would introduce deletions that Flink does not emit when an expired bound shrinks.
 Memory checkpoints, RocksDB checkpoints, canonical savepoints and rescaling preserve both the
-bound and its independent timestamp. Mismatch counts return through the existing batch JNI call;
-there is no JNI call per row. Partition-invariant bounds keep their existing net-diff optimization
+bound and its independent timestamp. Mismatch counts return with each batch. Partition-invariant bounds keep their existing net-diff optimization
 and row-only checkpoint layout. A nullable SMALLINT, INT, or BIGINT bound can follow a
 hash or singleton shuffle. Flink's primitive getter reads zero from the serialized NULL
 slot. The native ranker uses the same proposal and preserves the NULL in the row payload.
 Other nullable input representations use Flink's own row access.
 
 With positive TTL, changing update-fast bounds can use a unique sort order on either backend.
-The configured native RocksDB backend also admits tied integral row and sort keys. The ranker
-keeps working rows separate from durable rows. A batched
-call to the released Flink cache policy supplies partition hits, expirations and size evictions.
-The native ranker writes only dirty rows at checkpoints or size evictions and removes retired
-row keys immediately. Expiration of a cache entry discards its dirty copies. A subsequent read can
-still load live durable rows, even when the bound has expired. The cache uses the worker's
-monotonic clock. The durable row ages and the first-bound age use the operator's processing clock
-and survive checkpoint restore. Savepoints can move between backends for the unique-order
-path. For tied integral keys on RocksDB, the last serialized map key wins when two saved
-entries have the same inner rank. Both entries remain available for unique-row-key lookup.
-The remaining work is tracked in
+Partitioned ranks with tied integral row and sort keys also use the verified heap and
+native RocksDB backends. The ranker keeps working rows separate from durable rows. A
+batched call to the released Flink cache policy supplies partition hits, expirations and
+size evictions. The native ranker writes dirty rows at checkpoints or size evictions
+and removes retired row keys from durable state. Expiration of a cache entry discards
+its dirty copies. A later read can load live durable rows after the bound has expired.
+
+The cache uses the worker's monotonic clock. Durable row ages and the independent
+first-bound age use the operator's processing clock and survive checkpoint restore.
+When tied rows have the same saved inner rank, the last key in the released backend's
+map-state order becomes visible. Both entries remain available for unique-row-key lookup.
+Heap uses a keyed map of row keys with Flink's partition hash and TTL cleanup order.
+RocksDB derives the order from serialized keys. Canonical savepoints cross both backends,
+including when rescaling out and back. Other tied keys and unverified backends, nullable
+row representations or mini-batch producers remain tracked in
 [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
 
 The SQL execution check uses a one-hour positive TTL so independent host/native-enabled jobs do

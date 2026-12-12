@@ -249,9 +249,19 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   private long rankCacheSize = org.apache.flink.table.api.config.ExecutionConfigOptions
       .TABLE_EXEC_RANK_TOPN_CACHE_SIZE.defaultValue();
+  private boolean tiedRowKeyOrder;
+
+  public void setTiedRowKeyOrder(boolean enabled) {
+    tiedRowKeyOrder = enabled;
+  }
 
   public void setRankCacheSize(long size) {
     rankCacheSize = size;
+  }
+
+  private RowType keyType(int[] columns) {
+    return RowType.of(java.util.Arrays.stream(columns).mapToObj(rowType::getTypeAt)
+        .toArray(org.apache.flink.table.types.logical.LogicalType[]::new));
   }
 
   private boolean usesStockTtlCache() {
@@ -498,8 +508,24 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
     if (nonTimeRowNumber) Native.enableNonTimeRowNumber(handle, directRocksDBState());
     if (firstBound) Native.enableTopNFirstBound(handle, directRocksDBState(), generateUpdateBefore);
     if (usesStockTtlCache()) {
+      if (tiedRowKeyOrder && directRocksDBState()) {
+        var backend = (tech.streamfusion.state.RocksDBNativeKeyedStateBackend<?>)
+            getKeyedStateBackend();
+        try {
+          backend.discardRestoredCanonicalState(
+              RankRowKeyOrder.NamespaceSerializer.INSTANCE,
+              RankRowKeyOrder.descriptor(keyType(rowKeyColumns), stateTtlMillis));
+        } catch (Exception e) {
+          throw new IllegalStateException("Cannot import Top-N heap row-key state into RocksDB", e);
+        }
+      }
+      RankRowKeyOrder rowKeyOrder = tiedRowKeyOrder && !directRocksDBState()
+          ? new RankRowKeyOrder(this.<Integer>getKeyedStateBackend(), partitionColumns.length,
+              keyType(rowKeyColumns), stateTtlMillis,
+              () -> getProcessingTimeService().getCurrentProcessingTime())
+          : null;
       Native.enableTopNTtlCache(handle, directRocksDBState(),
-          new RankPartitionCache(partitionColumns.length, rankCacheSize, stateTtlMillis));
+          new RankPartitionCache(partitionColumns.length, rankCacheSize, stateTtlMillis, rowKeyOrder));
     }
   }
 

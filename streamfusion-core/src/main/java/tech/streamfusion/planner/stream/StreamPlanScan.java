@@ -101,21 +101,23 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
         == org.apache.flink.streaming.api.CheckpointingMode.EXACTLY_ONCE;
   }
 
-  boolean usesNativeRocksRankState(RelNode rank) {
+  boolean usesVerifiedRankMapState(RelNode rank) {
     if (executionEnvironment == null) return false;
     var explicit = tech.streamfusion.state.CanonicalStateBackend.unwrap(
         tech.streamfusion.compat.FlinkStateBackendCompat.explicitStateBackend(executionEnvironment));
     if (explicit != null) {
-      return explicit instanceof tech.streamfusion.state.RocksDBNativeStateBackend
-          && ((tech.streamfusion.state.RocksDBNativeStateBackend) explicit).usesSerializedMapKeyOrder();
+      return explicit.getClass() == org.apache.flink.runtime.state.hashmap.HashMapStateBackend.class
+          || explicit instanceof tech.streamfusion.state.RocksDBNativeStateBackend
+              && ((tech.streamfusion.state.RocksDBNativeStateBackend) explicit).usesSerializedMapKeyOrder();
     }
     var option = org.apache.flink.configuration.StateBackendOptions.STATE_BACKEND;
     String nativeFactory = tech.streamfusion.state.RocksDBNativeStateBackendFactory.class.getName();
     var environment = executionEnvironment.getConfiguration().getOptional(option);
     var table = ShortcutUtils.unwrapTableConfig(rank).getOptional(option);
-    return (environment.isPresent() || table.isPresent())
-        && environment.map(nativeFactory::equals).orElse(true)
-        && table.map(nativeFactory::equals).orElse(true);
+    String backend = table.orElseGet(() -> environment.orElse("hashmap"));
+    // The environment and table may both specify the backend. Require consensus when both do.
+    return environment.map(backend::equals).orElse(true)
+        && ("hashmap".equals(backend) || nativeFactory.equals(backend));
   }
 
   private static final NativePlannerExtensions EXTENSIONS =

@@ -23,6 +23,7 @@ class VariableTopNBenchmark {
       Boolean.getBoolean("variabletopn.computedPartition");
   private static final boolean CHANGING_BOUND = Boolean.getBoolean("variabletopn.changingBound");
   private static final boolean TIED_ROCKS = Boolean.getBoolean("variabletopn.tiedRocks");
+  private static final boolean TIED_SORT = TIED_ROCKS || Boolean.getBoolean("variabletopn.tiedSort");
   private static final long TTL_MILLIS = Long.getLong("variabletopn.ttlMillis", 0L);
   private static final int SOURCE_KEYS = COMPUTED_PARTITION ? 8192 : 4096;
   private static final String PARTITION = COMPUTED_PARTITION ? "MOD(k, 4096)" : "k";
@@ -35,7 +36,7 @@ class VariableTopNBenchmark {
               + " AS rank_end,"
               + " ROW_NUMBER() OVER (PARTITION BY "
               + PARTITION
-              + " ORDER BY n DESC" + (TIED_ROCKS ? "" : ", v ASC") + ") AS rn"
+              + " ORDER BY n DESC" + (TIED_SORT ? "" : ", v ASC") + ") AS rn"
               + " FROM (SELECT k, v, COUNT(*) AS n FROM src GROUP BY k, v)) WHERE rn <= rank_end"
           : "INSERT INTO sink SELECT k, v, rn FROM (SELECT k, v, "
               + BOUND

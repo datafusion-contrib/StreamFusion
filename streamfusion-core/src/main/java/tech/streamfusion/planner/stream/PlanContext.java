@@ -95,8 +95,8 @@ final class PlanContext implements tech.streamfusion.planner.common.StreamPlanni
     return scan.usesExactlyOnceCheckpoints();
   }
 
-  boolean usesNativeRocksRankState(RelNode rank) {
-    return scan.usesNativeRocksRankState(rank);
+  boolean usesVerifiedRankMapState(RelNode rank) {
+    return scan.usesVerifiedRankMapState(rank);
   }
 
   /** Counts one host node replaced by a native one. */

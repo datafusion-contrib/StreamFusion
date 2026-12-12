@@ -101,22 +101,28 @@ class FlinkUpdateFastVariableTopNSqlHarnessTest {
   }
 
   @Test
-  void changingBoundsWithTtlAndTiedSortKeysUseTheHostRestoreContract() throws Exception {
+  void changingBoundsWithTtlAndUnverifiedRowKeysStayOnFlink() throws Exception {
+    String sql = query("MOD(n, 3) + 1", true, true)
+        .replace("SUM(id)", "SUM(CAST(id AS BIGINT))")
+        .replace("FROM src GROUP BY k, id",
+            "FROM (SELECT k, CAST(id AS STRING) AS id, v FROM src) GROUP BY k, id");
     NativeParity.assertFallbackReasonContains(() -> {
       var table = environment(false);
       table.getConfig().setIdleStateRetention(java.time.Duration.ofHours(1));
       return table;
-    }, query("MOD(n, 3) + 1", true, true),
-        "changing update-fast bounds with TTL require a unique sort key");
+    }, sql, "changing update-fast bounds with TTL require a unique sort key");
   }
 
-  @Test
-  void changingBoundsWithTiedIntegralKeysUseNativeRocksRankState() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void changingBoundsWithTiedIntegralKeysUseVerifiedRankState(boolean rocks) throws Exception {
     try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
       Supplier<TableEnvironment> source = () -> {
         var config = new org.apache.flink.configuration.Configuration();
-        config.setString("state.backend.type",
-            tech.streamfusion.state.RocksDBNativeStateBackendFactory.class.getName());
+        if (rocks) {
+          config.setString("state.backend.type",
+              tech.streamfusion.state.RocksDBNativeStateBackendFactory.class.getName());
+        }
         var env = metrics.environment(config, 1, 128L << 20);
         var table = environment(env, false);
         table.getConfig().setIdleStateRetention(java.time.Duration.ofHours(1));

@@ -3557,9 +3557,18 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         self
     }
 
-    fn enable_stock_ttl_cache(&mut self, policy: jni::objects::GlobalRef, serialized_order: bool) {
+    fn enable_stock_ttl_cache(
+        &mut self,
+        policy: jni::objects::GlobalRef,
+        serialized_order: bool,
+        heap_order: Option<jni::objects::GlobalRef>,
+    ) {
         assert!(self.first_bound && self.ttl_ms > 0);
-        self.ttl_cache = Some(update_cache::UpdateCache::new(policy, serialized_order));
+        self.ttl_cache = Some(update_cache::UpdateCache::new(
+            policy,
+            serialized_order,
+            heap_order,
+        ));
     }
 
     fn flush_stock_ttl_cache(&mut self, now_ms: i64) -> Result<(), DataFusionError> {
@@ -3660,6 +3669,11 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         let mut removal_delta = 0isize;
         let groups = &mut self.groups;
         let cache_mode = self.ttl_cache.is_some();
+        let heap_tracking = self
+            .ttl_cache
+            .as_ref()
+            .is_some_and(update_cache::UpdateCache::tracks_heap_order);
+        let mut touched_heap_keys = HashSet::default();
         let mut actions = match self.ttl_cache.as_ref() {
             Some(cache) => {
                 let actions = cache.plan(&mut parts, batch.num_rows())?;
@@ -3698,7 +3712,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                         &mut delta,
                         &mut cache_delta,
                         track,
-                    );
+                    )?;
                 }
                 Some(token)
             } else {
@@ -3725,17 +3739,19 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 delta -= prune_expired_updatable_rows(durable, ttl, track);
                 pruned.insert(ByteKey::from(part));
             }
-            let (buffer, mut durable, row_delta, mut shadowed) =
+            let (buffer, mut durable, row_delta, mut shadowed, mut key_edits) =
                 if let (Some(cache), Some(token)) = (self.ttl_cache.as_mut(), cache_token) {
-                    let cached = cache.working(token, part, durable, ttl, &mut cache_delta, track);
+                    let cached =
+                        cache.working(token, part, durable, ttl, &mut cache_delta, track)?;
                     (
                         &mut cached.working,
                         Some(durable),
                         &mut cache_delta,
                         Some(&mut cached.shadowed),
+                        heap_tracking.then_some(&mut cached.key_edits),
                     )
                 } else {
-                    (durable, None, &mut delta, None)
+                    (durable, None, &mut delta, None, None)
                 };
             // Retain the skipped prefix so a later update can move one of its keys into view.
             let old_top: Vec<Arc<OwnedRow>> = buffer[offset.min(buffer.len())..]
@@ -3921,11 +3937,37 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                         if cache_mode {
                             buffer[pos].inner_rank = update_cache::inner_rank(buffer, pos);
                         }
+                        if let Some(key_edits) = key_edits.as_mut() {
+                            let edit = update_cache::KeyEdit {
+                                key: buffer[pos].row_key.clone(),
+                                insert: true,
+                            };
+                            if track {
+                                *row_delta += edit.bytes() as isize;
+                            }
+                            key_edits.push(edit);
+                            if key_edits.len() == update_cache::MAX_PENDING_KEY_EDITS {
+                                touched_heap_keys.insert(cache_token.expect("heap rank cache token"));
+                            }
+                        }
                         if positional_updates {
                             trim_overflow = true;
                         } else {
                             if buffer.len() > limit {
                                 let evicted = buffer.pop().expect("buffer over limit is non-empty");
+                                if let Some(key_edits) = key_edits.as_mut() {
+                                    let edit = update_cache::KeyEdit {
+                                        key: evicted.row_key.clone(),
+                                        insert: false,
+                                    };
+                                    if track {
+                                        *row_delta += edit.bytes() as isize;
+                                    }
+                                    key_edits.push(edit);
+                                    if key_edits.len() == update_cache::MAX_PENDING_KEY_EDITS {
+                                        touched_heap_keys.insert(cache_token.expect("heap rank cache token"));
+                                    }
+                                }
                                 if cache_mode {
                                     update_cache::remove_durable(
                                         &mut durable,
@@ -3963,6 +4005,19 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                     buffer.partition_point(|entry| entry.sort.row() <= boundary)
                 };
                 for evicted in buffer.drain(keep..) {
+                    if let Some(key_edits) = key_edits.as_mut() {
+                        let edit = update_cache::KeyEdit {
+                            key: evicted.row_key.clone(),
+                            insert: false,
+                        };
+                        if track {
+                            *row_delta += edit.bytes() as isize;
+                        }
+                        key_edits.push(edit);
+                        if key_edits.len() == update_cache::MAX_PENDING_KEY_EDITS {
+                            touched_heap_keys.insert(cache_token.expect("heap rank cache token"));
+                        }
+                    }
                     if cache_mode {
                         update_cache::remove_durable(
                             &mut durable,
@@ -4051,6 +4106,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             }
         }
         let cache_bytes = if let Some(cache) = self.ttl_cache.as_mut() {
+            cache.limit_pending_edits(touched_heap_keys, stamp, &mut cache_delta, track)?;
             cache.bytes = cache.bytes.saturating_add_signed(cache_delta);
             cache.bytes
         } else {
@@ -5758,6 +5814,20 @@ pub extern "system" fn Java_tech_streamfusion_Native_enableTopNTtlCache<'local>(
     cache: jni::objects::JObject<'local>,
 ) {
     crate::bridge::jni_guard(env, move |env| {
+        let order = env
+            .call_method(
+                &cache,
+                "rowKeyOrder",
+                "()Ltech/streamfusion/operator/RankRowKeyOrder;",
+                &[],
+            )
+            .expect("read Flink heap row-key state")
+            .l()
+            .expect("heap row-key state");
+        let heap_order = (!order.is_null()).then(|| {
+            env.new_global_ref(order)
+                .expect("retain Flink heap row-key state")
+        });
         let cache = env
             .new_global_ref(cache)
             .expect("retain Flink partition cache");
@@ -5766,12 +5836,12 @@ pub extern "system" fn Java_tech_streamfusion_Native_enableTopNTtlCache<'local>(
             if let RocksTopNHandle::UpdateFast(ranker) =
                 unsafe { &mut *(handle as *mut RocksTopNHandle) }
             {
-                ranker.enable_stock_ttl_cache(cache, true);
+                ranker.enable_stock_ttl_cache(cache, true, None);
                 return;
             }
         } else if let TopNHandle::UpdateFast(ranker) = unsafe { &mut *(handle as *mut TopNHandle) }
         {
-            ranker.enable_stock_ttl_cache(cache, false);
+            ranker.enable_stock_ttl_cache(cache, false, heap_order);
             return;
         }
         panic!("Flink partition TTL cache requires an update-fast Top-N");
