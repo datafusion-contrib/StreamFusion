@@ -17,6 +17,15 @@ from dev.tools.ci import maven_cache as cache
 
 
 class MavenCacheTest(unittest.TestCase):
+    def test_both_jdk_caches_include_maxcompute_upstream_dependencies(self):
+        for jdk in ("11", "17"):
+            with self.subTest(jdk=jdk):
+                recipes = [recipe for recipe in cache.recipes(jdk)
+                           if "streamfusion-maxcompute" in recipe]
+                self.assertEqual(1, len(recipes))
+                self.assertIn("flink-1.18,maxcompute,maxcompute-upstream", recipes[0])
+                self.assertIn("--also-make", recipes[0])
+
     def test_plugin_help_prepares_only_the_plugin_realm_without_a_project_graph(self):
         recipe = ["--pom", "fixture.xml", "--plugin-help",
                   "org.apache.maven.plugins:maven-checkstyle-plugin"]

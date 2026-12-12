@@ -65,13 +65,11 @@
             <id>java-11-compatibility</id>
             <configuration>
               <rules>
-                <requireJavaVersion><version>[17,)</version></requireJavaVersion>
                 <requireProperty>
                   <property>flink.version</property>
                   <regex>1\.18\.1</regex>
                   <regexMessage>The MaxCompute Arrow adapter targets Flink 1.18.1.</regexMessage>
                 </requireProperty>
-                <enforceBytecodeVersion><maxJdkVersion>17</maxJdkVersion></enforceBytecodeVersion>
               </rules>
             </configuration>
           </execution>

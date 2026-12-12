@@ -117,6 +117,9 @@ See [the timestamp contract](https://github.com/datafusion-contrib/StreamFusion/
 ## Global switches
 
 - **`-Dstreamfusion.native.enabled=false`** — master switch; run entirely on Flink.
+  In BATCH and STREAMING sessions, the planner reads the current table configuration on
+  each query. Changing `streamfusion.native.enabled` after creating the table environment
+  enables or disables substitution for subsequent queries; it does not change running jobs.
 - **`-Dstreamfusion.operator.<name>.enabled=false`** — keep one specific operator on the host. See
   [Configuration](../configuration.md) for the full flag surface.
 - **Insert-only guard** — every operator except the changelog-aware ones (`GROUP BY`, regular join,

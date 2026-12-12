@@ -35,6 +35,17 @@ an invalid Arrow Utf8 array or replacing bytes. Actual SQL BINARY columns remain
 Parquet BYTE_ARRAY. Bucket-unaware and fixed-bucket append routing retain the raw partition
 and bucket-key encoding and the existing writer-parallelism rules.
 
+Internal Java string-cache companion columns remain available through Calc and bucket routing,
+but are excluded at the file boundary. The file schema and exported Arrow vectors select the
+same logical fields, preserving positional table bindings, NULLs and original payload bytes.
+Only the explicit `streamfusion.java_string_cache=v1` marker identifies these execution columns;
+a SQL column with a cache-like name is still written. File views retain buffer references rather
+than copying payloads, and release those references independently of the routed input batch.
+This also covers mixtures of native byte expressions and exact JVM functions such as DATE_FORMAT.
+The file-boundary fixture composes companion-vector roots through Arrow's public API, then closes
+the routed input before reading the retained file view and checks that all allocator references
+are released.
+
 The terminal byte-string capability is explicit; it does not remove the ingress guard for
 other consumers. ORC, primary-key sinks, represented/nested strings and append sinks with
 in-job compaction (`write-only=false`) retain their existing fallback for unverified byte
@@ -728,6 +739,12 @@ Supported:
   the resolved catalog table retains its original options. They affect both admission and the
   writer destination: a `branch` hint must leave the main branch unchanged. Table-scoped job
   configuration overrides the hinted options, matching Paimon's factory precedence.
+  When the installed runtime also declares `TABLE_DYNAMIC_OPTION_PREFIX_ANT`, native sinks
+  accept its `table.dynamic.option.<catalog>.<db>.<table>.<option>` prefix with the same wildcard
+  and global-option rules. Resolution covers all option names before the existing native
+  admission checks. Released Paimon runtimes without that capability retain their own prefix
+  policy. Differential tests compare complete option maps with the installed stock factory;
+  conflicting selectors retain that factory's resolution order.
 - `sink.writer-refresh-detectors`: the writer re-reads the refreshed option groups (external data
   paths) after each checkpoint's commit preparation, exactly when the stock operator does.
 - Any insert-only query shape: columns bind to the table by position as in Flink's own sink, so

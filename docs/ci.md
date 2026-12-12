@@ -75,7 +75,19 @@ its isolated repository, and primes the test-specific Surefire/resources plugin 
 by the connector suites. This closes the observed cold format POM/plugin misses at fan-out.
 Only dependency resolution retries: ordinary attempts do not force updates, retries refresh
 cached failed lookups, HTTP retries are bounded and outer delays include jitter. Test lifecycles
-are not retried. The lake matrix uses `fail-fast: false`, so one transport failure cannot cancel
+are not retried. Failed dependency setup can retry through Maven Central's alternate HTTPS
+endpoint while retaining repository IDs, cache metadata and custom repository routes. A
+retry settings file preserves the unprefixed Maven `settings` root and its default XML namespace;
+a synthetic element prefix makes Maven ignore the alternate mirror despite well-formed XML.
+Normalization is confined to that output file, preserving process-wide XML namespace registrations
+and subsequent POM serialization. A
+checksum-pinned Maven Wrapper retains its distribution version and SHA-256 when using that
+endpoint through `MVNW_REPOURL`; explicit custom wrapper repositories remain in force.
+If a checksum-pinned shell wrapper cannot bootstrap from Central, dependency retries
+can prewarm its original version and URL-derived cache from the Apache release archive.
+The archive must match the wrapper's SHA-256 before extraction, and the wrapper source
+and properties remain unchanged. Custom wrapper repositories are not replaced.
+The lake matrix uses `fail-fast: false`, so one transport failure cannot cancel
 an unrelated module and force its complete rerun at the end of qualification. Cold producers may
 still encounter provider/shared-egress throttling; the cache prevents consumers amplifying it.
 
@@ -231,6 +243,13 @@ workflows; it does not suppress the lightweight `pull_request_target` reporter.
 
 The Paimon 1 workflow includes the shared append-routing StreamGraph regression, checking
 that routing inherits upstream parallelism while preserving configured writer counts.
+
+The append-routing recovery fixture gives each stock/native run its own observation identifier.
+Serialized callbacks from a canceled run cannot mark a later run failed or restored, and switching
+engines waits for job termination rather than only the cancellation acknowledgement. The fixture
+retains all partition cases, completed-checkpoint failure injection, the 40-second deadline, exact
+rows and native Parquet assertions. A delayed-callback regression verifies isolation without
+substituting a passing result for the actual recovery checks.
 
 Use `--include docs.yml` or `--include paimon1.yml` for applicable checks in the same
 qualification. The launcher requires a clean committed worktree and the exact pushed PR head;
