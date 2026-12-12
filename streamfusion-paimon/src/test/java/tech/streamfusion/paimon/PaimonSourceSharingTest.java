@@ -19,7 +19,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.NativePlannerTestEnvironment;
 
 class PaimonSourceSharingTest {
-  private static final String FALLBACK_ID_EXPRESSION = "CAST(TRY_CAST(id AS DOUBLE) AS BIGINT)";
+  private static final String NATIVE_ID_EXPRESSION = "CAST(TRY_CAST(id AS DOUBLE) AS BIGINT)";
+  private static final String FALLBACK_ID_EXPRESSION =
+      "id + CARDINALITY(CASE WHEN n IS NULL THEN ARRAY[id] ELSE ARRAY[id,n] END)";
+  private static final String COLLECTION_EXPRESSIONS = "streamfusion.experimental.collectionExpressions";
 
   @ParameterizedTest
   @ValueSource(strings = {"parquet", "orc"})
@@ -136,6 +139,16 @@ class PaimonSourceSharingTest {
     assertTrue(absPlan.contains("NativeShare(consumers=[3]"), absPlan);
     assertEquals(1, occurrences(absPlan, "NativePaimonSource("), absPlan);
 
+    var withCast = sql.createStatementSet();
+    withCast.addInsertSql("INSERT INTO out1 SELECT v FROM t");
+    withCast.addInsertSql("INSERT INTO out2 SELECT n FROM t");
+    withCast.addInsertSql("INSERT INTO out3 SELECT " + NATIVE_ID_EXPRESSION + " FROM t");
+    String castPlan = withCast.compilePlan().explain();
+    assertTrue(castPlan.contains("NativeShare(consumers=[3]"), castPlan);
+    assertEquals(1, occurrences(castPlan, "NativePaimonSource("), castPlan);
+    assertTrue(castPlan.contains("nativeFunctions=[TRY_CAST, CAST], jvmFunctions=[]"), castPlan);
+
+    sql.getConfig().set(COLLECTION_EXPRESSIONS, "false");
     var mixed = sql.createStatementSet();
     mixed.addInsertSql("INSERT INTO out1 SELECT v FROM t");
     mixed.addInsertSql("INSERT INTO out2 SELECT n FROM t");
@@ -145,8 +158,9 @@ class PaimonSourceSharingTest {
     assertTrue(mixedPlan.contains("TableSourceScan"), mixedPlan);
     assertTrue(
         tech.streamfusion.planner.NativePlanner.install(sql).fallbackReasons().stream()
-            .anyMatch(reason -> reason.contains("TRY_CAST")),
+            .anyMatch(reason -> reason.contains("CARDINALITY")),
         mixedPlan);
+    sql.getConfig().set(COLLECTION_EXPRESSIONS, "true");
 
     var identical = sql.createStatementSet();
     identical.addInsertSql("INSERT INTO out2 SELECT id FROM t");
@@ -197,6 +211,7 @@ class PaimonSourceSharingTest {
           nativePlanner
               ? NativePlannerTestEnvironment.create(env)
               : StreamTableEnvironment.create(env);
+      if (fallback) sql.getConfig().set(COLLECTION_EXPRESSIONS, "false");
       var warehouse = createTable(sql, format, primaryKey);
       for (String sink : List.of("left_sink", "right_sink", "third_sink")) {
         sql.executeSql(
@@ -236,7 +251,7 @@ class PaimonSourceSharingTest {
             assertTrue(plan.contains("TableSourceScan"), plan);
             assertTrue(
                 tech.streamfusion.planner.NativePlanner.install(sql).fallbackReasons().stream()
-                    .anyMatch(reason -> reason.contains("TRY_CAST")),
+                    .anyMatch(reason -> reason.contains("CARDINALITY")),
                 plan);
           }
         }
