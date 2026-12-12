@@ -38,12 +38,22 @@ class MixedExactLeastEncodingTest {
         {"d DECIMAL(4,2), n INT", "LEAST(d,n)"},
         {"d DECIMAL(18,2), n BIGINT", "LEAST(d,n)"},
         {"d DECIMAL(19,19), n INT", "LEAST(n,d)"},
-        {"d DECIMAL(38,38) NOT NULL, n INT", "LEAST(d,n)"},
-        {"d DECIMAL(18,2) NOT NULL, n INT", "LEAST(ABS(d),n)"},
         {"d DECIMAL(18,2) NOT NULL, n INT", "LEAST(d+d,n)"}}) {
       var encoded = encode(project(pair[0], pair[1]));
       assertEquals(17, encoded.kinds()[0], Arrays.toString(pair));
       assertFalse(encoded.jvmFunctionCalls().isEmpty());
+    }
+  }
+
+  @Test
+  void verifiedRescalingAndComputedOperandsUseNativeComparison() {
+    for (String[] pair : new String[][] {
+        {"d DECIMAL(38,38) NOT NULL, n INT", "LEAST(d,n)"},
+        {"d DECIMAL(18,2) NOT NULL, n INT", "LEAST(ABS(d),n)"}}) {
+      var encoded = encode(project(pair[0], pair[1]));
+      assertEquals(6, encoded.kinds()[0], Arrays.toString(pair));
+      assertEquals(110, encoded.payload()[0]);
+      assertEquals(List.of(), encoded.jvmFunctionCalls());
     }
   }
 

@@ -76,9 +76,9 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
       int kind = aggregateKinds[i];
       int type = valueTypes[i];
       int value = valueColumns[i];
-      if (filterColumns[i] >= 0 || distinctViewColumns[i] >= 0 || value >= 0 && input.get(value)) {
-        return null;
-      }
+      boolean filtered = i < filterColumns.length && filterColumns[i] >= 0;
+      boolean distinct = i < distinctViewColumns.length && distinctViewColumns[i] >= 0;
+      if (filtered || distinct || value >= 0 && input.get(value)) return null;
       if (kind != GroupAggregateKind.COUNT
           && !((kind == GroupAggregateKind.SUM || kind == GroupAggregateKind.SUM_ZERO)
               && (type == 0 || type == 2 || type == 4 || type == 5))) return null;
