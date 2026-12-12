@@ -417,6 +417,11 @@ final class NumericExpressionSemantics {
         return call.getOperands().size() >= 2
             && call.getOperands().stream()
                 .allMatch(operand -> nativeBooleanFormattingOperand(operand, additionalProducer));
+      case SEARCH:
+        return call.getOperands().size() == 2
+            && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
+            && nativeIntegralOperand(call.getOperands().get(0))
+            && call.getOperands().get(1) instanceof RexLiteral;
       case EQUALS:
       case NOT_EQUALS:
       case LESS_THAN:
@@ -453,20 +458,23 @@ final class NumericExpressionSemantics {
         && nativeIntegralOperand(call.getOperands().get(0));
   }
 
-  static int decimalIntegralText(RexCall cast) {
-    if (cast.getKind() != SqlKind.CAST
-        || cast.getType().getSqlTypeName() != SqlTypeName.VARCHAR
-        || cast.getType().getPrecision() != Integer.MAX_VALUE
-        || cast.getOperands().size() != 1
+  static int decimalIntegralConsumer(RexCall cast) {
+    if (cast.getKind() != SqlKind.CAST || cast.getOperands().size() != 1
         || !(cast.getOperands().get(0) instanceof RexCall)) return 0;
+    var target = cast.getType();
+    boolean integer = SqlTypeFamily.INTEGER.contains(target) && target.isNullable();
+    if (!integer
+        && (target.getSqlTypeName() != SqlTypeName.VARCHAR || target.getPrecision() != Integer.MAX_VALUE)) {
+      return 0;
+    }
     var rounding = (RexCall) cast.getOperands().get(0);
     if (rounding.getOperands().size() != 1
         || !nativeDecimalFormattingArithmetic(rounding.getOperands().get(0), true)) return 0;
     if (rounding.getOperator() == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.FLOOR) {
-      return ScalarOp.DECIMAL_FLOOR_TEXT;
+      return integer ? ScalarOp.DECIMAL_FLOOR_INTEGER : ScalarOp.DECIMAL_FLOOR_TEXT;
     }
     if (rounding.getOperator() == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.CEIL) {
-      return ScalarOp.DECIMAL_CEIL_TEXT;
+      return integer ? ScalarOp.DECIMAL_CEIL_INTEGER : ScalarOp.DECIMAL_CEIL_TEXT;
     }
     return 0;
   }

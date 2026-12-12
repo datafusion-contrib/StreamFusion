@@ -14,6 +14,9 @@ final class IntegerPrintfFormat {
   private static final Pattern TEXT_PREFIX =
       Pattern.compile("%(?:1\\$)?(-?)([1-9][0-9]{0,2})?\\.([0-9]{1,3})s");
 
+  private static final Pattern CHARACTER =
+      Pattern.compile("%(?:1\\$)?(-?)([1-9][0-9]{0,2})?c");
+
   static final class TextPrefix {
     final int width;
     final int precision;
@@ -36,6 +39,14 @@ final class IntegerPrintfFormat {
     int precision = Integer.parseInt(matcher.group(3));
     if (width > 256 || precision > 256 || left && width == 0) return null;
     return new TextPrefix(width, precision, left);
+  }
+
+  static Integer characterLayout(String pattern) {
+    var matcher = CHARACTER.matcher(pattern);
+    if (!matcher.matches()) return null;
+    boolean left = !matcher.group(1).isEmpty();
+    int width = matcher.group(2) == null ? 0 : Integer.parseInt(matcher.group(2));
+    return width > 256 || left && width == 0 ? null : width | (left ? 1 << 18 : 0);
   }
 
   static boolean supports(String format, int arguments) {

@@ -164,6 +164,7 @@ class ScalarFunctionBenchmark {
               "BIGINT"),
           new Query("EXACT_SIGN_DECIMAL", "tt_decimal", "SIGN(n)", "DECIMAL(38,9)"),
           new Query("DECIMAL_FLOOR_STRING", "tt_decimal", "CAST(FLOOR(n) AS STRING)", "STRING"),
+          new Query("DECIMAL_FLOOR_BIGINT", "tt_decimal", "CAST(FLOOR(n) AS BIGINT)", "BIGINT"),
           new Query(
               "DECIMAL_ROUND_RUNTIME_STRING",
               "tt_decimal_scale",
@@ -198,6 +199,10 @@ class ScalarFunctionBenchmark {
               "PRINTF(CASE WHEN n < CAST(0 AS BIGINT) THEN '中%1$(020d' ELSE '文%1$#020X' END,n)",
               "STRING"),
           new Query("PRINTF_TEXT_PREFIX", "tt_pad", "PRINTF('%6.1s',s)", "STRING"),
+          new Query("PRINTF_TEXT_PREFIX_DYNAMIC", "tt_pad",
+              "PRINTF(CASE WHEN n >= 3 THEN '%6.1s' ELSE '%5.2s' END,s)", "STRING"),
+          new Query("PRINTF_CHARACTER_LENGTH", "integer",
+              "CHAR_LENGTH(PRINTF('%c', MOD(n,1114112)))", "INT"),
           new Query("LPAD_GROUPED_SUM", "tt_pad", "SUM(CAST(n AS BIGINT))", "BIGINT",
               "LPAD(s, n, p)"),
           new Query("BTRIM_DYNAMIC", "text", "BTRIM(s, LEFT(s, 1))", "STRING"),

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, Decimal128Array, StringArray};
+use arrow::array::{Array, ArrayRef, Decimal128Array, Int64Array, StringArray};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::DataType;
 use datafusion::common::{exec_err, Result, ScalarValue};
@@ -9,15 +9,23 @@ use datafusion::logical_expr::{
 };
 
 pub(crate) fn function() -> ScalarUDF {
-    formatter(DecimalRounding::None)
+    formatter(DecimalRounding::None, false)
 }
 
 pub(super) fn rounded(ceil: bool) -> ScalarUDF {
-    formatter(if ceil {
+    formatter(rounding_mode(ceil), false)
+}
+
+pub(super) fn rounded_integer(ceil: bool) -> ScalarUDF {
+    formatter(rounding_mode(ceil), true)
+}
+
+fn rounding_mode(ceil: bool) -> DecimalRounding {
+    if ceil {
         DecimalRounding::Ceil
     } else {
         DecimalRounding::Floor
-    })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,10 +35,11 @@ enum DecimalRounding {
     Ceil,
 }
 
-fn formatter(rounding: DecimalRounding) -> ScalarUDF {
+fn formatter(rounding: DecimalRounding, integer: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(DecimalString {
         signature: Signature::any(1, Volatility::Immutable),
         rounding,
+        integer,
     })
 }
 
@@ -38,14 +47,17 @@ fn formatter(rounding: DecimalRounding) -> ScalarUDF {
 struct DecimalString {
     signature: Signature,
     rounding: DecimalRounding,
+    integer: bool,
 }
 
 impl ScalarUDFImpl for DecimalString {
     fn name(&self) -> &str {
-        match self.rounding {
-            DecimalRounding::None => "flink_decimal_to_string",
-            DecimalRounding::Floor => "flink_decimal_floor_to_string",
-            DecimalRounding::Ceil => "flink_decimal_ceil_to_string",
+        match (self.rounding, self.integer) {
+            (DecimalRounding::None, _) => "flink_decimal_to_string",
+            (DecimalRounding::Floor, false) => "flink_decimal_floor_to_string",
+            (DecimalRounding::Ceil, false) => "flink_decimal_ceil_to_string",
+            (DecimalRounding::Floor, true) => "flink_decimal_floor_to_integer",
+            (DecimalRounding::Ceil, true) => "flink_decimal_ceil_to_integer",
         }
     }
 
@@ -55,21 +67,55 @@ impl ScalarUDFImpl for DecimalString {
 
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
-            [DataType::Decimal128(_, 0..=38)] => Ok(DataType::Utf8),
+            [DataType::Decimal128(_, 0..=38)] => Ok(if self.integer {
+                DataType::Int64
+            } else {
+                DataType::Utf8
+            }),
             _ => exec_err!("Decimal formatting expects a Flink DECIMAL"),
         }
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         match args.args.as_slice() {
-            [ColumnarValue::Array(input)] => {
-                Ok(ColumnarValue::Array(format(input, self.rounding)?))
-            }
+            [ColumnarValue::Array(input)] => Ok(ColumnarValue::Array(self.evaluate(input)?)),
             [ColumnarValue::Scalar(input)] => Ok(ColumnarValue::Scalar(
-                ScalarValue::try_from_array(&format(&input.to_array()?, self.rounding)?, 0)?,
+                ScalarValue::try_from_array(&self.evaluate(&input.to_array()?)?, 0)?,
             )),
             _ => exec_err!("Decimal formatting expects one argument"),
         }
+    }
+}
+
+impl DecimalString {
+    fn evaluate(&self, input: &ArrayRef) -> Result<ArrayRef> {
+        if !self.integer {
+            return format(input, self.rounding);
+        }
+        let input = input.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        let divisor = 10_i128.pow(input.scale() as u32);
+        // DecimalDataUtils.castToIntegral uses BigDecimal.longValue after rounding.
+        Ok(Arc::new(
+            input
+                .iter()
+                .map(|value| {
+                    value.map(|value| round_integral(value, divisor, self.rounding) as i64)
+                })
+                .collect::<Int64Array>(),
+        ))
+    }
+}
+
+fn round_integral(value: i128, divisor: i128, rounding: DecimalRounding) -> i128 {
+    if divisor == 1 {
+        return value;
+    }
+    let quotient = value / divisor;
+    let remainder = value % divisor;
+    match rounding {
+        DecimalRounding::Floor => quotient - i128::from(remainder < 0),
+        DecimalRounding::Ceil => quotient + i128::from(remainder > 0),
+        DecimalRounding::None => unreachable!("unrounded DECIMAL uses divisor one"),
     }
 }
 
@@ -96,17 +142,7 @@ fn format(input: &ArrayRef, rounding: DecimalRounding) -> Result<ArrayRef> {
             offsets.push(*offsets.last().unwrap());
             continue;
         };
-        let value = if divisor == 1 {
-            value
-        } else {
-            let quotient = value / divisor;
-            let remainder = value % divisor;
-            match rounding {
-                DecimalRounding::Floor => quotient - i128::from(remainder < 0),
-                DecimalRounding::Ceil => quotient + i128::from(remainder > 0),
-                DecimalRounding::None => unreachable!("unrounded DECIMAL uses divisor one"),
-            }
-        };
+        let value = round_integral(value, divisor, rounding);
         let coefficient = match u64::try_from(value.unsigned_abs()) {
             Ok(value) => digits.format(value),
             Err(_) => digits.format(value.unsigned_abs()),

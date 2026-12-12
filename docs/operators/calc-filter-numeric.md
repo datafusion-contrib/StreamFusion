@@ -1060,14 +1060,16 @@ its character-consumer fusion and rounding guards remain in force.
 An unbounded STRING cast of DECIMAL FLOOR, CEIL or CEILING uses the native decimal formatter
 for direct values, typed literals and verified total DECIMAL producers. The formatter rounds
 toward the requested infinity and writes the resulting integer text without materializing an
-intermediate DECIMAL column.
+intermediate DECIMAL column. A nullable TINYINT, SMALLINT, INT or BIGINT cast over the same
+verified producers also runs natively. It rounds in exact decimal arithmetic and keeps the
+target's low bits, matching Flink's narrowing for both cast modes.
 The [release comparison](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md)
 records the direct STRING workload against stock and the preceding generated route.
 
 Other DECIMAL FLOOR/CEIL/CEILING expressions run inside verified scalar consumers using one fused generated
 expression, so the intermediate decimal does not cross Arrow before its consumer executes.
-This covers STRING and integral casts, predicates, nested selections, and DECIMAL results whose
-precision is normalized by a non-identity cast, exact arithmetic or Flink's IF branch casts.
+These consumers include predicates, nested selections and DECIMAL results whose precision
+is normalized by a non-identity cast, exact arithmetic or Flink's IF branch casts.
 Precision 12/18/19/20/38, positive/negative/exact/NULL values, large precision-38 values,
 selected and unselected failures, empty filtered batches and native work over 5,003 rows
 are covered by the runtime regressions.
@@ -1113,8 +1115,7 @@ planner fallback; float/double ROUND uses exact generated evaluation by default,
 
 Runtime INT scales for ROUND and TRUNCATE run inside native Calc when a verified scalar
 consumer encloses the rounding. A standalone STRING cast on direct decimal and INT columns
-uses native batch rounding and per-row decimal formatting; a batch with non-NULL positions
-below -38 uses the existing Flink evaluator. A terminal cast to a different nullable DECIMAL
+uses native batch rounding and per-row decimal formatting. A terminal cast to a different nullable DECIMAL
 type also rounds in native code before normalizing the actual per-row result to the cast's
 precision and scale. Both precision checks and both rounding steps occur in their released
 order. A final nullable integral cast truncates the actual rounded value toward zero,

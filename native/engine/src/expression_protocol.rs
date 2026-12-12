@@ -413,6 +413,9 @@ pub(crate) mod scalar_op {
     pub(crate) const DECIMAL_FLOOR_TEXT: i64 = 261;
     pub(crate) const DECIMAL_CEIL_TEXT: i64 = 262;
     pub(crate) const PRINTF_TEXT_PREFIX: i64 = 263;
+    pub(crate) const PRINTF_CHARACTER: i64 = 264;
+    pub(crate) const DECIMAL_FLOOR_INTEGER: i64 = 265;
+    pub(crate) const DECIMAL_CEIL_INTEGER: i64 = 266;
 }
 
 #[allow(dead_code)]

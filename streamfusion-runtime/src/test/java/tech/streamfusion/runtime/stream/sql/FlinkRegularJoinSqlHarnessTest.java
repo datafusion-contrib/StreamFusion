@@ -122,6 +122,19 @@ class FlinkRegularJoinSqlHarnessTest {
   }
 
   @Test
+  void dynamicSqlJsonPredicateKeepsIndependentSelectorOutcomes() throws Exception {
+    String sql = "SELECT a.k,a.j,b.p,b.expected FROM json_docs a LEFT JOIN json_paths b"
+        + " ON a.k = b.k AND JSON_VALUE(a.j,b.p RETURNING INT"
+        + " DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected"
+        + " AND (JSON_EXISTS(a.j, 'lax $.items[*].x') OR b.p = '$.a.x')";
+    try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
+      NativeParity.assertChangelogParity(() -> jsonPredicateEnvironment(false, metrics), sql);
+      tech.streamfusion.RecoveryExecutionMetrics.assertConsumed(
+          metrics.nativeOperators(), "NativeColumnarUpdatingJoin");
+    }
+  }
+
+  @Test
   void dynamicSqlJsonPredicateBorrowsTheJoinedArrayColumn() throws Exception {
     String sql = "SELECT a.k,b.p,b.expected FROM json_arrays a JOIN json_paths b ON a.k = b.k "
         + "AND JSON_VALUE(JSON_STRING(a.items),b.p RETURNING INT "
@@ -212,10 +225,20 @@ class FlinkRegularJoinSqlHarnessTest {
         Row.of(1, "$.a.x", 7, 154L), Row.of(1, "$.a.x", 7, 155L)));
     if (!errorMode) {
       docRows.addAll(java.util.List.of(Row.of(1, null, 103L), Row.of(2, "{}", 104L),
-          Row.of(3, "{\"a\":{}}", 105L)));
+          Row.of(3, "{\"a\":{}}", 105L),
+          Row.of(4, "{\"items\":[{\"x\":7},{\"x\":9}],\"a\":{\"x\":7}}", 106L),
+          Row.of(4, "{\"items\":[{\"x\":7}],\"a\":null}", 107L),
+          Row.of(4, "{\"items\":[]}", 108L)));
       pathRows.addAll(java.util.List.of(Row.of(1, "$.missing", -1, 156L),
           Row.of(1, "$[", -2, 157L), Row.of(1, null, null, 158L), Row.of(2, "$.a", -1, 159L),
-          Row.of(1, "$[0]", 7, 160L)));
+          Row.of(1, "$[0]", 7, 160L),
+          Row.of(4, "strict $.items[0].x", 7, 161L),
+          Row.of(4, "lax $.items[*].x", -1, 162L),
+          Row.of(4, "lax $.items[*].x", -2, 163L),
+          Row.of(4, "lax $.items[0,1].x", -2, 164L),
+          Row.of(4, "lax $.items[0:2].x", -1, 165L),
+          Row.of(4, "lax $.items[?(@.x == 7)].x", 7, 166L),
+          Row.of(4, "lax $..x", -2, 167L)));
     }
     var rowTime = Schema.newBuilder().columnByMetadata("rt", DataTypes.TIMESTAMP_LTZ(3), "rowtime")
         .watermark("rt", "SOURCE_WATERMARK()").build();

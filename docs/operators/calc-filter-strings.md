@@ -966,16 +966,25 @@ representable doubles round to the same result at the requested precision. The b
 released formatter when the result depends on the JDK's chosen decimal digits, when a cached
 string differs from its Arrow representation, when precision splits a surrogate pair, or when
 a directive is outside the checked grammar.
+A single lowercase STRING `%s` conversion with precision and optional width up to 256
+has a represented native path for literal formats and CASE expressions that choose between
+verified literals and NULL. It preserves isolated UTF-16 units when precision splits a
+supplementary character. A single lowercase `%c` with optional width up to 256 over a
+verified TINYINT, SMALLINT or INT producer uses the same representation. Width counts
+UTF-16 units. Invalid character code points return SQL NULL, and a NULL argument formats
+as `null`. Native comparison and length consumers can observe the cache before a proven
+materializing exchange serializes it for a relational consumer.
+
 Calendar conversions for BIGINT milliseconds use the worker's JDK time-zone offsets.
 Calendar fields use verified Gregorian dates, and time-zone names use fixed-offset zones.
 TIMESTAMP text and hash conversions keep the internal object's nanosecond remainder.
 The [dynamic format comparison](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md)
 includes prepared formatting and complete jobs.
 
-Certificates apply to complete batches. Retained evaluator descriptors indicate that a call
-**may** use Java, not that a certified batch performed an upcall. Unverified string consumers
-still fuse with PRINTF because character formatting can produce isolated UTF-16 surrogates. A sensitive
-string crossing another operator retains the existing representation-protection fallback.
+Certificates apply to complete batches. A retained evaluator descriptor allows a JVM
+call when certification fails. Other string consumers can fuse with released PRINTF to
+preserve isolated UTF-16 surrogates. A sensitive string crossing an unverified operator
+boundary keeps the representation-protection fallback.
 
 The [DECIMAL formatting regression record](../benchmarks/results/decimal-printf-plain-2026-11-05.json)
 compares 78 precision/scale combinations with released Flink 2.2.1 on JDK 11/17,
@@ -1104,8 +1113,11 @@ SQL and stable assertions are exercised with helpful messages disabled, without 
 The JSON string identity gate below still applies, including to JSON_QUERY. Regular,
 interval, window and temporal joins over serialized inputs can evaluate a generated
 SQL/JSON residual over batches of candidate pairs. The released predicate evaluates paths
-and their consumers together. Interval joins check their time bounds before the residual,
-and a NULL predicate result does not match. Other non-Calc expression contexts retain
+and their consumers together. Join tests cover dynamic typed JSON_VALUE with fixed members,
+wildcards, index unions, slices, filters and recursive descent, including zero and multiple
+matches and an independent JSON_EXISTS in the same predicate. Interval joins check their
+time bounds before the residual, and a NULL predicate result does not match.
+Other non-Calc expression contexts retain
 their narrower native/fused-expression admission. JSON connector decoding is unaffected. This is general
 coverage, not a JSON speed optimization: the [release comparison](../benchmarks/scalar-functions.md#sqljson-jvm-bridge-prototype-2026-09-18)
 rejected replacing the measured native fast paths wholesale. The [nested-boundary comparison](../benchmarks/scalar-functions.md#nested-sqljson-batch-boundaries-2026-09-19)

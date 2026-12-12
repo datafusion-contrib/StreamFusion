@@ -309,7 +309,8 @@ public final class JsonStringIdentity {
     var value = unwrapWideningVarchar(expression);
     if (!(value instanceof RexCall)) return false;
     var call = (RexCall) value;
-    return representedPaddingOrOverlay(call) || NativeStringFusion.printfTextPrefix(call) != null;
+    return representedPaddingOrOverlay(call) || NativeStringFusion.supportsPrintfTextPrefix(call)
+        || NativeStringFusion.printfCharacter(call) != null;
   }
 
   private static boolean decodedBase64Leaf(RexNode expression) {

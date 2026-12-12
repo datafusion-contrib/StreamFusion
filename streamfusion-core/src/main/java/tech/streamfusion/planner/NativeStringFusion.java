@@ -11,6 +11,7 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.apache.calcite.sql.type.SqlTypeName;
 
 /** Exact scalar consumers that can retain padding/overlay UTF-16 values inside Rust. */
 final class NativeStringFusion {
@@ -95,7 +96,8 @@ final class NativeStringFusion {
   static int representedEdit(RexCall call) {
     var args = call.getOperands();
     String name = call.getOperator().getName().toUpperCase(Locale.ROOT);
-    if (name.equals("PRINTF") && printfTextPrefix(call) != null) return ScalarOp.PRINTF_TEXT_PREFIX;
+    if (name.equals("PRINTF") && supportsPrintfTextPrefix(call)) return ScalarOp.PRINTF_TEXT_PREFIX;
+    if (name.equals("PRINTF") && printfCharacter(call) != null) return ScalarOp.PRINTF_CHARACTER;
     if (name.equals("REPLACE") && args.size() == 3
         && args.stream().allMatch(NativeStringFusion::textOperand))
       return ScalarOp.REPLACE;
@@ -110,12 +112,35 @@ final class NativeStringFusion {
     return -1;
   }
 
-  static IntegerPrintfFormat.TextPrefix printfTextPrefix(RexCall call) {
+  static boolean supportsPrintfTextPrefix(RexCall call) {
+    var args = call.getOperands();
+    return NumericExpressionSemantics.isBuiltinPrintf(call) && args.size() == 2
+        && textOperand(args.get(1)) && textPrefixChoice(args.get(0));
+  }
+
+  private static boolean textPrefixChoice(RexNode format) {
+    if (stringLiteral(format)) {
+      var literal = (RexLiteral) format;
+      return literal.isNull() || IntegerPrintfFormat.textPrefix(literal.getValueAs(String.class)) != null;
+    }
+    if (!(format instanceof RexCall) || format.getKind() != SqlKind.CASE) return false;
+    var operands = ((RexCall) format).getOperands();
+    for (int i = 0; i < operands.size() - 1; i += 2) {
+      if (!NumericExpressionSemantics.nativeBooleanFormattingOperand(operands.get(i))
+          || !textPrefixChoice(operands.get(i + 1))) return false;
+    }
+    return textPrefixChoice(operands.get(operands.size() - 1));
+  }
+
+  static Integer printfCharacter(RexCall call) {
     var args = call.getOperands();
     if (!NumericExpressionSemantics.isBuiltinPrintf(call)
-        || args.size() != 2 || !stringLiteral(args.get(0))
-        || ((RexLiteral) args.get(0)).isNull() || !textOperand(args.get(1))) return null;
-    return IntegerPrintfFormat.textPrefix(((RexLiteral) args.get(0)).getValueAs(String.class));
+        || args.size() != 2 || !stringLiteral(args.get(0))) return null;
+    var type = args.get(1).getType().getSqlTypeName();
+    if (type != SqlTypeName.TINYINT && type != SqlTypeName.SMALLINT && type != SqlTypeName.INTEGER) return null;
+    if (!NumericExpressionSemantics.nativeIntegralOperand(args.get(1))) return null;
+    var pattern = ((RexLiteral) args.get(0)).getValueAs(String.class);
+    return pattern == null ? null : IntegerPrintfFormat.characterLayout(pattern);
   }
 
   static boolean asciiPaddingOrOverlay(RexCall call) {

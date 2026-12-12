@@ -378,6 +378,8 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
         scalar_op::DECIMAL_EPOCH_SECONDS => decimal_epoch::function(true),
         scalar_op::DECIMAL_FLOOR_TEXT => decimal_string::rounded(false),
         scalar_op::DECIMAL_CEIL_TEXT => decimal_string::rounded(true),
+        scalar_op::DECIMAL_FLOOR_INTEGER => decimal_string::rounded_integer(false),
+        scalar_op::DECIMAL_CEIL_INTEGER => decimal_string::rounded_integer(true),
         scalar_op::JSON_ARRAY => json_array::function(false),
         scalar_op::JSON_ARRAY_OBJECT => json_array::function(true),
         scalar_op::HALF_POWER => udf(

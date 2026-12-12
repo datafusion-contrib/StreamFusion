@@ -1148,6 +1148,18 @@
     {
       "name": "PRINTF_TEXT_PREFIX",
       "code": 263
+    },
+    {
+      "name": "PRINTF_CHARACTER",
+      "code": 264
+    },
+    {
+      "name": "DECIMAL_FLOOR_INTEGER",
+      "code": 265
+    },
+    {
+      "name": "DECIMAL_CEIL_INTEGER",
+      "code": 266
     }
   ],
   "groupAggregateKinds": [

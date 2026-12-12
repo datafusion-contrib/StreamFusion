@@ -12,6 +12,9 @@ The preceding controls use the planner and operators at canonical commit
 release library and benchmark data. Its changing-bound Top-N selects the whole-query
 Flink fallback, as do its grouped LPAD and dynamic JSON join queries. Its scalar
 projections use native Calc with the preceding evaluator paths.
+The five single-string, character and BIGINT consumer controls marked below use the
+later canonical commit `e1f878575e352965aa791f8faaf75ac5b82778f1`
+and the same release library as their candidate controls.
 Values are seconds, shown as median and observed minimum–maximum.
 
 | Workload | Stock Flink | Current native | Previous native-enabled | Previous stock |
@@ -19,7 +22,11 @@ Values are seconds, shown as median and observed minimum–maximum.
 | Changing update-fast bound with TTL, unique sort order | 0.811 (0.787–0.825) | 0.222 (0.214–0.224) | 0.798 (0.791–0.815) | 0.802 (0.796–0.820) |
 | Changing update-fast bound with TTL, tied heap keys | 3.861 (3.678–4.338) | 3.698 (3.498–4.294) | 3.900 (3.789–4.066) | 3.841 (3.683–4.443) |
 | Dynamic Unicode `PRINTF` | 0.200 (0.200–0.205) | 0.119 (0.116–0.125) | 0.205 (0.197–0.208) | 0.203 (0.198–0.208) |
-| Unicode `PRINTF('%6.1s', value)` | 0.218 (0.215–0.228) | 0.197 (0.192–0.202) | 0.262 (0.259–0.269) | 0.218 (0.214–0.224) |
+| Unicode `PRINTF('%6.1s', value)` † | 0.237 (0.236–0.286) | 0.207 (0.204–0.239) | 0.267 (0.260–0.270) | 0.227 (0.221–0.232) |
+| Unicode `PRINTF` with CASE-selected string precision † | 0.238 (0.234–0.239) | 0.207 (0.205–0.211) | 0.305 (0.299–0.305) | 0.227 (0.223–0.231) |
+| `CHAR_LENGTH(PRINTF('%c', n))` † | 0.241 (0.239–0.249) | 0.103 (0.097–0.105) | 0.259 (0.257–0.268) | 0.234 (0.234–0.238) |
+| `CAST(FLOOR(n) AS BIGINT)`, DECIMAL(38,9) † | 0.106 (0.104–0.108) | 0.099 (0.098–0.104) | 0.113 (0.111–0.125) | 0.110 (0.101–0.123) |
+| `CAST(ROUND(n, digits) AS BIGINT)` † | 0.138 (0.136–0.139) | 0.112 (0.106–0.116) | 0.121 (0.114–0.128) | 0.128 (0.122–0.135) |
 | `CAST(FLOOR(n) AS STRING)`, DECIMAL(38,9) | 0.124 (0.123–0.134) | 0.111 (0.106–0.117) | 0.147 (0.144–0.150) | 0.127 (0.124–0.147) |
 | `CAST(CEIL(n) AS STRING)`, DECIMAL(38,9) | 0.127 (0.124–0.129) | 0.107 (0.107–0.109) | 0.147 (0.145–0.152) | 0.129 (0.127–0.132) |
 | Unicode LPAD grouping with SUM | 0.380 (0.378–0.394) | 0.355 (0.347–0.362) | 0.327 (0.318–0.334) | 0.326 (0.316–0.330) |
@@ -58,7 +65,11 @@ released Flink generation within native Calc.
 
 Select `-Dscalar.functions=PRINTF_TEXT_PREFIX` with `-Dscalar.unicode=true` for the
 literal single-argument precision comparison. Its data includes precision cuts in
-supplementary characters. The previous planner used generated Flink evaluation.
+supplementary characters. The other † controls use `PRINTF_TEXT_PREFIX_DYNAMIC`,
+`PRINTF_CHARACTER_LENGTH`, `DECIMAL_FLOOR_BIGINT` and
+`DECIMAL_ROUND_RUNTIME_BIGINT`. The character control applies `MOD(n,1114112)`
+to the input before formatting. The previous planner used released evaluation in
+native Calc. The integral FLOOR control is close to its identity baseline.
 
 The prepared dynamic `PRINTF` control uses 262,144 rows per trial, three warmups,
 and five measurements. Stock starts from prebuilt `BinaryRowData` and uses the

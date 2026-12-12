@@ -1581,10 +1581,14 @@ final class RexExpression implements EncodedExpression {
   private boolean emit(RexNode node) {
     if (node instanceof RexCall) {
       var call = (RexCall) node;
-      int rounding = decimalIntegralText(call);
+      int rounding = decimalIntegralConsumer(call);
       if (rounding != 0) {
         var decimal = (RexCall) call.getOperands().get(0);
         nativeFunctionCalls.add(decimal.getOperator().getName());
+        if (SqlTypeFamily.INTEGER.contains(call.getType())) {
+          int target = narrowingIntTargetCode(SqlTypeName.BIGINT, call.getType().getSqlTypeName());
+          if (target >= 0) add(KIND_CAST_NARROW, target, 1);
+        }
         add(KIND_CALL, rounding, 1);
         return emit(decimal.getOperands().get(0));
       }
@@ -5362,15 +5366,17 @@ final class RexExpression implements EncodedExpression {
       return true;
     } else {
       int edit = NativeStringFusion.representedEdit(call);
-      if (edit == ScalarOp.PRINTF_TEXT_PREFIX) {
-        var format = NativeStringFusion.printfTextPrefix(call);
-        add(ExpressionKind.REPRESENTED_STRING_EDIT.code(), edit, 4);
-        if (!emitStringOperand(call.getOperands().get(1))) return false;
-        for (int value : new int[] {format.width, format.precision, format.leftAligned ? 1 : 0}) {
-          add(KIND_LIT_INT, writer.longCount(), 0);
-          writer.appendLong((long) value);
-        }
+      if (edit == ScalarOp.PRINTF_CHARACTER) {
+        add(ExpressionKind.REPRESENTED_STRING_EDIT.code(), edit, 2);
+        if (!emit(call.getOperands().get(1))) return false;
+        add(KIND_LIT_INT, writer.longCount(), 0);
+        writer.appendLong(NativeStringFusion.printfCharacter(call).longValue());
         return true;
+      }
+      if (edit == ScalarOp.PRINTF_TEXT_PREFIX) {
+        add(ExpressionKind.REPRESENTED_STRING_EDIT.code(), edit, 2);
+        return emitStringOperand(call.getOperands().get(1))
+            && emitPrintfTextPrefixChoice(call.getOperands().get(0));
       }
       add(ExpressionKind.REPRESENTED_STRING_EDIT.code(), edit, call.getOperands().size());
     }
@@ -5380,6 +5386,29 @@ final class RexExpression implements EncodedExpression {
       } else if (!emit(operand)) return false;
     }
     return true;
+  }
+
+  private boolean emitPrintfTextPrefixChoice(RexNode format) {
+    if (format instanceof RexLiteral) {
+      var literal = (RexLiteral) format;
+      long layout = -1;
+      if (!literal.isNull()) {
+        var prefix = IntegerPrintfFormat.textPrefix(literal.getValueAs(String.class));
+        // Two nine-bit fields followed by the left-alignment bit. -1 is a NULL format.
+        layout = prefix.width | (prefix.precision << 9) | (prefix.leftAligned ? 1 << 18 : 0);
+      }
+      add(KIND_LIT_INT, writer.longCount(), 0);
+      writer.appendLong(layout);
+      return true;
+    }
+    var operands = ((RexCall) format).getOperands();
+    add(KIND_CALL, ScalarOp.CASE, operands.size());
+    for (int index = 0; index < operands.size() - 1; index += 2) {
+      if (!emit(operands.get(index)) || !emitPrintfTextPrefixChoice(operands.get(index + 1))) {
+        return false;
+      }
+    }
+    return emitPrintfTextPrefixChoice(operands.get(operands.size() - 1));
   }
 
   private static boolean isSubstringResult(RexNode value) {

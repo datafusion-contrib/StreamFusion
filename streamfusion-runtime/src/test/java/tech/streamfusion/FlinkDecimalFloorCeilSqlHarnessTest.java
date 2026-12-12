@@ -35,6 +35,28 @@ class FlinkDecimalFloorCeilSqlHarnessTest {
             + "FLOOR(d) < CEIL(d) FROM src");
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void roundedIntegersUseTheReleasedNarrowingContract(boolean legacy) throws Exception {
+    var input = (java.util.function.Supplier<TableEnvironment>) () -> {
+      var table = BuiltinFunctionParity.environment(ROW(FIELD("d", DECIMAL(38,9))),
+          List.of(Row.of(new BigDecimal("99999999999999999999999999999.999999999")),
+              Row.of(new BigDecimal("-99999999999999999999999999999.999999999")),
+              Row.of(new BigDecimal("-128.000000001")), Row.of(new BigDecimal("255.999999999")),
+              Row.of(BigDecimal.ZERO), Row.of((Object) null)));
+      table.getConfig().set("table.exec.legacy-cast-behaviour", legacy ? "ENABLED" : "DISABLED");
+      return table;
+    };
+    String sql = "SELECT CAST(FLOOR(d) AS TINYINT), CAST(CEIL(d) AS SMALLINT),"
+        + "CAST(FLOOR(d) AS INT), CAST(CEILING(d) AS BIGINT) FROM src";
+    BuiltinFunctionParity.assertParity(input, sql);
+    var table = input.get();
+    var scan = NativePlanner.install(table);
+    assertTrue(table.explainSql(sql).contains("NativeCalc"), scan.explainSummary());
+    assertTrue(scan.functionExecutions().stream().anyMatch(route ->
+        route.contains("FLOOR") && route.contains("jvm=[]")), scan.explainSummary());
+  }
+
   @Test
   void precision38ConsumersRetainLargeValuesAndNulls() throws Exception {
     BuiltinFunctionParity.assertParity(

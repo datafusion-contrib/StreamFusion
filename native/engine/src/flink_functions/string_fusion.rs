@@ -261,26 +261,15 @@ impl ScalarUDFImpl for RepresentedEdit {
         let (operands, caches) = args.args.split_at(self.count);
         let invalid = || exec_datafusion_err!("Invalid operands for native string edit");
         let overlay = self.operation == scalar_op::OVERLAY;
+        if self.operation == scalar_op::PRINTF_CHARACTER {
+            let source = Integers::new(&operands[0]).ok_or_else(invalid)?;
+            let format = Integers::new(&operands[1]).ok_or_else(invalid)?;
+            return printf_character(source, format, args.number_rows, self.serialized);
+        }
         let source = Strings::new(&operands[0], caches.first()).ok_or_else(invalid)?;
         if self.operation == scalar_op::PRINTF_TEXT_PREFIX {
-            if args.number_rows == 0 {
-                return JavaStringOutput::new(0, !self.serialized).finish();
-            }
-            let constant = |column| {
-                Integers::new(column)
-                    .and_then(|value| value.value(0))
-                    .and_then(|value| usize::try_from(value).ok())
-                    .filter(|&value| value <= 256)
-                    .ok_or_else(invalid)
-            };
-            return printf_text_prefix(
-                source,
-                constant(&operands[1])?,
-                constant(&operands[2])?,
-                constant(&operands[3])? != 0,
-                args.number_rows,
-                self.serialized,
-            );
+            let format = Integers::new(&operands[1]).ok_or_else(invalid)?;
+            return printf_text_prefix(source, format, args.number_rows, self.serialized);
         }
         if self.operation == scalar_op::REPLACE {
             if self.serialized {
@@ -374,16 +363,21 @@ impl ScalarUDFImpl for RepresentedEdit {
 
 fn printf_text_prefix(
     source: Strings<'_>,
-    width: usize,
-    precision: usize,
-    left: bool,
+    format: Integers<'_>,
     rows: usize,
     serialized: bool,
 ) -> Result<ColumnarValue> {
     let mut output = JavaStringOutput::new(rows, !serialized);
     let mut decoded = String::new();
-    let mut text = Vec::with_capacity(width.max(precision));
+    let mut text = Vec::new();
     for row in 0..rows {
+        let Some(layout) = format.value(row).filter(|&layout| layout >= 0) else {
+            output.append(None)?;
+            continue;
+        };
+        let width = (layout & 511) as usize;
+        let precision = ((layout >> 9) & 511) as usize;
+        let left = layout & (1 << 18) != 0;
         let value = source
             .value(row, &mut decoded)
             .unwrap_or(Span::Utf8("null"));
@@ -394,18 +388,57 @@ fn printf_text_prefix(
             Span::Unit(unit) if precision != 0 => text.push(unit),
             Span::Unit(_) => {}
         }
-        let length = text.len();
-        if width > length {
-            text.resize(width, u16::from(b' '));
-            if !left {
-                let padding = width - length;
-                text.copy_within(..length, padding);
-                text[..padding].fill(u16::from(b' '));
-            }
-        }
+        pad_printf(&mut text, width, left);
         output.append(Some(&text))?;
     }
     output.finish()
+}
+
+fn printf_character(
+    source: Integers<'_>,
+    format: Integers<'_>,
+    rows: usize,
+    serialized: bool,
+) -> Result<ColumnarValue> {
+    let mut output = JavaStringOutput::new(rows, !serialized);
+    if rows == 0 {
+        return output.finish();
+    }
+    let layout = format.value(0).expect("literal PRINTF character layout");
+    let width = (layout & 511) as usize;
+    let left = layout & (1 << 18) != 0;
+    let mut text = Vec::with_capacity(width.max(4));
+    for row in 0..rows {
+        text.clear();
+        match source.value(row) {
+            None => text.extend("null".encode_utf16()),
+            Some(value @ 0..=0xffff) => text.push(value as u16),
+            Some(value @ 0x10000..=0x10ffff) => {
+                let point = value as u32 - 0x10000;
+                text.push(0xd800 | (point >> 10) as u16);
+                text.push(0xdc00 | (point & 1023) as u16);
+            }
+            Some(_) => {
+                output.append(None)?;
+                continue;
+            }
+        }
+        pad_printf(&mut text, width, left);
+        output.append(Some(&text))?;
+    }
+    output.finish()
+}
+
+fn pad_printf(text: &mut Vec<u16>, width: usize, left: bool) {
+    let length = text.len();
+    if width > length {
+        text.resize(width, u16::from(b' '));
+        if !left {
+            let padding = width - length;
+            text.copy_within(..length, padding);
+            text[..padding].fill(u16::from(b' '));
+        }
+    }
 }
 
 struct JavaStringOutput {
