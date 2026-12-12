@@ -162,10 +162,14 @@ class FlinkIntegerPrintfSqlHarnessTest {
       var rows = List.of(Row.of(0, -0.0, -0.0f), Row.of(1, -12.0, -12.0f),
           Row.of(2, Double.MIN_VALUE, Float.MIN_VALUE),
           Row.of(3, Double.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY),
-          Row.of(4, Double.NaN, Float.NaN), Row.of(5, null, null));
+          Row.of(4, Double.NaN, Float.NaN), Row.of(5, null, null),
+          Row.of(6, 12.0, 12.0f), Row.of(7, Double.MAX_VALUE, Float.MAX_VALUE));
       BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows),
           "SELECT id,PRINTF('%a/%1$020.2A/%1$.14A/%1$h/%1$b',d),"
               + "PRINTF('%a/%1$.0a/%1$H/%1$b',f) FROM src");
+      BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows),
+          "SELECT id,PRINTF('%08a/%1$+09a/%1$ 09a/%1$020.14a',d),"
+              + "PRINTF('%020.2a/%1$+020.2A/%1$ 020.2a',f) FROM src");
       BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, rows),
           "SELECT id,PRINTF('%(012.2f/%1$#.0f',d),PRINTF('%+012.3f',f) FROM src WHERE id<>2");
       var decimalRows = List.of(Row.of(0, -1234.567, -1234.567f),

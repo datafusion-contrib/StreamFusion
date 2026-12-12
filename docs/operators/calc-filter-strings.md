@@ -955,7 +955,8 @@ including formats selected by failure-free CASE expressions over verified litera
 It counts Java UTF-16 units for field width and string precision, supports Unicode scalar
 values in integer `%c`, and uses boxed primitive boolean and hash conversions. Floating
 `%a` uses the boxed value's binary exponent and mantissa, rounding explicitly requested
-hexadecimal precision to nearest with ties to even.
+hexadecimal precision to nearest with ties to even. For zero-padded signed hexadecimal
+floats, a one-time worker probe selects the JDK's sign-width rule.
 Floating `%f` uses the checked path for exact integer magnitudes up to 2^53 and for
 NaN and infinities. `%n` uses the worker JVM's line separator. Repeated
 runtime formats share parsed directives within each batch. Unicode uppercase conversions use

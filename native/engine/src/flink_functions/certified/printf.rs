@@ -106,6 +106,7 @@ enum FormatPart<'a> {
         precision: Option<usize>,
         left: bool,
         zero: bool,
+        hex_width_ignores_sign: bool,
         plus: bool,
         space: bool,
         alternate: bool,
@@ -317,6 +318,8 @@ fn parse_format<'a>(
             index
         };
         previous = Some(index);
+        let hex_width_ignores_sign =
+            zero && matches!(conversion, b'a' | b'A') && worker_hex_width_ignores_sign()?;
         append(FormatPart::Argument {
             index,
             conversion,
@@ -324,6 +327,7 @@ fn parse_format<'a>(
             precision,
             left,
             zero,
+            hex_width_ignores_sign,
             plus,
             space,
             alternate,
@@ -366,6 +370,56 @@ fn worker_line_separator() -> &'static str {
     })
 }
 
+fn worker_hex_width_ignores_sign() -> Option<bool> {
+    static IGNORES_SIGN: OnceLock<Option<bool>> = OnceLock::new();
+    let Some(vm) = streamfusion_bridge::JVM.get() else {
+        return Some(false);
+    };
+    *IGNORES_SIGN.get_or_init(|| {
+        // The sign-width rule differs across JDK releases and vendor backports.
+        let mut env = vm.attach_current_thread().ok()?;
+        let formatted = env
+            .with_local_frame(8, |env| -> jni::errors::Result<String> {
+                use jni::objects::{JString, JValue};
+
+                let locale = env
+                    .get_static_field("java/util/Locale", "US", "Ljava/util/Locale;")?
+                    .l()?;
+                let format = env.new_string("%+08a")?;
+                let one = env
+                    .call_static_method(
+                        "java/lang/Double",
+                        "valueOf",
+                        "(D)Ljava/lang/Double;",
+                        &[JValue::Double(1.0)],
+                    )?
+                    .l()?;
+                let args = env.new_object_array(1, "java/lang/Object", &one)?;
+                let result = env
+                    .call_static_method(
+                        "java/lang/String",
+                        "format",
+                        "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+                        &[
+                            JValue::Object(&locale),
+                            JValue::Object(format.as_ref()),
+                            JValue::Object(args.as_ref()),
+                        ],
+                    )?
+                    .l()?;
+                let result = JString::from(result);
+                let text = env.get_string(&result)?;
+                Ok(text.into())
+            })
+            .ok()?;
+        match formatted.as_str() {
+            "+0x1.0p0" => Some(false),
+            "+0x01.0p0" => Some(true),
+            _ => None,
+        }
+    })
+}
+
 impl FormatPart<'_> {
     fn write<const BOOLEAN_OBJECTS: bool>(
         &self,
@@ -382,6 +436,7 @@ impl FormatPart<'_> {
             precision,
             left,
             zero,
+            hex_width_ignores_sign,
             plus,
             space,
             alternate,
@@ -663,9 +718,10 @@ impl FormatPart<'_> {
         } else if zero_pad && !arg.is_null(row) {
             output.push_str(&value[..prefix]);
             // Java applies leading hexadecimal zero padding before padding the fraction.
+            let sign = usize::from(hex_width_ignores_sign && prefix == 3);
             output.extend(std::iter::repeat_n(
                 '0',
-                width.saturating_sub(length - precision_zeros),
+                width.saturating_sub(length - precision_zeros - sign),
             ));
             output.push_str(&value[prefix..]);
         } else {
