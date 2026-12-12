@@ -1040,8 +1040,8 @@ measure negation through a nullable BOOLEAN consumer. Final NOT NULL basic-type 
 direct DECIMAL ERROR/DROP enforcement and the separate character CAST/TRY_CAST producer
 whitelist retain their contracts; this arithmetic proof does not extend every enclosing cast.
 
-DECIMAL SIGN uses the bounded native coverage described above. Unverified integer rounding
-producers and positions use the same path, including per-row ROUND/TRUNCATE positions.
+DECIMAL SIGN uses the bounded native coverage described above. Unverified integer
+ROUND/TRUNCATE producers and positions retain released generated evaluation.
 TINYINT/SMALLINT TRUNCATE
 retains the host compilation
 failure described under exact floating math below. This retains resolved widths, decimal precision/scale, NULL handling,
@@ -1049,13 +1049,12 @@ and Java overflow behavior. Adjacent supported
 host expressions fuse before crossing the Arrow boundary. These are host-evaluated functions
 inside a columnar native Calc, not pure-Rust kernels.
 
-Compact `DECIMAL(p,p)` SIGN and its affected character CAST stay in one generated evaluator,
-preserving the intermediate sign before an Arrow boundary can revalidate its precision.
-This is the preserving boundary shipped in [#542](https://github.com/datafusion-contrib/StreamFusion/pull/542)
-for [#536](https://github.com/datafusion-contrib/StreamFusion/issues/536), described under
-[SIGN](#sign). Noncompact DECIMAL(19,19)/(38,38) retain released Flink's NULL sign
-results for nonzero values. The native ABS/negation producer whitelist does not admit SIGN;
-its character-consumer fusion and rounding guards remain in force.
+Compact `DECIMAL(p,p)` SIGN can exceed its declared precision. Unbounded STRING casts
+over verified inputs use the native formatter described under [SIGN](#sign).
+Other sensitive consumers retain the generated evaluation boundary introduced in
+[#542](https://github.com/datafusion-contrib/StreamFusion/pull/542), where the enclosing
+expression can consume the intermediate directly. Noncompact DECIMAL(19,19)/(38,38)
+retain released Flink's NULL sign results for nonzero values.
 
 An unbounded STRING cast of DECIMAL FLOOR, CEIL or CEILING uses the native decimal formatter
 for direct values, typed literals and verified total DECIMAL producers. The formatter rounds
@@ -1149,7 +1148,9 @@ kernel with rounding toward zero. Positive, zero and negative positions preserve
 resolved precision/scale and NULL behavior; a position at or above the source scale retains
 the input value. Positions below -38 use Flink's generated expression through the columnar
 callback, including its extreme-scale errors. They retain the same AND/OR short-circuit
-restriction as ROUND. Runtime INT scales use the generated scalar-consumer path above. A standalone STRING cast of ROUND/TRUNCATE on direct decimal and INT columns uses native batch rounding and formatting, with released-function fallback for batches containing extreme negative positions. Other compositions retain generated evaluation. The direct STRING consumer measurements above include the full native island.
+restriction as ROUND. Runtime INT scales use the certified STRING, DECIMAL and
+integral consumer paths described above, with released evaluation for uncertified
+positions and consumers. The direct STRING measurements include the full native island.
 Integer TRUNCATE inputs outside the verified single-argument INT/BIGINT path use the
 generated path described under exact numeric functions;
 floating-point inputs use the exact generated path below. SQL tests cover

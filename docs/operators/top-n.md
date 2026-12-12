@@ -255,9 +255,9 @@ batch SQL rank/limit classes add 24 passing cases. The separate upstream rank st
 passes 75 cases with one skip and verifies both native memory and RocksDB initialization. Each
 suite run enforces six execution contracts: three native and three expected fallback invocations. These are broader rank regressions; the local
 SQL tests explicitly assert native routing for the newly admitted variable-bound queries.
-The upstream retracting GROUP BY/Top-N case additionally requires successful nonempty native
-updates from both operators. The upstream nullable, independently changing bound case must retain its
-explicit nullable-bound fallback; loading the agent or opening an operator alone cannot satisfy either contract.
+The upstream retracting GROUP BY/Top-N case and its nullable variable-bound counterpart
+require nonempty updates from both native operators. Flink 1.18's changelog-state variants
+retain their explicit backend fallback.
 
 A row-fed release measurement on an Apple M1 Max used 1,000,000 rows, 4,096 keys,
 `MOD(k, 3) + 1` bounds, descending value order, projected rank and parallelism 1.
