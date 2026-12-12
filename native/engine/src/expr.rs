@@ -3148,7 +3148,8 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
                 DataType::Decimal128(precision, scale) => {
                     decimal_round_text::normalize(&arrays, truncate, precision, scale)
                 }
-                _ => decimal_round_text::evaluate(&arrays, truncate),
+                DataType::Utf8 => decimal_round_text::evaluate(&arrays, truncate),
+                _ => decimal_round_text::cast_integral(&arrays, truncate, &self.return_type),
             };
             if let Some(output) = output {
                 return Ok(ColumnarValue::Array(output));

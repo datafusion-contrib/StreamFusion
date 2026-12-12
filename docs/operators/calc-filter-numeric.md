@@ -34,6 +34,14 @@ CASE selects rows before evaluating them. Floating division remains native under
 operators because zero divisors produce IEEE infinity/NaN instead of an exception.
 
 
+A shared integer producer proof covers native SIGN, ABS, unary minus, FLOOR, CEIL,
+ROUND and TRUNCATE. Verified trees can combine these operators with wrapping arithmetic
+and integral casts, including narrowing. INT and BIGINT divide and remainder with a
+nonzero integer literal retain Java's truncation and wrapping at the signed minimum.
+Division and remainder with an unverified divisor keep released failure and lazy evaluation.
+The [composed TRUNCATE comparison](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md)
+includes both transposes.
+
 ## SIGN {#sign}
 
 INT/BIGINT SIGN returns `-1`, `0` or `1` in the input's resolved integer width, including
@@ -44,8 +52,7 @@ width and Java overflow wrapping. Input values
 remain owned by the input; result values are allocated and sliced validity is shared. Explicit
 TINYINT/SMALLINT-to-INT/BIGINT widening is covered. Direct TINYINT/SMALLINT SIGN retains
 released Flink's generated-code compilation failure (the numeric result cannot be assigned to `byte/short`).
-Division, remainder, narrowing casts and other unverified producers retain the complete generated SIGN
-program so overflow, NULLs, lazy branches and selected failures do not change.
+Fallible division and other unverified producers retain the complete generated SIGN program so overflow, NULLs, lazy branches and selected failures do not change.
 This replaces computation inside an already-admitted native Calc without adding a switch.
 See the [release measurements and limits](../benchmarks/scalar-functions.md#integral-sign).
 The [arithmetic-producer comparison](../benchmarks/scalar-functions.md#integer-sign-over-arithmetic)
@@ -776,8 +783,7 @@ native expression without a JVM evaluator or
 floating-point conversion. This preserves signed minima and BIGINT values above 2^53.
 FLOOR and CEIL/CEILING also admit recursively verified integer addition, subtraction and
 multiplication; each node retains its resolved width and Java wrapping overflow.
-Division, remainder, narrowing and unverified producers retain the enclosing
-generated rounding program, including its selected failures, lazy branches and empty-batch behavior.
+Unverified producers retain the enclosing generated rounding program, including its selected failures, lazy branches and empty-batch behavior.
 DECIMAL and temporal rounding keep their separate contracts below.
 
 Runtime regressions require consumed native work over 5,003 rows per integer width and
@@ -797,8 +803,7 @@ integer rounding reuse the native operand expression without a JVM evaluator, a 
 conversion or a new values buffer. Signed minima, exact BIGINTs, NULLs and resolved widths
 are preserved. Recursively verified integer addition, subtraction and multiplication also
 run natively with their resolved intermediate widths and Java wrapping overflow.
-Division, remainder, narrowing and other unverified producers retain their complete
-generated rounding program. Explicit positions use the bounded native path below;
+Unverified producers retain their complete generated rounding program. Explicit positions use the bounded native path below;
 unverified positions retain generated evaluation, including extreme-position failures.
 DECIMAL and floating ROUND are unchanged.
 [Release measurements](../benchmarks/scalar-functions.md#single-argument-integer-round)
@@ -820,7 +825,7 @@ while sharing sliced validity. The input remains unchanged.
 
 The kernel follows Comet's native-width/widened integer split, with Flink's HALF_UP and
 wrapping contract. It does not use floating point. Unverified runtime positions, literals outside -38..38,
-division, remainder, narrowing and other unverified producers retain generated evaluation. In particular,
+and other unverified producers retain generated evaluation. In particular,
 released Flink throws for nonzero `ROUND(value, 2147483647)` while zero returns zero;
 the ordinary nonnegative-position identity must not erase that behavior. CASE and empty
 filtered batches retain their existing evaluation guards. This changes computation inside
@@ -849,7 +854,7 @@ INT position column or total computed position can use the Arrow kernel when eve
 nonzero pair has a position from -1024 through 1024. Zero also admits the extreme INT
 positions. Other batches call the released
 generated evaluator, preserving value-dependent BigDecimal failures. Out-of-range literals,
-division/remainder, narrowing, stateful or other unverified conditions/producers retain the
+stateful or other unverified conditions and producers retain the
 complete generated expression. TRUNCATE has the separate verified subset below.
 The [runtime-position measurements](../benchmarks/scalar-functions.md#integer-round-with-a-bounded-runtime-position)
 retain the initial slower prototype, batch qualification and conversion-inclusive jobs.
@@ -900,8 +905,7 @@ values while retaining sliced validity.
 This removes Flink's DECIMAL(38,18) intermediate only in the verified domain, preserving
 resolved widths, signed minima and exact large BIGINTs without JVM computation.
 
-Unverified runtime/extreme positions, division, remainder, narrowing and other unverified producers keep their
-complete generated expression. In particular, nonzero input with position -2147483648
+Unverified runtime positions and producers keep their complete generated expression. In particular, nonzero input with position -2147483648
 keeps Flink's Underflow exception. Direct TINYINT/SMALLINT signatures still preserve
 released Flink's generated-compilation failure; explicit widening is supported. Conditional
 branches and empty filtered batches retain their guards. No configuration switch is added.
@@ -960,7 +964,7 @@ rather than DataFusion's checked integer ABS. Input buffers and sliced validity 
 by the input; the kernel allocates the result values and shares validity without a JVM callback.
 INT and BIGINT division with a nonzero integer literal divisor also composes with ABS.
 It uses Flink's truncation and wrapping behavior, including the minimum value divided by −1.
-Other division, remainder, unverified casts and DECIMAL arithmetic keep their existing routes. This replaces
+Unverified producers and DECIMAL arithmetic keep their existing routes. This replaces
 computation inside an already-admitted Calc and introduces no configuration switch.
 See the [release controls and small-batch limits](../benchmarks/scalar-functions.md#integral-abs).
 The [arithmetic-producer controls](../benchmarks/scalar-functions.md#integer-abs-over-arithmetic)
@@ -976,7 +980,7 @@ negative expression checks scalar overflow, so it cannot represent both contract
 NULLs, sliced validity and ownership
 are preserved. The function route diagnostic includes unary minus; runtime witnesses require
 its native route and consumed batches, rather than interpreting an empty function list as
-evidence. Division, remainder, narrowing, DECIMAL arithmetic and other unverified producers retain generated evaluation
+evidence. DECIMAL arithmetic and other unverified producers retain generated evaluation
 with their enclosing negation. [Release measurements](../benchmarks/scalar-functions.md#integral-unary-minus)
 compare prepared inputs with stock and the previous callback, and separately report the
 complete row-source job with both transposes.
@@ -1113,8 +1117,11 @@ uses native batch rounding and per-row decimal formatting; a batch with non-NULL
 below -38 uses the existing Flink evaluator. A terminal cast to a different nullable DECIMAL
 type also rounds in native code before normalizing the actual per-row result to the cast's
 precision and scale. Both precision checks and both rounding steps occur in their released
-order. Other complete expressions use Flink-generated evaluation so integer casts,
-comparisons, predicates, nested rounding and CASE/COALESCE see the original metadata.
+order. A final nullable integral cast truncates the actual rounded value toward zero,
+then retains the low bits of the target width. STRING, DECIMAL and integral consumers
+certify positions at or above -1024, and zero values at every INT position. Generated
+evaluation keeps extreme nonzero failures and other complete expressions, including
+comparisons, predicates, nested rounding and CASE/COALESCE.
 Arithmetic, nonidentity DECIMAL casts and IF can normalize the result before it crosses Arrow.
 Negative/NULL scales, scale expansion, precision 38, input errors and AND/OR/CASE
 short-circuiting retain released Flink behavior. Positions at or above the input scale

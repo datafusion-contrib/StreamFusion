@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, Decimal128Array, Int32Array, StringBuilder};
-use arrow::datatypes::{Decimal128Type, DecimalType};
+use arrow::array::{
+    Array, ArrayRef, Decimal128Array, Int16Array, Int32Array, Int64Array, Int8Array, StringBuilder,
+};
+use arrow::datatypes::{DataType, Decimal128Type, DecimalType};
 
 /// A final STRING consumer can retain each value's runtime scale without constructing
 /// Java DecimalData. Exceptional scales keep the existing whole-batch JVM evaluation.
@@ -56,6 +58,41 @@ pub(crate) fn normalize(
     Some(Arc::new(output))
 }
 
+/// Flink truncates DecimalData toward zero and takes the low bits at the requested width.
+pub(crate) fn cast_integral(
+    arrays: &[ArrayRef],
+    truncate: bool,
+    target: &DataType,
+) -> Option<ArrayRef> {
+    let (values, positions) = rounding_input(arrays)?;
+    let precision = values.precision();
+    let scale = values.scale();
+    let rounded = values.iter().zip(positions).map(|(value, position)| {
+        let (value, position) = value.zip(position)?;
+        let (unscaled, _, actual_scale) = round(value, precision, scale, position, truncate)?;
+        Some((unscaled / 10_i128.pow(actual_scale as u32)) as i64)
+    });
+    Some(match target {
+        DataType::Int64 => Arc::new(rounded.collect::<Int64Array>()),
+        DataType::Int32 => Arc::new(
+            rounded
+                .map(|value| value.map(|n| n as i32))
+                .collect::<Int32Array>(),
+        ),
+        DataType::Int16 => Arc::new(
+            rounded
+                .map(|value| value.map(|n| n as i16))
+                .collect::<Int16Array>(),
+        ),
+        DataType::Int8 => Arc::new(
+            rounded
+                .map(|value| value.map(|n| n as i8))
+                .collect::<Int8Array>(),
+        ),
+        _ => return None,
+    })
+}
+
 fn rounding_input(arrays: &[ArrayRef]) -> Option<(&Decimal128Array, &Int32Array)> {
     let [values, positions] = arrays else {
         return None;
@@ -68,11 +105,9 @@ fn rounding_input(arrays: &[ArrayRef]) -> Option<(&Decimal128Array, &Int32Array)
     {
         return None;
     }
-    if values
-        .iter()
-        .zip(positions)
-        .any(|(value, position)| value.is_some() && position.is_some_and(|position| position < -38))
-    {
+    if values.iter().zip(positions).any(|(value, position)| {
+        value.is_some_and(|value| value != 0) && position.is_some_and(|position| position < -1024)
+    }) {
         return None;
     }
     Some((values, positions))
@@ -94,6 +129,10 @@ fn round(
     } else {
         1 + precision - scale as u8 + position as u8
     };
+    if value == 0 {
+        // The JDK saturates out-of-range metadata while moving a zero's decimal point.
+        return Some((0, output_precision, output_scale));
+    }
     let rounded = match 10_i128.checked_pow((scale as i32 - position) as u32) {
         None => 0,
         Some(divisor) => {
@@ -169,6 +208,24 @@ mod tests {
     }
 
     #[test]
+    fn integral_cast_truncates_the_effective_scale_and_wraps_at_the_target_width() {
+        let arrays = [
+            input(vec![Some(12_999), Some(-12_999), Some(25_599), None], 7, 2),
+            Arc::new(Int32Array::from(vec![1, 1, 0, -39])) as ArrayRef,
+        ];
+        let rounded = cast_integral(&arrays, false, &DataType::Int8).unwrap();
+        assert_eq!(
+            rounded.as_ref(),
+            &Int8Array::from(vec![Some(-126), Some(126), Some(0), None]),
+        );
+        let truncated = cast_integral(&arrays, true, &DataType::Int8).unwrap();
+        assert_eq!(
+            truncated.as_ref(),
+            &Int8Array::from(vec![Some(-127), Some(127), Some(-1), None]),
+        );
+    }
+
+    #[test]
     fn runtime_scale_preserves_ties_sign_padding_nulls_and_slices() {
         let values = input(
             vec![
@@ -228,12 +285,15 @@ mod tests {
         assert_eq!(round(max, 38, 38, -38, false), Some((0, 1, 0)));
         assert_eq!(round(99999, 5, 2, -3, false), Some((1000, 4, 0)));
         assert_eq!(round(-99999, 5, 2, -3, true), Some((0, 4, 0)));
+        assert_eq!(round(max, 38, 0, -1024, true), Some((0, 38, 0)));
+        assert_eq!(round(0, 38, 38, i32::MIN, false), Some((0, 1, 0)));
+        assert_eq!(round(0, 38, 38, i32::MAX, true), Some((0, 38, 38)));
     }
 
     #[test]
     fn exceptional_nonnull_positions_leave_the_entire_batch_to_flink() {
         let arrays = [
-            input(vec![Some(1234), Some(0)], 20, 3),
+            input(vec![Some(0), Some(1234)], 20, 3),
             Arc::new(Int32Array::from(vec![2, i32::MIN])) as ArrayRef,
         ];
         assert!(evaluate(&arrays, false).is_none());

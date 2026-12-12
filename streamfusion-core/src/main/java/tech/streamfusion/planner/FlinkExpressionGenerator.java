@@ -353,8 +353,10 @@ final class FlinkExpressionGenerator {
   static org.apache.calcite.rex.RexCall decimalRuntimeRoundCast(RexNode expression) {
     if (!(expression instanceof org.apache.calcite.rex.RexCall)
         || expression.getKind() != org.apache.calcite.sql.SqlKind.CAST
-        || expression.getType().getSqlTypeName() != org.apache.calcite.sql.type.SqlTypeName.DECIMAL
         || !expression.getType().isNullable()) return null;
+    var type = expression.getType();
+    if (type.getSqlTypeName() != org.apache.calcite.sql.type.SqlTypeName.DECIMAL
+        && !org.apache.calcite.sql.type.SqlTypeFamily.INTEGER.contains(type)) return null;
     var operand = ((org.apache.calcite.rex.RexCall) expression).getOperands().get(0);
     if (org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(
         operand.getType(), expression.getType())) return null;

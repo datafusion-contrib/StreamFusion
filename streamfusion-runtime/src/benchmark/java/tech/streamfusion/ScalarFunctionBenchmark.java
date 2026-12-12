@@ -159,6 +159,9 @@ class ScalarFunctionBenchmark {
           new Query(
               "DOUBLE_TRUNCATE_NESTED", "tt_double_bounded", "TRUNCATE(TRUNCATE(n,3),s)", "DOUBLE"),
           new Query("EXACT_ABS_BIGINT", "bigint", "ABS(n)", "BIGINT"),
+          new Query("INTEGRAL_TRUNCATE_COMPOSED", "bigint",
+              "TRUNCATE(-ABS(MOD(CAST(CAST(n AS INT) AS BIGINT),CAST(-100003 AS BIGINT))),-1)",
+              "BIGINT"),
           new Query("EXACT_SIGN_DECIMAL", "tt_decimal", "SIGN(n)", "DECIMAL(38,9)"),
           new Query("DECIMAL_FLOOR_STRING", "tt_decimal", "CAST(FLOOR(n) AS STRING)", "STRING"),
           new Query(
@@ -175,6 +178,8 @@ class ScalarFunctionBenchmark {
               "CAST(ROUND(n,s) AS DECIMAL(38,8))", "DECIMAL(38,8)"),
           new Query("DECIMAL_TRUNCATE_RUNTIME_CAST", "tt_decimal_scale",
               "CAST(TRUNCATE(n,s) AS DECIMAL(38,8))", "DECIMAL(38,8)"),
+          new Query("DECIMAL_ROUND_RUNTIME_BIGINT", "tt_decimal_scale",
+              "CAST(ROUND(n,s) AS BIGINT)", "BIGINT"),
           new Query("DECIMAL_CEIL_STRING", "tt_decimal", "CAST(CEIL(n) AS STRING)", "STRING"),
           new Query("GREATEST_RUNTIME_STRING", "text", "GREATEST(s, 'm')", "STRING"),
           new Query("IF_BOOLEAN", "integer", "IF(n > 0, TRUE, FALSE)", "BOOLEAN"),

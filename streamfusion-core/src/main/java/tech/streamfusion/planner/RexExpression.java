@@ -2406,7 +2406,7 @@ final class RexExpression implements EncodedExpression {
                 && call.getOperands().get(0).getType().getSqlTypeName() == SqlTypeName.BIGINT
             || call.getOperands().get(0) instanceof RexInputRef
             || call.getOperands().get(0) instanceof RexLiteral
-            || !unnestOperand && nativeIntegralRoundingOperand(call.getOperands().get(0)))) {
+            || !unnestOperand && nativeIntegralOperand(call.getOperands().get(0)))) {
       add(KIND_CALL, epochTimestamp, 1);
       if (call.getOperands().get(0).getType().getSqlTypeName() != SqlTypeName.BIGINT) {
         add(KIND_CAST, CAST_BIGINT, 1);
@@ -4508,7 +4508,7 @@ final class RexExpression implements EncodedExpression {
     }
     boolean integralTryCast = tryCast && sourceInteger >= 0 && sourceInteger <= 3
         && targetInteger >= 0 && targetInteger <= 3
-        && nativeIntegralRoundingOperand(call.getOperands().get(0));
+        && nativeIntegralOperand(call.getOperands().get(0));
     if (tryCast && !integralTryCast
         && !(source == SqlTypeName.DECIMAL && targetType == SqlTypeName.DECIMAL)) {
       return reject("unsupported TRY_CAST " + source + "→" + targetType);
@@ -4739,7 +4739,7 @@ final class RexExpression implements EncodedExpression {
                         branch.getType(), call.getType()))
         && call.getOperands().subList(1, 3).stream()
             .allMatch(branch -> SqlTypeFamily.INTEGER.contains(branch.getType())
-                ? nativeIntegralRoundingOperand(branch)
+                ? nativeIntegralOperand(branch)
                 : nativeDecimalFormattingArithmetic(branch, true));
   }
 
@@ -4913,7 +4913,7 @@ final class RexExpression implements EncodedExpression {
     return "TO_TIMESTAMP_LTZ".equals(call.getOperator().getName())
         && call.getOperands().size() == 2
         && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
-        && nativeIntegralRoundingOperand(call.getOperands().get(0))
+        && nativeIntegralOperand(call.getOperands().get(0))
         && call.getOperands().get(1) instanceof RexCall
         && nativeBoundedIntegralCase(call.getOperands().get(1), value -> value == 0 || value == 3);
   }
@@ -4951,7 +4951,7 @@ final class RexExpression implements EncodedExpression {
     RexCall call = (RexCall) node;
     return tech.streamfusion.compat.FlinkCompat.isBuiltinEpochTimestamp(call.getOperator())
         && (nativeEpochTimestamp(call) != 0
-                && nativeIntegralRoundingOperand(call.getOperands().get(0))
+                && nativeIntegralOperand(call.getOperands().get(0))
             || nativeRuntimeEpochTimestamp(call));
   }
 
@@ -5027,7 +5027,7 @@ final class RexExpression implements EncodedExpression {
     RexNode operand = call.getOperands().get(0);
     if (operand instanceof RexCall
         && SqlTypeFamily.INTEGER.contains(operand.getType())
-        && nativeIntegralRoundingOperand(operand)) {
+        && nativeIntegralOperand(operand)) {
       // This predicate is type-based, and the verified integer tree cannot fail or mutate state.
       add(KIND_LIT_BOOL, writer.longCount(), 0);
       writer.appendLong(integralResult ? 1L : 0L);

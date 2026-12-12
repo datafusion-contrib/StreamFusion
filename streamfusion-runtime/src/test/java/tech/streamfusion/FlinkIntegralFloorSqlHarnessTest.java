@@ -82,9 +82,7 @@ class FlinkIntegralFloorSqlHarnessTest {
   void unverifiedProducersKeepTheGeneratedProgram() {
     for (String expression :
         List.of(
-            "FLOOR(v+MOD(v,2))",
-            "FLOOR(-v)",
-            "FLOOR(CAST(CAST(v AS SMALLINT) AS INT))",
+            "FLOOR(v+MOD(v,id-id))",
             "FLOOR(1/(id-id))")) {
       var table = environment("INT");
       var scan = NativePlanner.install(table);

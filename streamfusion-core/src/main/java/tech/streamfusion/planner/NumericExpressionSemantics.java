@@ -67,7 +67,7 @@ final class NumericExpressionSemantics {
     RelDataType source = operand.getType();
     int integerDigits = result.getPrecision() - result.getScale();
     if (SqlTypeFamily.INTEGER.contains(source)) {
-      return integerDigits >= source.getPrecision() && nativeIntegralRoundingOperand(operand);
+      return integerDigits >= source.getPrecision() && nativeIntegralOperand(operand);
     }
     if (source.getSqlTypeName() != SqlTypeName.DECIMAL) return false;
     // HALF_UP can carry into one more integral digit when a scale is reduced.
@@ -83,24 +83,7 @@ final class NumericExpressionSemantics {
         && call.getOperands().size() == 1
         && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
         && call.getType().getSqlTypeName() == call.getOperands().get(0).getType().getSqlTypeName()
-        && nativeIntegralNegateOperand(call.getOperands().get(0));
-  }
-
-  static boolean nativeIntegralNegateOperand(RexNode node) {
-    if (node instanceof RexInputRef || node instanceof RexLiteral) return true;
-    if (!(node instanceof RexCall)) return false;
-    RexCall call = (RexCall) node;
-    if (nativeIntegralNegate(call)
-        || nativeIntegralArithmetic(call, NumericExpressionSemantics::nativeIntegralNegateOperand))
-      return true;
-    return call.getKind() == SqlKind.CAST
-        && call.getOperands().size() == 1
-        && SqlTypeFamily.INTEGER.contains(call.getType())
-        && wideningTargetCode(
-                call.getOperands().get(0).getType().getSqlTypeName(),
-                call.getType().getSqlTypeName())
-            >= 0
-        && nativeIntegralNegateOperand(call.getOperands().get(0));
+        && nativeIntegralOperand(call.getOperands().get(0));
   }
 
   static boolean nativeBooleanCharacterCast(RexCall call) {
@@ -176,7 +159,7 @@ final class NumericExpressionSemantics {
         // Flink passes its internal object, including the decimal hash contract.
         decimalArguments[i - 1] = true;
       } else if (!SqlTypeFamily.INTEGER.contains(operand.getType())
-          || !nativeIntegralRoundingOperand(operand)) return 0;
+          || !nativeIntegralOperand(operand)) return 0;
     }
     String pattern = format.getValueAs(String.class);
     // The worker's line separator can differ from the planning JVM's. Keep %n out
@@ -212,7 +195,7 @@ final class NumericExpressionSemantics {
   private static boolean certifiedPrintfOperand(RexNode arg) {
     return arg instanceof RexInputRef
         || arg instanceof RexLiteral && !JsonStringIdentity.containsSensitiveString(arg)
-        || SqlTypeFamily.INTEGER.contains(arg.getType()) && nativeIntegralRoundingOperand(arg)
+        || SqlTypeFamily.INTEGER.contains(arg.getType()) && nativeIntegralOperand(arg)
         || nativeDecimalFormattingArithmetic(arg, true)
         || nativePrintfBooleanOperand(arg)
         || nativeIntegerTextProducer(arg) != null;
@@ -238,7 +221,7 @@ final class NumericExpressionSemantics {
   static RexNode nativeIntegerTextProducer(RexNode operand) {
     if (!(operand instanceof RexCall)) return null;
     RexNode integer = ScalarCastRules.integerTextOperand((RexCall) operand);
-    return integer != null && nativeIntegralRoundingOperand(integer) ? integer : null;
+    return integer != null && nativeIntegralOperand(integer) ? integer : null;
   }
 
   static RexNode nativeIntegerTextDecimal(RexCall call) {
@@ -361,7 +344,7 @@ final class NumericExpressionSemantics {
         && call.getOperands().size() == 1
         && call.getType().getSqlTypeName() == SqlTypeName.BOOLEAN
         && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
-        && nativeIntegralRoundingOperand(call.getOperands().get(0));
+        && nativeIntegralOperand(call.getOperands().get(0));
   }
 
   static boolean nativeDecimalBooleanTryCast(RexCall call) {
@@ -421,7 +404,7 @@ final class NumericExpressionSemantics {
         return call.getOperands().size() == 1
             && (nativeBooleanFormattingOperand(call.getOperands().get(0), additionalProducer)
                 || SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
-                    && nativeIntegralRoundingOperand(call.getOperands().get(0)));
+                    && nativeIntegralOperand(call.getOperands().get(0)));
       case NOT:
       case IS_TRUE:
       case IS_NOT_TRUE:
@@ -445,7 +428,7 @@ final class NumericExpressionSemantics {
                 .allMatch(
                     operand ->
                         SqlTypeFamily.INTEGER.contains(operand.getType())
-                            && nativeIntegralRoundingOperand(operand));
+                            && nativeIntegralOperand(operand));
       default:
         return false;
     }
@@ -467,7 +450,7 @@ final class NumericExpressionSemantics {
                 != org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.TRUNCATE
             || call.getType().getSqlTypeName() == SqlTypeName.INTEGER
             || call.getType().getSqlTypeName() == SqlTypeName.BIGINT)
-        && nativeIntegralRoundingOperand(call.getOperands().get(0));
+        && nativeIntegralOperand(call.getOperands().get(0));
   }
 
   static int decimalIntegralText(RexCall cast) {
@@ -500,7 +483,7 @@ final class NumericExpressionSemantics {
       return integer || operand.getType().getSqlTypeName() == SqlTypeName.DECIMAL
           || SqlTypeFamily.APPROXIMATE_NUMERIC.contains(operand.getType());
     }
-    return integer && nativeIntegralRoundingOperand(operand);
+    return integer && nativeIntegralOperand(operand);
   }
 
   static boolean nativeIntegralRoundPosition(RexCall call) {
@@ -547,7 +530,7 @@ final class NumericExpressionSemantics {
         && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
         && call.getType().getSqlTypeName() == call.getOperands().get(0).getType().getSqlTypeName()
         && call.getOperands().get(1).getType().getSqlTypeName() == SqlTypeName.INTEGER
-        && nativeIntegralRoundingOperand(call.getOperands().get(0));
+        && nativeIntegralOperand(call.getOperands().get(0));
   }
 
   static boolean nativeBoundedIntegralPosition(RexNode node) {
@@ -623,31 +606,30 @@ final class NumericExpressionSemantics {
         return nullOnly ? new IntegralPositionRange(1, 0) : new IntegralPositionRange(lower, upper);
       }
     }
-    return nativeIntegralRoundingOperand(node)
+    return nativeIntegralOperand(node)
         ? new IntegralPositionRange(Integer.MIN_VALUE, Integer.MAX_VALUE)
         : null;
   }
 
-  static boolean nativeIntegralRoundingOperand(RexNode node) {
+  static boolean nativeIntegralOperand(RexNode node) {
     if (node instanceof RexInputRef || node instanceof RexLiteral) return true;
     if (!(node instanceof RexCall)) return false;
     RexCall call = (RexCall) node;
+    if (!SqlTypeFamily.INTEGER.contains(call.getType())) return false;
     if (nativeIntegralRounding(call)
         || nativeIntegralRoundPosition(call)
         || nativeIntegralTruncatePosition(call)
-        || nativeIntegralArithmetic(
-            call, NumericExpressionSemantics::nativeIntegralRoundingOperand)
-        || totalIntegralDivision(call, NumericExpressionSemantics::nativeIntegralRoundingOperand)) {
+        || nativeIntegralNegate(call)
+        || nativeIntegralSign(call)
+        || nativeIntegralAbs(call)
+        || nativeIntegralArithmetic(call)) {
       return true;
     }
+    // Integral-to-integral CAST is total, including Java's wrapping casts to narrower widths.
     return call.getKind() == SqlKind.CAST
         && call.getOperands().size() == 1
-        && SqlTypeFamily.INTEGER.contains(call.getType())
-        && wideningTargetCode(
-                call.getOperands().get(0).getType().getSqlTypeName(),
-                call.getType().getSqlTypeName())
-            >= 0
-        && nativeIntegralRoundingOperand(call.getOperands().get(0));
+        && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
+        && nativeIntegralOperand(call.getOperands().get(0));
   }
 
   static boolean nativeDecimalSign(RexCall call) {
@@ -692,24 +674,7 @@ final class NumericExpressionSemantics {
         && java.util.Set.of(SqlTypeName.INTEGER, SqlTypeName.BIGINT)
             .contains(call.getOperands().get(0).getType().getSqlTypeName())
         && call.getType().getSqlTypeName() == call.getOperands().get(0).getType().getSqlTypeName()
-        && nativeIntegralSignOperand(call.getOperands().get(0));
-  }
-
-  static boolean nativeIntegralSignOperand(RexNode node) {
-    if (node instanceof RexInputRef || node instanceof RexLiteral) return true;
-    if (!(node instanceof RexCall)) return false;
-    RexCall call = (RexCall) node;
-    if (nativeIntegralSign(call)
-        || nativeIntegralArithmetic(call, NumericExpressionSemantics::nativeIntegralSignOperand))
-      return true;
-    return call.getKind() == SqlKind.CAST
-        && call.getOperands().size() == 1
-        && SqlTypeFamily.INTEGER.contains(call.getType())
-        && wideningTargetCode(
-                call.getOperands().get(0).getType().getSqlTypeName(),
-                call.getType().getSqlTypeName())
-            >= 0
-        && nativeIntegralSignOperand(call.getOperands().get(0));
+        && nativeIntegralOperand(call.getOperands().get(0));
   }
 
   static boolean nativeDecimalAbs(RexCall call) {
@@ -821,36 +786,7 @@ final class NumericExpressionSemantics {
         && call.getOperands().size() == 1
         && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
         && call.getType().getSqlTypeName() == call.getOperands().get(0).getType().getSqlTypeName()
-        && nativeIntegralAbsOperand(call.getOperands().get(0));
-  }
-
-  static boolean nativeIntegralAbsOperand(RexNode node) {
-    if (node instanceof RexInputRef || node instanceof RexLiteral) return true;
-    if (!(node instanceof RexCall)) return false;
-    RexCall call = (RexCall) node;
-    if (nativeIntegralAbs(call)
-        || nativeIntegralArithmetic(call, NumericExpressionSemantics::nativeIntegralAbsOperand)
-        || totalIntegralDivision(call, NumericExpressionSemantics::nativeIntegralAbsOperand)) {
-      return true;
-    }
-    return call.getKind() == SqlKind.CAST
-        && call.getOperands().size() == 1
-        && SqlTypeFamily.INTEGER.contains(call.getType())
-        && wideningTargetCode(
-                call.getOperands().get(0).getType().getSqlTypeName(),
-                call.getType().getSqlTypeName())
-            >= 0
-        && nativeIntegralAbsOperand(call.getOperands().get(0));
-  }
-
-  private static boolean totalIntegralDivision(
-      RexCall call, java.util.function.Predicate<RexNode> dividend) {
-    SqlTypeName type = call.getType().getSqlTypeName();
-    return call.getKind() == SqlKind.DIVIDE
-        && (type == SqlTypeName.INTEGER || type == SqlTypeName.BIGINT)
-        && hasNonzeroIntegerDivisor(call)
-        && call.getOperands().get(0).getType().getSqlTypeName() == type
-        && dividend.test(call.getOperands().get(0));
+        && nativeIntegralOperand(call.getOperands().get(0));
   }
 
   static boolean hasNonzeroIntegerDivisor(RexCall call) {
@@ -864,16 +800,21 @@ final class NumericExpressionSemantics {
         && ((RexLiteral) divisor).getValueAs(BigDecimal.class).signum() != 0;
   }
 
-  static boolean nativeIntegralArithmetic(
-      RexCall call, java.util.function.Predicate<RexNode> operand) {
-    if (call.getOperands().size() != 2 || !SqlTypeFamily.INTEGER.contains(call.getType()))
-      return false;
+  private static boolean nativeIntegralArithmetic(RexCall call) {
+    if (call.getOperands().size() != 2) return false;
     switch (call.getKind()) {
       case PLUS:
       case MINUS:
       case TIMES:
-        return call.getOperands().stream()
-            .allMatch(node -> SqlTypeFamily.INTEGER.contains(node.getType()) && operand.test(node));
+        return call.getOperands().stream().allMatch(
+            node -> SqlTypeFamily.INTEGER.contains(node.getType()) && nativeIntegralOperand(node));
+      case DIVIDE:
+      case MOD:
+        SqlTypeName type = call.getType().getSqlTypeName();
+        return (type == SqlTypeName.INTEGER || type == SqlTypeName.BIGINT)
+            && hasNonzeroIntegerDivisor(call)
+            && call.getOperands().get(0).getType().getSqlTypeName() == type
+            && nativeIntegralOperand(call.getOperands().get(0));
       default:
         return false;
     }

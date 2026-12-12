@@ -26,6 +26,7 @@ Values are seconds, shown as median and observed minimum–maximum.
 | Runtime DECIMAL ROUND then CAST(38,8) | 0.117 (0.111–0.122) | 0.113 (0.106–0.120) | 0.131 (0.127–0.135) | 0.120 (0.115–0.121) |
 | Runtime DECIMAL TRUNCATE then CAST(38,8) | 0.115 (0.111–0.118) | 0.111 (0.107–0.118) | 0.133 (0.127–0.134) | 0.114 (0.113–0.115) |
 | Compact DECIMAL/INT IF with BOOLEAN consumer | 0.108 (0.104–0.108) | 0.111 (0.105–0.127) | 0.116 (0.111–0.121) | 0.106 (0.103–0.125) |
+| Composed integral TRUNCATE with narrowing, modulo, ABS and negation | 0.114 (0.106–0.119) | 0.095 (0.092–0.098) | 0.117 (0.115–0.123) | 0.124 (0.117–0.133) |
 | BIGINT identity | 0.105 (0.092–0.108) | 0.094 (0.088–0.097) | 0.093 (0.091–0.096) | 0.106 (0.101–0.124) |
 | DECIMAL identity | 0.104 (0.095–0.107) | 0.108 (0.098–0.111) | 0.105 (0.104–0.108) | 0.104 (0.090–0.106) |
 
