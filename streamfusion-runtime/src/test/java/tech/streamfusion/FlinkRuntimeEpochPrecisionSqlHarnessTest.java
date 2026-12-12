@@ -36,12 +36,18 @@ class FlinkRuntimeEpochPrecisionSqlHarnessTest {
   }
 
   @Test
+  void runtimePrecisionOverTotalDivisionRunsNatively() throws Exception {
+    FlinkIntegralEpochSqlHarnessTest.verify("BIGINT", true, "UTC",
+        "SELECT id,TO_TIMESTAMP_LTZ(n/CAST(2 AS BIGINT),"
+            + "CASE WHEN id<2501 THEN 0 ELSE 3 END) FROM src", true);
+  }
+
+  @Test
   void unprovenPrecisionAndFallibleInputsRetainGeneratedEvaluation() throws Exception {
     for (String expression : List.of(
         "TO_TIMESTAMP_LTZ(n,CASE WHEN id<0 THEN 1 ELSE 3 END)",
         "TO_TIMESTAMP_LTZ(n,CASE WHEN id<0 THEN id ELSE 3 END)",
         "TO_TIMESTAMP_LTZ(n,CASE WHEN id<0 THEN id/0 ELSE 3 END)",
-        "TO_TIMESTAMP_LTZ(n/CAST(2 AS BIGINT),CASE WHEN id<2501 THEN 0 ELSE 3 END)",
         "CASE WHEN id<0 THEN TO_TIMESTAMP_LTZ(n/CAST(0 AS BIGINT),"
             + "CASE WHEN id<2501 THEN 0 ELSE 3 END) ELSE TO_TIMESTAMP_LTZ(n,3) END")) {
       FlinkIntegralEpochSqlHarnessTest.verify("BIGINT", true, "UTC",
