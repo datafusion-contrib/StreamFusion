@@ -52,11 +52,12 @@ if [[ "${SUITE_MODE}" == "kafka" ||
     exit 2
   fi
   if [[ "${SUITE_MODE}" == "prepare" && -x "${KAFKA_CONNECTOR_ROOT}/mvnw" ]]; then
-    echo "Preparing the released Kafka Maven wrapper and connector model..."
+    echo "Preparing the released Kafka Maven wrapper and Surefire plugin..."
     (
       cd "${KAFKA_CONNECTOR_ROOT}" &&
         MAVEN_USER_HOME="${SUITE_MAVEN_USER_HOME}" python3 "${REPO_ROOT}/bin/ci-maven-dependencies.py" \
-          --maven ./mvnw --model-only ${KAFKA_RELEASE_PROFILE:+--profile="${KAFKA_RELEASE_PROFILE}"} \
+          --maven ./mvnw --plugin-help org.apache.maven.plugins:maven-surefire-plugin --offline-first \
+          ${KAFKA_RELEASE_PROFILE:+--profile="${KAFKA_RELEASE_PROFILE}"} \
           --repository "${SUITE_MAVEN_REPO}" \
           --pom "${KAFKA_CONNECTOR_ROOT}/flink-connector-kafka/pom.xml" --define "flink.version=${FLINK_VERSION}"
     ) || exit $?

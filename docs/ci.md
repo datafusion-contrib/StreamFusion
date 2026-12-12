@@ -123,7 +123,11 @@ from the Paimon 2.0 and 2.1 release POMs. This prepares the plugin before the Pa
 starts its reactor. Kafka's dependency graph also tries the prepared cache first, so a warm
 graph can resolve even while the remote repository stalls. Kafka 5.0.0 preparation and
 execution also enable Apache's release repository for its published connector parent.
-The default Maven Central repositories remain available for the rest of the graph.
+The Kafka profile uses the same Apache repository ID for project and plugin resolution
+so offline Surefire can load dependencies cached there during preparation. The shared
+producer loads the connector's declared Surefire plugin through its `help` goal before
+transferring the repository. The default Maven Central repositories remain available for
+the rest of the graph.
 An incomplete cache falls back to bounded dependency resolution. A timed-out resolution
 prints its deadline before any retry.
 The HTTP resolver keeps two retries per request and starts with a 15-second cooldown when
