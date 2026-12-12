@@ -167,6 +167,33 @@ Select `-Dnative.scalar.cases=ascii_character_width` for the complete jobs.
 The prepared runs use nullable binary INT input with
 `SF_INTEGRAL_EXPRESSION='TRY_CAST(CAST(v AS STRING) AS CHAR(8))'`.
 
+## Bounded character projections
+
+`CAST(s AS CHAR(8))` and `TRY_CAST(s AS VARCHAR(4))` use ordinary UTF-8 Arrow
+vectors at Calc output. The code-point truncation and space padding match the
+released evaluator. Flink 1.18.1 and 2.2.1 exercise the result as an input to
+native window and OVER aggregation, including distinct counts and value selection.
+
+The measurements use Flink 2.2.1 and Temurin 17.0.17+10 on Apple M4. Both
+cohorts use the same release native library. The `68a008edda` planner is the
+preceding control.
+Complete jobs include both Arrow conversions, nullable ASCII and supplementary
+characters, two warmups and three alternating measured trials. Prepared runs
+use nullable BinaryRowData and Arrow inputs with the existing mixed text corpus,
+seven warmups and seven measured trials. Both engines and both builds agree on
+output checksums.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 0.799 | 0.696 | 0.801 | 0.668 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 1.127 | 1.267 | 1.301 | 0.615 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 10.331 | 2.618 | 10.113 | 2.013 |
+
+Select `-Dnative.scalar.cases=text_character_width` for complete jobs. For
+prepared runs, use nullable binary `VARCHAR(4096)` with
+`SF_INTEGRAL_EXPRESSION='CAST(v AS CHAR(8)),TRY_CAST(v AS VARCHAR(4))'`.
+[Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
 ## NOT NULL DECIMAL formatting
 
 The workload formats `-ABS(d*d)` over DECIMAL(18,3) NOT NULL input. The

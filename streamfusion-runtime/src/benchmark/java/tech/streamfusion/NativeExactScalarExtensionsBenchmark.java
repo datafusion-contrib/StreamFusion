@@ -23,6 +23,8 @@ class NativeExactScalarExtensionsBenchmark {
             "CAST((d+d) <= (d-d) AS STRING),TRY_CAST(((d*d)*d) IS NULL AS VARCHAR(4))"},
         new String[] {"ascii_character_width",
             "CAST(CAST(id AS STRING) AS CHAR(8)),TRY_CAST(CAST(id AS STRING) AS VARCHAR(4))"},
+        new String[] {"text_character_width",
+            "CAST(s AS CHAR(8)),TRY_CAST(s AS VARCHAR(4))"},
         new String[] {"non_null_decimal_text",
             "CAST(-ABS(d*d) AS STRING),CHAR_LENGTH(CAST(-ABS(d*d) AS CHAR(12)))"},
         new String[] {"non_null_decimal_divisor",
@@ -61,6 +63,7 @@ class NativeExactScalarExtensionsBenchmark {
         "$.a['absent','missing']", "lax $.a.length()", "$.a.size()");
     List<String> valueSizePaths = List.of("$.a.length()", "lax $.a.size()", "$.a[0,2].z",
         "$.a[*].z", "$['a'][0]['z']");
+    List<String> characterInputs = List.of("", "plain", "long ASCII text", "😀中文a", "abcdefg😀z");
     for (String[] entry : cases) {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
       boolean rawJsonArray = entry[0].equals("raw_json_array_multi");
@@ -73,6 +76,7 @@ class NativeExactScalarExtensionsBenchmark {
           || entry[0].equals("json_filter_projection");
       boolean runtimeTerminalSelector = entry[0].equals("runtime_json_terminal_query");
       boolean runtimeMember = entry[0].equals("runtime_json_member_query");
+      boolean textCharacterWidth = entry[0].equals("text_character_width");
       boolean runtimeFloatingRound = entry[0].equals("floating_runtime_round");
       boolean nonNullMixedDecimal = entry[0].equals("non_null_mixed_decimal");
       boolean nonNullDecimal = nonNullMixedDecimal || entry[0].equals("non_null_decimal_text")
@@ -82,7 +86,7 @@ class NativeExactScalarExtensionsBenchmark {
           || runtimeFloatingRound || runtimeTerminalSelector || runtimeMember || nonNullDecimal
           || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power")
           || entry[0].equals("arm_computed_math") || entry[0].equals("arm_trig")
-          || entry[0].equals("ascii_character_width") || entry[0].endsWith("_predicate_cast"))) continue;
+          || textCharacterWidth || entry[0].equals("ascii_character_width") || entry[0].endsWith("_predicate_cast"))) continue;
       String sql = standardDeviation
           ? "SELECT MOD(id,64) AS k," + entry[1] + " FROM src GROUP BY MOD(id,64)"
           : "SELECT " + entry[1] + " FROM src";
@@ -101,7 +105,9 @@ class NativeExactScalarExtensionsBenchmark {
             else if (index % 11 == 2) text = Double.toHexString(y);
             else if (index % 11 == 3) text = "00.00999e+2";
             else text = index % 50000 + ".005";
-            if (runtimePath && index % 11 != 0) {
+            if (textCharacterWidth && index % 11 != 0) {
+              text = characterInputs.get((int) (index % characterInputs.size()));
+            } else if (runtimePath && index % 11 != 0) {
               text = runtimePaths.get((int) (index % runtimePaths.size()));
             } else if (runtimeValueSize && index % 11 != 0) {
               text = valueSizePaths.get((int) (index % valueSizePaths.size()));

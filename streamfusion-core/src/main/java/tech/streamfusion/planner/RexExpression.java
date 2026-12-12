@@ -4763,7 +4763,9 @@ final class RexExpression implements EncodedExpression {
         && (call.getOperands().get(0) instanceof RexInputRef
             || JsonStringIdentity.isNonNullCharacterLiteral(call.getOperands().get(0)))) {
       int width = targetType == SqlTypeName.CHAR ? -resultType.getPrecision() : resultType.getPrecision();
-      add(ExpressionKind.REPRESENTED_STRING_EDIT.code(), ScalarOp.CHARACTER_CAST_WIDTH, 2);
+      // CAST is a typed SQL projection and must expose an ordinary VARCHAR Arrow vector
+      // to downstream joins and aggregates. Its code-point width does not need a UTF-16 cache.
+      add(ExpressionKind.SERIALIZED_STRING_EDIT.code(), ScalarOp.CHARACTER_CAST_WIDTH, 2);
       if (!emit(call.getOperands().get(0))) return false;
       add(KIND_LIT_INT, writer.longCount(), 0);
       writer.appendLong((long) width);

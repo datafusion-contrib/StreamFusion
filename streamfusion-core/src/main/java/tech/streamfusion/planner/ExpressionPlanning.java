@@ -55,11 +55,40 @@ public final class ExpressionPlanning {
           || kind == ExpressionKind.SERIALIZED_STRING_EDIT.code()
           || kind == ExpressionKind.STRING_TRIM.code()
           || kind == ExpressionKind.CERTIFIED_BUILTIN.code()
-              && longs[payload[i] + 2] != CertifiedOp.HIVE_TRIM_EMPTY) {
+              && certifiedNeedsOriginalStrings((int) longs[payload[i] + 2])) {
         return true;
       }
     }
     return false;
+  }
+
+  private static boolean certifiedNeedsOriginalStrings(int operation) {
+    switch (operation) {
+      case CertifiedOp.HIVE_TRIM_EMPTY:
+      case CertifiedOp.ROUND_INTEGER:
+      case CertifiedOp.TRUNCATE_INTEGER:
+      case CertifiedOp.HALF_POWER:
+      case CertifiedOp.HALF_POWER_INTEGER:
+      case CertifiedOp.HALF_POWER_DECIMAL:
+      case CertifiedOp.ARM_EXP:
+      case CertifiedOp.ARM_TAN:
+      case CertifiedOp.ARM_COT:
+      case CertifiedOp.ARM_POWER:
+      case CertifiedOp.ARM_LN:
+      case CertifiedOp.ARM_LOG:
+      case CertifiedOp.ARM_LOG10:
+      case CertifiedOp.ARM_LOG2:
+      case CertifiedOp.ARM_SIN:
+      case CertifiedOp.ARM_COS:
+      case CertifiedOp.ARM_SIN_FUSED:
+      case CertifiedOp.ARM_COS_FUSED:
+      case CertifiedOp.ROUND_FLOATING:
+      case CertifiedOp.TRUNCATE_FLOATING_JDK11:
+      case CertifiedOp.TRUNCATE_FLOATING_JDK17:
+        return false;
+      default:
+        return true;
+    }
   }
 
   public static EncodedExpression encodeCalc(Calc calc) {
