@@ -15,6 +15,10 @@ MAVEN_SETTINGS="${REPO_ROOT}/dev/flink-suite/settings.xml"
 # Iceberg's stock and native comparison both require the published planner.
 ICEBERG_MAVEN_REPO="${SUITE_BASE}/iceberg-m2"
 
+if [[ ${1:-test} == prepare || ${FLINK_SUITE_REUSE_COMMON_BUILD:-false} == true ]]; then
+  export FLINK_SUITE_APACHE_RELEASES=true
+fi
+
 if [[ ${1:-test} == prepare ]]; then
   resolver=(python3 "${REPO_ROOT}/bin/ci-maven-dependencies.py"
     --repository "${ICEBERG_MAVEN_REPO}")

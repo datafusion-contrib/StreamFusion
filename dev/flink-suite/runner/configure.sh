@@ -34,7 +34,7 @@ fi
 readonly KAFKA_CONNECTOR_TAG
 KAFKA_RELEASE_PROFILE=""
 if [[ "${KAFKA_CONNECTOR_VERSION}" == "5.0.0" ]]; then
-  KAFKA_RELEASE_PROFILE=apache-kafka-releases
+  KAFKA_RELEASE_PROFILE=apache-upstream-releases
 fi
 readonly KAFKA_RELEASE_PROFILE
 readonly PAIMON_VERSION="${PAIMON_VERSION:-${PAIMON_DEFAULT_VERSION}}"

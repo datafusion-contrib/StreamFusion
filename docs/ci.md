@@ -127,7 +127,9 @@ The Kafka profile uses the same Apache repository ID for project and plugin reso
 so offline Surefire can load dependencies cached there during preparation. The shared
 producer loads the connector's declared Surefire plugin through its `help` goal before
 transferring the repository. The default Maven Central repositories remain available for
-the rest of the graph.
+the rest of the graph. Iceberg's separate published-artifact repository enables that
+Apache release profile during both preparation and offline execution. This also provides
+the Maven dependency plugin when a cold Iceberg cache encounters Central throttling.
 An incomplete cache falls back to bounded dependency resolution. A timed-out resolution
 prints its deadline before any retry.
 The HTTP resolver keeps two retries per request and starts with a 15-second cooldown when

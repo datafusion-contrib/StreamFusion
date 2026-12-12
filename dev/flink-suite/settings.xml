@@ -6,7 +6,13 @@
          Flink's release POM declares the additional public repositories it requires. -->
     <profiles>
         <profile>
-            <id>apache-kafka-releases</id>
+            <id>apache-upstream-releases</id>
+            <activation>
+                <property>
+                    <name>env.FLINK_SUITE_APACHE_RELEASES</name>
+                    <value>true</value>
+                </property>
+            </activation>
             <repositories>
                 <repository>
                     <id>apache-releases</id>
