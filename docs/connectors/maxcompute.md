@@ -1,10 +1,15 @@
 # Alibaba MaxCompute
 
 The experimental `streamfusion-maxcompute-flink1.18` adapter targets Flink 1.18.1
-and JDK 17. Maven resolves the published MaxCompute connector
+and JDK 11 or 17. The adapter inherits the project's Java 11 build and dependency
+bytecode checks. Maven resolves the published MaxCompute connector
 `com.aliyun.odps:flink-connector-maxcompute:1.0.3-1.18:shaded`, which bundles
 the MaxCompute Java SDK `0.62.0-public`.
 [MaxCompute connector release](https://github.com/aliyun/maxcompute-connector-for-apache-flink/releases/tag/v1.0.3)
+
+The released shaded connector's JDK 17/21 multi-release classes are not selected
+by JDK 11. Its JDK-11-visible classes pass the dependency bytecode check; the
+adapter does not bypass that check or replace the released connector.
 
 Bounded file-cached Tunnel writes acknowledge each committed partition session
 to the writers that submitted it. End-of-input events account for peers
@@ -390,14 +395,17 @@ measures the routing savings and the end-to-end cost of Tunnel commits.
 
 ## Emulator verification
 
-With Docker and JDK 17, `python3 bin/maxcompute-suite.py` ports the pinned upstream emulator
+With Docker, `python3 bin/maxcompute-suite.py` ports the pinned upstream emulator
 integration test sources by rewriting shaded SDK imports. It checks all 214 pinned JUnit
 invocation identities in both stock Flink and StreamFusion and records native MaxCompute
 nodes in successful jobs. Upstream test classes and their Surefire reports retain
 the vendor's `org.apache.flink.odps.test.emulator` package. Report discovery uses
 that same package; only StreamFusion-owned adapter reports use MaxCompute class names.
-The MaxCompute merge gate runs the stock upstream suite, native upstream suite,
-and adapter suite in separate Flink 1.18.1 and JDK 17 jobs. Each upstream job
+The MaxCompute merge gate runs the stock upstream and adapter suites on both JDK 11
+and 17 with Flink 1.18.1. The instrumented native upstream suite runs separately on
+JDK 17 because its development javaagent targets Java 17; this does not change the
+adapter's runtime requirement. On JDK 11, select `--mode stock` or `--mode adapter`.
+The default combined suite requires JDK 17 for that instrumentation. Each upstream job
 checks the same pinned invocation fingerprint. The native job also checks the
 submitted Arrow plans. The jobs share the test-native libraries and an offline
 Maven cache primed for the MaxCompute and upstream-test profiles.
@@ -407,6 +415,10 @@ tests exercise the Arrow sink and its fault rules. Each mode uses a separate loo
 digest-pinned emulator.
 
 The runner reuses a local image when its ID matches the pinned emulator release.
+For a missing digest-pinned registry image, prerequisite acquisition retries transient transport
+failures up to three times, with a 120-second limit per pull and bounded backoff. Container startup
+then disables implicit pulls. Permanent image errors fail immediately, and failed acquisition
+cannot start or satisfy SQL coverage; SQL executions themselves are never retried.
 If Docker cannot reach the registry and the image is missing, download the official
 Linux amd64 archive.
 [Pinned emulator release](https://github.com/dingxin-tech/maxcompute-emulator/releases/tag/v1.2.0)

@@ -2,15 +2,23 @@
 """Resolve CI dependencies with bounded retries before any build or test lifecycle."""
 
 import argparse
+import os
 from pathlib import Path
 import random
 import re
 import subprocess
 import sys
+import tempfile
 import time
-
+import xml.etree.ElementTree as ET
+from xml.dom import minidom
 
 ROOT = Path(__file__).resolve().parents[3]
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+from dev.tools.ci import maven_wrapper
+
+
 ARTIFACT_POM = ROOT / "dev/flink-suite/runtime-dependencies/pom.xml"
 GOAL = "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline"
 PROJECT_GOAL = "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:resolve"
@@ -20,6 +28,7 @@ MODEL_GOAL = "org.apache.maven.plugins:maven-help-plugin:3.5.1:evaluate"
 GRAPH_GOAL = "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:tree"
 DELAYS = (15, 45)
 TIMEOUT_SECONDS = 600
+CENTRAL_ENDPOINTS = ("https://repo.maven.apache.org/maven2", "https://repo1.maven.org/maven2")
 TRANSPORT_OPTIONS = [
     # Hosted Maven and upstream wrappers span both Resolver generations and Wagon.
     "-Daether.connector.requestTimeout=60000",
@@ -113,6 +122,73 @@ def resolve(options):
     return 0
 
 
+def central_retry_command(command, directory):
+    result = list(command)
+    rewritten = {}
+    for flag in ("-s", "-gs"):
+        if flag not in command:
+            continue
+        index = command.index(flag) + 1
+        source = Path(command[index])
+        if source not in rewritten:
+            try:
+                tree = ET.parse(source)
+            except (OSError, ET.ParseError):
+                return list(command)
+            root = tree.getroot()
+            namespace = root.tag.split("}")[0] + "}" if "}" in root.tag else ""
+            def tag(name):
+                return namespace + name
+            mirrors = root.find(tag("mirrors"))
+            if mirrors is None:
+                mirrors = ET.SubElement(root, tag("mirrors"))
+            matched = [mirror for mirror in mirrors if mirror.findtext(tag("mirrorOf")) in ("central", "*")]
+            if list(mirrors) and not matched:
+                return list(command)
+            if any(mirror.findtext(tag("url"), "").rstrip("/") not in CENTRAL_ENDPOINTS
+                   for mirror in matched):
+                return list(command)
+            if not matched:
+                mirror = ET.SubElement(mirrors, tag("mirror"))
+                ET.SubElement(mirror, tag("id")).text = "central"
+                ET.SubElement(mirror, tag("mirrorOf")).text = "central"
+                ET.SubElement(mirror, tag("url"))
+                matched = [mirror]
+            for mirror in matched:
+                mirror.find(tag("url")).text = CENTRAL_ENDPOINTS[1]
+            path = directory / f"settings-{len(rewritten)}.xml"
+            # Maven rejects a prefixed settings root even when its XML namespace is correct.
+            document = minidom.parseString(ET.tostring(root, encoding="utf-8"))
+            if namespace:
+                uri = namespace[1:-1]
+                document.documentElement.setAttributeNS(
+                    "http://www.w3.org/2000/xmlns/", "xmlns", uri)
+                for element in document.getElementsByTagName("*"):
+                    if element.namespaceURI == uri:
+                        document.renameNode(element, uri, element.localName)
+            path.write_bytes(document.toxml(encoding="utf-8"))
+            path.chmod(0o600)
+            rewritten[source] = path
+        result[index] = str(rewritten[source])
+    return result
+
+
+def wrapper_retry_environment(command):
+    if Path(command[0]).name != "mvnw" or os.environ.get("MVNW_REPOURL"):
+        return None
+    properties = Path(command[0]).resolve().parent / ".mvn/wrapper/maven-wrapper.properties"
+    try:
+        entries = dict(line.split("=", 1) for line in properties.read_text().splitlines()
+                       if "=" in line and not line.lstrip().startswith("#"))
+    except OSError:
+        return None
+    url = entries.get("distributionUrl", "").replace("\\:", ":")
+    if not any(url.startswith(endpoint + "/org/apache/maven/") for endpoint in CENTRAL_ENDPOINTS) \
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", entries.get("distributionSha256Sum", "")):
+        return None
+    return {**os.environ, "MVNW_REPOURL": CENTRAL_ENDPOINTS[1]}
+
+
 def resolve_command(command, *, offline_first=False):
     if offline_first:
         try:
@@ -128,24 +204,29 @@ def resolve_command(command, *, offline_first=False):
                 print("Maven dependencies already available offline", flush=True)
                 return 0
     attempts = len(DELAYS) + 1
-    for attempt in range(attempts):
-        print(f"Resolving Maven dependencies (attempt {attempt + 1}/{attempts})", flush=True)
-        try:
-            # Only a failed resolution needs to bypass Maven's negative lookup cache.
-            invocation = [command[0], "-U", *command[1:]] if attempt else command
-            status = subprocess.run(invocation, timeout=TIMEOUT_SECONDS).returncode
-        except subprocess.TimeoutExpired:
-            status = 124
-            print(f"Maven dependency resolution timed out after {TIMEOUT_SECONDS} seconds",
-                  file=sys.stderr, flush=True)
-        except OSError as error:
-            print(f"Cannot start Maven dependency resolution: {error}", file=sys.stderr)
-            return 1
-        if status == 0:
-            return 0
-        if attempt < len(DELAYS):
-            time.sleep(random.uniform(DELAYS[attempt], DELAYS[attempt] * 1.5))
-    return status
+    with tempfile.TemporaryDirectory(prefix="maven-central-retry-") as directory:
+        retry = central_retry_command(command, Path(directory))
+        wrapper_environment = wrapper_retry_environment(command)
+        for attempt in range(attempts):
+            print(f"Resolving Maven dependencies (attempt {attempt + 1}/{attempts})", flush=True)
+            try:
+                # Only failed dependency setup uses the alternate Central endpoint and refresh.
+                invocation = [retry[0], "-U", *retry[1:]] if attempt else command
+                prepared = attempt and maven_wrapper.prepare(command)
+                options = {"env": wrapper_environment} if attempt and wrapper_environment and not prepared else {}
+                status = subprocess.run(invocation, timeout=TIMEOUT_SECONDS, **options).returncode
+            except subprocess.TimeoutExpired:
+                status = 124
+                print(f"Maven dependency resolution timed out after {TIMEOUT_SECONDS} seconds",
+                      file=sys.stderr, flush=True)
+            except OSError as error:
+                print(f"Cannot start Maven dependency resolution: {error}", file=sys.stderr)
+                return 1
+            if status == 0:
+                return 0
+            if attempt < len(DELAYS):
+                time.sleep(random.uniform(DELAYS[attempt], DELAYS[attempt] * 1.5))
+        return status
 
 
 def main():

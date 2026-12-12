@@ -20,6 +20,45 @@ import tech.streamfusion.planner.PhysicalPlanScan;
 class NativeKafkaSinkSqlPlanTest {
 
   @Test
+  void statementOptionsReachTheActualNativeWriter() {
+    for (boolean accelerated : new boolean[] {false, true}) {
+      var execution = StreamExecutionEnvironment.getExecutionEnvironment();
+      execution.setParallelism(1);
+      var table = StreamTableEnvironment.create(execution);
+      var scan = accelerated ? NativePlanner.install(table) : null;
+      table.executeSql(
+          "CREATE TABLE src (id BIGINT) " + "WITH ('connector'='datagen', 'number-of-rows'='1')");
+      table.executeSql(
+          "CREATE TABLE output_rows (id BIGINT) WITH ("
+              + "'connector'='kafka', 'topic'='declared', "
+              + "'properties.bootstrap.servers'='localhost:9092', "
+              + "'format'='json', 'sink.parallelism'='1')");
+      table
+          .createStatementSet()
+          .addInsertSql(
+              "INSERT INTO output_rows /*+ OPTIONS('topic'='hinted', 'sink.parallelism'='5') */ "
+                  + "SELECT * FROM src")
+          .attachAsDataStream();
+      var graph = execution.getStreamGraph();
+      var writers =
+          graph.getStreamNodes().stream()
+              .filter(node -> node.getOperatorName().contains("Writer"))
+              .collect(java.util.stream.Collectors.toList());
+      assertFalse(writers.isEmpty());
+      for (var writer : writers) assertEquals(5, writer.getParallelism());
+      if (accelerated) {
+        assertTrue(scan.fallbackReasons().isEmpty(), scan.explainSummary());
+        var serialization =
+            graph.getStreamNodes().stream()
+                .filter(node -> node.getOperatorName().equals("native-kafka-serialization"))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(5, serialization.getParallelism());
+      }
+    }
+  }
+
+  @Test
   void plansNativeSerializationWithStockExactlyOnceKafka() {
     StreamTableEnvironment table = environment();
     table.executeSql(

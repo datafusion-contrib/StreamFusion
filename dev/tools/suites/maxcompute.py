@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -31,6 +32,14 @@ EMULATOR_ARCHIVE_IDS = {
     "sha256:9fc7fd9bdcfb534ec22cd0806db47e7ae83d58cf273f6599b4a9b12fc79fa701",
     "sha256:ecd1aa5c932641831511506eb10c199f1505d820ac0047ecdb6f2b1b501918d5",
 }
+EMULATOR_PULL_ATTEMPTS = 3
+EMULATOR_PULL_TIMEOUT_SECONDS = 120
+TRANSIENT_PULL_FAILURE = re.compile(
+    r"timed? out|timeout|context deadline exceeded|connection (?:reset|refused|aborted)|"
+    r"temporarily unavailable|no such host|name resolution|toomanyrequests|"
+    r"(?:HTTP|status(?: code)?)[^\n]*\b(?:429|500|502|503|504)\b",
+    re.IGNORECASE,
+)
 PACKAGE = "org/apache/flink/odps/test/emulator"
 RELOCATED = re.compile(r"(?<![\w.])(?:com\.aliyun\.odps|com\.google\.gson|org\.apache\.arrow)(?=\.)")
 
@@ -372,11 +381,33 @@ def load_emulator_archive(path):
     return image
 
 
+def prepare_emulator_image(image):
+    if image != EMULATOR or local_image_id(image) is not None:
+        return
+    arguments = ["docker", "pull", image]
+    for attempt in range(EMULATOR_PULL_ATTEMPTS):
+        try:
+            result = subprocess.run(
+                arguments, capture_output=True, text=True, timeout=EMULATOR_PULL_TIMEOUT_SECONDS,
+            )
+            if result.returncode == 0:
+                return
+            status, error = result.returncode, result.stderr or result.stdout
+        except subprocess.TimeoutExpired:
+            status, error = 124, f"Image pull timed out after {EMULATOR_PULL_TIMEOUT_SECONDS} seconds"
+        print(f"MaxCompute emulator image pull failed (attempt {attempt + 1}/"
+              f"{EMULATOR_PULL_ATTEMPTS}): {error[-4000:]}", file=sys.stderr, flush=True)
+        if attempt == EMULATOR_PULL_ATTEMPTS - 1 or not TRANSIENT_PULL_FAILURE.search(error):
+            raise subprocess.CalledProcessError(status, arguments, stderr=error)
+        time.sleep(2 ** (attempt + 1))
+
+
 def with_emulator(run, image=EMULATOR):
+    prepare_emulator_image(image)
     container = subprocess.check_output(
         [
             "docker", "run", "--rm", "-d", "--platform", "linux/amd64",
-            "--pull", "missing" if image == EMULATOR else "never",
+            "--pull", "never",
             "-p", "127.0.0.1::8080", image, "--listen", "0.0.0.0:8080",
             "--max-sessions", "4096", "--test-mode", "--test-network",
         ],

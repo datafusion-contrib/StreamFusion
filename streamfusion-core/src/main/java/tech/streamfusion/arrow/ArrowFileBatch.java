@@ -16,7 +16,7 @@ import tech.streamfusion.Native;
 import tech.streamfusion.format.ColumnarFileCodec;
 import tech.streamfusion.operator.NativeAllocator;
 
-/** A file sees SQL fields; internal nested RowKinds remain an execution-only sidecar. */
+/** A file sees SQL fields; string caches and nested RowKinds remain execution-only sidecars. */
 public final class ArrowFileBatch implements AutoCloseable {
   private final VectorSchemaRoot root;
   private final boolean owned;
@@ -28,10 +28,17 @@ public final class ArrowFileBatch implements AutoCloseable {
 
   public static Schema schema(Schema schema) {
     List<Field> fields =
-        schema.getFields().stream().map(ArrowFileBatch::field).collect(Collectors.toList());
+        schema.getFields().stream()
+            .filter(field -> !isStringCache(field))
+            .map(ArrowFileBatch::field)
+            .collect(Collectors.toList());
     return fields.equals(schema.getFields())
         ? schema
         : new Schema(fields, schema.getCustomMetadata());
+  }
+
+  private static boolean isStringCache(Field field) {
+    return "v1".equals(field.getMetadata().get(StringCacheColumns.METADATA_KEY));
   }
 
   private static Field field(Field original) {
@@ -53,9 +60,10 @@ public final class ArrowFileBatch implements AutoCloseable {
     if (logical == input.getSchema()) return new ArrowFileBatch(input, false);
     List<FieldVector> vectors = new ArrayList<>();
     try {
-      for (int i = 0; i < logical.getFields().size(); i++) {
-        FieldVector source = input.getVector(i);
-        FieldVector target = logical.getFields().get(i).createVector(source.getAllocator());
+      for (FieldVector source : input.getFieldVectors()) {
+        if (isStringCache(source.getField())) continue;
+        FieldVector target =
+            logical.getFields().get(vectors.size()).createVector(source.getAllocator());
         vectors.add(target);
         retain(source, target);
       }
