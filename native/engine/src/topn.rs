@@ -3957,7 +3957,8 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                             }
                             key_edits.push(edit);
                             if key_edits.len() == update_cache::MAX_PENDING_KEY_EDITS {
-                                touched_heap_keys.insert(cache_token.expect("heap rank cache token"));
+                                touched_heap_keys
+                                    .insert(cache_token.expect("heap rank cache token"));
                             }
                         }
                         if positional_updates {
@@ -3975,7 +3976,8 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                                     }
                                     key_edits.push(edit);
                                     if key_edits.len() == update_cache::MAX_PENDING_KEY_EDITS {
-                                        touched_heap_keys.insert(cache_token.expect("heap rank cache token"));
+                                        touched_heap_keys
+                                            .insert(cache_token.expect("heap rank cache token"));
                                     }
                                 }
                                 if cache_mode {

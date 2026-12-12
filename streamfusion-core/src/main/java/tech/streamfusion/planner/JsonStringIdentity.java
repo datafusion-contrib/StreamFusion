@@ -52,7 +52,6 @@ public final class JsonStringIdentity {
             || call.getOperator().getName().equals("JSON_QUERY")
             || call.getOperator().getName().equals("JSON_UNQUOTE")
             || call.getOperator().getName().equals("PRINTF")
-                && NumericExpressionSemantics.nativePrintf(call) == 0
             || call.getOperator() == FlinkSqlOperatorTable.PRINT
             || (call.getOperator().getName().equals("LPAD")
                     || call.getOperator().getName().equals("RPAD")

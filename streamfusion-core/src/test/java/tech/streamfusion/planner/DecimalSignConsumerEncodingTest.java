@@ -20,7 +20,7 @@ class DecimalSignConsumerEncodingTest {
   private final RexBuilder rex = new RexBuilder(types);
 
   @Test
-  void compactZeroIntegerWidthSignAndCastUseOneGeneratedExpression() throws Exception {
+  void compactZeroIntegerWidthSignWidensOnlyInsideItsNativeStringCast() throws Exception {
     for (int precision = 1; precision <= 18; precision++) {
       var decimal = types.createSqlType(SqlTypeName.DECIMAL, precision, precision);
       var input = rex.makeInputRef(decimal, 0);
@@ -28,8 +28,9 @@ class DecimalSignConsumerEncodingTest {
       var cast = rex.makeCall(types.createSqlType(SqlTypeName.VARCHAR, Integer.MAX_VALUE),
           FlinkSqlOperatorTable.CAST, List.of(sign));
       var encoded = encode(cast);
-      assertArrayEquals(new int[] {17, 0}, encoded.kinds());
-      assertEquals(List.of("CAST", "SIGN"), encoded.jvmFunctionCalls());
+      assertArrayEquals(new int[] {11, 6, 14, 0}, encoded.kinds());
+      assertEquals((precision + 1) * 100 + precision, encoded.payload()[2]);
+      assertEquals(List.of(), encoded.jvmFunctionCalls());
     }
   }
 
@@ -71,7 +72,8 @@ class DecimalSignConsumerEncodingTest {
     var abs = rex.makeCall(integer, FlinkSqlOperatorTable.ABS,
         List.of(rex.makeInputRef(integer, 1)));
     var encoded = encode(cast, abs);
-    assertArrayEquals(new int[] {17, 0, 6, 0}, encoded.kinds());
+    assertArrayEquals(new int[] {11, 6, 14, 0, 6, 0}, encoded.kinds());
+    assertEquals(List.of(), encoded.jvmFunctionCalls());
     assertTrue(encoded.nativeFunctionCalls().contains("ABS"));
   }
 

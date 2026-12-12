@@ -87,10 +87,9 @@ class IntegralArithmeticProducerEncodingTest {
           var call = rex.makeCall(type, function, List.of(sum));
           var encoded = RexExpression.encodeProjections(List.of(call), List.of("v"));
           assertNotNull(encoded);
-          boolean nativeDivision = function == FlinkSqlOperatorTable.ABS
-              && operator == FlinkSqlOperatorTable.DIVIDE && divisor == one
+          boolean verifiedDivisor = divisor == one
               && (name == SqlTypeName.INTEGER || name == SqlTypeName.BIGINT);
-          if (nativeDivision) {
+          if (verifiedDivisor) {
             assertTrue(encoded.jvmFunctionCalls().isEmpty(), call.toString());
             assertTrue(encoded.nativeFunctionCalls().contains(function.getName()), call.toString());
           } else {
