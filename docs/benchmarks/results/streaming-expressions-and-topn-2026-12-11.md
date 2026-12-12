@@ -12,7 +12,7 @@ The preceding controls use the planner and operators at canonical commit
 release library and benchmark data. Its changing-bound Top-N selects the whole-query
 Flink fallback, as do its grouped LPAD and dynamic JSON join queries. Its scalar
 projections use native Calc with the preceding evaluator paths.
-The five single-string, character and BIGINT consumer controls marked below use the
+The controls marked † use the
 later canonical commit `e1f878575e352965aa791f8faaf75ac5b82778f1`
 and the same release library as their candidate controls.
 Values are seconds, shown as median and observed minimum–maximum.
@@ -21,6 +21,7 @@ Values are seconds, shown as median and observed minimum–maximum.
 | --- | ---: | ---: | ---: | ---: |
 | Changing update-fast bound with TTL, unique sort order | 0.811 (0.787–0.825) | 0.222 (0.214–0.224) | 0.798 (0.791–0.815) | 0.802 (0.796–0.820) |
 | Changing update-fast bound with TTL, tied heap keys | 3.861 (3.678–4.338) | 3.698 (3.498–4.294) | 3.900 (3.789–4.066) | 3.841 (3.683–4.443) |
+| Changing bound after two-phase COUNT † | 0.240 (0.227–0.288) | 0.224 (0.220–0.251) | 0.227 (0.220–0.241) | 0.230 (0.224–0.237) |
 | Dynamic Unicode `PRINTF` | 0.200 (0.200–0.205) | 0.119 (0.116–0.125) | 0.205 (0.197–0.208) | 0.203 (0.198–0.208) |
 | Unicode `PRINTF('%6.1s', value)` † | 0.237 (0.236–0.286) | 0.207 (0.204–0.239) | 0.267 (0.260–0.270) | 0.227 (0.221–0.232) |
 | Unicode `PRINTF` with CASE-selected string precision † | 0.238 (0.234–0.239) | 0.207 (0.205–0.211) | 0.305 (0.299–0.305) | 0.227 (0.223–0.231) |
@@ -58,6 +59,18 @@ metadata. It measured 4.287 s (4.003–5.240) against 3.828 s (3.778–3.949) on
 The combined call measured 3.691 s (3.564–4.251), against 3.861 s (3.815–3.903)
 on stock. The final route also matches Flink's heap partition hash during incremental
 TTL cleanup. Its timing range overlaps stock and the preceding fallback.
+
+For the two-phase COUNT workload use `-Dvariabletopn.countMiniBatch=true`.
+The logical bundle is 128 rows and the rank uses each group's key as its proposed
+bound. Both native aggregate phases and Top-N must appear in the candidate plan.
+The preceding planner falls back to Flink, selected with
+`-Dvariabletopn.expectNative=false`. Before optimization, the native candidate
+took 0.298 s (0.279–0.319), versus 0.243 s (0.231–0.338) on stock. A worker
+profile showed repeated rank-window copies and row-key scans. Reusing the rank
+buffers, retaining the updated row's position and merging exact integral partials
+in place reduced the candidate median. The final stock, native and preceding
+ranges overlap. At 1.2 million rows with seven timed pairs, the optimized job takes
+0.655 s (0.645–0.657), against 0.683 s (0.654–0.741) on paired stock.
 
 Select `-Dscalar.functions=INTEGRAL_TRUNCATE_COMPOSED` for the composed integer
 workload. The previous native-enabled planner evaluates the full expression using

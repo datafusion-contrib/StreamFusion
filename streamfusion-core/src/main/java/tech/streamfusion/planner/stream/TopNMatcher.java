@@ -162,6 +162,7 @@ final class TopNMatcher {
     if (!(input instanceof Calc || input instanceof Exchange
         || input instanceof StreamPhysicalNativeCalc
         || input instanceof StreamPhysicalNativeFilter
+        || input instanceof StreamPhysicalRowDataToArrow
         || input instanceof StreamPhysicalNativeColumnarExchange
         || input instanceof StreamPhysicalNativeMiniBatchAssigner
         || input instanceof StreamPhysicalMiniBatchAssigner

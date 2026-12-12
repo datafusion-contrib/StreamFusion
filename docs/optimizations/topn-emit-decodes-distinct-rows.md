@@ -49,3 +49,17 @@ rows/s for one logical flush versus **1.24 M** for immediate per-row diffs and *
 per-physical-batch diffs — **2.54x** and **1.48x** faster. Rank-projected output uses the same
 position-aware final diff. A deterministic SQL parity test covers the real retracting plan produced
 by `GROUP BY` into Top-N; mini-batch-off keeps the original per-input behavior.
+
+
+## Update-fast rank windows
+
+Update-fast Top-N reuses the visible-window buffers across records within a batch.
+It captures the previous window after deciding that an arrival can change it.
+Updates reuse the position where the row was replaced or moved, saving a second
+row-key scan. The stock-ordered two-phase integral merge also folds append partials
+directly into final accumulators while retaining the logical bundle output order.
+
+On the [two-phase COUNT workload](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md),
+these changes reduced the 300,000-row native median from 0.298 s to 0.224 s.
+The paired stock median was 0.240 s and the preceding fallback took 0.227 s.
+The observed ranges overlap.

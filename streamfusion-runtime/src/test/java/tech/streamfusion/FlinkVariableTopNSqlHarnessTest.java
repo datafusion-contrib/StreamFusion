@@ -267,19 +267,19 @@ class FlinkVariableTopNSqlHarnessTest {
         "SELECT k, n, rn FROM (SELECT k, n, ROW_NUMBER() OVER (ORDER BY n DESC) AS rn FROM (SELECT"
             + " k, COUNT(*) AS n FROM src GROUP BY k)) WHERE rn <= k";
     NativeParity.assertOrderedKindedParity(() -> environment(false, false), sql);
-    // Seed both aggregate phases before other keys can propose a different first bound.
     List<Row> prefix = new ArrayList<>();
-    for (int i = 0; i < MINI_BATCH_SIZE * MINI_BATCH_SIZE; i++) {
-      prefix.add(Row.of(5L, 0L, (long) i));
-    }
-    NativeParity.assertFallbackReasonContains(
-        () -> {
-          var table = environment(false, true, prefix);
-          table.getConfig().set("table.optimizer.agg-phase-strategy", "TWO_PHASE");
-          return table;
-        },
-        sql.replace("ORDER BY n DESC", "ORDER BY n DESC, k ASC"),
-        "changing bounds require unchanged upstream mini-batch changelog order");
+    for (int i = 0; i < 16; i++) prefix.add(Row.of(5L, 0L, (long) i));
+    Supplier<TableEnvironment> input =
+        () -> orderedMiniBatch(environment(false, true, prefix), "TWO_PHASE");
+    String twoPhase = sql.replace("ORDER BY n DESC", "ORDER BY n DESC, k ASC");
+    String plan = NativePlanner.explain(input.get(), twoPhase);
+    assertTrue(plan.contains("NativeColumnarLocalGroupAggregate"), plan);
+    assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
+    assertTrue(plan.contains("NativeColumnarTopN"), plan);
+    var runs = NativeFailureParity.run(input, twoPhase);
+    runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+    assertTrue(!runs.host().rows().isEmpty(), runs::toString);
+    assertEquals(runs.host().rows(), runs.nativeRun().rows(), runs::toString);
   }
 
   @ParameterizedTest

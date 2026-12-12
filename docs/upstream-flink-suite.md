@@ -465,8 +465,9 @@ async-state variant. Its unchanged CDC input includes a delete whose final windo
 insert; the upstream negative-count expectation remains intact.
 `RankITCase.testTopNWithGroupByAndRetract` requires nonempty native updates from both the
 grouped aggregate and Top-N. Its variable-size counterpart, `testTopNWithVariableTopSize`,
-requires the explicit nullable-bound fallback; its aggregated bound also lacks a partition-invariance proof. Top-N input is credited only
-after its native push returns, including when an input coalescer delays that call.
+requires work from both operators for its serialized nullable bound. Flink 1.18's changelog-state
+variant retains its explicit backend fallback. Top-N input is credited after its native push
+returns, including when an input coalescer delays that call.
 `LookupJoinITCase.testJoinTemporalTable` requires a completed native synchronous lookup batch.
 `AsyncLookupJoinITCase.testAsyncJoinTemporalTable` and `testAsyncJoinTemporalTableWithRetry`
 require completed native async lookup batches across every executed backend, object-reuse,

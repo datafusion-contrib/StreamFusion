@@ -3690,8 +3690,20 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         let mut out_rows: Vec<Arc<OwnedRow>> = Vec::new();
         let mut out_kinds: Vec<i8> = Vec::new();
         let mut out_ranks: Vec<i64> = Vec::new();
+        let mut old_top = Vec::new();
+        let mut new_top = Vec::new();
+        let capture_top = |buffer: &[UpdatableRow], limit: usize, rows: &mut Vec<Arc<OwnedRow>>| {
+            rows.extend(
+                buffer[offset.min(buffer.len())..]
+                    .iter()
+                    .take(limit.saturating_sub(offset))
+                    .map(|entry| Arc::clone(&entry.payload)),
+            );
+        };
 
         for row in 0..batch.num_rows() {
+            old_top.clear();
+            new_top.clear();
             let proposed = rank_ends
                 .as_ref()
                 .map_or(self.limit, |ends| rank_end_at(ends, row));
@@ -3753,18 +3765,13 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 } else {
                     (durable, None, &mut delta, None, None)
                 };
-            // Retain the skipped prefix so a later update can move one of its keys into view.
-            let old_top: Vec<Arc<OwnedRow>> = buffer[offset.min(buffer.len())..]
-                .iter()
-                .take(limit.saturating_sub(offset))
-                .map(|e| Arc::clone(&e.payload))
-                .collect();
             // UpdatableTopNFunction treats a new version of an already-buffered unique key as an
             // UPDATE, even when its sort position changes. Preserve that changelog identity instead
             // of reducing the transition to an anonymous membership delete/insert pair.
             let mut direct_update: Option<(Arc<OwnedRow>, Arc<OwnedRow>, i64)> = None;
             let mut trim_overflow = false;
             if top1 {
+                capture_top(buffer, limit, &mut old_top);
                 // FastTop1Function: only a strict improvement replaces the buffered row.
                 match buffer.first() {
                     None => {
@@ -3854,11 +3861,12 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 }
                 match buffer.iter().position(|e| &*e.row_key.0 == row_key) {
                     Some(index) => {
+                        capture_top(buffer, limit, &mut old_top);
                         trim_overflow = positional_updates
                             && index >= limit
                             && key_row < buffer[index].sort.row();
                         let old_payload = Arc::clone(&buffer[index].payload);
-                        if buffer[index].sort.row() == key_row {
+                        let updated = if buffer[index].sort.row() == key_row {
                             // Same sort key: replace the payload in place, preserving the row's
                             // position among sort-key ties (Flink's innerRank).
                             let payload = Arc::new(payloads.row(row).owned());
@@ -3877,6 +3885,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                                 }
                                 buffer[index].dirty = true;
                             }
+                            index
                         } else {
                             let previous = buffer.remove(index);
                             if track {
@@ -3902,22 +3911,23 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                                 buffer[pos].inner_rank = update_cache::inner_rank(buffer, pos);
                                 update_cache::refresh_peers(buffer, &previous.sort);
                             }
-                        }
-                        let updated = buffer
-                            .iter()
-                            .find(|entry| &*entry.row_key.0 == row_key)
-                            .expect("updated top-n row remains buffered");
-                        direct_update =
-                            Some((old_payload, Arc::clone(&updated.payload), index as i64 + 1));
+                            pos
+                        };
+                        direct_update = Some((
+                            old_payload,
+                            Arc::clone(&buffer[updated].payload),
+                            index as i64 + 1,
+                        ));
                     }
                     None => {
-                        let pos = buffer.partition_point(|e| e.sort.row() <= key_row);
                         let admission = if rank_ends.is_some() { 100 } else { limit };
                         if buffer.len() >= admission
                             && buffer.last().is_some_and(|last| key_row >= last.sort.row())
                         {
                             continue;
                         }
+                        capture_top(buffer, limit, &mut old_top);
+                        let pos = buffer.partition_point(|e| e.sort.row() <= key_row);
                         let input = Arc::new(payloads.row(row).owned());
                         buffer.insert(
                             pos,
@@ -4031,11 +4041,6 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                     }
                 }
             }
-            let new_top: Vec<Arc<OwnedRow>> = buffer[offset.min(buffer.len())..]
-                .iter()
-                .take(limit.saturating_sub(offset))
-                .map(|e| Arc::clone(&e.payload))
-                .collect();
             if !positional_updates {
                 if let Some((old, new, _)) = &direct_update {
                     if self.generate_update_before {
@@ -4047,6 +4052,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                     continue;
                 }
             }
+            capture_top(buffer, limit, &mut new_top);
             let output_start = out_rows.len();
             diff_top(
                 positional_updates,

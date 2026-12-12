@@ -198,7 +198,8 @@ measured 0.222 s native and 0.811 s on Flink for 300,000 rows with both transpos
 With mini-batching, independently changing retracting or update-fast bounds require input whose per-record order
 is preserved: changelog sources through projections, filters, exchanges and batch markers qualify.
 Verified single-phase integral SUM/SUM0, COUNT, MIN and MAX bundles and two-phase
-integral SUM bundles use Flink's emission order. Unverified stateful operators fall back because their
+integral SUM and append-input COUNT bundles use Flink's emission order. Row-to-Arrow
+conversion preserves the event order before a verified bundle. Unverified stateful operators fall back because their
 emission order can change which row establishes the first bound. Without mini-batching,
 grouped retractions are supported. Retracting row-state expiry still uses the whole-buffer model described above; the
 bound's independent clock does not add per-sort-key TTL to that model.
@@ -233,10 +234,9 @@ Partition-invariant update-fast coverage also verifies rescaling, restored TTL t
 N=1, and retained overflow ties. A retained-metrics SQL test requires nonempty native Top-N
 input and output. Mini-batch aggregate comparisons use an explicit tie-breaker because each
 engine may emit a bundle's groups in a different map order; tied arrivals are checked with
-ordered per-record changelogs. The changing-bound aggregate fallback check also starts with
-enough rows of one key to flush both aggregate phases before any other bound can arrive.
-This keeps its first bound and nonempty materialized result independent of processing-time
-bundle boundaries, including when both executions use only Flink.
+ordered per-record changelogs. The two-phase COUNT test seeds the first bundle so a
+positive bound is established before competing proposals. It compares the nonempty
+ordered changelog with both native aggregation phases and native Top-N in the plan.
 Computed-key tests additionally compare exact ordered changelogs
 and mini-batch materializations for arithmetic, integral casts, COALESCE and composite partitions.
 Forced SQL failures after a completed checkpoint verify continuation on memory and RocksDB for
@@ -349,7 +349,7 @@ Reproduce with `SF_BENCHMARK=true mvn -Pbench -pl :streamfusion-runtime -am test
 - Hidden-rank retracting OFFSET after an upstream operator whose mini-batch order has no
   native execution contract. Source changes through row-local projections, filters, exchanges
   and batch markers remain native. Verified single-phase integral SUM/SUM0 and COUNT
-  groups and two-phase integral SUM groups use Flink's bundle order. The native rank sees
+  groups and two-phase integral SUM and append-input COUNT groups use Flink's bundle order. The native rank sees
   each collapsed change with its original kind. SQL recovery checks restore both engines at
   the same logical bundle boundaries on heap and RocksDB. Upsert and full-changelog consumers
   both retain their released row kinds. Unverified upstream stateful shapes use the
@@ -357,9 +357,8 @@ Reproduce with `SF_BENCHMARK=true mvn -Pbench -pl :streamfusion-runtime -am test
 
 - Changing bounds after unverified upstream stateful mini-batch shapes and nullable bounds
   without a verified physical carrier remain in [#104](https://github.com/datafusion-contrib/StreamFusion/issues/104).
-  Positive-TTL update-fast ties on heap and ties with unverified order or row-key types still
-  use Flink. A partially expired tie group can create duplicate saved inner ranks after the next
-  write. Flink resolves those ranks using its state backend's map iteration order.
+  Positive-TTL update-fast ties require partitioned ranks with verified integral row and
+  sort keys on the heap or native RocksDB backend. Other tied key types use Flink.
 - A row type the native converter can't carry.
 - Time-ordered ranks beyond the existing rank-1 dedup forms and the processing-time first-N
   form above: event-time N > 1, descending processing-time N > 1, updating first-N input,

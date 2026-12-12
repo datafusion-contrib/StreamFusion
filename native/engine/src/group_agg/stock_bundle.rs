@@ -19,6 +19,19 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
         }
         if merge_partials {
             self.configure_stock_global_merge()?;
+            // Integral append SUM folds in the same width at both levels, so merging every
+            // partial directly preserves the bundle result without a second per-key accumulator.
+            if append_only
+                && self.kinds.iter().zip(&self.value_types).all(|(kind, ty)| {
+                    *kind == group_aggregate_kind::SUM
+                        && matches!(
+                            ty,
+                            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+                        )
+                })
+            {
+                self.stock_global_merge = false;
+            }
         }
         self.stock_append_only = Some(append_only);
         Ok(())
