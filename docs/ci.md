@@ -121,9 +121,11 @@ offline mode before opening a connection to Maven Central. Shared upstream prepa
 the same cache check for test-runtime artifacts and includes the pinned Maven Enforcer plugin
 from the Paimon 2.0 and 2.1 release POMs. This prepares the plugin before the Paimon consumer
 starts its reactor. Kafka's dependency graph also tries the prepared cache first, so a warm
-graph can resolve even while the remote repository stalls. An incomplete cache falls back to
-bounded dependency resolution, including on a cold fork. A timed-out resolution prints its
-deadline before any retry.
+graph can resolve even while the remote repository stalls. Kafka 5.0.0 preparation and
+execution also enable Apache's release repository for its published connector parent.
+The default Maven Central repositories remain available for the rest of the graph.
+An incomplete cache falls back to bounded dependency resolution. A timed-out resolution
+prints its deadline before any retry.
 The HTTP resolver keeps two retries per request and starts with a 15-second cooldown when
 the server omits `Retry-After`, giving a throttled runner more time before resending.
 Legacy Delta runs its test lifecycle offline once the required artifacts are present.
