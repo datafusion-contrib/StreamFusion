@@ -49,6 +49,7 @@ if [ "$flink_line" = 2.2 ]; then
   native_modules="$native_modules iceberg"
 else
   modules="$modules hudi"
+  native_modules="$native_modules hudi"
   if [ "$with_maxcompute" = true ]; then
     modules="$modules maxcompute"
   fi
@@ -300,8 +301,6 @@ PYTHON
 
 if [ "$flink_line" = 2.2 ]; then
   assert_no_native_payload "$repo_root/streamfusion-doris/target/streamfusion-doris-$version.jar" streamfusion-doris
-else
-  assert_no_native_payload "$repo_root/streamfusion-hudi/target/streamfusion-hudi${artifact_suffix}-$version.jar" streamfusion-hudi
 fi
 
 echo "StreamFusion artifact boundaries and consumer POMs are clean for $version / Flink $flink_line"

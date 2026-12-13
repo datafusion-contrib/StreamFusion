@@ -13,6 +13,12 @@ public interface NativePlannerExtension {
    */
   void addSubstitutions(List<StreamRule<?>> substitutions);
 
+  /** Optional connector-supplied lookup implementation for the native temporal join. */
+  default org.apache.flink.table.connector.source.LookupTableSource planLookupSource(
+      org.apache.flink.table.planner.plan.schema.TableSourceTable table) {
+    return null;
+  }
+
   /** An optional connector's bounded source, with host discovery and source state retained. */
   default BatchSource planBatchSource(
       org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalTableSourceScan scan,

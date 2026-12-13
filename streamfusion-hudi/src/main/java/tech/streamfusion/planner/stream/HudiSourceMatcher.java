@@ -18,18 +18,10 @@ final class HudiSourceMatcher {
 
   static RelNode substitute(StreamPhysicalTableSourceScan scan, StreamPlanningContext context) {
     var table = scan.getTable().unwrap(TableSourceTable.class);
-    for (var ability : table.abilitySpecs()) {
-      if (ability
-              instanceof org.apache.flink.table.planner.plan.abilities.source.ReadingMetadataSpec
-          && ((org.apache.flink.table.planner.plan.abilities.source.ReadingMetadataSpec) ability)
-              .getMetadataKeys()
-              .isEmpty()) continue;
-      if (!Set.of("ProjectPushDownSpec", "PartitionPushDownSpec", "FilterPushDownSpec")
-          .contains(ability.getClass().getSimpleName())) {
-        context.decline(
-            "Hudi source ability is not admitted: " + ability.getClass().getSimpleName());
-        return null;
-      }
+    var fallback = unsupportedAbility(table);
+    if (fallback != null) {
+      context.decline(fallback);
+      return null;
     }
     var source = (HoodieTableSource) table.tableSource();
     NativeHudiSource.Plan plan;
@@ -47,5 +39,20 @@ final class HudiSourceMatcher {
         scan.getRowType(),
         plan,
         NativePlanDetails.from(scan));
+  }
+
+  static String unsupportedAbility(TableSourceTable table) {
+    for (var ability : table.abilitySpecs()) {
+      if (ability
+              instanceof org.apache.flink.table.planner.plan.abilities.source.ReadingMetadataSpec
+          && ((org.apache.flink.table.planner.plan.abilities.source.ReadingMetadataSpec) ability)
+              .getMetadataKeys()
+              .isEmpty()) continue;
+      if (!Set.of("ProjectPushDownSpec", "PartitionPushDownSpec", "FilterPushDownSpec")
+          .contains(ability.getClass().getSimpleName())) {
+        return "Hudi source ability is not admitted: " + ability.getClass().getSimpleName();
+      }
+    }
+    return null;
   }
 }

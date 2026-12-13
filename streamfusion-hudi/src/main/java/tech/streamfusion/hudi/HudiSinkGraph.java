@@ -12,13 +12,27 @@ import org.apache.flink.table.connector.sink.DynamicTableSink;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.hudi.adapter.DataStreamSinkProviderAdapter;
+import org.apache.hudi.sink.append.AppendWriteOperator;
 import org.apache.hudi.sink.bucket.BucketStreamWriteOperator;
+import org.apache.hudi.sink.bulk.BulkInsertWriteOperator;
 import org.apache.hudi.sink.common.WriteOperatorFactory;
 import org.apache.hudi.table.HoodieTableSink;
 import tech.streamfusion.operator.ArrowBatch;
 
 /** Version-pinned graph boundary; SQL admission is separate from this payload adaptation. */
 final class HudiSinkGraph {
+  enum Mode {
+    APPEND(AppendWriteOperator.class),
+    BULK(BulkInsertWriteOperator.class),
+    BUCKET(BucketStreamWriteOperator.class);
+
+    final Class<?> host;
+
+    Mode(Class<?> host) {
+      this.host = host;
+    }
+  }
+
   private HudiSinkGraph() {}
 
   @SuppressWarnings({"rawtypes", "unchecked"})
@@ -27,7 +41,7 @@ final class HudiSinkGraph {
       HoodieTableSink table,
       RowType type,
       DynamicTableSink.Context context,
-      boolean mor) {
+      Mode mode) {
     var copied = (HoodieTableSink) table.copy();
     var provider = (DataStreamSinkProviderAdapter) copied.getSinkRuntimeProvider(context);
     var roots = input.getExecutionEnvironment().getTransformations();
@@ -49,23 +63,29 @@ final class HudiSinkGraph {
       var operator = (OneInputTransformation<?, ?>) next;
       var factory = operator.getOperatorFactory();
       if (!(factory instanceof SimpleOperatorFactory)
-          || ((SimpleOperatorFactory<?>) factory).getOperator().getClass()
-              != (mor
-                  ? BucketStreamWriteOperator.class
-                  : org.apache.hudi.sink.append.AppendWriteOperator.class)) continue;
-      if (mor && operator.getStateKeySelector() != null)
+          || ((SimpleOperatorFactory<?>) factory).getOperator().getClass() != mode.host) continue;
+      if (mode == Mode.BUCKET && operator.getStateKeySelector() != null)
         throw new IllegalArgumentException("MOR Arrow admission requires unkeyed bucket writers");
       try {
         var replacement = OneInputTransformation.class.getDeclaredField("operatorFactory");
         replacement.setAccessible(true);
-        replacement.set(
-            operator,
-            mor
-                ? WriteOperatorFactory.instance(
-                    copied.getConf(), new HudiMorOperator(copied.getConf(), type))
-                : WriteOperatorFactory.instance(
-                    copied.getConf(), new HudiAppendOperator(copied.getConf(), type)));
-        if (mor) {
+        var conf = copied.getConf();
+        switch (mode) {
+          case APPEND:
+            replacement.set(
+                operator, WriteOperatorFactory.instance(conf, new HudiAppendOperator(conf, type)));
+            break;
+          case BULK:
+            replacement.set(
+                operator,
+                WriteOperatorFactory.instance(conf, new HudiBulkInsertOperator(conf, type)));
+            break;
+          case BUCKET:
+            replacement.set(
+                operator, WriteOperatorFactory.instance(conf, new HudiMorOperator(conf, type)));
+            break;
+        }
+        if (mode == Mode.BUCKET) {
           var edge = OneInputTransformation.class.getDeclaredField("input");
           edge.setAccessible(true);
           int writers = operator.getParallelism();

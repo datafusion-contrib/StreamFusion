@@ -88,6 +88,92 @@ class HudiMorSinkTest {
         read(conf));
   }
 
+  @Test
+  void cowBucketHandlesCreatePrecombineRewriteAndDeleteAcrossInstants() throws Exception {
+    var conf = configuration();
+    conf.set(FlinkOptions.TABLE_TYPE, "COPY_ON_WRITE");
+    conf.set(FlinkOptions.PRE_COMBINE, true);
+    conf.set(FlinkOptions.WRITE_BATCH_SIZE, 1D);
+    write(
+        conf,
+        List.of(
+            Row.ofKind(RowKind.INSERT, 1L, "newer", 20L),
+            Row.ofKind(RowKind.INSERT, 1L, "stale", 10L),
+            Row.ofKind(RowKind.INSERT, 2L, "remove", 10L),
+            Row.ofKind(RowKind.DELETE, 3L, null, 10L)),
+        2);
+    assertEquals(List.of("+I[1, newer, 20]", "+I[2, remove, 10]"), read(conf));
+    write(
+        conf,
+        List.of(
+            Row.ofKind(RowKind.UPDATE_AFTER, 1L, "updated", 30L),
+            Row.ofKind(RowKind.DELETE, 2L, null, 20L),
+            Row.ofKind(RowKind.INSERT, 4L, "added", 15L)),
+        1);
+    assertEquals(List.of("+I[1, updated, 30]", "+I[4, added, 15]"), read(conf));
+  }
+
+  @Test
+  void cowCheckpointRecoveryPreservesRewrittenRows() throws Exception {
+    var conf = configuration();
+    conf.set(FlinkOptions.TABLE_TYPE, "COPY_ON_WRITE");
+    conf.set(FlinkOptions.PRE_COMBINE, true);
+    conf.set(FlinkOptions.WRITE_BATCH_SIZE, 1D);
+    var changes = new ArrayList<Row>();
+    var expected = new ArrayList<String>();
+    for (long id = 0; id < 512; id++) {
+      changes.add(Row.ofKind(RowKind.INSERT, id, "old", 10L));
+      expected.add("+I[" + id + ", updated, 20]");
+    }
+    for (long id = 0; id < 512; id++) {
+      changes.add(Row.ofKind(RowKind.UPDATE_AFTER, id, "updated", 20L));
+    }
+    write(conf, changes, 8, true);
+    assertTrue(java.nio.file.Files.exists(temporary.resolve("sink-failed-once")));
+    Collections.sort(expected);
+    assertEquals(expected, read(conf));
+  }
+
+  @Test
+  void batchSqlUsesStagedWritersForDeleteAndBothOverwriteScopes() throws Exception {
+    var conf = configuration();
+    conf.set(FlinkOptions.TABLE_TYPE, "COPY_ON_WRITE");
+    conf.set(FlinkOptions.PARTITION_PATH_FIELD, "name");
+    conf.set(FlinkOptions.PRE_COMBINE, true);
+    conf.set(FlinkOptions.READ_SOURCE_V2_ENABLED, true);
+    conf.set(FlinkOptions.WRITE_BATCH_SIZE, 1D);
+    conf.set(FlinkOptions.WRITE_PARTITION_OVERWRITE_MODE, "STATIC");
+    conf.setString("hoodie.allow.empty.commit", "true");
+    var memory = new Configuration();
+    memory.set(TaskManagerOptions.TASK_OFF_HEAP_MEMORY, MemorySize.ofMebiBytes(1024));
+    memory.setString("parallelism.default", "1");
+    var sql = tech.streamfusion.NativePlannerTestEnvironment.createBatch(memory);
+    sql.executeSql(ddl(conf));
+
+    executeNativeBatch(sql, "INSERT INTO target VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30)");
+    assertTrue(sql.explainSql("SELECT id,name,ts FROM target").contains("NativeConnectorSource"));
+    executeNativeBatch(sql, "DELETE FROM target WHERE id = 2");
+    assertEquals(List.of("+I[1, a, 10]", "+I[3, b, 30]"), read(conf));
+    executeNativeBatch(sql, "UPDATE target SET ts = 35 WHERE id = 3");
+    assertEquals(List.of("+I[1, a, 10]", "+I[3, b, 35]"), read(conf));
+    executeNativeBatch(
+        sql,
+        "INSERT OVERWRITE target PARTITION (name='a') SELECT CAST(4 AS BIGINT), CAST(40 AS"
+            + " BIGINT)");
+    assertEquals(List.of("+I[3, b, 35]", "+I[4, a, 40]"), read(conf));
+    executeNativeBatch(sql, "INSERT OVERWRITE target VALUES (5, 'c', 50)");
+    assertEquals(List.of("+I[5, c, 50]"), read(conf));
+    executeNativeBatch(sql, "INSERT OVERWRITE target SELECT id,name,ts FROM target WHERE id < 0");
+    assertEquals(List.of(), read(conf));
+  }
+
+  private static void executeNativeBatch(
+      org.apache.flink.table.api.TableEnvironment sql, String statement) throws Exception {
+    var plan = sql.explainSql(statement);
+    assertTrue(plan.contains("NativeConnectorSink"), plan);
+    sql.executeSql(statement).await(45, java.util.concurrent.TimeUnit.SECONDS);
+  }
+
   private Configuration configuration() {
     var conf =
         Configuration.fromMap(
@@ -553,7 +639,9 @@ class HudiMorSinkTest {
         "CREATE TABLE target (id BIGINT,name STRING,ts BIGINT,PRIMARY KEY(id) NOT ENFORCED)"
             + " WITH ('connector'='hudi','path'='"
             + conf.get(FlinkOptions.PATH)
-            + "','table.type'='MERGE_ON_READ','precombine.field'='ts','metadata.enabled'='false',"
+            + "','table.type'='"
+            + conf.get(FlinkOptions.TABLE_TYPE)
+            + "','precombine.field'='ts','metadata.enabled'='false',"
             + "'read.source-v2.enabled'='true')");
     List<String> rows = new ArrayList<>();
     try (var result = sql.executeSql("SELECT id,name,ts FROM target").collect()) {

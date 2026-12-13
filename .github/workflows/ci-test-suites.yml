@@ -60,7 +60,9 @@ jobs:
 
       - name: Build all debug native libraries once
         working-directory: native
-        run: cargo build --workspace --lib --locked --timings
+        run: |
+          cargo build --workspace --lib --locked --timings
+          cargo build --manifest-path hudi/Cargo.toml --target-dir target --lib --locked
 
       - name: Verify native JNI exports
         run: python3 bin/check-native-workspace.py --libraries native/target/debug
@@ -169,7 +171,9 @@ jobs:
 
       - name: Check native formatting
         working-directory: native
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path hudi/Cargo.toml -- --check
 
   java-tests:
     needs: [native-build, maven-dependencies]

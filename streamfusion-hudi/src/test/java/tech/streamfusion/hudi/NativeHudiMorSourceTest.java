@@ -112,15 +112,86 @@ class NativeHudiMorSourceTest {
   }
 
   @Test
-  void storedIntermediateOperationsRetainTheStockReader() throws Exception {
+  void parquetIntermediateOperationsRetainTheStockReader() throws Exception {
     var table = fixture("parquet", false, false, true);
     table.getConf().set(FlinkOptions.READ_AS_STREAMING, true);
+    table.getConf().set(FlinkOptions.MERGE_TYPE, FlinkOptions.REALTIME_SKIP_MERGE);
+    assertThrows(IllegalArgumentException.class, () -> NativeHudiSource.from(table, OUTPUT, 2, 1));
+  }
+
+  @Test
+  void storedIntermediateOperationsReachSqlThroughArrow() throws Exception {
+    var table = fixture("avro", false, false, true);
     assertTrue(
         new org.apache.hudi.common.table.TableSchemaResolver(table.getMetaClient())
             .getTableSchema()
             .getField(org.apache.hudi.common.model.HoodieRecord.OPERATION_METADATA_FIELD)
             .isPresent());
-    assertThrows(IllegalArgumentException.class, () -> NativeHudiSource.from(table, OUTPUT, 2, 1));
+    sql.executeSql(
+        "ALTER TABLE h SET ('read.streaming.enabled'='true',"
+            + "'read.start-commit'='earliest','read.streaming.check-interval'='1',"
+            + "'"
+            + FlinkOptions.MERGE_TYPE.key()
+            + "'='skip_merge')");
+    tech.streamfusion.planner.NativePlanner.install(sql);
+    String statement = "SELECT id,name,ts FROM h WHERE id >= 0";
+    List<String> expected = null;
+    for (boolean nativeRead : List.of(false, true)) {
+      sql.getConfig()
+          .getConfiguration()
+          .setString("streamfusion.native.enabled", Boolean.toString(nativeRead));
+      var plan = tech.streamfusion.planner.NativePlanner.explain(sql, statement);
+      assertEquals(nativeRead, plan.contains("NativeHudiSource"), plan);
+      var run = sql.executeSql(statement);
+      var actual = new ArrayList<String>();
+      try (var rows = run.collect()) {
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+          executor
+              .submit(
+                  () -> {
+                    for (int i = 0; i < 9; i++) actual.add(rows.next().toString());
+                  })
+              .get(40, TimeUnit.SECONDS);
+        } finally {
+          executor.shutdownNow();
+        }
+      } finally {
+        NativeHudiSourceTest.awaitStopped(run);
+      }
+      Collections.sort(actual);
+      assertTrue(actual.stream().anyMatch(row -> row.startsWith("+U")), actual.toString());
+      assertTrue(actual.stream().anyMatch(row -> row.contains("stale")), actual.toString());
+      if (nativeRead) assertEquals(expected, actual);
+      else expected = actual;
+    }
+    table.getConf().set(FlinkOptions.READ_AS_STREAMING, true);
+    table.getConf().set(FlinkOptions.READ_START_COMMIT, "earliest");
+    table.getConf().set(FlinkOptions.MERGE_TYPE, FlinkOptions.REALTIME_SKIP_MERGE);
+    var source = NativeHudiSource.from(table, OUTPUT, 1, 1);
+    List<HoodieSourceSplit> splits;
+    try (var discovery = new NativeHudiSourceTest.ContinuousDiscovery(source, null)) {
+      splits = discovery.discover();
+    }
+    var resumed = new ArrayList<String>();
+    List<HoodieSourceSplit> checkpoint;
+    try (var reader = source.createReader(context())) {
+      reader.addSplits(splits);
+      reader.start();
+      while (resumed.isEmpty()) {
+        reader.isAvailable().get(20, TimeUnit.SECONDS);
+        reader.pollNext(output(resumed));
+      }
+      checkpoint = reader.snapshotState(1);
+      assertEquals(1, checkpoint.stream().mapToLong(HoodieSourceSplit::getConsumed).sum());
+    }
+    var serializer = source.getSplitSerializer();
+    var restored = new ArrayList<HoodieSourceSplit>();
+    for (var split : checkpoint)
+      restored.add(serializer.deserialize(serializer.getVersion(), serializer.serialize(split)));
+    readNative(NativeHudiSource.from(table, OUTPUT, 3, 1), restored, resumed);
+    Collections.sort(resumed);
+    assertEquals(expected, resumed);
   }
 
   @Test
@@ -885,7 +956,8 @@ class NativeHudiMorSourceTest {
         config.setString("streamfusion.operator.hudiSource.enabled", Boolean.toString(engine == 2));
         String plan = tech.streamfusion.planner.NativePlanner.explain(sql, query);
         assertEquals(engine == 2, plan.contains("Java Hudi"), plan);
-        if (engine > 0) assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
+        // The stock scan does not establish the UTF-8 contract for COUNT(name).
+        if (engine == 2) assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
         long start = System.nanoTime();
         Row last = null;
         try (var rows = sql.executeSql(query).collect()) {
@@ -907,7 +979,7 @@ class NativeHudiMorSourceTest {
             + updates
             + " stock_ms="
             + times.get(0)
-            + " previous_sf_ms="
+            + " stock_source_ms="
             + times.get(1)
             + " native_ms="
             + times.get(2));

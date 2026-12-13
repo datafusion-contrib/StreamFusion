@@ -96,6 +96,15 @@ public class StreamPhysicalNativeLookupJoin extends StreamPhysicalNativeSingleRe
   }
 
   @Override
+  public org.apache.calcite.rel.RelWriter explainTerms(org.apache.calcite.rel.RelWriter writer) {
+    var result = super.explainTerms(writer);
+    var table =
+        temporalTable.unwrap(org.apache.flink.table.planner.plan.schema.TableSourceTable.class);
+    if (table != null) result.item("lookupSource", table.tableSource().asSummaryString());
+    return result;
+  }
+
+  @Override
   public ExecNode<?> translateToExecNode() {
     // Split the dimension-side calc into its projection and filter, exactly as Flink's own physical
     // node does when handing off to its exec node.

@@ -1,9 +1,13 @@
 package tech.streamfusion.hudi;
 
+import java.util.List;
+import org.apache.hudi.common.config.HoodieStorageConfig;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.table.HoodieTableSource;
 import org.apache.hudi.util.HoodieSchemaConverter;
 
@@ -11,8 +15,47 @@ import org.apache.hudi.util.HoodieSchemaConverter;
 final class HudiMorReadPlan {
   private HudiMorReadPlan() {}
 
-  static String validate(
+  static String validateChangelog(
       HoodieTableSource source, org.apache.flink.table.types.logical.RowType output) {
+    var conf = source.getConf();
+    var table = source.getMetaClient().getTableConfig();
+    if (!HudiRs.supportsStorage(conf.get(FlinkOptions.PATH))
+        || !HudiRs.supportsArrowTypes(output)
+        || table.getPartialUpdateMode().isPresent()
+        || !java.util.Set.of("EVENT_TIME_ORDERING", "COMMIT_TIME_ORDERING")
+            .contains(table.getRecordMergeMode().name())
+        || !java.util.Set.of(
+                FlinkOptions.REALTIME_PAYLOAD_COMBINE, FlinkOptions.REALTIME_SKIP_MERGE)
+            .contains(conf.get(FlinkOptions.MERGE_TYPE))) {
+      throw new IllegalArgumentException("Hudi native changelogs require local full-row splits");
+    }
+    if (!conf.get(FlinkOptions.CDC_ENABLED)
+        && !"avro"
+            .equalsIgnoreCase(
+                conf.getString(HoodieStorageConfig.LOGFILE_DATA_BLOCK_FORMAT.key(), ""))) {
+      throw new IllegalArgumentException("Stored intermediate changelogs require Avro log blocks");
+    }
+    try {
+      var schema = new TableSchemaResolver(source.getMetaClient()).getTableSchema();
+      if (!conf.get(FlinkOptions.CDC_ENABLED)
+          && !schema.getField(HoodieRecord.OPERATION_METADATA_FIELD).isPresent()) {
+        throw new IllegalArgumentException("Hudi intermediate changelogs require stored row kinds");
+      }
+      var physical = HoodieSchemaConverter.convertToRowType(schema);
+      NativeHudiSource.validateProjection(physical, output);
+      if (!HudiRs.supportsArrowTypes(physical))
+        throw new IllegalArgumentException(
+            "Hudi native changelogs require a supported table schema");
+      return schema.toString();
+    } catch (Exception failure) {
+      throw new IllegalArgumentException("Hudi changelog schema admission failed", failure);
+    }
+  }
+
+  static String validate(
+      HoodieTableSource source,
+      org.apache.flink.table.types.logical.RowType output,
+      List<HoodieSourceSplit> boundedSplits) {
     var conf = source.getConf();
     var table = source.getMetaClient().getTableConfig();
     if (table.getTableVersion().versionCode() != 9
@@ -47,13 +90,16 @@ final class HudiMorReadPlan {
           throw new IllegalArgumentException("MOR ordering requires a verified integer field");
       }
       var storage = source.getMetaClient().getStorage();
-      for (var split : source.buildHoodieSplits(source.getMetaClient(), conf)) {
+      var splits =
+          boundedSplits == null
+              ? source.buildHoodieSplits(source.getMetaClient(), conf)
+              : boundedSplits;
+      for (var split : splits) {
         if (split.getBasePath().isPresent()) {
           var base =
               HudiTypes.fileSchema(
                   storage, new org.apache.hudi.storage.StoragePath(split.getBasePath().get()));
-          if (base.getFieldNames()
-              .contains(org.apache.hudi.common.model.HoodieRecord.OPERATION_METADATA_FIELD))
+          if (base.getFieldNames().contains(HoodieRecord.OPERATION_METADATA_FIELD))
             throw new IllegalArgumentException(
                 "Stored MOR intermediate operations require the stock reader");
           NativeHudiSource.validateProjection(base, physical);
@@ -100,9 +146,7 @@ final class HudiMorReadPlan {
 
   private static void validatePhysicalSchema(
       HoodieSchema schema, org.apache.flink.table.types.logical.RowType physical) {
-    if (schema
-        .getField(org.apache.hudi.common.model.HoodieRecord.OPERATION_METADATA_FIELD)
-        .isPresent())
+    if (schema.getField(HoodieRecord.OPERATION_METADATA_FIELD).isPresent())
       throw new IllegalArgumentException(
           "Stored MOR intermediate operations require the stock reader");
     NativeHudiSource.validateProjection(HoodieSchemaConverter.convertToRowType(schema), physical);

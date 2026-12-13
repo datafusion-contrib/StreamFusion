@@ -39,6 +39,8 @@ if "--target" in args: destination /= args[args.index("--target") + 1]
 destination /= "release"
 destination.mkdir(parents=True, exist_ok=True)
 suffix = "dylib" if os.environ["PLATFORM"] == "Darwin" else "so"
+if "--manifest-path" in args and args[args.index("--manifest-path") + 1] == "hudi/Cargo.toml":
+ (destination / ("libstreamfusion_hudi." + suffix)).write_text("streamfusion_hudi")
 for index, arg in enumerate(args):
  if arg == "-p":
   library = args[index + 1].replace("-", "_")
@@ -63,11 +65,16 @@ for index, arg in enumerate(args):
     def assert_packages(self, calls, line):
         expected = {"streamfusion", *("streamfusion-" + extension for extension in EXTENSIONS)}
         if line == "2.2": expected.add("streamfusion-iceberg")
+        self.assertEqual(line == "1.18", any("--manifest-path" in call for call in calls))
         for args in calls:
-            self.assertEqual(expected, {args[index + 1] for index, arg in enumerate(args) if arg == "-p"})
+            if "--manifest-path" in args:
+                self.assertEqual("hudi/Cargo.toml", args[args.index("--manifest-path") + 1])
+                self.assertIn("--locked", args)
+            else:
+                self.assertEqual(expected, {args[index + 1] for index, arg in enumerate(args) if arg == "-p"})
+                self.assertEqual("mimalloc", args[args.index("--features") + 1])
             self.assertIn("--release", args)
             self.assertIn("--lib", args)
-            self.assertEqual("mimalloc", args[args.index("--features") + 1])
 
     def test_host_builds_once_and_stages_every_selected_library(self):
         for line in ("2.2", "1.18"):
@@ -76,10 +83,10 @@ for index, arg in enumerate(args):
                     root = Path(directory)
                     result, repository, calls = self.run_build(root, line, platform, "--host-only")
                     self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertEqual(1, len(calls))
+                    self.assertEqual(2 if line == "1.18" else 1, len(calls))
                     self.assert_packages(calls, line)
                     staged = list((repository / "native/target/universal").rglob("libstreamfusion*"))
-                    self.assertEqual(12 if line == "2.2" else 11, len(staged))
+                    self.assertEqual(12, len(staged))
                     self.assertEqual(line == "2.2", any("iceberg" in path.name for path in staged))
                     args = json.loads((root / "maven.json").read_text())
                     self.assertNotIn("maxcompute", next(arg for arg in args if arg.startswith("-P"))[2:].split(","))
@@ -89,7 +96,7 @@ for index, arg in enumerate(args):
             root = Path(directory)
             result, repository, calls = self.run_build(root, "1.18", "Linux", "--host-only", "--with-maxcompute")
             self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual(1, len(calls))
+            self.assertEqual(2, len(calls))
             self.assert_packages(calls, "1.18")
             args = json.loads((root / "maven.json").read_text())
             self.assertIn("maxcompute", next(arg for arg in args if arg.startswith("-P"))[2:].split(","))
@@ -117,7 +124,7 @@ for index, arg in enumerate(args):
             with self.subTest(line=line), tempfile.TemporaryDirectory() as directory:
                 result, _, calls = self.run_build(Path(directory), line, "Darwin")
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertEqual(2, len(calls))
+                self.assertEqual(4 if line == "1.18" else 2, len(calls))
                 self.assert_packages(calls, line)
                 self.assertEqual({"aarch64-apple-darwin", "x86_64-apple-darwin"},
                                  {args[args.index("--target") + 1] for args in calls})

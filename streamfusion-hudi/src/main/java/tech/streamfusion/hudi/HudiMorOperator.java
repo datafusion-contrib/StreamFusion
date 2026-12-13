@@ -5,12 +5,12 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.BitSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
+import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.TinyIntVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.state.FunctionInitializationContext;
@@ -22,12 +22,6 @@ import org.apache.flink.types.RowKind;
 import org.apache.flink.util.Collector;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.model.HoodieFlinkInternalRow;
-import org.apache.hudi.common.config.HoodieStorageConfig;
-import org.apache.hudi.common.model.HoodieRecord;
-import org.apache.hudi.common.schema.HoodieSchema;
-import org.apache.hudi.common.table.read.BufferedRecordMerger;
-import org.apache.hudi.common.table.read.BufferedRecordMergerFactory;
-import org.apache.hudi.common.util.HoodieRecordUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.sink.StreamWriteFunction;
@@ -36,8 +30,9 @@ import org.apache.hudi.sink.buffer.RowDataBucket;
 import org.apache.hudi.sink.common.AbstractWriteOperator;
 import org.apache.hudi.sink.utils.TimeWait;
 import org.apache.hudi.table.action.commit.BucketInfo;
-import org.apache.hudi.table.action.commit.FlinkWriteHelper;
+import tech.streamfusion.arrow.ArrowFileBatch;
 import tech.streamfusion.operator.ArrowBatch;
+import tech.streamfusion.operator.NativeAllocator;
 import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 
@@ -76,16 +71,17 @@ final class HudiMorOperator extends AbstractWriteOperator<HoodieFlinkInternalRow
   private static final class Function extends BucketStreamWriteFunction {
     private static final Field BUCKETS = bucketsField();
     private static final Method BUCKET_INFO = method("getBucketInfo", HoodieFlinkInternalRow.class);
+    private final boolean deleteOperation;
     private transient BufferedBatch currentBatch;
     private transient HoodieFlinkInternalRow currentControl;
     private transient int currentRow;
-    private transient HudiArrowWriteContext mergeContext;
-    private transient BufferedRecordMerger<RowData> merger;
-    private transient String[] orderingFields;
+    private transient HudiRsStager stager;
+    private transient org.apache.arrow.vector.types.pojo.Schema writeSchema;
     private transient boolean recovering;
 
     Function(Configuration conf, RowType type) {
       super(conf, type);
+      deleteOperation = "delete".equals(conf.get(FlinkOptions.OPERATION));
     }
 
     @Override
@@ -97,24 +93,15 @@ final class HudiMorOperator extends AbstractWriteOperator<HoodieFlinkInternalRow
     @Override
     public void open(Configuration parameters) throws IOException {
       super.open(parameters);
-      if (config.get(FlinkOptions.PRE_COMBINE)) {
-        mergeContext = new HudiArrowWriteContext(metaClient);
-        var props = writeClient.getConfig().getProps();
-        mergeContext.initRecordMergerForIngestion(props);
-        orderingFields =
-            HoodieRecordUtils.getOrderingFieldNames(mergeContext.getMergeMode(), metaClient)
-                .toArray(new String[0]);
-        merger =
-            BufferedRecordMergerFactory.create(
-                mergeContext,
-                mergeContext.getMergeMode(),
-                false,
-                mergeContext.getRecordMerger(),
-                HoodieSchema.parse(writeClient.getConfig().getSchema()),
-                mergeContext.getPayloadClasses(props),
-                props,
-                metaClient.getTableConfig().getPartialUpdateMode());
-      }
+      writeSchema = HudiTypes.encoderSchema(rowType);
+      stager =
+          new HudiRsStager(
+              writeClient,
+              writeSchema,
+              metaClient,
+              new org.apache.hudi.util.FlinkTaskContextSupplier(getRuntimeContext()),
+              "MERGE_ON_READ".equals(config.get(FlinkOptions.TABLE_TYPE)),
+              config.get(FlinkOptions.PRE_COMBINE));
       Map<String, RowDataBucket> buckets =
           new LinkedHashMap<String, RowDataBucket>() {
             @Override
@@ -135,10 +122,6 @@ final class HudiMorOperator extends AbstractWriteOperator<HoodieFlinkInternalRow
       } catch (IllegalAccessException failure) {
         throw new IOException("Unsupported Hudi write-buffer boundary", failure);
       }
-      writeClient
-          .getEngineContext()
-          .getStorageConf()
-          .set(HoodieStorageConfig.HOODIE_IO_FACTORY_CLASS.key(), HudiMorIOFactory.class.getName());
     }
 
     @Override
@@ -190,32 +173,65 @@ final class HudiMorOperator extends AbstractWriteOperator<HoodieFlinkInternalRow
       writeMetrics.startFileFlush();
       try {
         var statuses =
-            writeFunction.write(
-                deduplicateRecordsIfNeeded(
-                    new Records(arrowBucket.selections, bucket.getBucketInfo())),
+            stager.flush(
+                instant,
                 bucket.getBucketInfo(),
-                instant);
+                (writer, insertOnly) -> writePayloads(writer, insertOnly, arrowBucket.selections));
         writeMetrics.endFileFlush();
         writeMetrics.increaseNumOfFilesWritten();
         return statuses;
+      } catch (IOException failure) {
+        throw new HoodieException("Cannot stage Hudi file group", failure);
       } finally {
         arrowBucket.releasePayloads();
       }
     }
 
-    @Override
-    protected Iterator<HoodieRecord> deduplicateRecordsIfNeeded(Iterator<HoodieRecord> records) {
-      if (!config.get(FlinkOptions.PRE_COMBINE)) return records;
-      return FlinkWriteHelper.newInstance()
-          .deduplicateRecords(
-              records,
-              null,
-              -1,
-              writeClient.getConfig().getSchema(),
-              writeClient.getConfig().getProps(),
-              merger,
-              mergeContext,
-              orderingFields);
+    private boolean writePayloads(
+        HudiRs.Writer writer, boolean insertOnly, List<Selection> selections) throws IOException {
+      boolean wrote = false;
+      for (var selection : selections) {
+        var positions =
+            selection.rows.stream()
+                .filter(row -> !insertOnly || !deleted(selection.batch.kinds, row))
+                .toArray();
+        if (positions.length == 0) continue;
+        boolean contiguous = positions[positions.length - 1] - positions[0] + 1 == positions.length;
+        try (var data =
+                contiguous
+                    ? selection.batch.batch.data.slice(positions[0], positions.length)
+                    : ArrowFileBatch.interleave(
+                        List.of(selection.batch.batch.data), new int[positions.length], positions);
+            var keys = new VarCharVector("_hoodie_record_key", NativeAllocator.SHARED);
+            var deletes = new BitVector("_hoodie_is_deleted", NativeAllocator.SHARED)) {
+          keys.allocateNew();
+          deletes.allocateNew(positions.length);
+          for (int i = 0; i < positions.length; i++) {
+            int row = positions[i];
+            keys.setSafe(
+                i, selection.keys.get(row).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            deletes.setSafe(i, deleted(selection.batch.kinds, row) ? 1 : 0);
+          }
+          keys.setValueCount(positions.length);
+          deletes.setValueCount(positions.length);
+          var columns = new ArrayList<>(data.getFieldVectors());
+          columns.add(keys);
+          columns.add(deletes);
+          // SQL aliases may differ from the table fields after positional binding.
+          var fields = new ArrayList<>(writeSchema.getFields());
+          fields.add(keys.getField());
+          fields.add(deletes.getField());
+          writer.write(new VectorSchemaRoot(fields, columns, positions.length));
+          wrote = true;
+        }
+      }
+      return wrote;
+    }
+
+    private boolean deleted(TinyIntVector kinds, int row) {
+      if (deleteOperation) return true;
+      var kind = kind(kinds, row);
+      return kind == RowKind.DELETE || kind == RowKind.UPDATE_BEFORE;
     }
 
     private final class BufferedBatch {
@@ -250,6 +266,7 @@ final class HudiMorOperator extends AbstractWriteOperator<HoodieFlinkInternalRow
     private final class Selection implements AutoCloseable {
       final BufferedBatch batch;
       final BitSet rows = new BitSet();
+      final Map<Integer, String> keys = new java.util.HashMap<>();
 
       Selection(BufferedBatch batch) {
         this.batch = batch;
@@ -259,38 +276,6 @@ final class HudiMorOperator extends AbstractWriteOperator<HoodieFlinkInternalRow
       @Override
       public void close() {
         batch.release();
-      }
-    }
-
-    private final class Records implements Iterator<HoodieRecord> {
-      private final Iterator<Selection> batches;
-      private final BucketInfo info;
-      private Selection current;
-      private int nextRow = -1;
-
-      Records(List<Selection> selections, BucketInfo info) {
-        batches = selections.iterator();
-        this.info = info;
-      }
-
-      @Override
-      public boolean hasNext() {
-        while (nextRow < 0 && batches.hasNext()) {
-          current = batches.next();
-          nextRow = current.rows.nextSetBit(0);
-        }
-        return nextRow >= 0;
-      }
-
-      @Override
-      public HoodieRecord next() {
-        if (!hasNext()) throw new NoSuchElementException();
-        var batch = current.batch;
-        var view = new HudiAppendIOFactory.Cursor(batch.batch, batch.batch.vectors);
-        view.setRowId(nextRow);
-        view.setRowKind(kind(batch.kinds, nextRow));
-        nextRow = current.rows.nextSetBit(nextRow + 1);
-        return recordConverter.convert(view, info);
       }
     }
 
@@ -314,6 +299,7 @@ final class HudiMorOperator extends AbstractWriteOperator<HoodieFlinkInternalRow
           selections.add(current);
         }
         current.rows.set(currentRow);
+        current.keys.put(currentRow, currentControl.getRecordKey());
         return true;
       }
 

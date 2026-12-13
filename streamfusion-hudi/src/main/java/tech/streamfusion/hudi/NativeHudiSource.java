@@ -1,13 +1,17 @@
 package tech.streamfusion.hudi;
 
+import java.util.List;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
+import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.streaming.api.transformations.SourceTransformation;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.hudi.common.model.HoodieFileFormat;
@@ -22,6 +26,7 @@ import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
 import org.apache.hudi.table.HoodieTableSource;
 import tech.streamfusion.operator.ArrowBatch;
+import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 import tech.streamfusion.parquet.NativeParquet;
 
@@ -67,14 +72,36 @@ public final class NativeHudiSource
       return morSchema != null;
     }
 
+    public Transformation<ArrowBatch> readBatch(Transformation<RowData> input, int rows) {
+      if (!(input instanceof SourceTransformation)) return null;
+      var original = (SourceTransformation<?, ?, ?>) input;
+      if (!(original.getSource() instanceof HoodieSource)
+          || original.getBoundedness() != Boundedness.BOUNDED) return null;
+      var source = create(rows, original.getParallelism());
+      var result =
+          new SourceTransformation<>(
+              "NativeHudiBatchSource",
+              source,
+              WatermarkStrategy.noWatermarks(),
+              ArrowBatchTypeInformation.INSTANCE,
+              original.getParallelism(),
+              original.isParallelismConfigured());
+      if (original.getMaxParallelism() > 0) result.setMaxParallelism(original.getMaxParallelism());
+      result.setDescription(original.getDescription());
+      result.setUid(original.getUid());
+      if (original.getUserProvidedNodeHash() != null)
+        result.setUidHash(original.getUserProvidedNodeHash());
+      result.setResources(original.getMinResources(), original.getPreferredResources());
+      result.setChainingStrategy(original.getChainingStrategy());
+      original.getSlotSharingGroup().ifPresent(result::setSlotSharingGroup);
+      return result;
+    }
+
     public NativeHudiSource create(int batchRows, int parallelism) {
       var copy = (HoodieTableSource) table.copy();
       OptionsInference.setupSourceTasks(copy.getConf(), parallelism);
       try {
-        var factory = HoodieTableSource.class.getDeclaredMethod("createHoodieSource");
-        factory.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        var source = (HoodieSource<RowData>) factory.invoke(copy);
+        var source = releasedSource(copy);
         return new NativeHudiSource(
             source,
             copy.getConf(),
@@ -85,6 +112,30 @@ public final class NativeHudiSource
       } catch (ReflectiveOperationException failure) {
         throw new IllegalArgumentException("Unsupported Hudi source factory", failure);
       }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static HoodieSource<RowData> releasedSource(HoodieTableSource copy)
+      throws ReflectiveOperationException {
+    // Hudi 1.2.1 captures a non-serializable bucket predicate. SQL retains the residual filter.
+    var bucketPruner = HoodieTableSource.class.getDeclaredField("dataBucketFunc");
+    bucketPruner.setAccessible(true);
+    bucketPruner.set(copy, org.apache.hudi.common.util.Option.empty());
+    var factory = HoodieTableSource.class.getDeclaredMethod("createHoodieSource");
+    factory.setAccessible(true);
+    return (HoodieSource<RowData>) factory.invoke(copy);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<HoodieSourceSplit> boundedIncrementalSplits(HoodieTableSource table) {
+    try {
+      var source = releasedSource((HoodieTableSource) table.copy());
+      var splits = HoodieSource.class.getDeclaredMethod("createBatchHoodieSplits");
+      splits.setAccessible(true);
+      return (List<HoodieSourceSplit>) splits.invoke(source);
+    } catch (ReflectiveOperationException failure) {
+      throw new IllegalArgumentException("Cannot verify the Hudi incremental file slices", failure);
     }
   }
 
@@ -109,23 +160,30 @@ public final class NativeHudiSource
     var table = meta.getTableConfig();
     boolean streaming = conf.get(FlinkOptions.READ_AS_STREAMING);
     boolean mor = table.getTableType() == HoodieTableType.MERGE_ON_READ;
+    String query = conf.get(FlinkOptions.QUERY_TYPE);
+    boolean incremental = FlinkOptions.QUERY_TYPE_INCREMENTAL.equals(query);
+    boolean readOptimized = FlinkOptions.QUERY_TYPE_READ_OPTIMIZED.equals(query);
+    boolean windowed = streaming || incremental;
+    boolean cdc = conf.get(FlinkOptions.CDC_ENABLED) && windowed;
+    boolean intermediate = conf.get(FlinkOptions.CHANGELOG_ENABLED) && mor && streaming;
+    boolean skipMerge = FlinkOptions.REALTIME_SKIP_MERGE.equals(conf.get(FlinkOptions.MERGE_TYPE));
     if (!conf.get(FlinkOptions.READ_SOURCE_V2_ENABLED)
-        || !(FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(conf.get(FlinkOptions.QUERY_TYPE))
-            || streaming
-                && FlinkOptions.QUERY_TYPE_INCREMENTAL.equals(conf.get(FlinkOptions.QUERY_TYPE)))
+        || !(FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(query)
+            || incremental
+            || readOptimized && !streaming)
         || !(table.getTableType() == HoodieTableType.COPY_ON_WRITE || mor)
         || table.getBaseFileFormat() != HoodieFileFormat.PARQUET)
-      throw new IllegalArgumentException("Only Hudi Parquet snapshot Source V2 reads are admitted");
-    if (streaming && (!table.populateMetaFields() || table.getTableVersion().versionCode() != 9))
+      throw new IllegalArgumentException("Unsupported Hudi Parquet Source V2 query");
+    if (windowed && (!table.populateMetaFields() || table.getTableVersion().versionCode() != 9))
       throw new IllegalArgumentException(
-          "Continuous Hudi COW reads require version-9 commit metadata");
-    if (conf.get(FlinkOptions.CDC_ENABLED)
-        || conf.get(FlinkOptions.CHANGELOG_ENABLED) && !(mor && streaming)
+          "Incremental Hudi reads require version-9 commit metadata");
+    if (conf.get(FlinkOptions.CDC_ENABLED) && !cdc
+        || conf.get(FlinkOptions.CHANGELOG_ENABLED) && !intermediate
         || !conf.get(FlinkOptions.READ_UTC_TIMEZONE)
         || table.getBootstrapBasePath().isPresent()
         || !residualFilters && !source.getPredicates().isEmpty()
-        || !streaming && conf.get(FlinkOptions.READ_START_COMMIT) != null
-        || conf.get(FlinkOptions.READ_END_COMMIT) != null
+        || !windowed && conf.get(FlinkOptions.READ_START_COMMIT) != null
+        || (streaming || !incremental) && conf.get(FlinkOptions.READ_END_COMMIT) != null
         || Boolean.parseBoolean(conf.toMap().getOrDefault("hoodie.schema.on.read.enable", "false")))
       throw new IllegalArgumentException(
           "Hudi partition, filter, evolution, time-range or changelog contract is not admitted");
@@ -147,31 +205,51 @@ public final class NativeHudiSource
             "read.utc-timezone",
             "read.streaming.check-interval",
             "read.start-commit",
-            "read.commits.limit");
+            "read.end-commit",
+            "read.commits.limit",
+            FlinkOptions.MERGE_TYPE.key(),
+            FlinkOptions.READ_CDC_FROM_CHANGELOG.key());
     for (String key : conf.toMap().keySet())
       if ((key.startsWith("read.") && !allowed.contains(key))
           || key.startsWith("hoodie.datasource.read.")
           || key.startsWith("parquet.")
           || key.startsWith("hoodie.parquet.encryption."))
         throw new IllegalArgumentException("Hudi source option is not admitted: " + key);
+    if (cdc || intermediate && skipMerge) return HudiMorReadPlan.validateChangelog(source, output);
+    if (!FlinkOptions.REALTIME_PAYLOAD_COMBINE.equals(conf.get(FlinkOptions.MERGE_TYPE)))
+      throw new IllegalArgumentException("Hudi snapshot requires the payload-combine reader");
     if (!NativeParquet.isLoaded())
       throw new IllegalArgumentException("Native Parquet module is unavailable");
-    if (mor) return HudiMorReadPlan.validate(source, output);
+    var selected = incremental && !streaming ? boundedIncrementalSplits(source) : null;
+    if (mor && !readOptimized) return HudiMorReadPlan.validate(source, output, selected);
     var physical =
         org.apache.hudi.util.HoodieSchemaConverter.convertToRowType(source.getTableSchema());
     validateProjection(physical, output);
     var storage = source.getMetaClient().getStorage();
-    for (var slice : source.getBaseFileOnlyFileSlices(source.getMetaClient())) {
-      var path = slice.getBaseFile().get().getStoragePath();
-      var stored = HudiTypes.fileSchema(storage, path);
+    var files =
+        selected == null
+            ? source.getBaseFileOnlyFileSlices(source.getMetaClient()).stream()
+                .map(slice -> slice.getBaseFile().get().getPath())
+            : selected.stream()
+                .map(
+                    split ->
+                        split
+                            .getBasePath()
+                            .orElseThrow(
+                                () ->
+                                    new IllegalArgumentException(
+                                        "Hudi COW incremental split has no base file")));
+    for (var paths = files.iterator(); paths.hasNext(); ) {
+      var stored =
+          HudiTypes.fileSchema(storage, new org.apache.hudi.storage.StoragePath(paths.next()));
       validateProjection(stored, output);
-      if (streaming) {
+      if (windowed) {
         int commit = stored.getFieldNames().indexOf("_hoodie_commit_time");
         if (commit < 0
             || stored.getTypeAt(commit).getTypeRoot()
                 != org.apache.flink.table.types.logical.LogicalTypeRoot.VARCHAR)
           throw new IllegalArgumentException(
-              "Continuous Hudi COW reads require stored commit strings");
+              "Incremental Hudi base-file reads require stored commit strings");
       }
     }
     return null;

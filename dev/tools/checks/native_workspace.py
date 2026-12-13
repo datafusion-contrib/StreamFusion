@@ -25,12 +25,6 @@ def main():
     parser.add_argument("--libraries", type=Path, help="Cargo output directory containing the DSOs")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
-    metadata = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--locked", "--format-version", "1",
-        "--manifest-path", str(root / "native/Cargo.toml"),
-    ], text=True))
-    packages = {package["id"]: package for package in metadata["packages"]}
-    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     owners = {
         "streamfusion": "Java_tech_streamfusion_Native_",
         "streamfusion-fluss": "Java_tech_streamfusion_fluss_NativeFluss_",
@@ -45,6 +39,22 @@ def main():
             f"Java_tech_streamfusion_format_{name}_Native{name.title()}Format_"
         )
 
+    check_workspace(root / "native/Cargo.toml", owners, args.libraries)
+    check_workspace(
+        root / "native/hudi/Cargo.toml",
+        {"streamfusion-hudi": "Java_tech_streamfusion_hudi_HudiRs_"},
+        args.libraries,
+    )
+    print("Native package and JNI export boundaries verified.")
+
+
+def check_workspace(manifest, owners, libraries):
+    metadata = json.loads(subprocess.check_output([
+        "cargo", "metadata", "--locked", "--format-version", "1",
+        "--manifest-path", str(manifest),
+    ], text=True))
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     for package_id in metadata["workspace_members"]:
         package = packages[package_id]
         name = package["name"]
@@ -82,13 +92,13 @@ def main():
                     if any(kind["kind"] is None for kind in dep["dep_kinds"])
                 )
 
-        if not cdylibs or args.libraries is None:
+        if not cdylibs or libraries is None:
             continue
         suffix = "dylib" if sys.platform == "darwin" else "so"
-        library = args.libraries / f"lib{cdylibs[0]['name']}.{suffix}"
-        if name in {"streamfusion-paimon", "streamfusion-iceberg"} and not library.exists():
-            # The optional Maven connector profiles build these libraries. Its JNI tests require it;
-            # the default reactor still checks the dependency graph without building the module.
+        library = libraries / f"lib{cdylibs[0]['name']}.{suffix}"
+        if name in {"streamfusion-paimon", "streamfusion-iceberg", "streamfusion-hudi"} and not library.exists():
+            # Optional connector profiles can build these separately from the engine.
+            # The corresponding JNI tests require their libraries.
             continue
         command = ["nm", "-gU"] if sys.platform == "darwin" else ["nm", "-D", "--defined-only"]
         symbols = subprocess.check_output(command + [str(library)], text=True)
@@ -98,7 +108,6 @@ def main():
         assert not foreign, f"{library} exports another class's entry points: {foreign}"
         if name != "streamfusion":
             assert "JNI_OnLoad" not in symbols, f"{library} exports the engine's load hook"
-    print("Native package and JNI export boundaries verified.")
 
 
 if __name__ == "__main__":

@@ -42,8 +42,8 @@ gpg --keyserver keyserver.ubuntu.com --send-keys KEY_ID
 
 Maven and Cargo versions deliberately live in source control so the JVM/native compatibility stamp
 matches the immutable coordinate. Update all occurrences of the prior version, including the root
-and loader POMs, `native/Cargo.toml`, `native/Cargo.lock`, deployment examples, and the upstream-suite
-classpath POM. Check tracked files for the prior version, preserving historical evidence,
+and loader POMs, the Cargo manifests and lockfiles in `native/` and `native/hudi/`,
+deployment examples, and the upstream-suite classpath POM. Check tracked files for the prior version, preserving historical evidence,
 then run the normal release gates:
 
 ```sh
@@ -138,7 +138,7 @@ Following DataFusion Comet's runner-native pattern, it builds the Linux x86_64 p
 that same glibc 2.35 build baseline with a separate Rust cache key, preventing reuse of Ubuntu 24.04
 objects. Linux artifact validation rejects packaged libraries requiring a newer glibc before
 image execution. This baseline loads in the official Flink 1.18 and 2.2 images. The containerized
-cross-platform builder uses Rust 1.94 on Debian Bullseye to stay below that ABI floor. A `--host-only`
+cross-platform builder uses Rust 1.95 on Debian Bullseye to stay below that ABI floor. A `--host-only`
 build inherits its host's libc requirements; do not build a deployment for an older distribution
 on Ubuntu 24.04. Both Java payload lines use the host SLF4J 1.7 API and provider, avoiding a
 conflicting SLF4J 2 API in Flink’s global classpath. The workflow merges those binaries into the release
