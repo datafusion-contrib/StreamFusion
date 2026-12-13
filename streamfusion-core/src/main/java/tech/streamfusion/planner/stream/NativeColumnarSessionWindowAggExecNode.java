@@ -110,7 +110,8 @@ public class NativeColumnarSessionWindowAggExecNode extends ExecNodeBase<ArrowBa
             new NativeColumnarSessionWindowAggregateOperator(
                 gapMillis,
                 timeColumn,
-                valueColumns,
+                NativeColumnarSessionWindowAggregateOperator.valueColumnsWithFilters(
+                    valueColumns, filterColumns),
                 keyColumns,
                 NativeWindowOperatorCore.keyTypes(outputType, keyColumns.length),
                 valueTypes,
@@ -121,7 +122,7 @@ public class NativeColumnarSessionWindowAggExecNode extends ExecNodeBase<ArrowBa
                 outputType,
                 proctime,
                 keyTimestampPrecisions,
-                maxParallelism).withFilters(filterColumns),
+                maxParallelism),
             ArrowBatchTypeInformation.INSTANCE,
             input.getParallelism(),
             false);
