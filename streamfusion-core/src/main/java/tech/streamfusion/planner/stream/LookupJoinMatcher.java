@@ -4,9 +4,11 @@ import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalLookupJoin;
+import org.apache.flink.table.planner.plan.schema.TableSourceTable;
 import org.apache.flink.types.RowKind;
 import tech.streamfusion.compat.FlinkLookupCompat;
 import tech.streamfusion.compat.LookupKeys;
+import tech.streamfusion.planner.NativePlannerExtensions;
 
 /**
  * Recognizes the processing-time lookup joins the native operator runs: {@code probe JOIN dim FOR
@@ -70,7 +72,7 @@ final class LookupJoinMatcher {
         join.getTraitSet(),
         join.getInput(),
         join.getRowType(),
-        LookupJoinMatcher.temporalTable(join),
+        prepareLookupSource(join.temporalTable()),
         LookupJoinMatcher.lookupKeys(join),
         join.calcOnTemporalTable().isDefined() ? join.calcOnTemporalTable().get() : null,
         FlinkLookupCompat.preFilter(join),
@@ -80,5 +82,14 @@ final class LookupJoinMatcher {
         join.retryOptions().isDefined() ? join.retryOptions().get() : null,
         FlinkLookupCompat.preferCustomShuffle(join),
         join.inputChangelogMode());
+  }
+
+  private static RelOptTable prepareLookupSource(RelOptTable original) {
+    if (!(original instanceof TableSourceTable)) {
+      return original;
+    }
+    var table = (TableSourceTable) original;
+    var extensions = NativePlannerExtensions.load(table.flinkContext().getClassLoader());
+    return NativePlannerExtensions.prepareLookupTable(table, extensions.extensions());
   }
 }

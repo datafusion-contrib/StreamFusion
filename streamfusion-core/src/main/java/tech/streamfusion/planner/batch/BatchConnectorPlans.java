@@ -6,9 +6,12 @@ import java.util.List;
 import org.apache.calcite.rel.RelNode;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalLookupJoin;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSort;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalTableSourceScan;
+import org.apache.flink.table.planner.plan.schema.TableSourceTable;
+import tech.streamfusion.compat.FlinkLookupCompat;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
 import tech.streamfusion.planner.NativeConfig;
@@ -66,6 +69,16 @@ final class BatchConnectorPlans {
       }
     }
     RelNode target = node;
+    if (node instanceof BatchPhysicalLookupJoin) {
+      var join = (BatchPhysicalLookupJoin) node;
+      var temporal = NativePlannerExtensions.prepareLookupTable(join.temporalTable(), providers);
+      if (temporal != join.temporalTable()) {
+        target =
+            FlinkLookupCompat.withBatchLookupSource(
+                join, (TableSourceTable) temporal, join.getTraitSet(), join.getInput());
+      }
+    }
+
     if (node instanceof BatchPhysicalSink) {
       for (var provider : providers) {
         target = provider.prepareBatchSink((BatchPhysicalSink) target, config);

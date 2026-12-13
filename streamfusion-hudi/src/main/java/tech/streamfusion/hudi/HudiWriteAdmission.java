@@ -78,10 +78,6 @@ final class HudiWriteAdmission {
 
   static RowType declaredType(HoodieTableSink table) {
     try {
-      var overwrite = HoodieTableSink.class.getDeclaredField("overwrite");
-      overwrite.setAccessible(true);
-      if (overwrite.getBoolean(table))
-        throw new IllegalArgumentException("Hudi overwrite is not admitted");
       var field = HoodieTableSink.class.getDeclaredField("schema");
       field.setAccessible(true);
       return (RowType)

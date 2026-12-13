@@ -17,7 +17,7 @@ the original copied source and delegates the resulting enumerator and serializer
 This avoids copying Hudi's file-planning implementation. Unknown versions and
 unsupported source contracts retain the stock connector at planning time.
 
-MOR sources use released Java Hudi's public file-group reader and reader context.
+Continuous payload-combine MOR sources use released Java Hudi's public file-group reader and reader context.
 The context decodes Parquet into Arrow and presents stable row-reference controls
 to the original Java merger. Its spill codec retains batch/row locations, keys,
 versions and operation tags. Final projection and winner gathering operate on
@@ -26,7 +26,8 @@ Hudi's original fetcher prepares bounded Arrow batches, sharing the COW emitter
 and logical-row checkpoint offsets. Recovery repeats the Java merge and skips
 previously emitted rows using the released source's contract. Log payloads stay
 resident within the configured Arrow budget while Hudi can spill
-its controls. The earlier hudi-rs local-view prototype remains historical research.
+its controls. For local changelogs and eligible bounded reads, hudi-rs reads the
+Java-selected file slices and returns Arrow batches.
 Coverage and measurements are recorded on the connector page.
 [Hudi connector](../docs/connectors/hudi.md)
 
@@ -44,15 +45,10 @@ commit filtering kernel is introduced. End-commit windows remain stock because
 they can produce a different range contract; only the verified version-9 exact
 instant-set path is admitted.
 
-The MOR sink also keeps the released Java bucket index, row conversion control,
-log framing, key-delete blocks and coordinator. Java buckets retain shared Arrow
-batch references and selected-row bitsets. The log serializer borrows those vectors and adds
-only generated metadata before Rust Parquet encoding. Hudi's real buffer pool
-and Flink's paged serializer still determine flush/preemption boundaries. A
-version-pinned serializer hook skips payload writes while reserving identical
-control pages. Original cross-bucket input order is preserved because changing
-flush boundaries changes delete/reinsert semantics. No custom index, memory-pool,
-spill or winner-selection algorithm is introduced.
+For local staged writes, Java keeps Hudi's bucket index, flush boundaries,
+markers and coordinator. Rust accepts selected Arrow rows with keys and delete flags,
+applies the file-group mutation and returns the file metadata for Java to commit.
+The pinned hudi-rs dependency provides the create, merge and append handles.
 
 Append and MOR writers share one adapter for the released graph, preserving the
 original writer coordinator and identities. Multiple MOR tasks use Hudi's own
@@ -66,12 +62,6 @@ Physical timestamp encoding is derived from Hudi's Parquet schema converter;
 StreamFusion supplies its existing Rust encoder with unit/UTC/INT96 metadata.
 This avoids maintaining a second Hudi logical-to-physical type policy. Parquet
 footer admission uses Hudi's own Avro converter with standard list unwrapping.
-
-Read merging and write precombine share an Arrow-preserving Hudi record context.
-Write precombine calls the released deduplication helper and buffered merger.
-The context retains stable row references instead of making binary-row payload
-copies. Disabling precombine retains stock behavior, including delete/reinsert
-effects at the original buffer's flush boundaries.
 
 Restored writers query Hudi's original coordinator for inflight instants and await
 older checkpoint commits before their first bucket assignment. Task startup can precede replayed commit completion, and early
@@ -91,10 +81,3 @@ stateless generated built-ins without user dependencies do not. Event-time
 ordering and precombine-disabled writes retain their original flush positions.
 It still evaluates every candidate and rejects NULL rowtime. The planner copies this branch rather than changing shared producers;
 all unknown or watermark-sensitive downstream paths keep the existing boundaries.
-
-MOR log encoding now gathers bounded chunks of row references with the same
-shared Arrow interleave wrapper used by the file-group reader. Source-batch
-changes no longer force a tiny encoder call or a metadata array sized to the
-entire parent batch. The gather preserves iterator order and repeated payload
-positions; Hudi continues to select winners and construct deletes. Payloads are
-combined columnwise in Rust, and Java creates only Hudi metadata columns.

@@ -73,7 +73,9 @@ nav:
       - Alibaba MaxCompute: connectors/maxcompute.md
       - Apache Doris: connectors/doris.md
       - Apache Iceberg: connectors/iceberg.md
-      - Apache Hudi: connectors/hudi.md
+      - Apache Hudi:
+          - Overview: connectors/hudi.md
+          - SQL coverage: connectors/hudi-rs-preview.md
       - Apache Paimon: connectors/paimon.md
       - Formats:
           - JSON: connectors/formats/json.md
