@@ -360,7 +360,9 @@ preserve the original bytes and their optional Java UTF-16 caches. Ordinary and 
 plans can forward nested collections with byte-backed string leaves through a numeric filter
 into a row consumer. Expressions that read these unverified nested fields keep Flink evaluation.
 The compiled-plan lowering can also enter a native Calc after a stock
-operator with unverified row output. Compatible byte operations run directly. Text expressions
+operator with unverified row output. Its runtime graph copy retains the lookup source that Flink
+configured during planning, including its asynchronous provider options. Compatible byte operations
+run directly. Text expressions
 validate their input ranges and retain Flink evaluation for malformed bytes and cache-sensitive
 rows. The serialized plan uses stock Flink node definitions.
 See the [compiled re-entry measurements](../benchmarks/native-sql-updates-2026-12-13.md#complete-streaming-jobs).

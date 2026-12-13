@@ -43,6 +43,7 @@ import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecCorrelate
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecDropUpdateBefore;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecExchange;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecGroupAggregate;
+import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecLookupJoin;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecMiniBatchAssigner;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecSink;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecTableSourceScan;
@@ -192,6 +193,7 @@ final class StockCompiledPlanLowering {
           recordFallback("row source STRING has no verified UTF-8 or byte representation");
           return original;
         }
+        if (node instanceof StreamExecLookupJoin) retainLookupSource((StreamExecLookupJoin) node);
       }
       var runtime = new RuntimeGraph(copy.getFlinkVersion(), roots);
       insertShares(runtime);
@@ -199,6 +201,18 @@ final class StockCompiledPlanLowering {
     } catch (IOException failure) {
       throw new TableException(
           "Cannot lower the stock compiled plan for native execution", failure);
+    }
+  }
+
+  private void retainLookupSource(StreamExecLookupJoin lookup) {
+    var sourceSpec = lookup.getTemporalTableSourceSpec().getTableSourceSpec();
+    if (sourceSpec == null) return;
+    var original = (StreamExecLookupJoin) stockNodes.get(lookup.getId());
+    var originalTable = original.getTemporalTableSourceSpec()
+        .getTemporalTable(planner.getFlinkContext(), planner.getTypeFactory());
+    // The catalog options can omit planner-applied lookup settings such as async selection.
+    if (originalTable instanceof TableSourceTable) {
+      sourceSpec.setTableSource(((TableSourceTable) originalTable).tableSource().copy());
     }
   }
 
