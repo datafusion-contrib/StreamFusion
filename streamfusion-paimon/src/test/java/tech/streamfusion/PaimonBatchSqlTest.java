@@ -15,6 +15,38 @@ import org.junit.jupiter.params.provider.CsvSource;
 class PaimonBatchSqlTest {
   @TempDir Path directory;
 
+  @org.junit.jupiter.api.Test
+  void dynamicPartitionPruningKeepsFactSourcesBehindTheirFilters() throws Exception {
+    var config = new Configuration();
+    config.setString("parallelism.default", "2");
+    config.setString("table.exec.resource.default-parallelism", "2");
+    var stock = environment(config, false);
+    stock.executeSql(
+        "CREATE TABLE dim (id INT PRIMARY KEY NOT ENFORCED, label STRING, category INT)");
+    stock.executeSql("INSERT INTO dim VALUES (1,'a',1),(2,'b',1),(3,'c',2)").await();
+    for (String table : List.of("fact1", "fact2")) {
+      stock.executeSql(
+          "CREATE TABLE " + table
+              + " (id INT, payload STRING, p INT, PRIMARY KEY(id,p) NOT ENFORCED)"
+              + " PARTITIONED BY (p)");
+      stock.executeSql("INSERT INTO " + table + " VALUES (10,'x',1),(20,'y',2),(30,'z',3)").await();
+    }
+    var nativeEnv = environment(config, true);
+    String query =
+        "SELECT * FROM (SELECT f.id, d.label FROM fact1 f JOIN dim d ON f.p = d.id "
+            + "WHERE d.category = 1 UNION ALL "
+            + "SELECT f.id, d.label FROM fact2 f JOIN dim d ON f.p = d.id "
+            + "WHERE d.category = 2) ORDER BY id";
+    String plan = nativeEnv.explainSql(query);
+    assertTrue(plan.contains("DynamicFilteringDataCollector"), plan);
+    assertFalse(plan.contains("NativeConnectorSource"), plan);
+    var expected = collect(stock.executeSql(query));
+    assertEquals(3, expected.size());
+    assertEquals(expected, collect(nativeEnv.executeSql(query)));
+    String control = nativeEnv.explainSql("SELECT label FROM dim");
+    assertTrue(control.contains("NativeConnectorSource"), control);
+  }
+
   @ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
   void nativeUtf8SourcesPreserveGeneratedStringEvaluation(boolean nativeComputation)
