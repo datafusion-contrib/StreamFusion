@@ -130,9 +130,9 @@ class FlinkJsonValueSqlHarnessTest {
   }
 
   @Test
-  void errorPoliciesUseTheGeneratedBatchRoute() throws Exception {
+  void errorOnErrorUsesTheGeneratedBatchRoute() throws Exception {
     String sql =
-        "SELECT JSON_VALUE(s, 'lax $.a' ERROR ON EMPTY DEFAULT 'error' ON ERROR) FROM inputs";
+        "SELECT JSON_VALUE(s, 'lax $.a' NULL ON EMPTY ERROR ON ERROR) FROM inputs";
     var environment = TextTimeFunctionTestInputs.textRows("{\"a\":\"ok\"}");
     String plan = NativePlanner.explain(environment, sql);
     assertTrue(plan.contains("jsonEvaluation=[JVM]"), plan);

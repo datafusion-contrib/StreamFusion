@@ -39,12 +39,14 @@ class KafkaMavenTest(unittest.TestCase):
                     with self.subTest(kafka_wrapper=kafka_wrapper, resolve=resolve_status, compile=compile_status):
                         call_log = root / "calls"
                         call_log.write_text("")
+                        release_profile = "apache-upstream-releases" if kafka_wrapper else ""
                         result = subprocess.run(
                             ["bash", "-c", functions + source[start:end]],
                             env={**os.environ, "FLINK_ROOT": str(flink), "KAFKA_CONNECTOR_ROOT": str(kafka),
                                  "SUITE_MAVEN_USER_HOME": str(root / "wrapper home"), "CALL_LOG": str(call_log),
                                  "SUITE_MAVEN_REPO": str(root / "isolated m2"), "SUITE_MODE": "kafka",
                                  "FLINK_VERSION": "2.2.1" if kafka_wrapper else "1.18.1",
+                                 "KAFKA_RELEASE_PROFILE": release_profile,
                                  "REPO_ROOT": str(RUNNER.parents[1]), "MAVEN_SETTINGS": str(root / "settings.xml"),
                                  "RESOLVE_STATUS": str(resolve_status), "COMPILE_STATUS": str(compile_status),
                                  "PATH": str(commands) + os.pathsep + os.environ["PATH"]},
@@ -57,13 +59,15 @@ class KafkaMavenTest(unittest.TestCase):
                         self.assertEqual([
                             str(root / "wrapper home"), str(kafka if kafka_wrapper else flink),
                             str(RUNNER.parents[1] / "bin/ci-maven-dependencies.py"), "--maven", "./mvnw", "--graph",
-                            "--offline-first", "--repository", str(root / "isolated m2"),
+                            "--offline-first", *([f"--profile={release_profile}"] if release_profile else []),
+                            "--repository", str(root / "isolated m2"),
                             "--pom", str(kafka / "flink-connector-kafka/pom.xml"), "--define", f"flink.version={version}",
                         ], calls[0])
                         if not resolve_status:
                             self.assertEqual([
                                 str(root / "wrapper home"), str(kafka if kafka_wrapper else flink),
                                 "-B", "-ntp", "-s", str(root / "settings.xml"),
+                                *([f"-P{release_profile}"] if release_profile else []),
                                 "-f", str(kafka / "flink-connector-kafka/pom.xml"),
                                 f"-Dmaven.repo.local={root / 'isolated m2'}", f"-Dflink.version={version}",
                                 "-DskipTests", "test-compile",
@@ -100,7 +104,7 @@ class KafkaMavenTest(unittest.TestCase):
                  "-pl", "flink-connector-kafka", "test"], result.stdout.splitlines(),
             )
 
-    def test_prepare_resolves_the_kafka_model_with_its_released_wrapper(self):
+    def test_prepare_loads_kafka_surefire_with_its_released_wrapper(self):
         source = (RUNNER.parents[1] / "dev/flink-suite/runner/prepare.sh").read_text()
         start = source.index('if [[ "${SUITE_MODE}" == "kafka" ||\n')
         end = source.index('if [[ "${SUITE_MODE}" == "paimon" ]]; then', start)
@@ -118,9 +122,10 @@ class KafkaMavenTest(unittest.TestCase):
             wrapper = kafka / "mvnw"
             wrapper.touch()
             expected = [
-                "Preparing the released Kafka Maven wrapper and connector model...",
+                "Preparing the released Kafka Maven wrapper and Surefire plugin...",
                 str(root / "wrapper home"), str(kafka), str(RUNNER.parents[1] / "bin/ci-maven-dependencies.py"),
-                "--maven", "./mvnw", "--model-only", "--repository", str(root / "isolated m2"),
+                "--maven", "./mvnw", "--plugin-help", "org.apache.maven.plugins:maven-surefire-plugin",
+                "--offline-first", "--profile=apache-upstream-releases", "--repository", str(root / "isolated m2"),
                 "--pom", str(kafka / "flink-connector-kafka/pom.xml"), "--define", "flink.version=2.2.1",
             ]
             for mode, version, executable, status in (
@@ -136,6 +141,7 @@ class KafkaMavenTest(unittest.TestCase):
                         ["bash", "-c", source[start:end]],
                         env={**os.environ, "SUITE_MODE": mode, "KAFKA_CONNECTOR_ROOT": str(kafka),
                              "KAFKA_CONNECTOR_VERSION": version, "FLINK_VERSION": "2.2.1",
+                             "KAFKA_RELEASE_PROFILE": "apache-upstream-releases" if version == "5.0.0" else "",
                              "SUITE_MAVEN_USER_HOME": str(root / "wrapper home"),
                              "SUITE_MAVEN_REPO": str(root / "isolated m2"),
                              "REPO_ROOT": str(RUNNER.parents[1]), "RESOLVE_STATUS": str(status),

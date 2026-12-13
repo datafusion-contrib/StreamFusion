@@ -64,9 +64,12 @@ class FlinkPrimitivePrintfComparisonSqlHarnessTest {
         }
       }));
     }
+    cases.add(DynamicTest.dynamicTest("represented character formatting supports comparison", () ->
+        FlinkIntegralEpochSqlHarnessTest.verify("INT", true, "UTC",
+            "SELECT id,PRINTF('%c',n)<'?' FROM src", true)));
     cases.add(DynamicTest.dynamicTest("unverified strings formats and failing producers retain their routes", () -> {
       FlinkIntegralEpochSqlHarnessTest.verify("INT", true, "UTC",
-          "SELECT id,PRINTF('%c',n)<'?',PRINTF('%s',n)<'\ue000',"
+          "SELECT id,PRINTF('%s',n)<'\ue000',"
               + "PRINTF('%s',n)=CAST(n AS STRING),"
               + "PRINTF('%s',n)<PRINTF(CASE WHEN id<1000 THEN '%d' ELSE '%s' END,n),"
               + "PRINTF('%s',n)=PRINTF('%0$d',n) FROM src", false, false,

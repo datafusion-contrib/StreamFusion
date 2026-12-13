@@ -24,7 +24,7 @@ class CanonicalRetractingRankAdmissionTest {
 
   @ParameterizedTest
   @MethodSource("cases")
-  void scalarWidthsAndSortArityBindWhileUnsupportedBoundsKeepStockState(
+  void retractingRankUsesNativeStateForVerifiedSortsAndSerializedBounds(
       String mode, boolean compiled) throws Exception {
     var config = new Configuration();
     config.setString("streamfusion.native.enabled", "true");
@@ -66,7 +66,8 @@ class CanonicalRetractingRankAdmissionTest {
                 planner.loadPlan(PlanReference.fromJsonString(plan.asJsonString())))
             : CanonicalRegularJoinPlanTest.translate(planner, query);
     var graph = CanonicalRegularJoinPlanTest.graph(planner, table, transforms);
-    boolean admitted = mode.equals("decimal") || mode.equals("three-sort");
+    boolean admitted =
+        mode.equals("decimal") || mode.equals("three-sort") || mode.equals("nullable-bound");
     assertEquals(
         admitted,
         graph.getStreamNodes().stream()

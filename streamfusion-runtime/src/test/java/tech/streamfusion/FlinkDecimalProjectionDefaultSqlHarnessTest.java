@@ -114,8 +114,7 @@ class FlinkDecimalProjectionDefaultSqlHarnessTest {
         "SELECT d/(id-id)>0 FROM src");
     assertNotNull(runs.host().rootCause(), runs.toString());
     assertInstanceOf(ArithmeticException.class, runs.host().rootCause());
-    if (nullable) assertInstanceOf(NativeException.class, runs.nativeRun().rootCause());
-    else assertInstanceOf(ArithmeticException.class, runs.nativeRun().rootCause());
+    assertInstanceOf(ArithmeticException.class, runs.nativeRun().rootCause());
     for (var outcome : List.of(runs.host(), runs.nativeRun())) {
       assertTrue(outcome.rootCause().getMessage().contains("zero"), outcome.toString());
       assertEquals(NativeFailureParity.Phase.ROW_EVALUATION, outcome.phase());

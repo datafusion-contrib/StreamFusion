@@ -1,7 +1,11 @@
 package tech.streamfusion.runtime.stream.sql;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
+import java.time.Duration;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
@@ -11,6 +15,9 @@ import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.planner.NativePlanner;
 import tech.streamfusion.runtime.common.NativeParity;
 
 /**
@@ -80,6 +87,192 @@ class FlinkRegularJoinSqlHarnessTest {
         java.util.stream.IntStream.range(0, 257).mapToObj(i -> Row.of(1, 10L)).toArray(Row[]::new);
     table.createTemporaryView("hot_left", fromData(env, type, left));
     table.createTemporaryView("hot_right", fromData(env, type, right));
+    return table;
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"JOIN", "LEFT JOIN", "INTERVAL", "WINDOW"})
+  void dynamicJsonPredicateMatchesHostOnJoinedCandidates(String join) throws Exception {
+    String candidatePairs;
+    String operator;
+    switch (join) {
+      case "INTERVAL":
+        candidatePairs = "json_docs a JOIN json_paths b ON a.k = b.k AND "
+            + "a.rt BETWEEN b.rt - INTERVAL '1' SECOND AND b.rt + INTERVAL '1' SECOND";
+        operator = "NativeIntervalJoin";
+        break;
+      case "WINDOW":
+        candidatePairs = "(SELECT * FROM TABLE(TUMBLE(TABLE json_docs, DESCRIPTOR(rt),"
+            + " INTERVAL '1' SECOND))) a "
+            + "JOIN (SELECT * FROM TABLE(TUMBLE(TABLE json_paths, DESCRIPTOR(rt),"
+            + " INTERVAL '1' SECOND))) b "
+            + "ON a.k = b.k AND a.window_start = b.window_start AND a.window_end = b.window_end";
+        operator = "NativeWindowJoin";
+        break;
+      default:
+        candidatePairs = "json_docs a " + join + " json_paths b ON a.k = b.k";
+        operator = "NativeColumnarUpdatingJoin";
+    }
+    String sql = "SELECT a.k, a.j, b.p, b.expected FROM " + candidatePairs
+        + " AND JSON_VALUE(a.j,b.p RETURNING INT "
+        + "DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected";
+    String plan = NativePlanner.explain(jsonPredicateEnvironment(false), sql);
+    assertTrue(plan.contains(operator), plan);
+    NativeParity.assertChangelogParity(() -> jsonPredicateEnvironment(false), sql);
+  }
+
+  @Test
+  void dynamicSqlJsonPredicateKeepsIndependentSelectorOutcomes() throws Exception {
+    String sql = "SELECT a.k,a.j,b.p,b.expected FROM json_docs a LEFT JOIN json_paths b"
+        + " ON a.k = b.k AND JSON_VALUE(a.j,b.p RETURNING INT"
+        + " DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected"
+        + " AND (JSON_EXISTS(a.j, 'lax $.items[*].x') OR b.p = '$.a.x')";
+    try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
+      NativeParity.assertChangelogParity(() -> jsonPredicateEnvironment(false, metrics), sql);
+      tech.streamfusion.RecoveryExecutionMetrics.assertConsumed(
+          metrics.nativeOperators(), "NativeColumnarUpdatingJoin");
+    }
+  }
+
+  @Test
+  void dynamicSqlJsonPredicateBorrowsTheJoinedArrayColumn() throws Exception {
+    String sql = "SELECT a.k,b.p,b.expected FROM json_arrays a JOIN json_paths b ON a.k = b.k "
+        + "AND JSON_VALUE(JSON_STRING(a.items),b.p RETURNING INT "
+        + "DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected";
+    String plan = NativePlanner.explain(jsonPredicateEnvironment(false), sql);
+    assertTrue(plan.contains("NativeColumnarUpdatingJoin"), plan);
+    NativeParity.assertParity(() -> jsonPredicateEnvironment(false), sql);
+  }
+
+  @Test
+  void dynamicJsonPredicateReadsSerializedNestedCharacterValues() throws Exception {
+    String sql = "SELECT a.k,b.p,b.expected FROM json_text_arrays a JOIN json_paths b ON a.k = b.k "
+        + "AND JSON_VALUE(a.items[1],b.p RETURNING INT "
+        + "DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected";
+    try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
+      NativeParity.assertParity(() -> jsonPredicateEnvironment(false, metrics), sql);
+      tech.streamfusion.RecoveryExecutionMetrics.assertConsumed(
+          metrics.nativeOperators(), "NativeColumnarUpdatingJoin");
+    }
+  }
+
+  @Test
+  void dynamicJsonPredicateReadsSerializedMapValuesAndIndependentPaths() throws Exception {
+    String sql = "SELECT a.k,b.p,b.expected FROM json_text_maps a JOIN json_paths b ON a.k = b.k "
+        + "AND JSON_VALUE(a.items['doc'],b.p RETURNING INT "
+        + "DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected "
+        + "AND (JSON_EXISTS(a.items['doc'], 'lax $.b') IS TRUE OR b.p <> '$.a.x')";
+    try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
+      NativeParity.assertParity(() -> jsonPredicateEnvironment(false, metrics), sql);
+      tech.streamfusion.RecoveryExecutionMetrics.assertConsumed(
+          metrics.nativeOperators(), "NativeColumnarUpdatingJoin");
+    }
+  }
+
+  @Test
+  void dynamicJsonQueryWrapperStaysInsideTheResidual() throws Exception {
+    String sql = "SELECT a.k,b.p,b.expected FROM json_docs a JOIN json_paths b ON a.k = b.k "
+        + "AND JSON_VALUE(JSON_QUERY(a.j,b.p WITH CONDITIONAL ARRAY WRAPPER "
+        + "EMPTY ARRAY ON EMPTY NULL ON ERROR),'$[0]' RETURNING INT "
+        + "DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) = b.expected";
+    if (!tech.streamfusion.compat.FlinkTestCapabilities.DYNAMIC_JSON_QUERY) {
+      for (boolean nativeRun : new boolean[] {false, true}) {
+        var table = jsonPredicateEnvironment(false);
+        if (nativeRun) NativePlanner.install(table);
+        var error = assertThrows(org.apache.flink.table.planner.codegen.CodeGenException.class,
+            () -> table.executeSql(sql));
+        assertTrue(error.getMessage().contains("Unsupported call: JSON_QUERY"), error.toString());
+      }
+      return;
+    }
+    try (var metrics = new tech.streamfusion.RecoveryExecutionMetrics()) {
+      NativeParity.assertParity(() -> jsonPredicateEnvironment(false, metrics), sql);
+      tech.streamfusion.RecoveryExecutionMetrics.assertConsumed(
+          metrics.nativeOperators(), "NativeColumnarUpdatingJoin");
+    }
+  }
+
+  @Test
+  void intervalRejectsOutOfRangeRowsBeforeReadingJson() throws Exception {
+    String sql = "SELECT a.k, b.expected FROM json_docs a JOIN json_paths b "
+        + "ON a.k = b.k AND a.rt BETWEEN b.rt - INTERVAL '1' SECOND AND b.rt + INTERVAL '1' SECOND "
+        + "AND JSON_VALUE(a.j,b.p RETURNING INT ERROR ON ERROR) = b.expected";
+    String plan = NativePlanner.explain(jsonPredicateEnvironment(true), sql);
+    assertTrue(plan.contains("NativeIntervalJoin"), plan);
+    NativeParity.assertParity(() -> jsonPredicateEnvironment(true), sql);
+  }
+
+  private static TableEnvironment jsonPredicateEnvironment(boolean errorMode) {
+    return jsonPredicateEnvironment(errorMode, null);
+  }
+
+  private static TableEnvironment jsonPredicateEnvironment(
+      boolean errorMode, tech.streamfusion.RecoveryExecutionMetrics metrics) {
+    var env = metrics == null ? StreamExecutionEnvironment.getExecutionEnvironment()
+        : metrics.environment(new org.apache.flink.configuration.Configuration(), 1, 0);
+    env.setParallelism(1);
+    var table = StreamTableEnvironment.create(env);
+    var docs = Types.ROW_NAMED(new String[] {"k", "j", "ts"}, Types.INT, Types.STRING, Types.LONG);
+    var paths = Types.ROW_NAMED(new String[] {"k", "p", "expected", "ts"},
+        Types.INT, Types.STRING, Types.INT, Types.LONG);
+    var docRows = new java.util.ArrayList<>(java.util.List.of(
+        Row.of(1, "{\"a\":{\"x\":7},\"b\":null}", 100L),
+        Row.of(1, "{\"a\":{\"x\":8}}", 101L),
+        Row.of(1, "broken", errorMode ? 9000L : 102L)));
+    var pathRows = new java.util.ArrayList<>(java.util.List.of(
+        Row.of(1, "$.a.x", 7, 150L), Row.of(1, errorMode ? "$.a.x" : "$..x", 8, 151L),
+        Row.of(1, "$.a.x", 7, 152L), Row.of(1, "$.a.x", 7, 153L),
+        Row.of(1, "$.a.x", 7, 154L), Row.of(1, "$.a.x", 7, 155L)));
+    if (!errorMode) {
+      docRows.addAll(java.util.List.of(Row.of(1, null, 103L), Row.of(2, "{}", 104L),
+          Row.of(3, "{\"a\":{}}", 105L),
+          Row.of(4, "{\"items\":[{\"x\":7},{\"x\":9}],\"a\":{\"x\":7}}", 106L),
+          Row.of(4, "{\"items\":[{\"x\":7}],\"a\":null}", 107L),
+          Row.of(4, "{\"items\":[]}", 108L)));
+      pathRows.addAll(java.util.List.of(Row.of(1, "$.missing", -1, 156L),
+          Row.of(1, "$[", -2, 157L), Row.of(1, null, null, 158L), Row.of(2, "$.a", -1, 159L),
+          Row.of(1, "$[0]", 7, 160L),
+          Row.of(4, "strict $.items[0].x", 7, 161L),
+          Row.of(4, "lax $.items[*].x", -1, 162L),
+          Row.of(4, "lax $.items[*].x", -2, 163L),
+          Row.of(4, "lax $.items[0,1].x", -2, 164L),
+          Row.of(4, "lax $.items[0:2].x", -1, 165L),
+          Row.of(4, "lax $.items[?(@.x == 7)].x", 7, 166L),
+          Row.of(4, "lax $..x", -2, 167L)));
+    }
+    var rowTime = Schema.newBuilder().columnByMetadata("rt", DataTypes.TIMESTAMP_LTZ(3), "rowtime")
+        .watermark("rt", "SOURCE_WATERMARK()").build();
+    var watermarks = WatermarkStrategy.<Row>forBoundedOutOfOrderness(Duration.ofSeconds(30));
+    table.createTemporaryView("json_docs",
+        fromData(env, docRows, docs).assignTimestampsAndWatermarks(
+            watermarks.withTimestampAssigner((row, previous) -> row.<Long>getFieldAs(2))),
+        rowTime);
+    table.createTemporaryView("json_paths",
+        fromData(env, pathRows, paths).assignTimestampsAndWatermarks(
+            watermarks.withTimestampAssigner((row, previous) -> row.<Long>getFieldAs(3))),
+        rowTime);
+    var arrays = Types.ROW_NAMED(new String[] {"k", "items"}, Types.INT, Types.OBJECT_ARRAY(Types.INT));
+    table.createTemporaryView("json_arrays", fromData(env, arrays,
+        Row.of(1, new Integer[] {7, null}), Row.of(1, new Integer[0]), Row.of(2, null)),
+        Schema.newBuilder().column("k", DataTypes.INT())
+            .column("items", DataTypes.ARRAY(DataTypes.INT())).build());
+    var texts = Types.ROW_NAMED(
+        new String[] {"k", "items"}, Types.INT, Types.OBJECT_ARRAY(Types.STRING));
+    table.createTemporaryView("json_text_arrays",
+        fromData(env, texts, Row.of(1, new String[] {"{\"a\":{\"x\":7}}", "😀"}),
+            Row.of(1, new String[] {"broken"}), Row.of(1, new String[] {null}),
+            Row.of(1, new String[0]), Row.of(2, null)),
+        Schema.newBuilder().column("k", DataTypes.INT())
+            .column("items", DataTypes.ARRAY(DataTypes.STRING())).build());
+    var maps = Types.ROW_NAMED(
+        new String[] {"k", "items"}, Types.INT, Types.MAP(Types.STRING, Types.STRING));
+    table.createTemporaryView("json_text_maps",
+        fromData(env, maps,
+            Row.of(1, java.util.Map.of("doc", "{\"a\":{\"x\":7},\"b\":[1,2]}")),
+            Row.of(1, java.util.Map.of("doc", "broken")), Row.of(1, java.util.Map.of()),
+            Row.of(2, null)),
+        Schema.newBuilder().column("k", DataTypes.INT())
+            .column("items", DataTypes.MAP(DataTypes.STRING(), DataTypes.STRING())).build());
     return table;
   }
 

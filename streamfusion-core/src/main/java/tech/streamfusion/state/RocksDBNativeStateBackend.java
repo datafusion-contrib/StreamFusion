@@ -59,6 +59,10 @@ public final class RocksDBNativeStateBackend extends FlinkStateBackendCompat {
     this.writeBufferRatio = config.get(RocksDBOptionsCompat.WRITE_BUFFER_RATIO);
   }
 
+  public boolean usesSerializedMapKeyOrder() {
+    return hasEmbeddedRocksDBDelegate();
+  }
+
   /**
    * Leases the slot's native RocksDB memory pool, resolved with Flink's own precedence:
    * fixed-per-slot wins, else the slot's managed-memory share (the default), else fixed-per-TM at

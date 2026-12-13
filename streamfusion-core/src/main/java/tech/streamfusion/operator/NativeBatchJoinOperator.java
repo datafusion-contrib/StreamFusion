@@ -84,6 +84,7 @@ public final class NativeBatchJoinOperator extends FlinkStreamOperator<ArrowBatc
     spilledBytes = getMetricGroup().counter("batchJoinSpilledBytes");
     resultSchema = Schema.fromJSON(schemas[2]);
     inputSchemas = new Schema[] {Schema.fromJSON(schemas[0]), Schema.fromJSON(schemas[1])};
+    predicate.bind(new org.apache.flink.table.functions.FunctionContext(getRuntimeContext()));
     try (var left = ArrowSchema.allocateNew(NativeAllocator.SHARED);
         var right = ArrowSchema.allocateNew(NativeAllocator.SHARED);
         var result = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
@@ -97,7 +98,7 @@ public final class NativeBatchJoinOperator extends FlinkStreamOperator<ArrowBatc
                   predicate.kinds,
                   predicate.payload,
                   predicate.childCounts,
-                  predicate.longs,
+                  predicate.boundLongs(),
                   predicate.doubles,
                   predicate.strings);
       try {
@@ -259,7 +260,11 @@ public final class NativeBatchJoinOperator extends FlinkStreamOperator<ArrowBatc
         Native.closeBoundedSorter(closing);
       }
     } finally {
-      super.close();
+      try {
+        predicate.unbind();
+      } finally {
+        super.close();
+      }
     }
   }
 }

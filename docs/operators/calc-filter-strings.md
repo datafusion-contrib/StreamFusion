@@ -46,22 +46,21 @@ condition selects the first value; false or NULL selects the second. Pure branch
 types already match Flink's result type use the existing native searched-CASE expression,
 so unselected branches are not evaluated. Empty filtered batches skip the projection.
 
-Mixed integer/DECIMAL and DECIMAL branches also use native selection when both branches are direct
-inputs/literals, fit the resolved DECIMAL integral capacity, require no scale reduction and resolve
-to a noncompact DECIMAL result (precision greater than 18).
-The typed Arrow selector converts only each row's selected value to that resolved precision/scale.
-It avoids filtered input batches, separate cast columns and a result merge. Unlike GREATEST/LEAST,
-released IF checks the selected branch's NULL flag before conversion, so verified nullable
-DECIMAL metadata changes remain native here. Typed NULLs and TRUE/FALSE/NULL conditions retain
-their branch selection. The [qualification](../benchmarks/scalar-functions.md#mixed-exact-if)
-records stock/actual-previous/native measurements and complete jobs with both transposes.
+Mixed integer/DECIMAL and DECIMAL branches also use native selection for verified total
+branches that resolve to a noncompact DECIMAL result. Only the selected branch is coerced,
+including when that conversion reduces scale or overflows the resolved precision. The
+typed Arrow selector avoids filtered batches and separate cast columns. Flink checks the
+selected branch's NULL flag before conversion, so verified nullable metadata changes and
+typed NULLs remain native.
 
-Mixed normalization to a compact result retains generated evaluation: even the fused selector
-remains slower than released Flink for the measured compact control. Matching-type compact
-branches continue to use the existing native CASE path.
-Other branch normalization, scalar UDFs and volatile calls use the existing generated-expression
-bridge inside native Calc. Computed/unverified mixed branches, narrowing and scale reduction
-retain generated evaluation.
+A compact result admits direct DECIMAL and TINYINT, SMALLINT or INT inputs when both fit
+the result's integral width and neither requires scale reduction. The selector constructs
+the result validity from the condition and both input bitmaps. Matching-type branches
+continue to use the native CASE path. See the
+[mixed IF qualification](../benchmarks/scalar-functions.md#mixed-exact-if).
+
+Unverified branches, scalar UDFs and volatile calls use the existing generated-expression
+bridge inside native Calc.
 This retains Flink's branch casts, call counts and code-generation evaluation order. A
 user-defined function named IF retains its own implementation. Unsupported children retain
 the existing admission rules. SQL parity tests cover exact numerics, strings, temporal and
@@ -603,17 +602,35 @@ released SIMD decoder; the last group and invalid-input diagnostics follow Flink
 
 Decoded STRING values may contain arbitrary bytes. Final scalar STRING projections therefore
 travel as Arrow Binary and are read as Flink StringData without UTF-8 normalization. Direct
-`CHAR_LENGTH`, `TO_BASE64`, casts to `BYTES`, and all six comparisons against another decode or
-a verified STRING literal consume the Binary result natively. Lexicographic byte comparison follows
-Flink's freshly decoded STRING representation. Terminal `UNION ALL` of verified branches can
+`CHAR_LENGTH`, `TO_BASE64`, null checks, binary casts, and all six comparisons against another decode,
+a verified STRING literal, or a runtime STRING column consume the Binary result natively. A
+freshly decoded value has no Java string cache, so Flink compares the encoded bytes even when
+the other value has a cache. Terminal `UNION ALL` of verified branches can
 forward the decoded bytes through the Arrow-to-RowData transpose to a row sink. A terminal
 single-phase `COUNT(*)` can also group those results by raw bytes. Other consumers
-use generated evaluation. Native columnar sinks, other relational boundaries and whole-Calc
+use generated evaluation. Unverified relational boundaries and whole-Calc
 complex outputs use fallback. A searched CASE over direct BOOLEAN conditions, integer literals
 and decoded lengths evaluates only the selected arm. Those conditions also admit verified
 failure-free Boolean expressions over integer inputs and literals, such as `n > 0`.
-Other conditional compositions use lazy generated evaluation. An all-filtered batch never invokes the decoder. These restrictions are tracked in
+Searched CASE also carries decoded bytes when its branches are decodes, verified character
+literals or NULL. It evaluates only the selected branch, including when a binary cast,
+null check, length, or re-encoding consumes the result.
+An all-filtered batch never invokes the decoder. Other conditional compositions use lazy
+generated evaluation. Remaining boundaries are tracked in
 [#498](https://github.com/datafusion-contrib/StreamFusion/issues/498).
+
+Direct decoded projections may also reach a verified write-only Paimon Parquet append sink.
+The writer uses STRING annotations and preserves the Flink bytes. Other columnar sinks still
+require a verified representation and writer contract.
+
+A release Flink 2.2.1 job measured
+`TO_BASE64(CASE WHEN chosen THEN FROM_BASE64(v) ELSE '?' END)` over one million
+rows with 16 decoded bytes per input. The row source, both native transposes and
+blackhole sink were timed on an Apple M4 with Temurin 17.0.17. After two warmups,
+three measured jobs took 0.300 [0.292–0.333] seconds on stock Flink,
+0.358 [0.357–0.383] seconds with the previous JVM expression in native Calc and
+0.207 [0.204–0.209] seconds with the native composition. The latter verified
+native Calc consumption and an empty JVM evaluator list.
 
 ### IS_DECIMAL, IS_DIGIT and IS_ALPHA {#is_decimal-is_digit-and-is_alpha}
 
@@ -831,7 +848,8 @@ indices/reuse, alignment, sign/zero padding and string precision. Width and prec
 at 256. The `%n` conversion uses the native formatter when the running JDK reports LF as its
 line separator. Hash conversions use the resolved argument index, including ordinary indices, explicit
 indices and reuse. An elided STRING can feed a different conversion in the same format.
-A hash of a STRING or DECIMAL still uses Flink's formatter to preserve that object's hash. The planner checks the running JDK's
+The primitive path also accepts epoch seconds and milliseconds (`%ts` and `%tQ`) for
+boxed BIGINT values. The planner checks the running JDK's
 flags/indexing and argument-type rules during planning with `Locale.US`; data rows execute only the Arrow formatter.
 Explicit index zero retains its preceding route because JDK 11 accepts it while JDK 17 rejects it.
 NULL arguments retain their formatted `null`/`NULL` text, including precision and padding.
@@ -842,7 +860,9 @@ formats as false/FALSE. Their `%s`/`%S` conversion uses true/false words, with n
 NULL inputs. Integer formatting does not interpret zero as SQL FALSE. Boolean arguments
 at numeric conversions or invalid boolean-format flags retain Flink's NULL result through
 their preceding route, including the running JDK's index-zero behavior.
-Signed widths and two's-complement formatting remain exact. All child producers must be
+Signed widths and two's-complement formatting include parenthesized negative decimals,
+alternate octal and hexadecimal prefixes, and percent literals with field width.
+All child producers must be
 failure-free even when the format does not use an argument.
 
 Unbounded STRING CAST/TRY_CAST of those verified total integer producers can also feed
@@ -858,12 +878,13 @@ also applies to the direct length/comparison consumers below. See the
 
 The same verified BOOLEAN producer proof used by character casts also applies to PRINTF:
 integer-to-BOOLEAN TRY_CAST over total integer producers, direct DECIMAL-to-BOOLEAN TRY_CAST,
-direct DECIMAL comparisons with matching precision/scale, and their verified logical/NULL
-wrappers. Ordinary DECIMAL-to-BOOLEAN CAST benefits from its existing comparison rewrite
-where released Flink supports it; DECIMAL(p,p) retains its released planning failure.
-Computed/mixed DECIMAL predicates, failing/stateful producers, and unverified string consumers
-keep their preceding routes. This shares the proof without widening integer-target or
-rounding-position admission.
+DECIMAL comparisons with matching precision and scale over verified total arithmetic
+and unary trees, and their logical and NULL wrappers. Ordinary DECIMAL-to-BOOLEAN CAST
+uses the existing comparison rewrite where released Flink supports it. DECIMAL(p,p)
+retains its released planning failure. Mixed-metadata DECIMAL predicates, failing or
+stateful producers, and unverified string consumers keep their preceding routes.
+The literal formatter also consumes those total DECIMAL trees directly for text,
+truth and internal-object hash conversions.
 The [numeric BOOLEAN producer qualification](../benchmarks/scalar-functions.md#numeric-boolean-producers-for-printf)
 records exact previous-encoder controls, prepared trials and complete jobs.
 The [BOOLEAN/mixed-integer qualification](../benchmarks/scalar-functions.md#boolean-object-and-mixed-integer-printf)
@@ -873,7 +894,7 @@ allocation diagnostics and complete jobs with both transposes.
 This path parses the literal once per batch and reuses row/conversion buffers, appending
 each result to Arrow directly. It binds no JVM evaluator. Dynamic/non-ASCII formats, unverified
 STRING/DECIMAL/other arguments, other conversions, larger widths/precision and unverified
-producers retain their existing paths. Direct built-in CHAR_LENGTH and CHARACTER_LENGTH over
+producers use the checked or generated paths below. Direct built-in CHAR_LENGTH and CHARACTER_LENGTH over
 this verified primitive formatter also bind no JVM evaluator: its ASCII result has identical
 byte, character and UTF-16 length. The producer proof includes the numeric BOOLEAN subset above.
 This does not bypass a catalog UDF with the same name. Dynamic/non-ASCII/invalid formats,
@@ -883,13 +904,26 @@ their existing representation guards. The
 records stock, actual-previous and native controls. Flink 1.18 still rejects PRINTF,
 which that release does not provide.
 
+Verified literal formats with non-ASCII text can supply group, ordering and join keys
+at a materializing exchange. The native consumer sees the bytes Flink's row serializer
+writes at the same boundary. A single STRING conversion with literal precision, such
+as `%6.1s`, also runs natively for arbitrary STRING values. Before serialization the
+result retains the Java UTF-16 units, including a surrogate split by the precision,
+for comparisons and supported string consumers. After serialization a materializing
+exchange sends the matching bytes to the downstream operator. Width and precision
+in this route are capped at 256. The
+[release benchmark](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md)
+includes the previous generated evaluation for this case.
+
 Direct six-way built-in comparisons of qualified primitive formatter results against another
 such result or ASCII/NULL character literals also bind no JVM evaluator. ASCII compares
 identically under Flink's cached Java UTF-16 and serialized UTF-8 representations. At least
 one operand must be the formatter; arbitrary character inputs, non-ASCII literals, unverified
 formatters/producers and enclosing consumers retain their preceding paths. This includes
-native predicates filtering formatted values, without widening the general string ordering
-gate. See the [comparison qualification](../benchmarks/scalar-functions.md#comparisons-of-primitive-ascii-printf).
+native predicates filtering formatted values. Pure ASCII formats also compose with relational
+operators, including grouping, because Java's cached and serialized representations agree.
+Formats using the worker's line separator keep the general string representation checks.
+See the [comparison qualification](../benchmarks/scalar-functions.md#comparisons-of-primitive-ascii-printf).
 The [integer-format qualification](../benchmarks/scalar-functions.md#integer-printf-with-a-literal-format)
 retains both release controls, stock/actual-previous/native measurements and the initial
 prototype that did not improve over every existing certified path.
@@ -913,14 +947,45 @@ formats such as `%f`, `%d` and `%x` retain Flink's NULL result rather
 than introducing BigDecimal formatting. Verified primitive literal formats are parsed once
 per native batch, including integer and BOOLEAN hash conversions and `%n` where the JDK
 uses LF. The final projection can also copy well-formed Unicode literal text around the
-same verified conversions. The ASCII consumer proofs remain in place. Other hash,
-temporal, floating, and unverified formats retain Flink's Locale.US formatter and its NULL
-result for invalid formats.
+same verified conversions. The ASCII consumer proofs remain in place. Unverified formats
+retain Flink's Locale.US formatter and its NULL result for invalid formats.
 
-Certificates apply to complete batches. Retained evaluator descriptors indicate that a call
-**may** use Java, not that a certified batch performed an upcall. Unverified string consumers
-still fuse with PRINTF because character formatting can produce isolated UTF-16 surrogates. A sensitive
-string crossing another operator retains the existing representation-protection fallback.
+The checked batch path also accepts runtime formats with well-formed Unicode literal text,
+including formats selected by failure-free CASE expressions over verified literals.
+It counts Java UTF-16 units for field width and string precision, supports Unicode scalar
+values in integer `%c`, and uses boxed primitive boolean and hash conversions. Floating
+`%a` uses the boxed value's binary exponent and mantissa, rounding explicitly requested
+hexadecimal precision to nearest with ties to even. For zero-padded signed hexadecimal
+floats, a one-time worker probe selects the JDK's sign-width rule.
+Floating `%f` uses the checked path for exact integer magnitudes up to 2^53 and for
+NaN and infinities. `%n` uses the worker JVM's line separator. Repeated
+runtime formats share parsed directives within each batch. Unicode uppercase conversions use
+the worker JDK's `Locale.US` mappings, including expansions such as `ß` to `SS`.
+STRING and DECIMAL hash conversions use Flink's internal string and decimal object hashes.
+Fixed, scientific and general floating formats certify decimal rounding when the adjacent
+representable doubles round to the same result at the requested precision. The batch uses the
+released formatter when the result depends on the JDK's chosen decimal digits, when a cached
+string differs from its Arrow representation, when precision splits a surrogate pair, or when
+a directive is outside the checked grammar.
+A single lowercase STRING `%s` conversion with precision and optional width up to 256
+has a represented native path for literal formats and CASE expressions that choose between
+verified literals and NULL. It preserves isolated UTF-16 units when precision splits a
+supplementary character. A single lowercase `%c` with optional width up to 256 over a
+verified TINYINT, SMALLINT or INT producer uses the same representation. Width counts
+UTF-16 units. Invalid character code points return SQL NULL, and a NULL argument formats
+as `null`. Native comparison and length consumers can observe the cache before a proven
+materializing exchange serializes it for a relational consumer.
+
+Calendar conversions for BIGINT milliseconds use the worker's JDK time-zone offsets.
+Calendar fields use verified Gregorian dates, and time-zone names use fixed-offset zones.
+TIMESTAMP text and hash conversions keep the internal object's nanosecond remainder.
+The [dynamic format comparison](../benchmarks/results/streaming-expressions-and-topn-2026-12-11.md)
+includes prepared formatting and complete jobs.
+
+Certificates apply to complete batches. A retained evaluator descriptor allows a JVM
+call when certification fails. Other string consumers can fuse with released PRINTF to
+preserve isolated UTF-16 surrogates. A sensitive string crossing an unverified operator
+boundary keeps the representation-protection fallback.
 
 The [DECIMAL formatting regression record](../benchmarks/results/decimal-printf-plain-2026-11-05.json)
 compares 78 precision/scale combinations with released Flink 2.2.1 on JDK 11/17,
@@ -1004,13 +1069,12 @@ remain unchanged; new grammar does not require another Rust parser extension. EX
 marks the generated route with `jsonEvaluation=[JVM]`. A native Calc marker identifies the
 columnar operator, not the language evaluating its JSON expressions.
 
-The generated route covers JSON_QUERY outside its definite-path projection gate below,
-dynamic JSON_VALUE/JSON_QUERY paths, recursive
-descent, filters, slices, multi-selectors, path functions, and invalid paths handled by
-Flink's policies. It also admits additional JSON_STRING/JSON_OBJECT/JSON_ARRAY scalar types and nested
-constructors, dynamic defaults, nullable-boolean consumers, and short-circuited error or
-typed-conversion expressions that the native encoder declines. JSON_VALUE with `ERROR ON EMPTY`
-or `ERROR ON ERROR` always uses this generated route, including direct projections, so its
+The generated route covers unrestricted runtime paths, invalid paths and selectors,
+filters and path functions outside the native projection coverage below.
+It also admits additional JSON constructor value types, JSON(value), dynamic defaults,
+nullable-boolean consumers, and short-circuited error or
+typed-conversion expressions that the native encoder declines. JSON_VALUE with `ERROR ON ERROR`
+uses this generated route, including direct projections, so its
 exception class, message and policy precedence match Flink. A mixed Calc moves together
 to preserve Flink's row order, shared UDF instances, filter-before-projection behavior and
 Jackson buffer history. There is one JSON JVM callback per Arrow batch per Calc; row
@@ -1046,21 +1110,87 @@ They capture JVM-generated NPE messages before the next execution and validate `
 when details are present; JDK version alone does not guarantee helpful NPE diagnostics. The same
 SQL and stable assertions are exercised with helpful messages disabled, without a fallback or skip.
 
-The JSON string identity gate below still applies, including to JSON_QUERY. Non-Calc
-expression contexts, such as residual join predicates, retain their existing narrower
-native/fused-expression admission. JSON connector decoding is unaffected. This is general
+The JSON string identity gate below still applies, including to JSON_QUERY. Regular,
+interval, window and temporal joins over serialized inputs can evaluate a generated
+SQL/JSON residual over batches of candidate pairs. The released predicate evaluates paths
+and their consumers together. Join tests cover dynamic typed JSON_VALUE with fixed members,
+wildcards, index unions, slices, filters and recursive descent, including zero and multiple
+matches and an independent JSON_EXISTS in the same predicate. Interval joins check their
+time bounds before the residual, and a NULL predicate result does not match.
+Other non-Calc expression contexts retain
+their narrower native/fused-expression admission. JSON connector decoding is unaffected. This is general
 coverage, not a JSON speed optimization: the [release comparison](../benchmarks/scalar-functions.md#sqljson-jvm-bridge-prototype-2026-09-18)
 rejected replacing the measured native fast paths wholesale. The [nested-boundary comparison](../benchmarks/scalar-functions.md#nested-sqljson-batch-boundaries-2026-09-19)
 also measured slower row-fed execution (0.85× array serialization and 0.54× a nested result).
 The following function sections
 describe those retained fast paths and call out when the generated Calc extends them.
 
+### PARSE_JSON and TRY_PARSE_JSON {#parse_json}
+
+Streaming Calc on Flink 2.2 can return VARIANT from these two built-ins. Each Arrow
+value carries Flink's Parquet Variant value and metadata bytes. The parent validity
+bitmap distinguishes SQL NULL from the JSON value `null`. Runtime Boolean duplicate
+options choose duplicate-key rejection or the last value. A NULL duplicate option raises
+the released Boolean unboxing error. Numbers retain Flink's integer,
+decimal, and double selection. The parser reads the first JSON value, as Flink does.
+`PARSE_JSON` raises a table runtime error for malformed input. `TRY_PARSE_JSON`
+returns SQL NULL. Supported CASE projections evaluate only their selected branch.
+
+This representation exits through the row boundary. Native state, columnar sinks and
+unverified VARIANT consumers use host evaluation. Flink 2.2 provides both functions.
+
+Paired release measurements used Flink 2.2.1, JDK 17 and arm64 macOS. Each document
+contains four named arrays with an integer, Unicode text and a Boolean. Every seventh
+row is NULL. The benchmark starts with prepared Arrow and Flink RowData, times parsed
+value and metadata consumption inside each runtime, and alternates engines after five
+warmups. Times are median nanoseconds per row with the range across five timed trials.
+
+| Batch and Flink input | Flink | Native |
+| --- | ---: | ---: |
+| 1,024 rows, Java strings cached | 593 [590–597] | 559 [555–569] |
+| 1,024 rows, binary rows | 687 [684–699] | 558 [542–560] |
+| 16 rows, Java strings cached | 875 [708–1,208] | 604 [598–622] |
+
+The `variant_json` release example takes batch rows, fields, loops, warmups, trials
+and `cached` or `bytes`. Its Java classpath includes the Flink 2.2 benchmark classes
+with `-Pbench,benchmarks`.
+
+The separate 250,000-row `PARSE_JSON_VARIANT` job timed submission through
+blackhole completion, including both native transposes. After two warmups and
+three alternating measured trials, stock Flink took 0.322 [0.321–0.324] seconds
+and native Calc took 0.223 [0.221–0.229]. The preceding StreamFusion path ran the
+query through Flink in 0.332 [0.328–0.335] seconds, alongside a 0.336
+[0.331–0.336] second stock control on the same host.
+
 ### JSON_QUERY {#json_query}
 
 Final VARCHAR projections over a direct character field or literal use Rust for verified literal
-definite paths: root, member names (including quoted/escaped names), and signed array indexes.
+paths through root, member names (including quoted/escaped names), and signed array indexes.
+A CASE with a non-failing predicate and supported non-null literal paths in every branch can
+choose a path per row. Native JSON_VALUE also accepts this form. JSON_QUERY paths still require
+the released planner to accept the expression.
+A definite prefix can end in a wildcard, array-index union, one- or two-sided array slice, or
+quoted member-name union. A member union returns an object with the found names, including
+JSON null values. It keeps selector order on 1.18 and sorts by Java UTF-16 order on 2.2.
+Terminal recursive member and wildcard selectors visit descendants in source order.
+A member-existence filter includes matching objects even when the member contains JSON null.
+Filters such as `$.a[?(@.n >= 1)]` support `<`, `<=`, `>`, `>=`, `==` and `!=` on a named
+member and a signed INT literal. JSON numeric comparisons use the released 1.18 double
+conversion and the exact 2.2 decimal comparison. Equality also matches a JSON string whose
+decoded text is the canonical integer spelling. Inequality includes missing members and
+values of other types. A filter can project a chain of named members, such as
+`$.a[?(@.n==1)].details.name`. Projection skips missing members and retains explicit
+JSON null. Terminal `length()` and `size()` read array or object size and apply the scalar wrapper
+policy.
+Object wildcards traverse values in original insertion order. A wildcard can be followed by
+a chain of named members, skipping branches without the requested member and retaining
+explicit JSON null matches. Index unions retain duplicates,
+and slices follow Jayway's signed-index rules, including its separate handling of one-sided
+negative bounds. Array selectors return arrays. The SQL wrapper applies to the selected array or object.
 The default WITHOUT ARRAY WRAPPER, CONDITIONAL ARRAY WRAPPER and UNCONDITIONAL ARRAY WRAPPER are
 native, with NULL, EMPTY ARRAY or EMPTY OBJECT independently specified ON EMPTY and ON ERROR.
+ERROR ON EMPTY raises the exception class and message from the selected Flink release.
+ERROR ON ERROR retains generated Flink evaluation.
 Strict/lax mode, SQL NULLs, JSON null, missing selections, wrong-type selections, duplicate members
 and validation of unselected values retain the released Flink behavior. Empty filtered batches
 do not evaluate the projection.
@@ -1087,9 +1217,9 @@ by the JVM. SQL NULLs and filtered-out rows do not grow the buffer, and empty fi
 skip the entire schedule.
 
 On Flink 2.2, multiple readers with JSON calls in the condition, computed document inputs or
-non-final/conditional consumers retain generated row-major evaluation. A native parser combined
-with a JVM evaluator also retains that route because a callback can change shared recycler
-state. These restrictions protect successful values near Jackson's numeric token limits,
+non-final/conditional consumers retain generated row-major evaluation. Mixed programs with
+a parser and a JVM evaluator also retain that route when a callback can change shared
+recycler state. These restrictions protect successful values near Jackson's numeric token limits,
 independently of competing exception order. They apply to JSON_VALUE, JSON_EXISTS and IS JSON
 as well as JSON_QUERY. The scoped correctness repair is tracked in
 [#608](https://github.com/datafusion-contrib/StreamFusion/issues/608); remaining native coverage
@@ -1099,10 +1229,21 @@ computed/conditional readers; compatible direct reader projections can share the
 Mixed expressions whose kernels cannot consume the represented string carrier stay generated;
 their types are checked during encoding, before physical-plan substitution.
 
-Dynamic/NULL paths, wildcards, index/member unions, slices, recursive descent, filters, path
-functions, ERROR policies, computed document inputs, ARRAY return types, unverified container
-boundaries in other projections, and non-final string
-consumers retain the generated route. The intermediate STRING identity restriction remains the
+On Flink 2.2, `JSON_QUERY(s,p)` over direct character columns can use the runtime
+path grammar of [JSON_VALUE](#json_value) and terminal bracket wildcards, wildcard member
+chains, signed index unions and slices, recursive descent, and member-existence and numeric
+filters with optional named-member projection on a definite path. Terminal unions of
+quoted ASCII identifiers keep selected object members. Terminal `length()` and `size()`
+use the scalar result policy. The certified projection uses WITHOUT ARRAY WRAPPER and
+both NULL policies. It
+serializes selected arrays and objects and applies the released strict/lax mode to missing
+paths and scalar results. It reads ordinary and represented Arrow string columns, checking
+cached Java text before evaluation. Other batches retain the generated evaluator.
+
+Unrestricted runtime paths, literal NULL paths, unverified continuations after branching selectors,
+additional filter and function arguments, ERROR ON ERROR, computed document inputs, ARRAY return types,
+unverified container boundaries in other projections, and non-final string consumers use the
+generated route. The intermediate STRING identity restriction remains the
 same as JSON_VALUE, including non-final operator boundaries. Non-Calc expression encoders do not
 admit this new JSON_QUERY kernel.
 
@@ -1125,14 +1266,14 @@ escaping: quote/backslash and ASCII controls are escaped, other controls use upp
 `\u00XX`, and slashes and Unicode remain unescaped. Integer widths retain their exact
 decimal spelling. Output is written directly into the Arrow string builder.
 
-DECIMAL retains its declared scale and trailing zeros, using Jackson's BigDecimal spelling:
-`1.2300` remains `1.2300`, while sufficiently small values use scientific notation
-(`0.000000100` becomes `1.00E-7`). Precision and scale through 38 are native, including NULLs.
+Flink 2.2 keeps the declared DECIMAL scale and trailing zeros. For example, `1.2300`
+remains `1.2300` and `0.000000100` becomes `1.00E-7`. Flink 1.18 strips trailing
+zeros and follows BigDecimal notation, including `30.0000` as `3E+1`. Both rules
+support precision and scale through 38.
 
 Final Calc projections over direct ARRAY/ROW input columns also serialize in Rust. Containers
 may nest through 32 levels with nullable elements/fields and character, BOOLEAN, TINYINT,
-SMALLINT, INTEGER or BIGINT leaves. Flink 2.2 additionally admits DECIMAL leaves; 1.18's
-different decimal normalization retains generated evaluation. Outer containers may be nullable
+SMALLINT, INTEGER, BIGINT or DECIMAL leaves. Outer containers may be nullable
 or NOT NULL. Empty arrays and nested NULLs retain their distinct JSON spelling. ROW members
 sort by Java UTF-16 field-name order on both released lines; nested changelog metadata is not
 serialized. The schema and escaped keys are prepared once per batch, and values write directly
@@ -1158,8 +1299,8 @@ serialize that type. The same typed-NULL rule applies to JSON_OBJECT values.
 ### JSON_OBJECT {#json_object}
 
 Literal, non-null character keys with character, BOOLEAN, TINYINT, SMALLINT, INTEGER,
-BIGINT, or DECIMAL scalar values are native. DECIMAL uses the same scale-preserving
-formatting as JSON_STRING, including scientific notation. Keys must contain well-formed
+BIGINT, or DECIMAL scalar values are native. DECIMAL uses the selected Flink line's
+formatting as described for JSON_STRING. Keys must contain well-formed
 Unicode. The default NULL ON NULL writes JSON null values; ABSENT ON NULL skips them. Duplicate keys retain
 the last inserted value, so an absent NULL does not overwrite an earlier non-null value.
 Objects with no surviving entries produce `{}`, never SQL NULL.
@@ -1168,16 +1309,16 @@ Keys are sorted in Java UTF-16 order, matching Flink's Jackson serializer even w
 and supplementary characters mix. Keys and values use the same escaping as JSON_STRING.
 Each batch reuses escaped keys and scalar parameters while writing directly to Arrow.
 
-Dynamic/NULL keys, additional scalar value types, and direct nested JSON_OBJECT, JSON_ARRAY
-or JSON(value) expressions use the generated Calc, including the host's failures. An ordinary string containing JSON text is quoted.
+Directly nested JSON_OBJECT and JSON_ARRAY calls supply raw elements for admitted values.
+Dynamic/NULL keys, additional value types and JSON(value) expressions use generated Calc
+evaluation, including the host's failures. Ordinary strings containing JSON text are quoted.
 No compatibility opt-in is needed.
 
 ### JSON_ARRAY {#json_array}
 
 Flat arrays of character, BOOLEAN, TINYINT, SMALLINT, INTEGER and BIGINT scalar arguments
-execute in Rust. DECIMAL precision/scale through 38 is also native on Flink 2.2, sharing
-the exact scale-preserving/scientific rendering of JSON_STRING. Released 1.18's different
-decimal rendering retains the generated evaluator. Argument order and repeated values
+execute in Rust. DECIMAL precision and scale through 38 use the applicable JSON_STRING
+formatting on both releases. Argument order and repeated values
 are preserved. The default ABSENT ON NULL omits SQL NULL elements; explicit NULL ON NULL
 writes JSON nulls. Empty or entirely omitted arrays return `[]`, never SQL NULL. NULL
 arguments must retain a supported scalar type.
@@ -1186,11 +1327,19 @@ The kernel prepares typed column views and scalar arguments once per batch, then
 each result directly into the Arrow string builder with the existing Jackson-compatible
 scalar serializer. It handles sliced validity, constant/column mixtures and empty inputs
 without building per-row JSON trees or calling the JVM. Ordinary scalar consumers and
-CASE-selected strings remain ordinary string values. An array with a single directly nested,
-admitted `JSON_OBJECT` emits the object's native output as a raw array element. For example,
-`JSON_ARRAY(JSON_OBJECT('id' VALUE id))` produces `[{"id":1}]` for `id = 1`. Other nested
-constructors, mixed lists with a nested object, and unverified types retain their existing routes. Remaining JSON
-kernel coverage is tracked by [#506](https://github.com/datafusion-contrib/StreamFusion/issues/506).
+CASE-selected strings remain ordinary string values. Admitted direct JSON_OBJECT and JSON_ARRAY
+arguments contribute raw JSON alongside scalar elements, including in nested constructors.
+For `id = 1`, `JSON_ARRAY(JSON_OBJECT('id' VALUE id), '[]')` produces `[{"id":1},"[]"]`.
+
+On Flink 2.2, final `JSON_ARRAY(JSON(s), JSON(t), ...)` and
+`JSON_OBJECT('key' VALUE JSON(s))` projections over direct character columns can
+parse and normalize ASCII documents of at most 4,000 characters in Rust.
+An array of raw values keeps argument order, including repeated columns. The object's
+single key is a non-NULL literal. Both constructors keep JSON null and apply their NULL
+policy to SQL NULL and blank input.
+Batches containing invalid, longer or unverified represented documents use the
+generated evaluator with the original input. Other JSON(value) contexts retain
+generated evaluation. [Remaining JSON kernel coverage](https://github.com/datafusion-contrib/StreamFusion/issues/506).
 
 The [scalar-array qualification](../benchmarks/scalar-functions.md#flat-scalar-json_array-2026-11-06)
 records both released lines/JDKs, actual consumed Rust execution, previous-path controls
@@ -1213,8 +1362,8 @@ opt-in is needed. This validates the document directly, without applying JSON pa
 ### JSON_VALUE {#json_value}
 
 The direct Rust kernel is enabled by default for the following verified shapes; no compatibility
-opt-in is needed. `ERROR ON EMPTY` and `ERROR ON ERROR` use the generated Calc so failures retain
-Flink's exact exception class and message. Outside a Calc, these throwing policies stay on the host.
+opt-in is needed. `ERROR ON EMPTY` preserves the released exception class and message.
+`ERROR ON ERROR` uses the generated Calc. Outside a Calc, these throwing policies stay on the host.
 The fused JVM consumer path below retains Flink's own selector and policy rules.
 
 Character input with a non-null literal path is native for the following selectors.
@@ -1252,8 +1401,20 @@ a literal newline selects a newline in the member name. The decoded name must st
 well-formed Unicode; the existing canonical encoding carries control characters safely to Rust.
 Recursive descent, filters, slices, member-name unions, invalid/incomplete Unicode
 escapes, unescaped ASCII controls inside bracket-quoted names,
-unpaired surrogates and dynamic paths fall back. Quoted `'*'` is an ordinary member name,
+and unpaired surrogates fall back. Quoted `'*'` is an ordinary member name,
 not a wildcard.
+
+A final VARCHAR projection of `JSON_VALUE(s, p)` with direct character columns
+and NULL policies can evaluate runtime paths in Rust. It accepts the root, ASCII
+identifier members in dot or bracket notation, signed array indexes of up to nine
+digits, bracket wildcards and index unions, and lowercase strict/lax mode prefixes.
+Terminal `length()` and `size()` return the array length or count of distinct object
+keys as text. The other selectors use the same scalar result policy as the literal-path
+kernel.
+It retains Flink's evaluator for unverified path syntax and documents outside
+the short ASCII subset. A compatible runtime-path projection can share its Calc
+with projections that do not consume the Jackson token buffer. Multiple readers
+with a generated evaluator use Flink's row-major schedule on Flink 2.2.
 
 **Wildcards** (`$.*`, `$[*]`, `$.a[-1][*]`) compose with native member/index selectors,
 including continuations such as `$.a[*].b[-1]` and repeated wildcards such as `$[*][*].b`.
@@ -1273,8 +1434,9 @@ The native readers track that collection result without allocating its elements,
 JSON_VALUE nor JSON_EXISTS exposes them. SQL parity covers empty/single/multiple matches,
 scalar/null inputs, nested signed indexes, duplicate ancestors, escaped names, typed defaults,
 all error policies, predicates and independent definite/wildcard projections. Retained operator
-metrics verify 5,003 rows entering and leaving native Calc. Recursive descent, filters, slices,
-member-name unions, path functions and branching JSON_QUERY use the generated Calc described above.
+metrics verify 5,003 rows entering and leaving native Calc. JSON_VALUE and JSON_EXISTS
+use generated evaluation for recursive descent, filters, slices, member-name unions and path
+functions. JSON_QUERY covers the terminal selectors described above.
 
 The wildcard benchmark reads `$.a[*]` from 32-element arrays with 264 bytes of padding.
 Release/mimalloc on an Apple M1 Max, one million rowwise inputs, two warmups and five alternating
@@ -1867,11 +2029,20 @@ can join surrogate halves before encoding. `CHAR_LENGTH` traverses the resulting
 bytes as Flink does. Verified padding and overlay projections can forward through a
 final `UNION ALL` into a row sink, where Flink serializes the UTF-16 result.
 Padding and overlay with ASCII literal text can compare against a runtime string.
-Their runtime width or position cannot create an isolated surrogate. A terminal
-single-phase `COUNT(*)` can group verified edits over runtime STRINGs because
-Flink's binary row key serializer observes their encoded bytes. Other stateful
-consumers of sensitive edits and native columnar sinks use the STRING representation
-gate.
+Their runtime width or position cannot create an isolated surrogate. Direct padding, overlay,
+and replacement edits also compare with a runtime STRING column using its captured Java cache.
+Replacement after an edit supports empty, multi-unit, non-ASCII and runtime search and
+replacement values. The substring search checks UTF-16 unit boundaries before replacing and
+preserves isolated units through the final encoder.
+An input reused by the edit is compared in the decoded representation that Flink would see
+after executing the edit. Other runtime comparisons use the stored byte ordering when at least
+one value has no cache. If LPAD or RPAD compares for equality or inequality with its source,
+the kernel can compare the Java UTF-16 lengths without materializing the edited value.
+See the [release measurements](../optimizations/native-string-fusion.md#padding-source-comparison).
+Terminal single-phase COUNT and integral SUM can group verified edits over runtime
+STRINGs because Flink's binary row key serializer observes their encoded bytes.
+The aggregate arguments must be independent of the edited key. Other stateful
+consumers of sensitive edits and native columnar sinks use the STRING representation gate.
 [Issue #519](https://github.com/datafusion-contrib/StreamFusion/issues/519) tracks those boundaries.
 
 ### RPAD {#rpad}

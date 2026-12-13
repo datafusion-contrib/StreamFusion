@@ -59,18 +59,20 @@ class IntegralTruncatePositionEncodingTest {
   }
 
   @Test
-  void runtimeExtremeAndUnverifiedProducersStayGenerated() {
+  void extremeLiteralsAndFallibleProducersStayGenerated() {
     var type = types.createSqlType(SqlTypeName.INTEGER);
     var input = rex.makeInputRef(type, 0);
-    assertGenerated(type, input, rex.makeInputRef(type, 1));
     assertGenerated(type, input, rex.makeExactLiteral(BigDecimal.valueOf(-39), type));
     var scale = rex.makeExactLiteral(BigDecimal.valueOf(-1), type);
     for (var operation : List.of(FlinkSqlOperatorTable.DIVIDE, FlinkSqlOperatorTable.MOD)) {
-      var unsafe = rex.makeCall(type, operation, List.of(input, rex.makeExactLiteral(BigDecimal.ONE, type)));
-      assertGenerated(type, rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, unsafe)), scale);
-      assertGenerated(type, unsafe, rex.makeNullLiteral(type));
+      for (RexNode divisor :
+          List.of(rex.makeExactLiteral(BigDecimal.ZERO, type), rex.makeInputRef(type, 1))) {
+        var unsafe = rex.makeCall(type, operation, List.of(input, divisor));
+        assertGenerated(type, rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, unsafe)), scale);
+        assertGenerated(type, unsafe, rex.makeNullLiteral(type));
+      }
     }
-    assertGenerated(
+    assertNative(
         type,
         rex.makeCast(type, rex.makeCast(types.createSqlType(SqlTypeName.SMALLINT), input)),
         scale);

@@ -26,6 +26,7 @@ sha1.workspace = true
 log.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
+libm = "0.2.16"
 tokio.workspace = true
 futures.workspace = true
 ahash.workspace = true

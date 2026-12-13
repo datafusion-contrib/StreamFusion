@@ -1465,6 +1465,30 @@
       "display_name": "testUnion()",
       "count": 1,
       "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testCastInWhere",
+      "display_name": "testCastInWhere()",
+      "count": 1,
+      "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testTryCast",
+      "display_name": "testTryCast()",
+      "count": 1,
+      "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testFilterConditionWithCast",
+      "display_name": "testFilterConditionWithCast()",
+      "count": 1,
+      "route": "native"
+    },
+    {
+      "test": "org.apache.flink.table.planner.runtime.stream.sql.CalcITCase#testCastNumericToBooleanInCondition",
+      "display_name": "testCastNumericToBooleanInCondition",
+      "count": 1,
+      "route": "native"
     }
   ]
 }

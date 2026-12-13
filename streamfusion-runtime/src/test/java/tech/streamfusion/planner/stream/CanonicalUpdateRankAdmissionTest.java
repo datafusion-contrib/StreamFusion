@@ -15,14 +15,14 @@ import tech.streamfusion.NativePlannerTestEnvironment;
 import tech.streamfusion.operator.NativeColumnarTopNOperator;
 
 class CanonicalUpdateRankAdmissionTest {
-  static Stream<Arguments> rejected() {
+  static Stream<Arguments> updatingRanks() {
     return Stream.of("ttl", "offset-ttl", "nullable-bound")
         .flatMap(mode -> Stream.of(false, true).map(compiled -> Arguments.of(mode, compiled)));
   }
 
   @ParameterizedTest
-  @MethodSource("rejected")
-  void unqualifiedUpdatingStateRemainsOnTheStockRank(String mode, boolean compiled)
+  @MethodSource("updatingRanks")
+  void updatingRanksRequireAQualifiedStateContract(String mode, boolean compiled)
       throws Exception {
     var config = new Configuration();
     config.setString("streamfusion.native.enabled", "true");
@@ -53,16 +53,15 @@ class CanonicalUpdateRankAdmissionTest {
                 planner.loadPlan(PlanReference.fromJsonString(plan.asJsonString())))
             : CanonicalRegularJoinPlanTest.translate(planner, query);
     var graph = CanonicalRegularJoinPlanTest.graph(planner, table, transformations);
-    assertFalse(
-        graph.getStreamNodes().stream()
-            .anyMatch(
-                node ->
-                    node.getOperatorFactory() instanceof SimpleOperatorFactory
-                        && ((SimpleOperatorFactory<?>) node.getOperatorFactory()).getOperator()
-                            instanceof NativeColumnarTopNOperator),
-        graph.getStreamingPlanAsJSON());
-    assertTrue(
-        graph.getStreamNodes().stream().anyMatch(node -> node.getOperatorName().contains("Rank")),
-        graph.getStreamingPlanAsJSON());
+    boolean nativeRank = graph.getStreamNodes().stream()
+        .anyMatch(node -> node.getOperatorFactory() instanceof SimpleOperatorFactory
+            && ((SimpleOperatorFactory<?>) node.getOperatorFactory()).getOperator()
+                instanceof NativeColumnarTopNOperator);
+    assertEquals(mode.equals("nullable-bound"), nativeRank, graph.getStreamingPlanAsJSON());
+    if (!nativeRank) {
+      assertTrue(
+          graph.getStreamNodes().stream().anyMatch(node -> node.getOperatorName().contains("Rank")),
+          graph.getStreamingPlanAsJSON());
+    }
   }
 }

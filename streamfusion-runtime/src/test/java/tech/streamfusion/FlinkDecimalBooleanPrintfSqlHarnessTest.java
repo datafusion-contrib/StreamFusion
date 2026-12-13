@@ -43,6 +43,18 @@ class FlinkDecimalBooleanPrintfSqlHarnessTest {
         }
       }));
     }
+    cases.add(DynamicTest.dynamicTest("total decimal trees format with and without a predicate", () -> {
+      String sql = "SELECT id,PRINTF('%1$s/%<h',ABS(d*e)),"
+          + "PRINTF('%b/%<S',(d+d)>(e+e)),PRINTF('%s',(d*e) IS NULL) FROM src";
+      for (int[] metadata : List.of(new int[] {18, 3}, new int[] {38, 38})) {
+        for (boolean legacy : new boolean[] {false, true}) {
+          FlinkDecimalBooleanTryCastSqlHarnessTest.verify(
+              metadata[0], metadata[1], true, legacy, sql, true);
+          FlinkDecimalBooleanTryCastSqlHarnessTest.verify(
+              metadata[0], metadata[1], true, legacy, sql + " WHERE id<0", true);
+        }
+      }
+    }));
     cases.add(DynamicTest.dynamicTest("computed predicates and protected consumers retain their routes", () -> {
       FlinkDecimalBooleanTryCastSqlHarnessTest.verify(18, 3, true, false,
           "SELECT id,PRINTF('%s',d+d>e),CHAR_LENGTH(PRINTF('%s',d<e)),"

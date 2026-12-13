@@ -31,24 +31,32 @@ impl TumblingAggregator {
                 end - self.slide_millis + self.window_millis
             }
         };
-        let deadlines = self.slice_end_thresholds(
-            slice_ends
-                .iter()
-                .copied()
-                .flat_map(|end| [end, last_end(end)]),
-        );
+        let deadlines = self.calendar.as_ref().map(|calendar| {
+            calendar.end_thresholds(
+                slice_ends
+                    .iter()
+                    .copied()
+                    .flat_map(|end| [end, last_end(end)]),
+            )
+        });
+        let deadline = |end| deadlines.as_ref().map_or(end, |dates| dates[&end]);
         let mut assignments = Vec::with_capacity(slice_ends.len());
         for &end in slice_ends {
-            if deadlines[&end] > self.current_watermark {
+            if deadline(end) > self.current_watermark {
                 assignments.push(Some((end, end)));
                 continue;
             }
-            if deadlines[&last_end(end)] <= self.current_watermark {
+            if deadline(last_end(end)) <= self.current_watermark {
                 assignments.push(None);
                 continue;
             }
             let mut timer = end + self.slide_millis;
-            while self.slice_end_thresholds([timer])[&timer] <= self.current_watermark {
+            while self
+                .calendar
+                .as_ref()
+                .map_or(timer, |calendar| calendar.end_thresholds([timer])[&timer])
+                <= self.current_watermark
+            {
                 timer += self.slide_millis;
             }
             let target = if self.cumulative_prefix() {
@@ -75,15 +83,17 @@ impl TumblingAggregator {
         if self.slice_deadline_known {
             self.next_slice_end = Some(self.next_slice_end.map_or(end, |next| next.min(end)));
         }
+        let bytes = self
+            .tracks_window_state()
+            .then(|| owned_row_bytes(&key) + std::mem::size_of::<(i64, i32)>());
         let added = self
             .slice_timers
             .entry(end)
             .or_default()
-            .insert(key.clone(), key_group)
+            .insert(key, key_group)
             .is_none();
-        if added && self.memory.tracking() {
-            self.memory
-                .record((owned_row_bytes(&key) + std::mem::size_of::<(i64, i32)>()) as isize);
+        if let Some(bytes) = bytes.filter(|_| added) {
+            self.memory.record(bytes as isize);
         }
         Ok(added)
     }
@@ -190,7 +200,10 @@ impl TumblingAggregator {
             self.add_slice_timer(timer, key.owned(), key_group)?;
         }
         self.hydrate_and_accumulate(batch, grouped, &values)?;
-        self.clear_resident_slice_timers();
+        #[cfg(feature = "rocksdb-state")]
+        if !self.has_pending_store_groups() {
+            self.clear_resident_slice_timers();
+        }
         self.memory.account()
     }
 
@@ -340,6 +353,11 @@ impl TumblingAggregator {
             for (end, state) in missing.into_iter().zip(states) {
                 if let Some((start, state)) = state {
                     let accumulators = self.accumulators_from_scalars(&state);
+                    if self.tracks_window_state() {
+                        self.memory.record(
+                            (owned_row_bytes(key) + accumulators_bytes(&accumulators)) as isize,
+                        );
+                    }
                     self.windows
                         .entry(end)
                         .or_insert_with(|| AlignedWindow {
@@ -350,7 +368,6 @@ impl TumblingAggregator {
                         .insert(key.clone(), accumulators);
                 }
             }
-            self.memory.set(self.computed_state_bytes());
             self.memory.account()?;
         }
         let _ = (ends, key, key_group);
@@ -363,9 +380,10 @@ impl TumblingAggregator {
         key: &OwnedRow,
         key_group: i32,
     ) -> Result<(), DataFusionError> {
+        let track = self.tracks_window_state();
         if let Some(window) = self.windows.get_mut(&end) {
             if let Some(accumulators) = window.keys.remove(key) {
-                if self.memory.tracking() {
+                if track {
                     self.memory
                         .forget(owned_row_bytes(key) + accumulators_bytes(&accumulators));
                 }
@@ -474,6 +492,12 @@ impl TumblingAggregator {
             .flatten();
         #[cfg(feature = "rocksdb-state")]
         {
+            // A COUNT bundle owns both the open slice values and their timers until flush.
+            // Commit both before firing so expiry cannot leave a pending write for a closed slice.
+            if self.has_pending_store_groups() {
+                self.write_through_store_with_timers(true)?;
+                self.clear_resident_slice_timers();
+            }
             self.slice_deadline_known = false;
             self.hydrate_slice_timers_from(lower_end)?;
         }
@@ -492,7 +516,7 @@ impl TumblingAggregator {
             let Some(timers) = self.slice_timers.remove(&end) else {
                 continue;
             };
-            if self.memory.tracking() {
+            if self.tracks_window_state() {
                 self.memory.forget(
                     timers
                         .keys()
@@ -613,6 +637,7 @@ impl TumblingAggregator {
         max_parallelism: usize,
         timestamp_precisions: &[i32],
     ) -> Result<BTreeMap<i32, Vec<u8>>, DataFusionError> {
+        self.write_through_store_with_timers(true)?;
         self.hydrate_slice_timers()?;
         for group in self.store.as_ref().unwrap().scan_all()? {
             let key = self

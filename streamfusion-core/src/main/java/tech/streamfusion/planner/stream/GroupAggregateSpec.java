@@ -63,6 +63,12 @@ final class GroupAggregateSpec {
 
   int[] auxiliaryColumns() {
     int[] columns = columns(AggregateCallSpec::auxiliaryColumn);
+    int[] frequencies = columns(AggregateCallSpec::frequencyColumn);
+    if (java.util.Arrays.stream(frequencies).anyMatch(column -> column >= 0)) {
+      int[] arguments = java.util.Arrays.copyOf(columns, columns.length + frequencies.length);
+      System.arraycopy(frequencies, 0, arguments, columns.length, frequencies.length);
+      return arguments;
+    }
     return java.util.Arrays.stream(columns).anyMatch(column -> column >= 0) ? columns : new int[0];
   }
 

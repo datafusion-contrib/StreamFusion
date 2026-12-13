@@ -54,25 +54,94 @@ impl ScalarUDFImpl for LiteralComparison {
     }
 }
 
-pub(crate) fn represented_edit(operation: i64, count: usize) -> ScalarUDF {
+pub(crate) fn represented_edit(operation: i64, count: usize, serialized: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(RepresentedEdit {
         operation: operation & !LEGACY_OVERLAY_INDEX_MESSAGE,
         legacy_overlay_index_message: operation & LEGACY_OVERLAY_INDEX_MESSAGE != 0,
         count,
+        serialized,
         signature: Signature::any(count * 2, Volatility::Immutable),
     })
 }
 
 pub(crate) fn represented_comparison(operation: i64) -> ScalarUDF {
     ScalarUDF::new_from_impl(RepresentedComparison {
-        negate: operation == scalar_op::NOT_EQUAL,
+        operation: operation & 0xff,
+        decoded_inputs: [(operation & 0x100) != 0, (operation & 0x200) != 0],
         signature: Signature::any(4, Volatility::Immutable),
     })
 }
 
+pub(crate) fn padding_source_equality(negate: bool) -> ScalarUDF {
+    ScalarUDF::new_from_impl(PaddingSourceEquality {
+        negate,
+        signature: Signature::any(6, Volatility::Immutable),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PaddingSourceEquality {
+    negate: bool,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for PaddingSourceEquality {
+    fn name(&self) -> &str {
+        "flink_padding_source_equality"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let invalid = || exec_datafusion_err!("Invalid padding comparison operands");
+        let source = Strings::new(&args.args[0], args.args.get(3)).ok_or_else(invalid)?;
+        let width = Integers::new(&args.args[1]).ok_or_else(invalid)?;
+        let pattern = Strings::new(&args.args[2], args.args.get(5)).ok_or_else(invalid)?;
+        let mut result = BooleanBuilder::with_capacity(args.number_rows);
+        let mut decoded = String::new();
+        for row in 0..args.number_rows {
+            let matches = width
+                .value(row)
+                .filter(|&width| width >= 0)
+                .and_then(|width| {
+                    let pattern = pattern.comparison_value(row)?;
+                    if pattern
+                        .utf16
+                        .map_or_else(|| pattern.text.as_bytes().is_empty(), |s| s.is_empty())
+                    {
+                        return None;
+                    }
+                    let source_value = source.comparison_value(row)?;
+                    let length = width as usize;
+                    if let Some(units) = source_value.utf16 {
+                        return Some(units.len() == length);
+                    }
+                    if let TextValue::Utf8(value) = source_value.text {
+                        if length < value.len().div_ceil(3) || length > value.len() {
+                            return Some(false);
+                        }
+                    }
+                    let source = text_as_java(source_value.text, &mut decoded);
+                    // Padding returns exactly this many Java UTF-16 units. Equal lengths
+                    // leave the original units intact, including isolated surrogates.
+                    Some(Span::Utf8(source).len() == length)
+                });
+            result.append_option(matches.map(|equal| equal ^ self.negate));
+        }
+        Ok(ColumnarValue::Array(Arc::new(result.finish())))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct RepresentedComparison {
-    negate: bool,
+    operation: i64,
+    decoded_inputs: [bool; 2],
     signature: Signature,
 }
 
@@ -94,11 +163,25 @@ impl ScalarUDFImpl for RepresentedComparison {
         let left = Strings::new(&args.args[0], args.args.get(2)).ok_or_else(invalid)?;
         let right = Strings::new(&args.args[1], args.args.get(3)).ok_or_else(invalid)?;
         let mut result = BooleanBuilder::with_capacity(args.number_rows);
+        let mut decoded = [String::new(), String::new()];
         for row in 0..args.number_rows {
             result.append_option(
                 left.comparison_value(row)
                     .zip(right.comparison_value(row))
-                    .map(|(left, right)| left.equal(right) ^ self.negate),
+                    .map(|(mut left, mut right)| {
+                        left.warm |= self.decoded_inputs[0];
+                        right.warm |= self.decoded_inputs[1];
+                        let order = left.compare(right, &mut decoded);
+                        match self.operation {
+                            scalar_op::EQUAL => order.is_eq(),
+                            scalar_op::NOT_EQUAL => order.is_ne(),
+                            scalar_op::LESS_THAN => order.is_lt(),
+                            scalar_op::LESS_OR_EQUAL => order.is_le(),
+                            scalar_op::GREATER_THAN => order.is_gt(),
+                            scalar_op::GREATER_OR_EQUAL => order.is_ge(),
+                            _ => unreachable!("verified STRING comparison"),
+                        }
+                    }),
             );
         }
         Ok(ColumnarValue::Array(Arc::new(result.finish())))
@@ -112,17 +195,34 @@ struct ComparisonValue<'a> {
 }
 
 impl ComparisonValue<'_> {
-    fn equal(self, other: Self) -> bool {
+    fn compare(self, other: Self, decoded: &mut [String; 2]) -> std::cmp::Ordering {
         if !self.warm || !other.warm {
-            return self.text.as_bytes() == other.text.as_bytes();
+            return self.text.as_bytes().cmp(other.text.as_bytes());
         }
+        let [left_decoded, right_decoded] = decoded;
         match (self.utf16, other.utf16) {
-            (Some(left), Some(right)) => left == right,
-            (Some(left), None) => matches!(other.text, TextValue::Utf8(right)
-                if left.iter().copied().eq(right.encode_utf16())),
-            (None, Some(right)) => matches!(self.text, TextValue::Utf8(left)
-                if left.encode_utf16().eq(right.iter().copied())),
-            (None, None) => self.text.as_bytes() == other.text.as_bytes(),
+            (Some(left), Some(right)) => left.cmp(right),
+            (Some(left), None) => left
+                .iter()
+                .copied()
+                .cmp(text_as_java(other.text, right_decoded).encode_utf16()),
+            (None, Some(right)) => text_as_java(self.text, left_decoded)
+                .encode_utf16()
+                .cmp(right.iter().copied()),
+            (None, None) => text_as_java(self.text, left_decoded)
+                .encode_utf16()
+                .cmp(text_as_java(other.text, right_decoded).encode_utf16()),
+        }
+    }
+}
+
+fn text_as_java<'a>(value: TextValue<'a>, scratch: &'a mut String) -> &'a str {
+    match value {
+        TextValue::Utf8(value) => value,
+        TextValue::Malformed(bytes) => {
+            scratch.clear();
+            super::scalar::append_java_utf8(bytes, scratch);
+            scratch
         }
     }
 }
@@ -132,12 +232,17 @@ struct RepresentedEdit {
     operation: i64,
     legacy_overlay_index_message: bool,
     count: usize,
+    serialized: bool,
     signature: Signature,
 }
 
 impl ScalarUDFImpl for RepresentedEdit {
     fn name(&self) -> &str {
-        "flink_represented_string_edit"
+        if self.serialized {
+            "flink_serialized_string_edit"
+        } else {
+            "flink_represented_string_edit"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -145,15 +250,38 @@ impl ScalarUDFImpl for RepresentedEdit {
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(super::collection_string::represented_type())
+        Ok(if self.serialized {
+            DataType::Utf8
+        } else {
+            super::collection_string::represented_type()
+        })
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let (operands, caches) = args.args.split_at(self.count);
         let invalid = || exec_datafusion_err!("Invalid operands for native string edit");
         let overlay = self.operation == scalar_op::OVERLAY;
+        if self.operation == scalar_op::PRINTF_CHARACTER {
+            let source = Integers::new(&operands[0]).ok_or_else(invalid)?;
+            let format = Integers::new(&operands[1]).ok_or_else(invalid)?;
+            return printf_character(source, format, args.number_rows, self.serialized);
+        }
         let source = Strings::new(&operands[0], caches.first()).ok_or_else(invalid)?;
+        if self.operation == scalar_op::CHARACTER_CAST_WIDTH {
+            let width = Integers::new(&operands[1])
+                .and_then(|width| width.value(0))
+                .and_then(|width| i32::try_from(width).ok())
+                .ok_or_else(invalid)?;
+            return character_cast_width(source, width, args.number_rows, self.serialized);
+        }
+        if self.operation == scalar_op::PRINTF_TEXT_PREFIX {
+            let format = Integers::new(&operands[1]).ok_or_else(invalid)?;
+            return printf_text_prefix(source, format, args.number_rows, self.serialized);
+        }
         if self.operation == scalar_op::REPLACE {
+            if self.serialized {
+                return Err(invalid());
+            }
             let old = Strings::new(&operands[1], caches.get(1)).ok_or_else(invalid)?;
             let replacement = Strings::new(&operands[2], caches.get(2)).ok_or_else(invalid)?;
             return represented_replace(source, old, replacement, args.number_rows);
@@ -168,7 +296,7 @@ impl ScalarUDFImpl for RepresentedEdit {
             Some(None) => return Err(invalid()),
             None => None,
         };
-        let mut output = JavaStringOutput::new(args.number_rows);
+        let mut output = JavaStringOutput::new(args.number_rows, !self.serialized);
         let mut text = Vec::new();
         let mut source_decoded = String::new();
         let mut pattern_decoded = String::new();
@@ -225,7 +353,7 @@ impl ScalarUDFImpl for RepresentedEdit {
                 continue;
             } else {
                 let size = number as usize;
-                super::check_string_capacity(output.cache.values().len(), size)?;
+                output.check_unit_capacity(size)?;
                 pad_units(
                     source,
                     pattern,
@@ -240,36 +368,185 @@ impl ScalarUDFImpl for RepresentedEdit {
     }
 }
 
+fn character_cast_width(
+    source: Strings<'_>,
+    width: i32,
+    rows: usize,
+    serialized: bool,
+) -> Result<ColumnarValue> {
+    let limit = width.unsigned_abs() as usize;
+    let mut output = JavaStringOutput::new(rows, !serialized);
+    for row in 0..rows {
+        let Some(source) = source.comparison_value(row) else {
+            output.append(None)?;
+            continue;
+        };
+        let TextValue::Utf8(text) = source.text else {
+            return datafusion::common::exec_err!("Character CAST requires verified UTF-8");
+        };
+        let mut count = 0;
+        let end = if text.is_ascii() {
+            count = text.len().min(limit);
+            count
+        } else {
+            text.char_indices()
+                .find_map(|(index, _)| {
+                    if count == limit {
+                        Some(index)
+                    } else {
+                        count += 1;
+                        None
+                    }
+                })
+                .unwrap_or(text.len())
+        };
+        let padding = if width < 0 { limit - count } else { 0 };
+        let cache = if end == text.len() && padding == 0 {
+            source.utf16
+        } else {
+            None
+        };
+        super::check_string_capacity(
+            output.bytes.values_slice().len(),
+            end.saturating_add(padding),
+        )?;
+        output.bytes.write_str(&text[..end])?;
+        for _ in 0..padding {
+            output.bytes.write_char(' ')?;
+        }
+        output.bytes.append_value("");
+        if let Some(cache) = cache {
+            output.check_unit_capacity(cache.len())?;
+        }
+        if let Some(builder) = output.cache.as_mut() {
+            if let Some(cache) = cache {
+                builder.values().append_slice(cache);
+            }
+            builder.append(cache.is_some());
+        }
+    }
+    output.finish()
+}
+
+fn printf_text_prefix(
+    source: Strings<'_>,
+    format: Integers<'_>,
+    rows: usize,
+    serialized: bool,
+) -> Result<ColumnarValue> {
+    let mut output = JavaStringOutput::new(rows, !serialized);
+    let mut decoded = String::new();
+    let mut text = Vec::new();
+    for row in 0..rows {
+        let Some(layout) = format.value(row).filter(|&layout| layout >= 0) else {
+            output.append(None)?;
+            continue;
+        };
+        let width = (layout & 511) as usize;
+        let precision = ((layout >> 9) & 511) as usize;
+        let left = layout & (1 << 18) != 0;
+        let value = source
+            .value(row, &mut decoded)
+            .unwrap_or(Span::Utf8("null"));
+        text.clear();
+        match value {
+            Span::Utf16(value) => text.extend_from_slice(&value[..value.len().min(precision)]),
+            Span::Utf8(value) => text.extend(value.encode_utf16().take(precision)),
+            Span::Unit(unit) if precision != 0 => text.push(unit),
+            Span::Unit(_) => {}
+        }
+        pad_printf(&mut text, width, left);
+        output.append(Some(&text))?;
+    }
+    output.finish()
+}
+
+fn printf_character(
+    source: Integers<'_>,
+    format: Integers<'_>,
+    rows: usize,
+    serialized: bool,
+) -> Result<ColumnarValue> {
+    let mut output = JavaStringOutput::new(rows, !serialized);
+    if rows == 0 {
+        return output.finish();
+    }
+    let layout = format.value(0).expect("literal PRINTF character layout");
+    let width = (layout & 511) as usize;
+    let left = layout & (1 << 18) != 0;
+    let mut text = Vec::with_capacity(width.max(4));
+    for row in 0..rows {
+        text.clear();
+        match source.value(row) {
+            None => text.extend("null".encode_utf16()),
+            Some(value @ 0..=0xffff) => text.push(value as u16),
+            Some(value @ 0x10000..=0x10ffff) => {
+                let point = value as u32 - 0x10000;
+                text.push(0xd800 | (point >> 10) as u16);
+                text.push(0xdc00 | (point & 1023) as u16);
+            }
+            Some(_) => {
+                output.append(None)?;
+                continue;
+            }
+        }
+        pad_printf(&mut text, width, left);
+        output.append(Some(&text))?;
+    }
+    output.finish()
+}
+
+fn pad_printf(text: &mut Vec<u16>, width: usize, left: bool) {
+    let length = text.len();
+    if width > length {
+        text.resize(width, u16::from(b' '));
+        if !left {
+            let padding = width - length;
+            text.copy_within(..length, padding);
+            text[..padding].fill(u16::from(b' '));
+        }
+    }
+}
+
 struct JavaStringOutput {
-    cache: ListBuilder<UInt16Builder>,
+    cache: Option<ListBuilder<UInt16Builder>>,
     bytes: StringBuilder,
     encoded: Vec<u8>,
 }
 
 impl JavaStringOutput {
-    fn new(rows: usize) -> Self {
-        let DataType::Struct(fields) = super::collection_string::represented_type() else {
-            unreachable!()
-        };
-        let DataType::List(unit) = fields[1].data_type() else {
-            unreachable!()
-        };
+    fn new(rows: usize, retain_cache: bool) -> Self {
         let capacity = rows.saturating_mul(32).min(1 << 20);
         Self {
-            cache: ListBuilder::with_capacity(UInt16Builder::with_capacity(capacity), rows)
-                .with_field(unit.clone()),
+            cache: retain_cache.then(|| {
+                let DataType::Struct(fields) = super::collection_string::represented_type() else {
+                    unreachable!()
+                };
+                let DataType::List(unit) = fields[1].data_type() else {
+                    unreachable!()
+                };
+                ListBuilder::with_capacity(UInt16Builder::with_capacity(capacity), rows)
+                    .with_field(unit.clone())
+            }),
             bytes: StringBuilder::with_capacity(rows, capacity),
             encoded: Vec::new(),
         }
     }
 
+    fn check_unit_capacity(&mut self, size: usize) -> Result<()> {
+        let used = self.cache.as_mut().map_or(0, |cache| cache.values().len());
+        super::check_string_capacity(used, size)
+    }
+
     fn append(&mut self, value: Option<&[u16]>) -> Result<()> {
         let Some(value) = value else {
-            self.cache.append(false);
+            if let Some(cache) = self.cache.as_mut() {
+                cache.append(false);
+            }
             self.bytes.append_null();
             return Ok(());
         };
-        super::check_string_capacity(self.cache.values().len(), value.len())?;
+        self.check_unit_capacity(value.len())?;
         self.encoded.clear();
         if value.iter().all(|&unit| unit < 128) {
             self.encoded.extend(value.iter().map(|&unit| unit as u8));
@@ -280,8 +557,10 @@ impl JavaStringOutput {
         let encoded = unsafe { std::str::from_utf8_unchecked(&self.encoded) };
         super::check_string_capacity(self.bytes.values_slice().len(), encoded.len())?;
         self.bytes.append_value(encoded);
-        self.cache.values().append_slice(value);
-        self.cache.append(true);
+        if let Some(cache) = self.cache.as_mut() {
+            cache.values().append_slice(value);
+            cache.append(true);
+        }
         Ok(())
     }
 
@@ -299,21 +578,28 @@ impl JavaStringOutput {
                 unreachable!()
             };
             self.bytes.write_str(value)?;
-            span.append_units(units);
+            if self.cache.is_some() {
+                span.append_units(units);
+            }
         }
         self.bytes.append_value("");
         // The completed byte buffer bounds the number of UTF-16 units.
-        self.cache.values().append_slice(units);
-        self.cache.append(true);
+        if let Some(cache) = self.cache.as_mut() {
+            cache.values().append_slice(units);
+            cache.append(true);
+        }
         Ok(true)
     }
 
     fn finish(mut self) -> Result<ColumnarValue> {
-        super::collection_string::represented_values(
-            Arc::new(self.bytes.finish()),
-            Some(self.cache.finish()),
-        )
-        .map(ColumnarValue::Array)
+        let bytes = Arc::new(self.bytes.finish());
+        match self.cache {
+            Some(mut cache) => {
+                super::collection_string::represented_values(bytes, Some(cache.finish()))
+                    .map(ColumnarValue::Array)
+            }
+            None => Ok(ColumnarValue::Array(bytes)),
+        }
     }
 }
 
@@ -357,7 +643,7 @@ fn represented_replace(
     replacement: Strings<'_>,
     rows: usize,
 ) -> Result<ColumnarValue> {
-    let mut result = JavaStringOutput::new(rows);
+    let mut result = JavaStringOutput::new(rows, true);
     let mut decoded = [String::new(), String::new(), String::new()];
     let mut input = [Vec::new(), Vec::new(), Vec::new()];
     let mut text = Vec::new();
@@ -375,12 +661,12 @@ fn represented_replace(
         let source = source.borrow_units(source_units);
         let old = old.borrow_units(old_units);
         let replacement = replacement.borrow_units(replacement_units);
+        if old == replacement || source.len() < old.len() {
+            result.append(Some(source))?;
+            continue;
+        }
         text.clear();
         if old.is_empty() {
-            if replacement.is_empty() {
-                result.append(Some(source))?;
-                continue;
-            }
             for &unit in source {
                 super::check_string_capacity(text.len(), replacement.len() + 1)?;
                 text.extend_from_slice(replacement);
@@ -389,26 +675,52 @@ fn represented_replace(
             super::check_string_capacity(text.len(), replacement.len())?;
             text.extend_from_slice(replacement);
         } else {
-            let mut rest = source;
-            while let Some(position) = rest
-                .windows(old.len())
-                .position(|candidate| candidate == old)
-            {
-                super::check_string_capacity(text.len(), position + replacement.len())?;
-                text.extend_from_slice(&rest[..position]);
-                text.extend_from_slice(replacement);
-                rest = &rest[position + old.len()..];
-            }
-            if rest.len() == source.len() {
+            if !replace_utf16(source, old, replacement, &mut text)? {
                 result.append(Some(source))?;
                 continue;
             }
-            super::check_string_capacity(text.len(), rest.len())?;
-            text.extend_from_slice(rest);
         }
         result.append(Some(&text))?;
     }
     result.finish()
+}
+
+fn utf16_bytes(units: &[u16]) -> &[u8] {
+    // SAFETY: u8 has no alignment or validity constraints. The original slice
+    // bounds all reads, and both the source and needle use the host byte order.
+    unsafe { std::slice::from_raw_parts(units.as_ptr().cast(), std::mem::size_of_val(units)) }
+}
+
+fn replace_utf16(
+    source: &[u16],
+    old: &[u16],
+    replacement: &[u16],
+    text: &mut Vec<u16>,
+) -> Result<bool> {
+    let bytes = utf16_bytes(source);
+    let needle = memchr::memmem::Finder::new(utf16_bytes(old));
+    let mut read = 0;
+    let mut start = 0;
+    while let Some(position) = needle.find(&bytes[start..]) {
+        let position = start + position;
+        // An odd offset crosses UTF-16 code units, even if the two byte sequences agree.
+        if position % 2 != 0 {
+            start = position + 1;
+            continue;
+        }
+        let position = position / 2;
+        super::check_string_capacity(text.len(), position - read + replacement.len())?;
+        text.extend_from_slice(&source[read..position]);
+        text.extend_from_slice(replacement);
+        read = position + old.len();
+        start = read * 2;
+    }
+    if read == 0 {
+        return Ok(false);
+    }
+    super::check_string_capacity(text.len(), source.len() - read)?;
+    text.extend_from_slice(&source[read..]);
+    Ok(true)
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +742,16 @@ mod tests {
     }
     fn number(value: i64) -> ColumnarValue {
         ColumnarValue::Scalar(ScalarValue::Int64(Some(value)))
+    }
+
+    #[test]
+    fn replacement_skips_matches_that_cross_code_unit_boundaries() {
+        let ascii = u16::from_ne_bytes([b'a', 0]);
+        let crossing = [u16::from_ne_bytes([0, b'a']), u16::from_ne_bytes([0, 0])];
+        let source = [crossing[0], crossing[1], ascii, ascii];
+        let mut output = Vec::new();
+        assert!(replace_utf16(&source, &[ascii], &[0xd800], &mut output).unwrap());
+        assert_eq!(output, &[crossing[0], crossing[1], 0xd800, 0xd800]);
     }
 
     #[test]

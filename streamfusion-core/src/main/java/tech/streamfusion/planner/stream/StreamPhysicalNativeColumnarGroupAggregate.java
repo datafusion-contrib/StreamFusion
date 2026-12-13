@@ -69,10 +69,19 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
     this.stateTtlHintMillis = stateTtlHintMillis;
   }
 
-  /** COUNT(*) uses the stock binary key format and never interprets a string as text. */
+  /** Group keys use the stock binary key format independently of integral accumulators. */
   BitSet byteKeyOutputs(BitSet input) {
+    if (mergesLocalPartials) return null;
     for (int i = 0; i < aggregateKinds.length; i++) {
-      if (aggregateKinds[i] != GroupAggregateKind.COUNT || valueColumns[i] >= 0) return null;
+      int kind = aggregateKinds[i];
+      int type = valueTypes[i];
+      int value = valueColumns[i];
+      boolean filtered = i < filterColumns.length && filterColumns[i] >= 0;
+      boolean distinct = i < distinctViewColumns.length && distinctViewColumns[i] >= 0;
+      if (filtered || distinct || value >= 0 && input.get(value)) return null;
+      if (kind != GroupAggregateKind.COUNT
+          && !((kind == GroupAggregateKind.SUM || kind == GroupAggregateKind.SUM_ZERO)
+              && (type == 0 || type == 2 || type == 4 || type == 5))) return null;
     }
     return ByteStringInputs.groupingKeyOutputs(input, keyColumns);
   }
@@ -143,7 +152,11 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
       } else {
         if (countColumns.length > index && countColumns[index] >= 0) return false;
         if (kind == GroupAggregateKind.COUNT) continue;
-        if (kind != GroupAggregateKind.SUM && kind != GroupAggregateKind.SUM_ZERO) return false;
+        if (kind != GroupAggregateKind.SUM && kind != GroupAggregateKind.SUM_ZERO
+            && kind != GroupAggregateKind.MIN && kind != GroupAggregateKind.MAX
+            && kind != GroupAggregateKind.MIN_APPEND && kind != GroupAggregateKind.MAX_APPEND) {
+          return false;
+        }
       }
       int type = valueTypes[index];
       if (type != 0 && type != 2 && type != 4 && type != 5) return false;

@@ -16,7 +16,7 @@ import tech.streamfusion.planner.stream.NativeStreamPlanner;
  *
  * <p>This class is instantiated by StreamFusion's planner-loader shim inside Flink's isolated
  * planner classloader. Both execution modes retain Flink's planners with mode-specific
- * post-optimization hooks; disabled acceleration uses its stock factory.
+ * post-optimization hooks that check the effective native switch on each plan.
  */
 public final class StreamFusionPlannerFactory implements PlannerFactory {
 
@@ -39,14 +39,10 @@ public final class StreamFusionPlannerFactory implements PlannerFactory {
 
   @Override
   public Planner create(Context context) {
-    try (NativeConfig.Scope ignored =
-        NativeConfig.usePlannerConfig(context.getTableConfig().getConfiguration())) {
-      if (NativeConfig.nativeEnabled()) {
-        RuntimeExecutionMode mode = context.getTableConfig().get(ExecutionOptions.RUNTIME_MODE);
-        if (mode == RuntimeExecutionMode.STREAMING) return createStreamingPlanner(context);
-        if (mode == RuntimeExecutionMode.BATCH) return createBatchPlanner(context);
-      }
-    }
+    RuntimeExecutionMode mode = context.getTableConfig().get(ExecutionOptions.RUNTIME_MODE);
+    // Sessions may enable acceleration after creation; the hooks read the switch per plan.
+    if (mode == RuntimeExecutionMode.STREAMING) return createStreamingPlanner(context);
+    if (mode == RuntimeExecutionMode.BATCH) return createBatchPlanner(context);
     return delegate.create(context);
   }
 

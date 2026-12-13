@@ -48,6 +48,7 @@ public abstract class AbstractNativeStatefulOperator<OUT>
   private static final long serialVersionUID = -4752774063963392934L;
 
   private final String stateLabel;
+  private transient CanonicalNativeState.HeapSnapshots heapSnapshots;
   private final int[] keyTimestampPrecisions;
   private final int maxParallelism;
 
@@ -116,8 +117,20 @@ public abstract class AbstractNativeStatefulOperator<OUT>
    * Captures immutable state for asynchronous backend serialization when an operator supports it.
    */
   protected boolean writeAsyncMemorySnapshot(
-      CheckpointableKeyedStateBackend<?> backend, long timerDeadline) throws Exception {
+      CheckpointableKeyedStateBackend<?> backend, long timerDeadline, long checkpointId)
+      throws Exception {
     return false;
+  }
+
+  protected final boolean captureAsyncMemorySnapshot(
+      CheckpointableKeyedStateBackend<?> backend, long timerDeadline, long checkpointId,
+      java.util.function.LongSupplier capture) throws Exception {
+    if (!runtimeOptions().get(tech.streamfusion.configuration.NativeRuntimeOptions.ASYNC_MEMORY_SNAPSHOTS))
+      return false;
+    if (heapSnapshots == null)
+      heapSnapshots = new CanonicalNativeState.HeapSnapshots(getContainingTask().getCancelables());
+    return CanonicalNativeState.captureAndWriteAsyncHeap(
+        backend, stateLabel, timerDeadline, stateBytesHandle(), heapSnapshots, checkpointId, capture);
   }
 
   /** Releases the native handle. */
@@ -579,10 +592,28 @@ public abstract class AbstractNativeStatefulOperator<OUT>
     beforeSnapshotState();
     if (stockStateContract != null) stockStateContract.snapshotOperatorState(canonicalWatermark());
     if (usesBackendCanonicalSnapshot() && stockStateContract != null) return;
-    snapshotNativeState();
+    snapshotNativeState(context.getCheckpointId());
   }
 
-  private void snapshotNativeState() throws Exception {
+  @Override
+  public void notifyCheckpointComplete(long checkpointId) throws Exception {
+    try {
+      super.notifyCheckpointComplete(checkpointId);
+    } finally {
+      if (heapSnapshots != null) heapSnapshots.complete(checkpointId);
+    }
+  }
+
+  @Override
+  public void notifyCheckpointAborted(long checkpointId) throws Exception {
+    try {
+      super.notifyCheckpointAborted(checkpointId);
+    } finally {
+      if (heapSnapshots != null) heapSnapshots.abort(checkpointId);
+    }
+  }
+
+  private void snapshotNativeState(long checkpointId) throws Exception {
     if (isStatelessAtBarrier()) return;
     // Native RocksDB state checkpoints through the keyed backend. Standalone memory state uses the
     // same managed canonical representation that RocksDB materializes for a canonical savepoint.
@@ -593,7 +624,7 @@ public abstract class AbstractNativeStatefulOperator<OUT>
         (CheckpointableKeyedStateBackend<?>) getKeyedStateBackend();
     long timerDeadline =
         carriesProcessingTimeTimer() ? processingTimeTimerDeadlineForSnapshot() : Long.MIN_VALUE;
-    if (!writeAsyncMemorySnapshot(backend, timerDeadline)) {
+    if (!writeAsyncMemorySnapshot(backend, timerDeadline, checkpointId)) {
       CanonicalNativeState.write(backend, snapshotCanonicalPartitions(), stateLabel, timerDeadline);
     }
   }

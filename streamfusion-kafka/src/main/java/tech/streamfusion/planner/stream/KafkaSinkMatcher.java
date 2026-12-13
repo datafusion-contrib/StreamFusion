@@ -7,7 +7,6 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.calcite.rel.RelNode;
 import org.apache.flink.table.catalog.ContextResolvedTable;
-import org.apache.flink.table.catalog.ResolvedCatalogBaseTable;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.planner.plan.abilities.sink.SinkAbilitySpec;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalRel;
@@ -16,6 +15,7 @@ import org.apache.flink.table.planner.plan.utils.ChangelogPlanUtils;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.format.EncodeFormat;
 import tech.streamfusion.planner.common.NativePlanDetails;
+import tech.streamfusion.planner.common.SinkTableOptions;
 import tech.streamfusion.planner.common.StreamPlanningContext;
 
 /** Connector admission and format-plan composition for Flink's Kafka sink. */
@@ -130,14 +130,7 @@ final class KafkaSinkMatcher {
 
   private static Map<String, String> options(StreamPhysicalSink sink) {
     try {
-      ContextResolvedTable context = sink.contextResolvedTable();
-      if (context == null) {
-        return null;
-      }
-      ResolvedCatalogBaseTable<?> resolved = context.getResolvedTable();
-      return resolved instanceof ResolvedCatalogTable
-          ? ((ResolvedCatalogTable) resolved).getOptions()
-          : null;
+      return SinkTableOptions.of(sink);
     } catch (RuntimeException ignored) {
       return null;
     }

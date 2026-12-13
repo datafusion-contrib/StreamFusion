@@ -23,7 +23,7 @@ public final class CanonicalKeyedStateBackend<K>
       new org.apache.flink.util.ResourceGuard();
   private org.apache.flink.util.function.SupplierWithException<SavepointResources<?>, Exception>
       canonicalSnapshot;
-  private org.apache.flink.util.function.ThrowingRunnable<Exception> nativeSnapshot;
+  private org.apache.flink.util.function.ThrowingConsumer<Long, Exception> nativeSnapshot;
 
   CanonicalKeyedStateBackend(
       CheckpointableKeyedStateBackend<K> delegate, CanonicalProjection projection) {
@@ -50,7 +50,7 @@ public final class CanonicalKeyedStateBackend<K>
   public void configureSnapshots(
       org.apache.flink.util.function.SupplierWithException<SavepointResources<?>, Exception>
           canonicalSnapshot,
-      org.apache.flink.util.function.ThrowingRunnable<Exception> nativeSnapshot) {
+      org.apache.flink.util.function.ThrowingConsumer<Long, Exception> nativeSnapshot) {
     this.canonicalSnapshot = java.util.Objects.requireNonNull(canonicalSnapshot);
     this.nativeSnapshot = java.util.Objects.requireNonNull(nativeSnapshot);
   }
@@ -127,7 +127,7 @@ public final class CanonicalKeyedStateBackend<K>
   public RunnableFuture<SnapshotResult<KeyedStateHandle>> snapshot(
       long id, long timestamp, CheckpointStreamFactory factory, CheckpointOptions options)
       throws Exception {
-    if (nativeSnapshot != null) nativeSnapshot.run();
+    if (nativeSnapshot != null) nativeSnapshot.accept(id);
     return delegate.snapshot(id, timestamp, factory, options);
   }
 

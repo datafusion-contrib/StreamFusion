@@ -18,20 +18,21 @@ import tech.streamfusion.state.StockUpdatingTopNStateContract;
 
 class CanonicalUpdatingRankBoundPlanTest {
   static Stream<Arguments> cases() {
-    return Stream.of("INT", "BIGINT")
+    return Stream.of("SMALLINT", "INT", "BIGINT")
         .flatMap(
             type ->
                 Stream.of(false, true)
                     .flatMap(
                         compiled ->
                             Stream.of(false, true)
-                                .map(rank -> Arguments.of(type, compiled, rank))));
+                                .flatMap(rank -> Stream.of(false, true)
+                                    .map(nullable -> Arguments.of(type, compiled, rank, nullable)))));
   }
 
   @ParameterizedTest
   @MethodSource("cases")
   void actualVariableUpdatingOwnerRetainsIndependentBoundState(
-      String type, boolean compiled, boolean rank) throws Exception {
+      String type, boolean compiled, boolean rank, boolean nullable) throws Exception {
     var config = new Configuration();
     config.setString("streamfusion.native.enabled", "true");
     config.setString("table.exec.state.ttl", "0 ms");
@@ -40,11 +41,12 @@ class CanonicalUpdatingRankBoundPlanTest {
     table.executeSql("CREATE TABLE input_table(k BIGINT,v BIGINT) WITH ('connector'='datagen')");
     table.executeSql(
         "CREATE TABLE output_table(k BIGINT,v BIGINT,n BIGINT) WITH ('connector'='blackhole')");
+    String bound = nullable ? "MOD(ABS(k),3)+1" : "COALESCE(MOD(ABS(k),3)+1,2)";
     String query =
         "INSERT INTO output_table SELECT k,v,"
             + (rank ? "rn" : "CAST(0 AS BIGINT)")
             + " FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY c DESC,v ASC) AS rn"
-            + " FROM (SELECT k,v,COUNT(*) AS c,CAST(COALESCE(MOD(ABS(k),3)+1,2) AS "
+            + " FROM (SELECT k,v,COUNT(*) AS c,CAST(" + bound + " AS "
             + type
             + ") AS b FROM input_table GROUP BY k,v)) WHERE rn<=b";
     var planner = (PlannerBase) ((TableEnvironmentImpl) table).getPlanner();

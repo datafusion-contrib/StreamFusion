@@ -1617,6 +1617,38 @@ these diagnostic figures are retained without presenting them as measured-trial 
 The final wider-memory default-fallback control measures 1.582s stock and 1.585s with
 StreamFusion enabled, with zero substitutions as required by the narrowed gate.
 
+Fixed-grid COUNT can retain compact pane counts across input batches and expand them into
+the existing window state layout at a watermark, snapshot, or buffer limit. The shared-slice
+RocksDB path can keep pending panes and timers in one bounded bundle. A firing or checkpoint
+persists both before any closed slice is removed. Hydration accounts only for newly loaded
+pane state. Fixed-grid assignment uses pane endpoints directly.
+
+The 30-second HOP with a two-second slide, five million rows and 4,096 nullable
+INT keys measured the complete ONE_PHASE COUNT-to-MAX job on an Apple M4. Both
+native windows consumed records and the inner window consumed every input row.
+The runs used Flink 2.2.1, Temurin 17.0.17, release Rust with mimalloc, parallelism
+one and the production Arrow IPC and row transposes. Each revision alternated
+stock and native after two warmups. Times are seconds, shown as median and range
+across three timed trials.
+
+| Backend | Stock in the preceding run | Native at `2ad9a62650` | Stock in the pane-buffer run | Native with pane buffering |
+| --- | ---: | ---: | ---: | ---: |
+| In memory | 1.96 [1.60–2.03] | 4.31 [3.23–7.93] | 1.38 [1.38–1.43] | 0.97 [0.97–1.02] |
+| RocksDB | 16.58 [16.29–19.06] | 78.27 [76.52–78.85] | 16.80 [16.24–17.69] | 17.18 [17.06–17.28] |
+
+On this job the pane-buffer run improved the previous native median by 4.4×
+in memory and 4.6× on RocksDB. The paired RocksDB median remains 2.2% above stock.
+A separate sample of the previous RocksDB job identified repeated hydration and
+state writes. The buffer limit tracks retained entries and keys. It is a payload
+budget and does not measure physical RSS.
+
+A second RocksDB profile used a 10-second HOP with a two-second slide, one
+million rows, 64 nullable keys and TWO_PHASE. The outer query used SUM, MIN,
+MAX, AVG and COUNT. The preceding run measured 0.372 [0.349–0.380] seconds stock
+and 0.192 [0.190–0.195] native. The pane-buffer run measured 0.369 [0.359–0.374]
+seconds stock and 0.176 [0.176–0.191] native. Both invocations checked consumption
+in the native windows.
+
 Validation includes typed results and RowKinds, nullable COUNT values and keys, mixed outer
 SUM/MIN/MAX/AVG, three nested windows, both aggregation phases/backends, two completed checkpoints
 before recovery, late rows, backend migration and split key-group restore. The selected JDK 11

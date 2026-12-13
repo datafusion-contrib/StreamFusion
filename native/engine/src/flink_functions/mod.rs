@@ -20,11 +20,17 @@ pub(crate) mod clock;
 pub(crate) mod decimal;
 mod decimal_epoch;
 pub(crate) mod decimal_float;
+pub(crate) mod decimal_from_text;
 pub(crate) mod decimal_round_text;
 pub(crate) mod decode;
 pub(crate) mod encode;
+pub(crate) mod floating_round;
+pub(crate) mod floating_text;
 pub(crate) mod from_unixtime;
 mod integral_round;
+mod jdk_hyperbolic;
+mod jdk_log;
+mod jdk_trig;
 pub(crate) mod json_quote;
 pub(crate) mod json_unquote;
 pub(crate) mod left;
@@ -89,7 +95,9 @@ mod json_exists;
 mod json_object;
 mod json_path;
 pub(crate) use json_path::with_projection_readers;
+pub(crate) use json_path::{runtime_json_path, RuntimeJsonProjection};
 mod json_query;
+pub(crate) mod json_raw_constructor;
 mod json_serialize;
 mod json_value;
 mod locate;
@@ -117,6 +125,7 @@ mod temporal_round;
 mod timestamp_millis;
 mod type_of;
 mod unnest_temporal;
+mod variant_json;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -246,7 +255,8 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
         }
         scalar_op::JSON_VALUE_DOUBLE => json_value::typed_function(json_value::ReturnType::Double),
         scalar_op::TO_BASE64_BINARY => binary_strings::base64_binary(),
-        scalar_op::JSON_SERIALIZE => json_serialize::function(),
+        scalar_op::JSON_SERIALIZE => json_serialize::function(false),
+        scalar_op::JSON_SERIALIZE_LEGACY => json_serialize::function(true),
         scalar_op::JSON_OBJECT => json_object::function(),
         scalar_op::TEMPORAL_ROUND => temporal_round::function(),
         scalar_op::TIMESTAMP_MILLIS => {
@@ -359,6 +369,8 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
         scalar_op::ROUND_INTEGER => integral_round::function(false),
         scalar_op::TRUNCATE_INTEGER => integral_round::function(true),
         scalar_op::FROM_BASE64 => from_base64::function(),
+        scalar_op::PARSE_JSON => variant_json::function(false, arity),
+        scalar_op::TRY_PARSE_JSON => variant_json::function(true, arity),
         scalar_op::BINARY_CHARACTER => binary_character::function(),
         scalar_op::BINARY_CHARACTER_EQUALITY => binary_character::equality(),
         scalar_op::UNNEST_EPOCH_SECONDS => {
@@ -373,6 +385,10 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
         scalar_op::PRINTF_BOOLEAN_ARGUMENTS => integer_printf::boolean_arguments(),
         scalar_op::DECIMAL_EPOCH_MILLIS => decimal_epoch::function(false),
         scalar_op::DECIMAL_EPOCH_SECONDS => decimal_epoch::function(true),
+        scalar_op::DECIMAL_FLOOR_TEXT => decimal_string::rounded(false),
+        scalar_op::DECIMAL_CEIL_TEXT => decimal_string::rounded(true),
+        scalar_op::DECIMAL_FLOOR_INTEGER => decimal_string::rounded_integer(false),
+        scalar_op::DECIMAL_CEIL_INTEGER => decimal_string::rounded_integer(true),
         scalar_op::JSON_ARRAY => json_array::function(false),
         scalar_op::JSON_ARRAY_OBJECT => json_array::function(true),
         scalar_op::HALF_POWER => udf(
@@ -393,8 +409,123 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
             },
         ),
         scalar_op::JSON_QUERY => json_query::function(),
+        scalar_op::EXACT_ASIN => exact_double_unary("flink_asin", libm::asin),
+        scalar_op::EXACT_ACOS => exact_double_unary("flink_acos", libm::acos),
+        scalar_op::EXACT_ATAN => exact_double_unary("flink_atan", libm::atan),
+        scalar_op::EXACT_SINH => exact_double_unary("flink_sinh", jdk_hyperbolic::sinh),
+        scalar_op::EXACT_COSH => exact_double_unary("flink_cosh", jdk_hyperbolic::cosh),
+        scalar_op::EXACT_TANH => exact_double_unary("flink_tanh", jdk_hyperbolic::tanh),
+        scalar_op::EXACT_ATAN2 => udf(
+            "flink_atan2",
+            vec![DataType::Float64; 2],
+            DataType::Float64,
+            |args| {
+                use arrow::compute::kernels::arity::binary;
+                use datafusion::common::cast::as_float64_array;
+                let output: arrow::array::Float64Array = binary(
+                    as_float64_array(&args[0])?,
+                    as_float64_array(&args[1])?,
+                    exact_atan2,
+                )?;
+                Ok(Arc::new(output))
+            },
+        ),
         _ => return None,
     })
+}
+
+fn exact_double_unary(name: &str, compute: fn(f64) -> f64) -> ScalarUDF {
+    datafusion::logical_expr::create_udf(
+        name,
+        vec![DataType::Float64],
+        DataType::Float64,
+        Volatility::Immutable,
+        Arc::new(datafusion::functions::utils::make_scalar_function(
+            move |args| {
+                let input = datafusion::common::cast::as_float64_array(&args[0])?;
+                let output: arrow::array::Float64Array = input.unary(compute);
+                Ok(Arc::new(output) as ArrayRef)
+            },
+            vec![],
+        )),
+    )
+}
+
+pub(crate) fn verified_arm_math(certificate: i64) -> Option<ScalarUDF> {
+    use crate::expression_protocol::certified_op;
+    Some(match certificate {
+        certified_op::ARM_EXP => exact_double_unary("flink_arm_exp", libm::exp),
+        certified_op::ARM_TAN => exact_double_unary("flink_arm_tan", libm::tan),
+        certified_op::ARM_SIN => {
+            exact_double_unary("flink_arm_sin", jdk_trig::evaluate::<false, false>)
+        }
+        certified_op::ARM_COS => {
+            exact_double_unary("flink_arm_cos", jdk_trig::evaluate::<false, true>)
+        }
+        certified_op::ARM_SIN_FUSED => {
+            exact_double_unary("flink_arm_sin_fused", jdk_trig::evaluate::<true, false>)
+        }
+        certified_op::ARM_COS_FUSED => {
+            exact_double_unary("flink_arm_cos_fused", jdk_trig::evaluate::<true, true>)
+        }
+        certified_op::ARM_COT => {
+            exact_double_unary("flink_arm_cot", |value| 1.0 / libm::tan(value))
+        }
+        certified_op::ARM_LN => exact_double_unary("flink_arm_ln", jdk_log::ln),
+        certified_op::ARM_LOG10 => exact_double_unary("flink_arm_log10", jdk_log::log10),
+        certified_op::ARM_LOG2 => exact_double_unary("flink_arm_log2", |value| {
+            jdk_log::ln(value) / std::f64::consts::LN_2
+        }),
+        certified_op::ARM_POWER => udf(
+            "flink_arm_power",
+            vec![DataType::Float64; 2],
+            DataType::Float64,
+            |args| {
+                arm_math_binary(args, |base, exponent| {
+                    if base.abs() == 1.0 && exponent.is_infinite()
+                        || base == 1.0 && exponent.is_nan()
+                    {
+                        f64::NAN
+                    } else {
+                        libm::pow(base, exponent)
+                    }
+                })
+            },
+        ),
+        certified_op::ARM_LOG => udf(
+            "flink_arm_log",
+            vec![DataType::Float64; 2],
+            DataType::Float64,
+            |args| arm_math_binary(args, |base, value| jdk_log::ln(value) / jdk_log::ln(base)),
+        ),
+        _ => return None,
+    })
+}
+
+fn arm_math_binary(args: &[ArrayRef], compute: fn(f64, f64) -> f64) -> Result<ArrayRef> {
+    use arrow::compute::kernels::arity::binary;
+    use datafusion::common::cast::as_float64_array;
+    let left = as_float64_array(&args[0])?;
+    let right = as_float64_array(&args[1])?;
+    let output: arrow::array::Float64Array = binary(left, right, compute)?;
+    Ok(Arc::new(output))
+}
+
+fn exact_atan2(y: f64, x: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if x.is_sign_negative() && x.is_finite() && y.is_finite() && x != 0.0 && y != 0.0 {
+        // The released JDK applies the negative-x quadrant correction even when the
+        // finite ratio saturates. libm returns pi/2 directly for extreme ratios.
+        let high = |value: f64| ((value.to_bits() >> 32) as i32) & i32::MAX;
+        let scale = (high(y) - high(x)) >> 20;
+        if scale > 60 {
+            return FRAC_PI_2.next_up().copysign(y);
+        }
+        if scale < -60 {
+            return PI.copysign(y);
+        }
+    }
+    libm::atan2(y, x)
 }
 
 pub(crate) fn worker_has_verified_half_power() -> bool {

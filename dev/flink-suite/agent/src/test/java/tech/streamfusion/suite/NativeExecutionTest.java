@@ -19,9 +19,9 @@ class NativeExecutionTest {
   private static final String WINDOW =
       "org.apache.flink.table.planner.runtime.stream.sql.WindowDistinctAggregateITCase#testHopWindow";
   private static final String FALLBACK =
-      "org.apache.flink.table.planner.runtime.stream.sql.RankITCase#testTopNWithVariableTopSize";
+      "org.apache.flink.table.planner.runtime.stream.table.OverAggregateITCase#testRowTimeBoundedDistinctPartitionedRangeOver";
   private static final String FALLBACK_REASON =
-      "Top-N: nullable variable rank bounds require Flink's row-access semantics";
+      "OVER: expected COUNT(*) or one supported argument per aggregate; direct AVG requires DECIMAL";
 
   @TempDir Path reports;
 
@@ -151,10 +151,10 @@ class NativeExecutionTest {
     NativeExecution.finish(scope);
   }
 
-  @Test
-  void retractingRankRequiresWorkFromBothAggregateAndTopN() {
-    String test =
-        "org.apache.flink.table.planner.runtime.stream.sql.RankITCase#testTopNWithGroupByAndRetract";
+  @ParameterizedTest
+  @ValueSource(strings = {"testTopNWithGroupByAndRetract", "testTopNWithVariableTopSize"})
+  void groupedRankRequiresWorkFromBothAggregateAndTopN(String method) {
+    String test = "org.apache.flink.table.planner.runtime.stream.sql.RankITCase#" + method;
     NativeExecution.Scope scope = begin(test);
     Object aggregate = new NativeColumnarGroupAggregateOperator();
     Object rank = new NativeColumnarTopNOperator();

@@ -103,9 +103,7 @@ class FlinkIntegralTruncateSqlHarnessTest {
   void unverifiedProducersKeepTheGeneratedProgram() {
     for (String expression :
         List.of(
-            "TRUNCATE(v+MOD(v,2))",
-            "TRUNCATE(-v)",
-            "TRUNCATE(CAST(CAST(v AS SMALLINT) AS INT))",
+            "TRUNCATE(v+MOD(v,id-id))",
             "TRUNCATE(v, -39)",
             "TRUNCATE(v, id-1)",
             "TRUNCATE(1/(id-id))")) {

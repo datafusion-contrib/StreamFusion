@@ -117,6 +117,10 @@ The native serialization operator imports one Arrow batch and emits the final he
 and value records. Those pre-serialized records feed Flink's unmodified `KafkaSink` for every
 delivery guarantee: `none`, `at-least-once`, and `exactly-once`.
 
+Statement `OPTIONS` hints override the declared table options before native admission and
+runtime construction. Topic, producer/format settings and `sink.parallelism` therefore match
+the stock factory on both Flink lines, including Flink 1.18's original catalog-table shape.
+
 The operator creates one native encoder plan at `open`: format options, logical types, field names,
 and key/value projections cross JNI and are parsed once rather than once per Arrow batch.
 

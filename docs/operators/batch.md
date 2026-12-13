@@ -38,6 +38,8 @@ global reductions and sorted limits. There is no performance whitelist based on
 operator names, expression names, source representation or work above/below an
 aggregate. Each UNION ALL branch must meet the same compatibility checks.
 Optional connector substitution remains independent when computation retains stock Flink.
+Plans with dynamic partition pruning keep Flink's compute and connector graph together so
+its multiple-input operator schedules fact scans after the filter is ready.
 An independent Arrow reader can supply its own Flink source transformation. The planner
 translates the host scan into a source transformation only when the reader needs it
 or declines translation. The row-to-Arrow schema is materialized only when a

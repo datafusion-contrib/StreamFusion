@@ -28,13 +28,14 @@ class FlinkIntegerTextDecimalSqlHarnessTest {
 
   @ParameterizedTest
   @CsvSource({"INT,9", "BIGINT,18"})
-  void insufficientCapacityBoundedTextAndFallibleProducersKeepTheirRoutes(
+  void narrowAndBoundedIntegerTextUseNativeParsingAndFallibleProducersStayGenerated(
       String type, int precision) throws Exception {
     for (String sql : List.of(
         "SELECT id,TRY_CAST(CAST(n AS STRING) AS DECIMAL(" + precision + ",0)) FROM src",
-        "SELECT id,TRY_CAST(CAST(n AS VARCHAR(3)) AS DECIMAL(38,0)) FROM src",
-        "SELECT id,TRY_CAST(CAST(n/(id-id) AS STRING) AS DECIMAL(38,0)) FROM src WHERE id<0")) {
-      FlinkIntegralEpochSqlHarnessTest.verify(type, true, "UTC", sql, false);
+        "SELECT id,TRY_CAST(CAST(n AS VARCHAR(3)) AS DECIMAL(38,0)) FROM src")) {
+      FlinkIntegralEpochSqlHarnessTest.verify(type, true, "UTC", sql, true);
     }
+    FlinkIntegralEpochSqlHarnessTest.verify(type, true, "UTC",
+        "SELECT id,TRY_CAST(CAST(n/(id-id) AS STRING) AS DECIMAL(38,0)) FROM src WHERE id<0", false);
   }
 }

@@ -95,6 +95,10 @@ final class PlanContext implements tech.streamfusion.planner.common.StreamPlanni
     return scan.usesExactlyOnceCheckpoints();
   }
 
+  boolean usesVerifiedRankMapState(RelNode rank) {
+    return scan.usesVerifiedRankMapState(rank);
+  }
+
   /** Counts one host node replaced by a native one. */
   void substituted() {
     scan.countSubstitution();

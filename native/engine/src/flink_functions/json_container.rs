@@ -45,17 +45,21 @@ enum Values<'a> {
 }
 
 impl<'a> JsonContainer<'a> {
-    pub(super) fn new(input: &'a ArrayRef) -> Result<Self> {
+    pub(super) fn new(input: &'a ArrayRef, legacy_decimal: bool) -> Result<Self> {
         let values = if crate::flink_key::represented_string(input.data_type()) {
             let strings = as_struct_array(input)?;
-            Values::Scalar(JsonColumn::new(strings.column(0))?)
+            Values::Scalar(JsonColumn::with_format(
+                strings.column(0),
+                legacy_decimal,
+                false,
+            )?)
         } else if super::json_serialize::supported(input.data_type()) {
-            Values::Scalar(JsonColumn::new(input)?)
+            Values::Scalar(JsonColumn::with_format(input, legacy_decimal, false)?)
         } else {
             match input.data_type() {
                 DataType::List(_) => {
                     let lists = as_list_array(input)?;
-                    Values::List(lists, Box::new(Self::new(lists.values())?))
+                    Values::List(lists, Box::new(Self::new(lists.values(), legacy_decimal)?))
                 }
                 DataType::Struct(fields) => {
                     let rows: &StructArray = as_struct_array(input)?;
@@ -76,7 +80,7 @@ impl<'a> JsonContainer<'a> {
                             crate::json_string::write_json_string(&mut key, fields[index].name())
                                 .map_err(super::json_serialize::write_error)?;
                             key.push(':');
-                            Ok((key, Self::new(rows.column(index))?))
+                            Ok((key, Self::new(rows.column(index), legacy_decimal)?))
                         })
                         .collect::<Result<_>>()?;
                     Values::Row(fields)
@@ -131,7 +135,7 @@ mod tests {
     use std::sync::Arc;
 
     fn render(input: &ArrayRef) -> Vec<String> {
-        let values = JsonContainer::new(input).unwrap();
+        let values = JsonContainer::new(input, false).unwrap();
         (0..input.len())
             .map(|row| {
                 let mut out = String::new();

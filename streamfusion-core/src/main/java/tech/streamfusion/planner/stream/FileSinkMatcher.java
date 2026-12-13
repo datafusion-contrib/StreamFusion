@@ -3,9 +3,7 @@ package tech.streamfusion.planner.stream;
 import java.util.List;
 import java.util.Map;
 import org.apache.calcite.rel.RelNode;
-import org.apache.flink.table.catalog.ContextResolvedTable;
 import org.apache.flink.table.catalog.ObjectIdentifier;
-import org.apache.flink.table.catalog.ResolvedCatalogBaseTable;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.planner.plan.abilities.sink.OverwriteSpec;
 import org.apache.flink.table.planner.plan.abilities.sink.PartitioningSpec;
@@ -16,6 +14,7 @@ import org.apache.flink.table.planner.plan.utils.ChangelogPlanUtils;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.planner.common.NativePlanDetails;
+import tech.streamfusion.planner.common.SinkTableOptions;
 import tech.streamfusion.planner.common.StreamPlanningContext;
 
 /**
@@ -161,7 +160,7 @@ final class FileSinkMatcher {
   /** Plans the native sink, or names the option/type/spec the native path cannot honor. */
   static Planned plan(StreamPhysicalSink sink, Format format) {
     ResolvedCatalogTable table = table(sink);
-    Map<String, String> catalogOptions = table.getOptions();
+    Map<String, String> catalogOptions = options(sink);
     boolean changelog = format.changelog(catalogOptions);
     Map<String, String> options = format.writerOptions(catalogOptions);
     for (SinkAbilitySpec spec : tech.streamfusion.compat.FlinkCompat.sinkAbilities(sink)) {
@@ -211,15 +210,7 @@ final class FileSinkMatcher {
     // Not every sink is a catalog table — `collect()`, `print`, and anonymous sinks reach here too,
     // so resolve options defensively and treat anything unexpected as "not ours" (fall back).
     try {
-      ContextResolvedTable context = sink.contextResolvedTable();
-      if (context == null) {
-        return null;
-      }
-      ResolvedCatalogBaseTable<?> resolved = context.getResolvedTable();
-      if (!(resolved instanceof ResolvedCatalogTable)) {
-        return null;
-      }
-      return ((ResolvedCatalogTable) resolved).getOptions();
+      return SinkTableOptions.of(sink);
     } catch (RuntimeException e) {
       return null;
     }

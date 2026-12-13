@@ -96,6 +96,115 @@ fn represented_partition_rows_keep_rank_payloads_identical_through_native_recove
     }
 }
 
+#[test]
+fn async_rank_partitions_preserve_two_barriers_after_live_mutation_and_close() {
+    for algorithm in 0..3 {
+        let mut rank = represented_ranker(algorithm, &[]);
+        rank.push(
+            &crate::flink_key::represented_row_key_fixture(12, false, 30),
+            100,
+        )
+        .unwrap();
+        let earlier = rank.capture_snapshot(128).unwrap();
+        let earlier_sync = rank.snapshot_partitions(128);
+        rank.push(
+            &crate::flink_key::represented_row_key_fixture(21, true, 20),
+            200,
+        )
+        .unwrap();
+        let later = rank.capture_snapshot(128).unwrap();
+        let later_sync = rank.snapshot_partitions(128);
+        rank.push(
+            &crate::flink_key::represented_row_key_fixture(6, false, 10),
+            300,
+        )
+        .unwrap();
+        drop(rank);
+        for (capture, expected) in [(later, later_sync), (earlier, earlier_sync)] {
+            let encoded = capture
+                .key_groups()
+                .into_iter()
+                .map(|group| (group, capture.encode(group).unwrap()))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(encoded, expected, "rank algorithm: {algorithm}");
+            let mut restored =
+                represented_ranker(algorithm, &encoded.into_values().collect::<Vec<_>>());
+            let mut synchronous =
+                represented_ranker(algorithm, &expected.into_values().collect::<Vec<_>>());
+            let next = crate::flink_key::represented_row_key_fixture(18, true, 5);
+            assert_eq!(
+                restored.push(&next, 400).unwrap(),
+                synchronous.push(&next, 400).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn async_retracting_rank_preserves_nanosecond_payloads_at_the_barrier() {
+    use streamfusion_bridge::timestamp::{timestamp_array, TimestampColumn, TimestampValue};
+
+    let batch = |fraction, kind| {
+        RecordBatch::try_from_iter(vec![
+            (
+                "key",
+                Arc::new(timestamp_array([Some(
+                    TimestampValue::new(-62_135_596_800_000, 123456).unwrap(),
+                )])) as ArrayRef,
+            ),
+            (
+                "sort",
+                Arc::new(timestamp_array([Some(
+                    TimestampValue::new(253_402_300_799_999, fraction).unwrap(),
+                )])) as ArrayRef,
+            ),
+            (
+                ROW_KIND_COLUMN,
+                Arc::new(Int8Array::from(vec![kind])) as ArrayRef,
+            ),
+        ])
+        .unwrap()
+    };
+    let restore = |snapshots: &[Vec<u8>]| {
+        TopNHandle::restore_partitions(
+            vec![0],
+            vec![9],
+            vec![SortColumn {
+                index: 1,
+                ascending: true,
+                nulls_first: true,
+            }],
+            0,
+            1,
+            false,
+            true,
+            false,
+            0,
+            snapshots,
+            0,
+        )
+    };
+    let mut live = restore(&[]);
+    live.push(&batch(999999, 0), 100).unwrap();
+    let capture = live.capture_snapshot(128).unwrap();
+    let old_bytes = live.snapshot_partitions(128);
+    live.push(&batch(999999, 3), 200).unwrap();
+    live.push(&batch(5, 0), 300).unwrap();
+    drop(live);
+
+    let encoded: BTreeMap<_, _> = capture
+        .key_groups()
+        .into_iter()
+        .map(|group| (group, capture.encode(group).unwrap()))
+        .collect();
+    assert_eq!(encoded, old_bytes);
+    let mut recovered = restore(&encoded.into_values().collect::<Vec<_>>());
+    let actual = recovered.push(&batch(1, 0), 400).unwrap();
+    let sort = TimestampColumn::try_new(actual.column(1).as_ref()).unwrap();
+    assert_eq!(sort.value(0).unwrap().nano_of_milli(), 999999);
+    assert_eq!(sort.value(1).unwrap().nano_of_milli(), 1);
+}
+
 fn ranker(limit: i64) -> TopNRanker {
     TopNRanker::new(
         vec![0],

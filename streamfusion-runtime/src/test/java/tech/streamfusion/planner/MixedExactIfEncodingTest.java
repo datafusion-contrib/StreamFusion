@@ -41,6 +41,19 @@ class MixedExactIfEncodingTest {
   }
 
   @Test
+  void compactDirectBranchesUseTheLosslessSelector() {
+    for (String decimal : List.of("DECIMAL(4,2)", "DECIMAL(18,2)")) {
+      for (String integer : List.of("TINYINT", "SMALLINT", "INT")) {
+        for (String expression : List.of("IF(n>=0,d,n)", "IF(n>=0,n,d)")) {
+          var encoded = encode(project("d " + decimal + ", n " + integer, expression));
+          assertEquals(47, encoded.kinds()[0], decimal + " and " + integer + " for " + expression);
+          assertEquals(List.of(), encoded.jvmFunctionCalls());
+        }
+      }
+    }
+  }
+
+  @Test
   void matchingBranchTypesKeepTheExistingCaseEncoding() {
     for (String type : List.of("DECIMAL(18,2)", "DECIMAL(38,18)")) {
       var encoded = encode(project("d " + type + ", n " + type, "IF(n>=0,d,n)"));
@@ -50,17 +63,24 @@ class MixedExactIfEncodingTest {
   }
 
   @Test
-  void scaleReductionAndUnverifiedProducersStayGenerated() {
+  void unverifiedCompactAndFallibleBranchesStayGenerated() {
     for (String[] pair : new String[][] {
-        {"d DECIMAL(4,2), n INT", "IF(n>=0,d,n)"},
-        {"d DECIMAL(18,2), n INT", "IF(n>=0,d,n)"},
         {"d DECIMAL(18,2), n BIGINT", "IF(n>=0,d,CAST(NULL AS INT))"},
-        {"d DECIMAL(38,38) NOT NULL, n INT", "IF(n>=0,d,n)"},
         {"d DECIMAL(18,2) NOT NULL, n INT", "IF(n>=0,ABS(d),n)"},
-        {"d DECIMAL(18,2) NOT NULL, n INT", "IF(n>=0,d+d,n)"}}) {
+        {"d DECIMAL(32,2) NOT NULL, n INT", "IF(n>=0,d/(n-n),n)"}}) {
       var encoded = encode(project(pair[0], pair[1]));
       assertEquals(17, encoded.kinds()[0], Arrays.toString(pair));
       assertFalse(encoded.jvmFunctionCalls().isEmpty());
+    }
+  }
+
+  @Test
+  void noncompactSelectionAdmitsTotalComputedBranchesAndScaleReduction() {
+    for (String expression : List.of("IF(n>=0,d,n)", "IF(n>=0,n+1,ABS(d))",
+        "IF(n>=0,d+d,n)")) {
+      var encoded = encode(project("d DECIMAL(38,38), n INT", expression));
+      assertEquals(47, encoded.kinds()[0], expression);
+      assertEquals(List.of(), encoded.jvmFunctionCalls(), expression);
     }
   }
 

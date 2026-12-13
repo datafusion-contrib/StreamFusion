@@ -59,6 +59,12 @@ pub(crate) enum ExpressionKind {
     StringTrim = 55,
     ZonedRound = 56,
     RepresentedStringCaseSelect = 57,
+    SerializedStringEdit = 58,
+    DecimalRuntimeRoundCast = 59,
+    ParsedDecimal = 60,
+    TextFloat = 61,
+    FloatToString = 62,
+    FloatingRound = 63,
 }
 
 impl ExpressionKind {
@@ -120,6 +126,12 @@ impl ExpressionKind {
             55 => Self::StringTrim,
             56 => Self::ZonedRound,
             57 => Self::RepresentedStringCaseSelect,
+            58 => Self::SerializedStringEdit,
+            59 => Self::DecimalRuntimeRoundCast,
+            60 => Self::ParsedDecimal,
+            61 => Self::TextFloat,
+            62 => Self::FloatToString,
+            63 => Self::FloatingRound,
             _ => return None,
         })
     }
@@ -185,6 +197,30 @@ pub(crate) mod certified_op {
     pub(crate) const ROUND_INTEGER: i64 = 29;
     pub(crate) const TRUNCATE_INTEGER: i64 = 30;
     pub(crate) const HALF_POWER: i64 = 31;
+    pub(crate) const ARM_EXP: i64 = 32;
+    pub(crate) const ARM_TAN: i64 = 33;
+    pub(crate) const ARM_POWER: i64 = 34;
+    pub(crate) const ARM_LN: i64 = 35;
+    pub(crate) const ARM_LOG10: i64 = 36;
+    pub(crate) const ARM_LOG2: i64 = 37;
+    pub(crate) const ARM_LOG: i64 = 38;
+    pub(crate) const ARM_COT: i64 = 39;
+    pub(crate) const JSON_RAW_ARRAY_ABSENT: i64 = 40;
+    pub(crate) const JSON_RAW_ARRAY_NULL: i64 = 41;
+    pub(crate) const JSON_VALUE_RUNTIME_PATH: i64 = 42;
+    pub(crate) const JSON_VALUE_RUNTIME_PATH_LEGACY: i64 = 43;
+    pub(crate) const HALF_POWER_INTEGER: i64 = 44;
+    pub(crate) const HALF_POWER_DECIMAL: i64 = 45;
+    pub(crate) const JSON_QUERY_RUNTIME_PATH: i64 = 46;
+    pub(crate) const ROUND_FLOATING: i64 = 47;
+    pub(crate) const TRUNCATE_FLOATING_JDK11: i64 = 48;
+    pub(crate) const TRUNCATE_FLOATING_JDK17: i64 = 49;
+    pub(crate) const JSON_RAW_OBJECT_ABSENT: i64 = 50;
+    pub(crate) const JSON_RAW_OBJECT_NULL: i64 = 51;
+    pub(crate) const ARM_SIN: i64 = 52;
+    pub(crate) const ARM_COS: i64 = 53;
+    pub(crate) const ARM_SIN_FUSED: i64 = 54;
+    pub(crate) const ARM_COS_FUSED: i64 = 55;
 }
 
 #[allow(dead_code)]
@@ -403,6 +439,24 @@ pub(crate) mod scalar_op {
     pub(crate) const BINARY_CHARACTER_EQUALITY: i64 = 255;
     pub(crate) const HALF_POWER: i64 = 256;
     pub(crate) const JSON_ARRAY_OBJECT: i64 = 257;
+    pub(crate) const PARSE_JSON: i64 = 258;
+    pub(crate) const TRY_PARSE_JSON: i64 = 259;
+    pub(crate) const BYTE_STRING_CASE: i64 = 260;
+    pub(crate) const DECIMAL_FLOOR_TEXT: i64 = 261;
+    pub(crate) const DECIMAL_CEIL_TEXT: i64 = 262;
+    pub(crate) const PRINTF_TEXT_PREFIX: i64 = 263;
+    pub(crate) const PRINTF_CHARACTER: i64 = 264;
+    pub(crate) const DECIMAL_FLOOR_INTEGER: i64 = 265;
+    pub(crate) const DECIMAL_CEIL_INTEGER: i64 = 266;
+    pub(crate) const EXACT_ASIN: i64 = 267;
+    pub(crate) const EXACT_ACOS: i64 = 268;
+    pub(crate) const EXACT_ATAN: i64 = 269;
+    pub(crate) const EXACT_ATAN2: i64 = 270;
+    pub(crate) const JSON_SERIALIZE_LEGACY: i64 = 271;
+    pub(crate) const CHARACTER_CAST_WIDTH: i64 = 272;
+    pub(crate) const EXACT_SINH: i64 = 273;
+    pub(crate) const EXACT_COSH: i64 = 274;
+    pub(crate) const EXACT_TANH: i64 = 275;
 }
 
 #[allow(dead_code)]
@@ -458,6 +512,8 @@ pub(crate) mod group_aggregate_kind {
     pub(crate) const ARRAY_AGG_DISTINCT: i64 = 51;
     pub(crate) const ARRAY_AGG_IGNORE_NULLS: i64 = 52;
     pub(crate) const ARRAY_AGG_DISTINCT_IGNORE_NULLS: i64 = 53;
+    pub(crate) const PERCENTILE: i64 = 54;
+    pub(crate) const PERCENTILE_ARRAY: i64 = 55;
 }
 
 #[allow(dead_code)]

@@ -1,7 +1,10 @@
 //! Exact decimal expressions use Flink's resolved result type, including overflow-to-NULL.
 
-use arrow::array::{Array, Decimal128Array, Int16Array, Int32Array, Int64Array, Int8Array};
-use arrow::datatypes::{i256, DataType};
+use arrow::array::{
+    Array, BooleanArray, Decimal128Array, Int16Array, Int32Array, Int64Array, Int8Array,
+};
+use arrow::buffer::NullBuffer;
+use arrow::datatypes::{i256, ArrowPrimitiveType, DataType};
 use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -117,6 +120,55 @@ impl ScalarUDFImpl for DecimalIf {
         check_lengths(&args.args, rows)?;
         let mask = condition.to_array(rows)?;
         let mask = datafusion::common::cast::as_boolean_array(&mask)?;
+        if self.precision <= 18 {
+            if let [ColumnarValue::Array(left), ColumnarValue::Array(right)] = [left, right] {
+                let compact = left
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .map(|decimal| (decimal, right, true))
+                    .or_else(|| {
+                        right
+                            .as_any()
+                            .downcast_ref::<Decimal128Array>()
+                            .map(|decimal| (decimal, left, false))
+                    });
+                if let Some((decimal, integers, decimal_on_true)) = compact {
+                    let output = match integers.data_type() {
+                        DataType::Int8 => select_compact_decimal_and_int(
+                            mask,
+                            decimal,
+                            integers.as_any().downcast_ref::<Int8Array>().unwrap(),
+                            decimal_on_true,
+                            self.precision,
+                            self.scale,
+                            3,
+                        ),
+                        DataType::Int16 => select_compact_decimal_and_int(
+                            mask,
+                            decimal,
+                            integers.as_any().downcast_ref::<Int16Array>().unwrap(),
+                            decimal_on_true,
+                            self.precision,
+                            self.scale,
+                            5,
+                        ),
+                        DataType::Int32 => select_compact_decimal_and_int(
+                            mask,
+                            decimal,
+                            integers.as_any().downcast_ref::<Int32Array>().unwrap(),
+                            decimal_on_true,
+                            self.precision,
+                            self.scale,
+                            10,
+                        ),
+                        _ => Ok(None),
+                    }?;
+                    if let Some(output) = output {
+                        return Ok(ColumnarValue::Array(Arc::new(output)));
+                    }
+                }
+            }
+        }
         let left_rescale = DecimalRescale::new(
             source_scale(&left.data_type())? as i16,
             self.precision,
@@ -129,7 +181,7 @@ impl ScalarUDFImpl for DecimalIf {
         )?;
         let left = DecimalInput::new(left)?;
         let right = DecimalInput::new(right)?;
-        // Admission proves branch leaves and lossless casts; no filtered batches are needed.
+        // The encoder proves both input expressions total. Only the selected branch is coerced.
         let select = |row| {
             if mask.is_valid(row) && mask.value(row) {
                 left.value(row).and_then(|value| left_rescale.narrow(value))
@@ -152,6 +204,64 @@ impl ScalarUDFImpl for DecimalIf {
             .with_precision_and_scale(self.precision, self.scale)?;
         Ok(ColumnarValue::Array(Arc::new(output)))
     }
+}
+
+fn select_compact_decimal_and_int<T: ArrowPrimitiveType>(
+    mask: &BooleanArray,
+    decimals: &Decimal128Array,
+    integers: &arrow::array::PrimitiveArray<T>,
+    decimal_on_true: bool,
+    precision: u8,
+    scale: i8,
+    integer_digits: i8,
+) -> Result<Option<Decimal128Array>>
+where
+    i64: From<T::Native>,
+{
+    if scale < 0 || decimals.scale() < 0 || decimals.scale() > scale {
+        return Ok(None);
+    }
+    let extra_scale = scale - decimals.scale();
+    let digits = precision as i8 - scale;
+    if digits < integer_digits || digits < decimals.precision() as i8 - decimals.scale() {
+        return Ok(None);
+    }
+    let decimal_factor = 10_i64.pow(extra_scale as u32);
+    let integer_factor = 10_i64.pow(scale as u32);
+    let selected = mask.nulls().map_or_else(
+        || mask.values().clone(),
+        |valid| mask.values() & valid.inner(),
+    );
+    let take_decimal = if decimal_on_true {
+        selected
+    } else {
+        !&selected
+    };
+    let nulls = match (decimals.nulls(), integers.nulls()) {
+        (None, None) => None,
+        (Some(d), None) => Some(NullBuffer::new(&!&take_decimal | d.inner())),
+        (None, Some(i)) => Some(NullBuffer::new(&take_decimal | i.inner())),
+        (Some(d), Some(i)) => Some(NullBuffer::new(
+            &(&take_decimal & d.inner()) | &(&!&take_decimal & i.inner()),
+        )),
+    };
+    let values: Vec<i128> = decimals
+        .values()
+        .iter()
+        .zip(integers.values().iter())
+        .enumerate()
+        .map(|(row, (&decimal, &integer))| {
+            // Lossless valid inputs fit i64. Wrapping also tolerates arbitrary bits in null slots.
+            i128::from(if take_decimal.value(row) {
+                (decimal as i64).wrapping_mul(decimal_factor)
+            } else {
+                i64::from(integer).wrapping_mul(integer_factor)
+            })
+        })
+        .collect();
+    Ok(Some(
+        Decimal128Array::new(values.into(), nulls).with_precision_and_scale(precision, scale)?,
+    ))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

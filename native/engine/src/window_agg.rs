@@ -4,6 +4,7 @@ use arrow::array::UInt8Array;
 use streamfusion_bridge::timestamp::{timestamp_array, TimestampColumn, TimestampValue};
 
 mod canonical;
+mod count_panes;
 mod output;
 mod partial_buffer;
 mod partial_output;
@@ -341,6 +342,7 @@ pub(crate) struct TumblingAggregator {
     slice_timers: BTreeMap<i64, BTreeMap<OwnedRow, i32>>,
     aggregates: Vec<WindowAggregate>,
     exact_panes: bool,
+    count_panes: count_panes::CountPanes,
     live_count: Option<usize>,
     canonical_distinct: std::collections::BTreeSet<usize>,
     canonical_distinct_counts: HashMap<(i64, OwnedRow, usize), i64>,
@@ -416,6 +418,7 @@ impl TumblingAggregator {
             cumulative,
             aggregates,
             exact_panes,
+            count_panes: count_panes::CountPanes::default(),
             assignment_offset_millis: 0,
             window_offset_millis: 0,
             final_windows: false,
@@ -457,6 +460,10 @@ impl TumblingAggregator {
     pub(crate) fn set_calendar(&mut self, callback: jni::objects::GlobalRef) {
         self.require_flushed_partial_buffer()
             .expect("window calendar binding");
+        assert!(
+            self.count_panes.is_empty(),
+            "calendar binding requires empty COUNT panes"
+        );
         assert_eq!(
             self.assignment_offset_millis, 0,
             "regional window assignment is local"
@@ -480,6 +487,7 @@ impl TumblingAggregator {
         assert!(
             (self.windows.is_empty()
                 && self.slice_timers.is_empty()
+                && self.count_panes.is_empty()
                 && self.require_flushed_partial_buffer().is_ok())
                 || offset == self.assignment_offset_millis,
             "cannot change the assignment grid of retained window state"
@@ -498,6 +506,7 @@ impl TumblingAggregator {
         assert!(
             (self.windows.is_empty()
                 && self.slice_timers.is_empty()
+                && self.count_panes.is_empty()
                 && self.require_flushed_partial_buffer().is_ok())
                 || offset == self.window_offset_millis,
             "cannot change the SQL offset of retained window state"
@@ -510,6 +519,7 @@ impl TumblingAggregator {
         assert!(
             (self.windows.is_empty()
                 && self.slice_timers.is_empty()
+                && self.count_panes.is_empty()
                 && self.require_flushed_partial_buffer().is_ok())
                 || enabled == self.final_windows,
             "cannot change the meaning of retained window namespaces"
@@ -593,7 +603,8 @@ impl TumblingAggregator {
     ) -> Result<crate::state::RocksCheckpointManifest, DataFusionError> {
         self.require_complete_canonical_import()?;
         self.require_flushed_partial_buffer()?;
-        self.write_through_store()?;
+        self.materialize_count_panes()?;
+        self.write_through_store_with_timers(self.shared_slices)?;
         let watermark = self.current_watermark;
         self.store
             .as_mut()
@@ -641,6 +652,7 @@ impl TumblingAggregator {
             .stock_partial_buffer
             .as_ref()
             .map_or(0, |buffer| buffer.bytes)
+            + self.count_panes.bytes()
             + self
                 .windows
                 .values()
@@ -825,6 +837,12 @@ impl TumblingAggregator {
         let keys_encoded = encode_keys(&mut self.key_converter, &key_arrays, batch.num_rows());
 
         if self.exact_panes && discard_closed_windows {
+            if self.calendar.is_none()
+                && self.aggregates.len() == 1
+                && matches!(self.aggregates[0], WindowAggregate::Count)
+            {
+                return self.accumulate_count_panes(batch, &keys_encoded, values[0]);
+            }
             return self.update_exact_panes(batch, &keys_encoded, &values);
         }
 
@@ -1149,6 +1167,12 @@ impl TumblingAggregator {
         values: &[&ArrayRef],
         changes: Option<&ArrayRef>,
     ) -> Result<(), DataFusionError> {
+        if self.shared_slices
+            && self.aggregates.len() == 1
+            && matches!(self.aggregates[0], WindowAggregate::Count)
+        {
+            return self.accumulate_shared_count(grouped, values[0]);
+        }
         let track = self.tracks_window_state();
         let timestamps: Vec<_> = self
             .aggregates
@@ -1326,6 +1350,51 @@ impl TumblingAggregator {
         }
     }
 
+    fn accumulate_shared_count(
+        &mut self,
+        grouped: ahash::HashMap<(i64, i64, Row<'_>), Vec<u32>>,
+        values: &ArrayRef,
+    ) -> Result<(), DataFusionError> {
+        let track = self.tracks_window_state();
+        let nulls = values.logical_nulls();
+        for ((start, end, key), rows) in grouped {
+            let count = nulls.as_ref().map_or(rows.len(), |nulls| {
+                rows.iter()
+                    .filter(|&&row| nulls.is_valid(row as usize))
+                    .count()
+            }) as i64;
+            let key = key.owned();
+            let bytes = track.then(|| owned_row_bytes(&key));
+            let mut added = None;
+            let accumulator = self
+                .windows
+                .entry(end)
+                .or_insert_with(|| AlignedWindow {
+                    start,
+                    keys: HashMap::default(),
+                })
+                .keys
+                .entry(key)
+                .or_insert_with(|| {
+                    let accumulators = vec![self.aggregates[0].create_accumulator()];
+                    added = bytes.map(|bytes| bytes + accumulators_bytes(&accumulators));
+                    accumulators
+                });
+            (crate::aggregates::raw_accumulator(accumulator[0].as_mut())
+                .expect("captured accumulator") as &mut dyn std::any::Any)
+                .downcast_mut::<crate::aggregates::WindowCountAccumulator>()
+                .expect("window count factory")
+                .merge_count(count);
+            if let Some(added) = added {
+                self.memory.record(added as isize);
+            }
+        }
+        if !self.buffers_store_updates() {
+            self.memory.account()?;
+        }
+        Ok(())
+    }
+
     /// Compatibility helper for callers that require a single batch. Production emits bounded
     /// batches directly to the synchronous host receiver through `flush_to`.
     pub(crate) fn flush(&mut self, watermark: i64) -> Result<RecordBatch, DataFusionError> {
@@ -1358,6 +1427,7 @@ impl TumblingAggregator {
         consume: &mut dyn FnMut(RecordBatch) -> Result<(), DataFusionError>,
     ) -> Result<(), DataFusionError> {
         self.require_complete_canonical_import()?;
+        self.materialize_count_panes()?;
         self.snapshot_cache = None;
         self.current_watermark = self.current_watermark.max(watermark);
         self.timer_watermark_uninitialized = false;
@@ -1746,6 +1816,19 @@ impl TumblingAggregator {
         if probes.is_empty() {
             return Ok(());
         }
+        self.load_store_groups(probes, db_keys, track)
+    }
+
+    #[cfg(feature = "rocksdb-state")]
+    fn load_store_groups(
+        &mut self,
+        probes: Vec<(i64, OwnedRow)>,
+        db_keys: Vec<Vec<u8>>,
+        track: bool,
+    ) -> Result<(), DataFusionError> {
+        if probes.is_empty() {
+            return Ok(());
+        }
         let fetched = self
             .store
             .as_ref()
@@ -1779,7 +1862,7 @@ impl TumblingAggregator {
     fn buffers_store_updates(&self) -> bool {
         #[cfg(feature = "rocksdb-state")]
         return self.store.is_some()
-            && !self.shared_slices
+            && (!self.shared_slices || !self.cumulative)
             && self.calendar.is_none()
             && !self.aggregates.is_empty()
             && self
@@ -1806,6 +1889,11 @@ impl TumblingAggregator {
         self.write_through_store_with_timers(persist_timers)
     }
 
+    #[cfg(feature = "rocksdb-state")]
+    fn has_pending_store_groups(&self) -> bool {
+        self.buffers_store_updates() && !self.store_groups.is_empty()
+    }
+
     /// Writes and evicts all pending groups at a checkpoint or when the decoded buffer fills.
     #[cfg(feature = "rocksdb-state")]
     fn write_through_store(&mut self) -> Result<(), DataFusionError> {
@@ -1827,6 +1915,9 @@ impl TumblingAggregator {
         through_watermark: Option<i64>,
     ) -> Result<(), DataFusionError> {
         if self.store.is_none() {
+            return Ok(());
+        }
+        if self.store_groups.is_empty() && (!persist_timers || self.slice_timers.is_empty()) {
             return Ok(());
         }
         let track = self.tracks_window_state();
@@ -1935,10 +2026,11 @@ impl TumblingAggregator {
         max_parallelism: usize,
         timestamp_precisions: &[i32],
     ) -> Result<BTreeMap<i32, Vec<u8>>, DataFusionError> {
-        self.write_through_store()?;
         if self.shared_slices {
             return self.shared_canonical_partitions(max_parallelism, timestamp_precisions);
         }
+        self.materialize_count_panes()?;
+        self.write_through_store()?;
         let stored = self
             .store
             .as_ref()
@@ -2055,6 +2147,8 @@ impl TumblingAggregator {
     fn snapshot_batch(&mut self) -> RecordBatch {
         self.require_flushed_partial_buffer()
             .expect("window snapshot barrier");
+        self.materialize_count_panes()
+            .expect("window COUNT snapshot");
         let state_fields: Vec<Field> = self
             .aggregates
             .iter()

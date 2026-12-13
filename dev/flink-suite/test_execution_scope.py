@@ -153,6 +153,16 @@ class ExecutionScopeTest(unittest.TestCase):
         self.path.write_text(json.dumps(self.scope))
         return execution_scope.validate(self.audit, self.path, '2.2')
 
+    def test_shard_requires_only_its_assigned_classes(self):
+        self.scope['cases'].append(dict(test='Other#query', display_name='backend=heap',
+                                        count=1, route='mixed'))
+        self.path.write_text(json.dumps(self.scope))
+        self.assertEqual([], execution_scope.validate(self.audit, self.path, '2.2', {'Fixture'}))
+        selected = self.audit['scope']['runtime_route_scope']
+        self.assertEqual([self.requirement], selected['requirements'])
+        self.assertEqual(['exact-id'], [case['invocation_id'] for case in selected['selected_cases']])
+        self.assertTrue(execution_scope.validate(self.audit, self.path, '2.2', {'Other'}))
+
     def test_selects_exact_variant_and_retains_its_identity(self):
         self.audit['testcases'].append(dict(test='Fixture#query[rocks]', display_name='backend=rocks',
                                              runtime_route='unclassified'))

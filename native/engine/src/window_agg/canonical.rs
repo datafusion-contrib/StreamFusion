@@ -349,9 +349,10 @@ impl TumblingAggregator {
         self.require_complete_canonical_import()?;
         self.require_flushed_partial_buffer()?;
         self.validate_canonical_distinct_complete()?;
+        self.materialize_count_panes()?;
         #[cfg(feature = "rocksdb-state")]
         if self.store.is_some() {
-            self.write_through_store()?;
+            self.write_through_store_with_timers(self.shared_slices)?;
             let parser = self.key_converter.as_ref().map(RowConverter::parser);
             return self
                 .store
@@ -797,6 +798,7 @@ impl crate::state::canonical_memory::CanonicalMemoryState for TumblingAggregator
         }
         self.require_flushed_partial_buffer()?;
         self.require_complete_canonical_import()?;
+        self.materialize_count_panes()?;
         let growth = self
             .windows
             .values()

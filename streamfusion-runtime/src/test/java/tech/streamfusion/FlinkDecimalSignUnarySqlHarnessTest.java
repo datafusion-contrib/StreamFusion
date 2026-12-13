@@ -31,6 +31,16 @@ class FlinkDecimalSignUnarySqlHarnessTest {
   }
 
   @ParameterizedTest
+  @CsvSource({"1,1", "9,9", "18,18"})
+  void compactSignTextAndNullPredicatesRunNatively(int precision, int scale) throws Exception {
+    for (boolean legacy : new boolean[] {false, true}) {
+      FlinkDecimalBooleanTryCastSqlHarnessTest.verify(precision, scale, true, legacy,
+          "SELECT id,CAST(SIGN(d) AS STRING),CAST(SIGN(-ABS(d)) AS STRING),"
+              + "SIGN(ABS(d)) IS NULL,SIGN(-d) IS NOT NULL FROM src", true);
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({"1,1", "18,18"})
   void compactSignAndItsWidenedRepresentationKeepGeneratedEvaluation(int precision, int scale)
       throws Exception {

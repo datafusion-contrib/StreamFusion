@@ -204,6 +204,10 @@ public final class RecoveryExecutionMetrics implements AutoCloseable {
     return completed[0];
   }
 
+  public java.net.URI restAddress() throws Exception {
+    return cluster.getMiniCluster().getRestAddress().get();
+  }
+
   public List<Map<String, Object>> nativeOperators() {
     List<Map<String, Object>> observations = new ArrayList<>();
     reporter

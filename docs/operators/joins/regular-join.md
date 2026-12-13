@@ -5,6 +5,9 @@ join shapes that accepts a retracting/updating stream on *both* sides rather tha
 insert-only input (see the [insert-only guard](../index.md#global-switches)). Each side is held as
 keyed state so a later update or delete on either input can retract and re-emit downstream.
 
+Memory-backed updating joins share barrier-time buckets with the checkpoint and copy a bucket
+when a later input mutates it. Flink [encodes the captured partitions asynchronously](../../optimizations/async-topn-memory-checkpoints.md).
+
 ## Admission
 
 The native matcher requires:
@@ -27,6 +30,10 @@ than sidecar presence, to preserve every row on a non-unique input. This fixes c
 append-only joins such as Nexmark q23; repeated keys remain independent rows across
 bundle boundaries. Non-unique mini-batch inputs reject non-INSERT sidecars as a violated
 admission contract. Updating non-unique inputs continue to execute immediately.
+
+Projected LPAD, RPAD and OVERLAY results can feed a regular join across hash or singleton
+exchanges. The join uses the serialized string for equality and hashing, including Flink's
+replacement for isolated UTF-16 units.
 
 ## Retraction identity
 

@@ -13,6 +13,7 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.flink.table.api.TableConfig;
 import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.planner.common.ExpressionKind;
 
 class IntegerStringCastAdmissionTest {
   @Test
@@ -36,12 +37,12 @@ class IntegerStringCastAdmissionTest {
   }
 
   @Test
-  void unrelatedFloatStringPairStillUsesTheHostCast() throws Exception {
+  void modernCharacterToDoubleUsesTheNativeFloatingParser() throws Exception {
     var types = new JavaTypeFactoryImpl();
     var rex = new RexBuilder(types);
     var call = rex.makeCall(types.createSqlType(SqlTypeName.DOUBLE), FlinkSqlOperatorTable.CAST,
         List.of(rex.makeInputRef(types.createSqlType(SqlTypeName.VARCHAR, 32), 0)));
-    assertEquals(17, encode(call, false).kinds()[0]);
+    assertNative(call, false, ExpressionKind.TEXT_FLOAT.code());
   }
 
   private static void assertNative(RexNode call, boolean legacy, int kind) throws Exception {

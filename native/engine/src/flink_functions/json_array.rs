@@ -1,12 +1,12 @@
 use arrow::array::StringBuilder;
 use arrow::datatypes::DataType;
-use datafusion::common::{exec_err, Result, ScalarValue};
+use datafusion::common::{exec_err, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use std::fmt::Write;
 
-use super::json_serialize::{finish, supported, write_error, JsonColumn};
+use super::json_serialize::{finish, supported, write_error, ConstructorPolicy, JsonColumn};
 
 pub(super) fn function(raw_object: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(JsonArray {
@@ -54,11 +54,7 @@ impl ScalarUDFImpl for JsonArray {
         let Some((policy, fields)) = args.args.split_first() else {
             return exec_err!("JSON_ARRAY requires a NULL policy");
         };
-        let absent = match policy {
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(policy))) if policy == "ABSENT" => true,
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(policy))) if policy == "NULL" => false,
-            _ => return exec_err!("JSON_ARRAY requires a literal ABSENT or NULL policy"),
-        };
+        let policy = ConstructorPolicy::parse(policy, fields.len())?;
         let scalar = fields
             .iter()
             .all(|value| matches!(value, ColumnarValue::Scalar(_)));
@@ -72,14 +68,13 @@ impl ScalarUDFImpl for JsonArray {
             .collect::<Result<Vec<_>>>()?;
         let values = arrays
             .iter()
-            .map(|(_, array)| {
-                if self.raw_object {
-                    Ok(JsonColumn::RawObject(
-                        datafusion::common::cast::as_string_array(array)?,
-                    ))
-                } else {
-                    JsonColumn::new(array)
-                }
+            .enumerate()
+            .map(|(index, (_, array))| {
+                JsonColumn::with_format(
+                    array,
+                    policy.legacy_decimal,
+                    self.raw_object || policy.raw(index),
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let nulls: Vec<_> = arrays
@@ -95,7 +90,7 @@ impl ScalarUDFImpl for JsonArray {
                 let is_null = nulls[index]
                     .as_ref()
                     .is_some_and(|mask| mask.is_null(value_row));
-                if absent && is_null {
+                if policy.absent && is_null {
                     continue;
                 }
                 if !first {
@@ -123,6 +118,7 @@ mod tests {
     use super::*;
     use arrow::array::{Array, Int64Array, StringArray};
     use arrow::datatypes::Field;
+    use datafusion::common::ScalarValue;
     use std::sync::Arc;
 
     fn policy(value: &str) -> ColumnarValue {

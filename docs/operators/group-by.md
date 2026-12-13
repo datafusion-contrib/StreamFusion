@@ -28,6 +28,10 @@ The qualified arithmetic contract below can bind its original grouped state auto
 broader aggregate bindings remain open in
 [#569](https://github.com/datafusion-contrib/StreamFusion/issues/569).
 
+Heap GROUP BY captures key accumulators and DISTINCT membership at the barrier.
+Flink [encodes the immutable view asynchronously](../optimizations/async-topn-memory-checkpoints.md)
+when the checkpoint memory reservation fits.
+
 ## Shared planning declarations
 
 Ordinary SQL and stock compiled-plan GROUP BY share immutable call declarations for native kinds,
@@ -61,6 +65,41 @@ UIDs and maximum parallelism remain the responsibility of their existing route a
 call and layout derivation does not broaden the canonical whitelist or change persisted bytes.
 
 ## Single-phase
+
+Flink reduces `STDDEV`, `STDDEV_POP` and `STDDEV_SAMP` to aggregate accumulators
+and an outer Calc. With verified INT or DOUBLE inputs, the native aggregate
+produces those accumulators and the outer Calc can evaluate the released
+half-power expression in Rust on qualified Arm workers. Coverage includes
+empty inputs, NULL-only groups and singleton groups on both released Flink lines.
+[Worker and type requirements](calc-filter-numeric.md#power-and-sqrt).
+
+### PERCENTILE {#percentile}
+
+Flink 2.2's exact `PERCENTILE(value, percentage [, frequency])` runs in the immediate
+native group aggregate. Both scalar DOUBLE and ARRAY&lt;DOUBLE&gt; percentages are supported.
+The accumulator retains the first non-nullable percentage argument and a sorted map of
+observations with signed weights. It uses Flink's double conversion and interpolation
+order, including for DECIMAL inputs. NULL values and nonpositive or NULL frequencies
+contribute no observations.
+
+The native checkpoint codec carries the percentages and the signed weights for both
+memory and RocksDB. Mini-batch layouts and per-value TTL use Flink's grouped aggregation.
+The Flink 1.18 SQL catalog has no PERCENTILE aggregate.
+
+The release `GroupedValueBenchmark` ran `PERCENTILE(v, 0.5)` on 300,000
+nullable BIGINT inputs, 64 keys and a 2,048-value source domain in parallelism
+one. It timed submission, grouped state, both native transposes and blackhole
+completion on Flink 2.2.1, Temurin 17.0.17 and an Apple M4. After two warmups,
+three alternating trials measured 0.471 [0.461–0.484] seconds on stock Flink
+and 0.125 [0.125–0.127] seconds in the native group aggregate. The preceding
+implementation, which used Flink for the aggregate, took 0.484 [0.481–0.489]
+seconds alongside a 0.491 [0.485–0.501] second stock control.
+
+With `ARRAY[0.75, 0.25, 0.5]` and the same source settings, the native job took
+0.264 [0.262–0.266] seconds and the paired stock job took 0.455 [0.447–0.461].
+The preceding fallback took 0.554 [0.546–0.559] seconds alongside a 0.559
+[0.553–0.567] second stock control. Both native profiles verified that the
+group aggregate consumed input.
 
 Flink's internal `SUM0` admits nullable TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE and DECIMAL,
 including global aggregation and per-aggregate FILTER. This lets shared `COUNT(v)`,
@@ -2725,7 +2764,11 @@ and OVERLAY results at Flink's binary row key boundary. FROM_BASE64 keys retain
 their raw bytes. Padding and overlay keys use the bytes the stock key serializer
 emits, including its replacement for isolated surrogates. The same COUNT shape
 preserves the stored lengths of legacy BINARY casts and Flink 1.18 ENCODE.
-These results can exit to a row sink.
+These results can exit to a row sink. For padding and overlay keys, a hash or singleton
+exchange also supports ordinary non-distinct `COUNT(value)` and integral `SUM` or `SUM0` of
+other fields. Native grouping receives the same serialized bytes through verified
+`UNION ALL` inputs, and a following scalar can use the grouped string. Heap and RocksDB
+recovery exercises edited keys with inserts and retractions.
 
 Verified COLLECT and, on Flink 2.2, ARRAY_AGG admit STRING/VARCHAR and CHAR grouping keys.
 The character-field check applies to aggregate results rather than serialized grouping fields;

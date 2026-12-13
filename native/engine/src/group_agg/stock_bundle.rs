@@ -1,6 +1,42 @@
 use super::*;
 
 impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
+    fn configure_stock_bundle(
+        &mut self,
+        append_only: bool,
+        merge_partials: bool,
+    ) -> Result<(), DataFusionError> {
+        if !self.mini_batch
+            || self.staged_keys() != 0
+            || !self.deferred_batches.is_empty()
+            || self
+                .stock_append_only
+                .is_some_and(|mode| mode != append_only)
+        {
+            return Err(DataFusionError::Execution(
+                "stock mini-batch order requires a drained input with fixed liveness".into(),
+            ));
+        }
+        if merge_partials {
+            self.configure_stock_global_merge()?;
+            // Integral append SUM folds in the same width at both levels, so merging every
+            // partial directly preserves the bundle result without a second per-key accumulator.
+            if append_only
+                && self.kinds.iter().zip(&self.value_types).all(|(kind, ty)| {
+                    *kind == group_aggregate_kind::SUM
+                        && matches!(
+                            ty,
+                            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+                        )
+                })
+            {
+                self.stock_global_merge = false;
+            }
+        }
+        self.stock_append_only = Some(append_only);
+        Ok(())
+    }
+
     pub(super) fn stock_retracting_bundle(&self) -> bool {
         self.mini_batch && self.stock_append_only == Some(false) && !self.stock_global_merge
     }
@@ -84,6 +120,36 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
         }
         Ok(())
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_configureGroupMiniBatchOrder<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    persistent: jboolean,
+    append_only: jboolean,
+    merge_partials: jboolean,
+) {
+    crate::bridge::jni_guard(env, move |mut env| {
+        let result = if persistent == 0 {
+            unsafe { &mut *(handle as *mut GroupAggregator) }
+                .configure_stock_bundle(append_only != 0, merge_partials != 0)
+        } else {
+            #[cfg(feature = "rocksdb-state")]
+            {
+                unsafe { &mut *(handle as *mut GroupAggregator<RocksGroupStore>) }
+                    .configure_stock_bundle(append_only != 0, merge_partials != 0)
+            }
+            #[cfg(not(feature = "rocksdb-state"))]
+            Err(DataFusionError::Execution(
+                "native RocksDB is unavailable".into(),
+            ))
+        };
+        if let Err(error) = result {
+            canonical::throw_error(&mut env, error);
+        }
+    });
 }
 
 #[cfg(test)]

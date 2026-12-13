@@ -39,8 +39,8 @@ class FlinkMapJsonJvmSqlHarnessTest {
             + " '$')"
       })
   void mapsAndMultisetsUseTheGeneratedBatchBridge(String projection) throws Exception {
-    // The extra dynamic query keeps even a plain MAP result on the complete Calc bridge.
-    String sql = "SELECT id, " + projection + ", JSON_QUERY(s, '$.items[*]') FROM inputs";
+    // The scalar-item predicate keeps the collection-preserving generated bridge exercised.
+    String sql = "SELECT id, " + projection + ", JSON_QUERY(s, '$.items[?(@ > 0)]') FROM inputs";
     String plan = NativePlanner.explain(environment(false), sql);
     assertTrue(plan.contains("NativeCalc") && plan.contains("jsonEvaluation=[JVM]"), plan);
     NativeParity.assertParity(() -> environment(false), sql);

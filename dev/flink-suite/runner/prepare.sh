@@ -22,7 +22,8 @@ prepare_kafka_maven() {
   (
     cd "${wrapper_root}" &&
       MAVEN_USER_HOME="${SUITE_MAVEN_USER_HOME}" python3 "${REPO_ROOT}/bin/ci-maven-dependencies.py" \
-        --maven ./mvnw --graph --offline-first --repository "${SUITE_MAVEN_REPO}" \
+        --maven ./mvnw --graph --offline-first ${KAFKA_RELEASE_PROFILE:+--profile="${KAFKA_RELEASE_PROFILE}"} \
+        --repository "${SUITE_MAVEN_REPO}" \
         --pom "${KAFKA_CONNECTOR_ROOT}/flink-connector-kafka/pom.xml" --define "flink.version=${FLINK_VERSION}"
   )
 }
@@ -51,11 +52,13 @@ if [[ "${SUITE_MODE}" == "kafka" ||
     exit 2
   fi
   if [[ "${SUITE_MODE}" == "prepare" && -x "${KAFKA_CONNECTOR_ROOT}/mvnw" ]]; then
-    echo "Preparing the released Kafka Maven wrapper and connector model..."
+    echo "Preparing the released Kafka Maven wrapper and Surefire plugin..."
     (
       cd "${KAFKA_CONNECTOR_ROOT}" &&
         MAVEN_USER_HOME="${SUITE_MAVEN_USER_HOME}" python3 "${REPO_ROOT}/bin/ci-maven-dependencies.py" \
-          --maven ./mvnw --model-only --repository "${SUITE_MAVEN_REPO}" \
+          --maven ./mvnw --plugin-help org.apache.maven.plugins:maven-surefire-plugin --offline-first \
+          ${KAFKA_RELEASE_PROFILE:+--profile="${KAFKA_RELEASE_PROFILE}"} \
+          --repository "${SUITE_MAVEN_REPO}" \
           --pom "${KAFKA_CONNECTOR_ROOT}/flink-connector-kafka/pom.xml" --define "flink.version=${FLINK_VERSION}"
     ) || exit $?
   fi
@@ -235,7 +238,7 @@ if [[ "${FLINK_SUITE_REUSE_BUILD:-false}" != "true" ]]; then
     echo "Resolving the upstream Kafka connector dependency descriptors before compilation..."
     prepare_kafka_maven || exit $?
     echo "Compiling the untouched upstream Kafka connector SQL integration tests..."
-    kafka_mvn -B -ntp -s "${MAVEN_SETTINGS}" \
+    kafka_mvn -B -ntp -s "${MAVEN_SETTINGS}" ${KAFKA_RELEASE_PROFILE:+-P"${KAFKA_RELEASE_PROFILE}"} \
       -f "${KAFKA_CONNECTOR_ROOT}/flink-connector-kafka/pom.xml" -Dmaven.repo.local="${SUITE_MAVEN_REPO}" \
       -Dflink.version="${FLINK_VERSION}" \
       -DskipTests test-compile || exit $?

@@ -126,14 +126,16 @@ fn asynchronous_snapshot_freezes_bound_and_rows_together() {
     ranker
         .push(&batch(&[(1, 10.0, 0), (2, 10.0, 1)]), 5000)
         .unwrap();
-    let snapshot = AppendTopNSnapshot::capture(&ranker, 128).unwrap();
+    let snapshot = TopNCheckpoint::Ranked(
+        TopNSnapshot::capture(ranker.schema.as_ref(), &ranker.groups, true, 128).unwrap(),
+    );
     ranker
         .push(&batch(&[(1, 5.0, 3), (2, 5.0, 3)]), 6000)
         .unwrap();
     let blobs: Vec<_> = snapshot
-        .partitions
-        .keys()
-        .map(|&kg| snapshot.encode(kg).unwrap())
+        .key_groups()
+        .into_iter()
+        .map(|kg| snapshot.encode(kg).unwrap())
         .collect();
     let mut restored = TopNRanker::restore_partitions(
         vec![0],

@@ -107,6 +107,11 @@ final class GroupAggregateMatcher {
         }
       }
       int kind = aggregateKind(agg, call);
+      if (kind == GroupAggregateKind.PERCENTILE || kind == GroupAggregateKind.PERCENTILE_ARRAY) {
+        String percentile = percentileUnsupported(agg, call);
+        if (percentile != null) return percentile;
+        continue;
+      }
       if (kind < 0 && call.getAggregation().getKind() == org.apache.calcite.sql.SqlKind.SUM0) {
         return "GROUP BY: SUM0 requires one supported numeric value";
       }
@@ -217,6 +222,31 @@ final class GroupAggregateMatcher {
     return null;
   }
 
+  private static String percentileUnsupported(StreamPhysicalGroupAggregate agg, AggregateCall call) {
+    var arguments = call.getArgList();
+    if (call.isDistinct() || !call.getCollation().getFieldCollations().isEmpty()
+        || arguments.size() < 2 || arguments.size() > 3)
+      return "GROUP BY: PERCENTILE requires unordered non-DISTINCT arguments";
+    var fields = agg.getInput().getRowType().getFieldList();
+    var value = fields.get(arguments.get(0)).getType().getSqlTypeName();
+    var percentages = fields.get(arguments.get(1)).getType();
+    var percent = percentages.getSqlTypeName() == SqlTypeName.ARRAY
+        ? percentages.getComponentType() : percentages;
+    if ((!isRunningType(value) && value != SqlTypeName.DECIMAL)
+        || percent.getSqlTypeName() != SqlTypeName.DOUBLE || percentages.isNullable()
+        || percent.isNullable()
+        || arguments.size() == 3
+            && !isIntegerType(fields.get(arguments.get(2)).getType().getSqlTypeName()))
+      return "GROUP BY: unverified PERCENTILE argument types";
+    var ttl = tech.streamfusion.compat.FlinkCompat.singleStateTtl(agg);
+    var config = org.apache.flink.table.planner.utils.ShortcutUtils.unwrapTableConfig(agg);
+    if ((ttl == null ? config.getIdleStateRetention().toMillis() : ttl) > 0)
+      return "GROUP BY: native PERCENTILE does not carry per-value TTL";
+    if (config.get(org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ENABLED))
+      return "GROUP BY: native PERCENTILE requires immediate updates";
+    return null;
+  }
+
   private static boolean collectionArrayInput(RelDataType type) {
     if (type.getSqlTypeName() != SqlTypeName.ARRAY || !type.getComponentType().isNullable())
       return false;
@@ -259,6 +289,9 @@ final class GroupAggregateMatcher {
         return false;
     for (int i = 0; i < agg.aggCalls().size(); i++) {
       AggregateCall call = agg.aggCalls().apply(i);
+      if (tech.streamfusion.compat.FlinkCompat.isBuiltinPercentile(call.getAggregation())
+          && input.getFieldList().get(call.getArgList().get(1)).getType().getSqlTypeName()
+              == SqlTypeName.ARRAY) return true;
       if (call.isDistinct()
           && call.getAggregation().getKind() == org.apache.calcite.sql.SqlKind.COUNT
           && call.getArgList().size() == 1

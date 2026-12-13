@@ -55,4 +55,6 @@ public final class GroupAggregateKind {
   public static final int ARRAY_AGG_DISTINCT = 51;
   public static final int ARRAY_AGG_IGNORE_NULLS = 52;
   public static final int ARRAY_AGG_DISTINCT_IGNORE_NULLS = 53;
+  public static final int PERCENTILE = 54;
+  public static final int PERCENTILE_ARRAY = 55;
 }

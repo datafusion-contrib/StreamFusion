@@ -47,7 +47,7 @@ abstract class FlinkClampedIntegralRoundingSqlHarness {
   }
 
   @Test
-  void unboundedAndFailingPositionsRetainTheirRoutes() throws Exception {
+  void composedClampsAndFalliblePositionsUseVerifiedRoutes() throws Exception {
     verify("INT", true, "UTC",
         "SELECT id,$FN(n,GREATEST(-39,LEAST(id-2500,39))) FROM src", false);
     verify("INT", true, "UTC",
@@ -55,7 +55,7 @@ abstract class FlinkClampedIntegralRoundingSqlHarness {
         function().equals("TRUNCATE"));
     verify("INT", true, "UTC",
         "SELECT id,$FN(n,GREATEST(-38,LEAST(CASE WHEN id<2500 THEN -id ELSE id END,38))) "
-            + "FROM src", false);
+            + "FROM src", true);
     verify("INT", true, "UTC",
         "SELECT id,$FN(n,LEAST(38,GREATEST(-38,id/0))) FROM src WHERE id<0", false);
     verify("INT", true, "UTC",

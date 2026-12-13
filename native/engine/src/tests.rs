@@ -513,6 +513,7 @@ fn distinct_average_partials_widen_and_merge_membership_across_restore() {
 
 #[test]
 fn group_distinct_average_restores_sum_and_duplicate_retractions() {
+    use crate::state::heap_checkpoint::HeapCheckpointView;
     for (code, low, high, average) in [
         (
             5,
@@ -548,15 +549,15 @@ fn group_distinct_average_restores_sum_and_duplicate_retractions() {
             ScalarValue::try_from_array(result.column(1), result.num_rows() - 1).unwrap(),
             average
         );
-        let mut restored = GroupAggregator::restore(
-            vec![17],
-            vec![code],
-            vec![1],
-            vec![0],
-            true,
-            &agg.snapshot(),
-            0,
-        );
+        let capture = agg.capture_snapshot(1).unwrap();
+        let synchronous = agg.snapshot();
+        agg.update(&group_scalar_changelog(vec![high.clone()], vec![3]), 0)
+            .unwrap();
+        drop(agg);
+        let encoded = capture.encode(0).unwrap();
+        assert_eq!(encoded, synchronous);
+        let mut restored =
+            GroupAggregator::restore(vec![17], vec![code], vec![1], vec![0], true, &encoded, 0);
         let retract = group_scalar_changelog(vec![low], vec![3]);
         assert_eq!(restored.update(&retract, 0).unwrap().num_rows(), 0);
         let result = restored.update(&retract, 0).unwrap();
@@ -7737,6 +7738,7 @@ fn updating_join_applies_non_equi_predicate() {
 // the first match arrives post-restore.
 #[test]
 fn updating_join_outer_degree_survives_snapshot_restore() {
+    use crate::state::heap_checkpoint::HeapCheckpointView;
     let mut joiner = UpdatingJoiner::new(
         vec![0],
         vec![0],
@@ -7745,8 +7747,23 @@ fn updating_join_outer_degree_survives_snapshot_restore() {
         kv_schema(),
         None,
     );
-    joiner.push(&changelog_join_batch(vec![1], vec![10], vec![0]), true, 0); // +I[left+null], degree 0
-    let snapshot = joiner.snapshot();
+    joiner
+        .push(&changelog_join_batch(vec![1], vec![10], vec![0]), true, 0)
+        .unwrap();
+    let before = joiner.capture_snapshot(1);
+    let expected_before = joiner.snapshot();
+    joiner
+        .push(&changelog_join_batch(vec![1], vec![100], vec![0]), false, 1)
+        .unwrap();
+    let after = joiner.capture_snapshot(1);
+    let expected_after = joiner.snapshot();
+    joiner
+        .push(&changelog_join_batch(vec![1], vec![10], vec![3]), true, 2)
+        .unwrap();
+    drop(joiner);
+    assert_eq!(after.encode(0).unwrap(), expected_after);
+    let snapshot = before.encode(0).unwrap();
+    assert_eq!(snapshot, expected_before);
     let mut restored = UpdatingJoiner::restore(
         vec![0],
         vec![0],

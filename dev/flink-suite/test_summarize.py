@@ -14,8 +14,8 @@ import summarize
 class NativeExecutionSummaryTest(unittest.TestCase):
     CALC = "org.apache.flink.table.planner.runtime.stream.sql.CalcITCase#testLongProjectionList"
     WINDOW = "org.apache.flink.table.planner.runtime.stream.sql.WindowDistinctAggregateITCase#testHopWindow"
-    FALLBACK = "org.apache.flink.table.planner.runtime.stream.sql.RankITCase#testTopNWithVariableTopSize"
-    FALLBACK_REASON = "Top-N: nullable variable rank bounds require Flink's row-access semantics"
+    FALLBACK = "org.apache.flink.table.planner.runtime.stream.table.OverAggregateITCase#testRowTimeBoundedDistinctPartitionedRangeOver"
+    FALLBACK_REASON = "OVER: expected COUNT(*) or one supported argument per aggregate; direct AVG requires DECIMAL"
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

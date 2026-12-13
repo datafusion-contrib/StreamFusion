@@ -936,10 +936,11 @@
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[method:testStreamReadWithDeletes()]": {
-      "native_work": {},
+      "native_work": {
+        "NativeColumnarGroupAggregateOperator": 1
+      },
       "fallback_reasons": [
-        "Hudi source: Only Hudi Parquet snapshot Source V2 reads are admitted",
-        "row source STRING has no verified UTF-8 or byte representation"
+        "Hudi source: Only Hudi Parquet snapshot Source V2 reads are admitted"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[method:testStreamWriteAndReadWithUpgrade()]": {

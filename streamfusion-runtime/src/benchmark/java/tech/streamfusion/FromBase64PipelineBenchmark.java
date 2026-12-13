@@ -22,7 +22,8 @@ class FromBase64PipelineBenchmark {
     int runs = Integer.getInteger("from.base64.pipeline.runs", 5);
     String engine = System.getProperty("from.base64.pipeline.engine", "native");
     boolean nativeRun = !engine.equals("flink");
-    String function = "FROM_BASE64";
+    boolean reencode = Boolean.getBoolean("from.base64.pipeline.reencode");
+    String function = reencode ? "TO_BASE64(FROM_BASE64)" : "FROM_BASE64";
     String routeName = "FROM_BASE64";
     int width = Integer.getInteger("from.base64.pipeline.width", 16);
     String type = "STRING";
@@ -36,14 +37,22 @@ class FromBase64PipelineBenchmark {
                     i -> {
                       byte[] bytes = new byte[width];
                       for (int j = 0; j < width; j++) bytes[j] = (byte) (i * 131 + j * 127);
-                      return Row.of(
-                          i % 7 == 0 ? null : java.util.Base64.getEncoder().encodeToString(bytes));
+                      String encoded =
+                          i % 7 == 0 ? null : java.util.Base64.getEncoder().encodeToString(bytes);
+                      return reencode ? Row.of(encoded, i % 5 != 0) : Row.of(encoded);
                     })
-                .returns(Types.ROW_NAMED(new String[] {"v"}, Types.STRING));
-        table.createTemporaryView(
-            "inputs", source, Schema.newBuilder().column("v", DataTypes.STRING()).build());
+                .returns(
+                    reencode
+                        ? Types.ROW_NAMED(new String[] {"v", "chosen"}, Types.STRING, Types.BOOLEAN)
+                        : Types.ROW_NAMED(new String[] {"v"}, Types.STRING));
+        var schema = Schema.newBuilder().column("v", DataTypes.STRING());
+        if (reencode) schema.column("chosen", DataTypes.BOOLEAN());
+        table.createTemporaryView("inputs", source, schema.build());
         table.executeSql("CREATE TABLE output_rows(v STRING) WITH ('connector'='blackhole')");
-        String expression = "FROM_BASE64(v)";
+        String expression =
+            reencode
+                ? "TO_BASE64(CASE WHEN chosen THEN FROM_BASE64(v) ELSE '?' END)"
+                : "FROM_BASE64(v)";
         String sql = "INSERT INTO output_rows SELECT " + expression + " FROM inputs";
         if (nativeRun) {
           var scan = NativePlanner.install(table);
@@ -54,7 +63,7 @@ class FromBase64PipelineBenchmark {
                       route ->
                           route.contains(routeName)
                               && (engine.equals("previous")
-                                  ? route.contains("jvm=[" + routeName)
+                                  ? !route.contains("jvm=[]")
                                   : route.contains("jvm=[]"))),
               scan.functionExecutions().toString());
         }

@@ -7,6 +7,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.TimeZone;
 import java.util.TreeSet;
+import java.util.Locale;
 
 /** Compiles numeric patterns and the running JDK's finite TimeZone offset history. */
 final class NativeUnixTimeFormat {
@@ -21,6 +22,21 @@ final class NativeUnixTimeFormat {
   private static final long TAIL_START = Long.MAX_VALUE - 3 * 366 * DAY_MILLIS;
 
   private NativeUnixTimeFormat() {}
+
+  /** Formatter uses this worker's default legacy time zone. */
+  public static String printfTimeZoneId() {
+    var zone = TimeZone.getDefault();
+    return zone.equals(TimeZone.getTimeZone(zone.getID())) ? zone.getID() : null;
+  }
+
+  public static String printfTimeZoneHistory(String zoneId) {
+    var zone = TimeZone.getTimeZone(zoneId);
+    var id = zone.toZoneId();
+    String offsets = encodeCalendarOffsets(id.getId());
+    if (offsets == null) return null;
+    String name = id.getRules().isFixedOffset() ? zone.getDisplayName(false, TimeZone.SHORT, Locale.US) : "";
+    return name + "|" + offsets;
+  }
 
   static String encode(String pattern, String zoneId) {
     if (pattern == null || zoneId == null) {

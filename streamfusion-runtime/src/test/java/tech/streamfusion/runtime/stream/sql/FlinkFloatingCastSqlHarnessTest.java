@@ -7,11 +7,26 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.runtime.common.NativeParity;
 
 class FlinkFloatingCastSqlHarnessTest {
+  @Test
+  void approximateWidthAndTryCastPreserveJavaNarrowing() throws Exception {
+    String sql = "SELECT CAST(d AS FLOAT), TRY_CAST(d AS FLOAT), TRY_CAST(f AS DOUBLE), "
+        + "TRY_CAST(d AS BIGINT), TRY_CAST(f AS TINYINT), TRY_CAST(d AS INT) FROM n";
+    NativeParity.assertParity(FlinkFloatingCastSqlHarnessTest::input, sql);
+    var table = input();
+    var scan = tech.streamfusion.planner.NativePlanner.install(table);
+    org.junit.jupiter.api.Assertions.assertTrue(table.explainSql(sql).contains("NativeCalc"),
+        scan.explainSummary());
+    org.junit.jupiter.api.Assertions.assertTrue(
+        scan.functionExecutions().stream().allMatch(route -> route.contains("jvm=[]")),
+        scan.explainSummary());
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"TINYINT", "SMALLINT", "INT", "BIGINT"})
   void floatingNarrowingMatchesJava(String target) throws Exception {

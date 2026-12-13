@@ -57,6 +57,12 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
   }
 
   private boolean stockRetractingState;
+  private boolean tiedRowKeyOrder;
+
+  NativeColumnarTopNExecNode withTiedRowKeyOrder(boolean enabled) {
+    tiedRowKeyOrder = enabled;
+    return this;
+  }
 
   NativeColumnarTopNExecNode withStockRetractingState(boolean enabled) {
     stockRetractingState = enabled;
@@ -227,6 +233,8 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                 rankEndColumn,
                 firstBound,
                 nonTimeRowNumber);
+    operator.setRankCacheSize(config.get(ExecutionConfigOptions.TABLE_EXEC_RANK_TOPN_CACHE_SIZE));
+    operator.setTiedRowKeyOrder(tiedRowKeyOrder);
     OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,

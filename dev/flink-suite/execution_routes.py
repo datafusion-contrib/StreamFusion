@@ -77,6 +77,7 @@ OPERATOR_WORK_KINDS = {
 NATIVE_OPERATORS = {
     'tech.streamfusion.operator.' + name for name in (
         'NativeBatchSortOperator', 'NativeBatchAggregateOperator', 'NativeBatchJoinOperator',
+        'NativeBatchLimitOperator',
         'NativeCalcOperator', 'NativeLookupJoinOperator', 'NativeAsyncLookupJoinOperator',
         'NativeFilterOperator', 'NativeColumnarGroupAggregateOperator',
         'NativeColumnarLocalGroupAggregateOperator',
@@ -85,12 +86,16 @@ NATIVE_OPERATORS = {
         'NativeColumnarTableFunctionOperator', 'NativeColumnarBuiltinTableFunctionOperator',
         'NativeOverAggregateOperator', 'NativeColumnarUnnestOperator',
         'NativeColumnarUpdatingJoinOperator', 'NativeColumnarTopNOperator',
+        'NativeIntervalJoinOperator', 'NativeTemporalJoinOperator', 'NativeWindowJoinOperator',
+        'NativeColumnarWindowRankOperator', 'NativeColumnarTemporalSortOperator',
+        'NativeColumnarFirstNOperator', 'NativeColumnarChangelogNormalizeOperator',
+        'NativeColumnarDeduplicateOperator', 'NativeColumnarKeepLastDeduplicateOperator',
         'NativeColumnarGlobalWindowAggregateOperator')
 } | set(OPERATOR_WORK_KINDS)
 BATCH_NATIVE_OPERATORS = {
     'tech.streamfusion.operator.' + name for name in (
         'NativeCalcOperator', 'NativeFilterOperator', 'NativeBatchSortOperator',
-        'NativeBatchAggregateOperator', 'NativeBatchJoinOperator')
+        'NativeBatchAggregateOperator', 'NativeBatchJoinOperator', 'NativeBatchLimitOperator')
 } | {BOUNDED_PROJECTION_CALC}
 BOUNDARY_OPERATORS = SOURCE_OPERATORS | SINK_OPERATORS | {
     'tech.streamfusion.operator.RowDataToArrowOperator',
@@ -173,7 +178,7 @@ def linked_translations(row, result):
     return selected
 
 
-def linked_fallback_reasons(row, result):
+def linked_fallback_reasons(row, result, *, allow_native=False):
     plans = row.get('plans')
     if not isinstance(plans, list):
         return []
@@ -192,19 +197,26 @@ def linked_fallback_reasons(row, result):
             fallback = plan.get('fallback_reasons')
             if (not isinstance(roots, list) or not roots
                     or any(not isinstance(root, dict) or type(root.get('native_operators')) is not int
-                           or root['native_operators'] != 0 for root in roots)
-                    or not isinstance(fallback, list) or not fallback
+                           or root['native_operators'] < 0
+                           or not allow_native and root['native_operators'] != 0 for root in roots)
+                    or not isinstance(fallback, list)
                     or any(not isinstance(reason, str) or not reason.strip() for reason in fallback)):
+                return []
+            if not fallback and not allow_native:
                 return []
             reasons.extend(fallback)
     return list(dict.fromkeys(reasons))
 
 
 def job_route(result, row=None):
+    return observe_job_route(result, row)[0]
+
+
+def observe_job_route(result, row=None):
     graph = result.get('graph')
     applications = result.get('application_statuses', [])
     if len(applications) > 1:
-        return 'unclassified'
+        return 'unclassified', 'conflicting_application_statuses'
     failed_result = applications == ['FAILED']
     successful_result = applications == ['SUCCEEDED']
     result_status = result['status']
@@ -218,17 +230,17 @@ def job_route(result, row=None):
                          or (result_status == 'SUBMITTED' and successful_result))
     if not confirmed_failure and (not confirmed_success
                                  or job_status in ('FAILED', 'CANCELED', 'SUSPENDED')):
-        return 'unclassified'
+        return 'unclassified', 'terminal_job_outcome_missing'
     if not isinstance(graph, dict):
-        return 'unclassified'
+        return 'unclassified', 'submitted_graph_missing'
     nodes = graph.get('nodes')
     if graph.get('job_type') not in ('BATCH', 'STREAMING') or graph.get('observation_error') or not nodes:
-        return 'unclassified'
+        return 'unclassified', 'submitted_graph_incomplete'
     if not isinstance(nodes, list) or any(
             not isinstance(node, dict) or node.get('operator_class_error')
             or not isinstance(node.get('operator_class'), str) or not node['operator_class']
             for node in nodes):
-        return 'unclassified'
+        return 'unclassified', 'operator_class_missing'
     classes = {node['operator_class'] for node in nodes}
     host_classes = {node['operator_class'] for node in nodes
                     if node['operator_class'].startswith('org.apache.flink.')
@@ -239,61 +251,76 @@ def job_route(result, row=None):
             if node['operator_class'] not in BOUNDARY_OPERATORS | native
             and node.get('id') not in adapters}
     if not host <= host_classes:
-        return 'unclassified'
+        return 'unclassified', 'operator_class_unrecognized'
     work = result.get('native_work', {})
     expected = {OPERATOR_WORK_KINDS.get(name, name.rsplit('.', 1)[1]) for name in native}
     if confirmed_failure:
         if (not set(work) <= expected
                 or graph['job_type'] == 'BATCH' and not native <= BATCH_NATIVE_OPERATORS):
-            return 'unclassified'
-        return 'job_failure' if native else 'host_failure'
+            return 'unclassified', 'native_graph_work_disagreement'
+        return ('job_failure' if native else 'host_failure'), None
     if work:
         if (set(work) != expected
                 or graph['job_type'] == 'BATCH' and not native <= BATCH_NATIVE_OPERATORS):
-            return 'unclassified'
-        return 'mixed' if host else 'native'
-    if native or not classes <= host_classes:
-        return 'unclassified'
+            return 'unclassified', 'native_graph_work_disagreement'
+        return ('mixed' if host else 'native'), None
+    if native:
+        return 'unclassified', 'native_work_missing'
+    if not classes <= host_classes:
+        return 'unclassified', 'operator_class_unrecognized'
     if graph['job_type'] == 'BATCH':
-        return 'batch_host_only'
+        return 'batch_host_only', None
     translations = linked_translations(row, result) if row is not None else []
     if translations and all(isinstance(detail.get('planner_configuration'), dict)
                             and detail['planner_configuration'].get('unmodified') is True
                             for detail in translations):
-        return 'unmodified_plan'
+        return 'unmodified_plan', None
     if (all(node['operator_class'] in SOURCE_OPERATORS | SINK_OPERATORS
             or node.get('id') in adapters for node in nodes)
             and classes & SOURCE_OPERATORS and classes & SINK_OPERATORS):
-        return 'scan_only'
+        return 'scan_only', None
     if row is not None and linked_fallback_reasons(row, result):
-        return 'full_fallback'
-    return 'host_only'
+        return 'full_fallback', None
+    return 'host_only', 'streaming_plan_route_unverified'
 
 
 def classify(row, partition_valid):
+    jobs = row.get('jobs') or {}
+    job_routes = (
+        {job: job_route(result, row) for job, result in jobs.items()}
+        if partition_valid and row['outcome'] != 'skipped' else {}
+    )
+    return classify_invocation(row, partition_valid, job_routes)[0]
+
+
+def classify_invocation(row, partition_valid, job_routes):
     if row['outcome'] == 'skipped':
-        return 'skipped'
-    jobs = row.get('jobs')
-    if (not partition_valid or not jobs or row.get('unattributed_native_work')
-            or row.get('unmatched_native_jobs') or row.get('unmatched_job_results')):
-        return 'unclassified'
-    routes = {job_route(result, row) for result in jobs.values()}
+        return 'skipped', None
+    if not partition_valid:
+        return 'unclassified', 'native_work_partition_invalid'
+    if row.get('unattributed_native_work') or row.get('unmatched_native_jobs'):
+        return 'unclassified', 'native_work_unattributed'
+    if row.get('unmatched_job_results'):
+        return 'unclassified', 'job_result_unmatched'
+    if not job_routes:
+        return 'unclassified', 'submitted_job_missing'
+    routes = set(job_routes.values())
     if 'unclassified' in routes:
-        return 'unclassified'
+        return 'unclassified', 'job_route_unclassified'
     if 'job_failure' in routes:
-        return 'job_failure'
+        return 'job_failure', None
     if routes == {'host_only'}:
-        return 'unclassified'
+        return 'unclassified', 'streaming_plan_route_unverified'
     if len(routes) == 1:
-        return routes.pop()
+        return routes.pop(), None
     if routes <= {'full_fallback', 'scan_only'}:
-        return 'full_fallback'
+        return 'full_fallback', None
     if routes <= {'unmodified_plan', 'scan_only'}:
-        return 'unmodified_plan'
+        return 'unmodified_plan', None
     if routes <= {'native', 'mixed', 'scan_only', 'full_fallback'}:
-        return 'mixed'
+        return 'mixed', None
     if routes & {'native', 'mixed'} and routes <= {'native', 'mixed', 'scan_only', 'unmodified_plan', 'full_fallback'}:
-        return 'mixed'
+        return 'mixed', None
     if 'host_failure' in routes and routes <= {'host_failure', 'batch_host_only', 'scan_only', 'host_only', 'full_fallback', 'unmodified_plan'}:
-        return 'host_failure'
-    return 'unclassified'
+        return 'host_failure', None
+    return 'unclassified', 'job_routes_combination_unverified'

@@ -116,6 +116,31 @@ fn shared_firing_tracks_earlier_input_between_watermarks() {
 }
 
 #[test]
+fn pending_hop_counts_and_timers_transfer_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("persistent");
+    let mut reference = shared(None, false, false, true);
+    let mut persistent = shared(Some(&path), false, false, true);
+    let mut restored = shared(None, false, false, true);
+    for aggregator in [&mut reference, &mut persistent, &mut restored] {
+        aggregator.window_millis = 15_000;
+    }
+    for offset in [0, 45, 90] {
+        let batch = input(false, true, offset, 45);
+        reference.update(&batch).unwrap();
+        persistent.update(&batch).unwrap();
+    }
+    assert!(persistent.has_pending_store_groups());
+    assert!(!persistent.slice_timers.is_empty());
+    copy_shared(&mut persistent, &mut restored, false);
+    for watermark in [1000, 3000, 15000, 25000, i64::MAX] {
+        let expected = rows(&reference.flush(watermark).unwrap());
+        assert_eq!(rows(&persistent.flush(watermark).unwrap()), expected);
+        assert_eq!(rows(&restored.flush(watermark).unwrap()), expected);
+    }
+}
+
+#[test]
 fn timer_only_namespaces_survive_bounded_transfer_and_failed_receiver() {
     for rocks in [false, true] {
         let directory = tempfile::tempdir().unwrap();

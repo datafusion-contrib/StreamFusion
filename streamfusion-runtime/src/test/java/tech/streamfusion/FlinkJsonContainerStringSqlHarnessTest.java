@@ -21,7 +21,6 @@ import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import tech.streamfusion.compat.JsonRuntimeCompat;
 import tech.streamfusion.planner.NativePlanner;
 import tech.streamfusion.runtime.common.NativeParity;
 
@@ -43,8 +42,7 @@ class FlinkJsonContainerStringSqlHarnessTest {
 
   @Test
   void decimalArraysUseTheReleasedProvidersRendering() throws Exception {
-    verify(true, true, "SELECT id,JSON_STRING(d) FROM src",
-        JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE);
+    verify(true, true, "SELECT id,JSON_STRING(d) FROM src", true);
   }
 
   @ParameterizedTest

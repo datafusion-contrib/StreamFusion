@@ -79,13 +79,30 @@ class FlinkIntegralRoundSqlHarnessTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"TINYINT", "SMALLINT", "INT", "BIGINT"})
+  void totalIntegerTreesPreserveWidthExtremaAndNulls(String type) throws Exception {
+    String sql = "SELECT id, ROUND(CAST(CAST(v AS SMALLINT) AS INT), -1),"
+        + " TRUNCATE(-ABS(MOD(CAST(v AS BIGINT),CAST(-17 AS BIGINT))), -1),"
+        + " SIGN(ROUND(MOD(CAST(v AS BIGINT),CAST(-1 AS BIGINT)))),"
+        + " CEIL(-ABS(CAST(v AS SMALLINT))), FLOOR(MOD(CAST(v AS INT),2)),"
+        + " ABS(CAST(v AS BIGINT)/CAST(-1 AS BIGINT)) FROM src";
+    BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(
+        ROW(FIELD("id", INT()), FIELD("v", dataType(type))), rows(type, 5003)), sql);
+    var table = environment(type);
+    var scan = NativePlanner.install(table);
+    assertTrue(table.explainSql(sql).contains("NativeCalc"));
+    assertTrue(scan.fallbackReasons().isEmpty(), scan.explainSummary());
+    assertTrue(scan.functionExecutions().stream().anyMatch(route ->
+        route.contains("TRUNCATE") && route.contains("SIGN") && route.contains("jvm=[]")),
+        scan.functionExecutions().toString());
+  }
+
   @Test
   void unverifiedProducersKeepTheGeneratedProgram() {
     for (String expression :
         List.of(
-            "ROUND(v+MOD(v,2))",
-            "ROUND(-v)",
-            "ROUND(CAST(CAST(v AS SMALLINT) AS INT))",
+            "ROUND(v+MOD(v,id-id))",
             "ROUND(v, -39)",
             "ROUND(v, 39)",
             "ROUND(v, id-1)",

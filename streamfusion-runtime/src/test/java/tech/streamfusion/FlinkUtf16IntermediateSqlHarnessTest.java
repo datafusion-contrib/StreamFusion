@@ -104,12 +104,11 @@ class FlinkUtf16IntermediateSqlHarnessTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"LPAD(s, 1, 'x')", "RPAD(s, 1, 'x')", "OVERLAY(s PLACING 'X' FROM 1 FOR 1)"})
-  void unrepresentedIntermediatesFeedingNonCountAggregatesRetainExplicitFallback(String value)
-      throws Exception {
-    NativeParity.assertFallbackReasonContains(
-        () -> inputs(12),
-        "SELECT " + value + ", SUM(id) FROM inputs GROUP BY " + value,
-        "string identity requires a final projection");
+  void materializedStringIntermediatesFeedNativeSum(String value) throws Exception {
+    String sql = "SELECT " + value + ", SUM(id) FROM inputs GROUP BY " + value;
+    String plan = NativePlanner.explain(inputs(2051), sql);
+    assertTrue(plan.contains("NativeColumnarGroupAggregate"), plan);
+    NativeParity.assertChangelogParity(() -> inputs(2051), sql);
   }
 
   @ParameterizedTest

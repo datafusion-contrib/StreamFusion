@@ -93,6 +93,8 @@ pub(crate) trait JoinStateStore: KeyedStateStore<JoinBucket> {
     }
 }
 
+pub(crate) type MemoryJoinStore = crate::state::SharedMemoryStateStore<JoinBucket>;
+
 impl JoinStateStore for MemoryJoinStore {
     fn visit_canonical_rows(
         &mut self,

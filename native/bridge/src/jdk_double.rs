@@ -32,20 +32,48 @@ const SINGLE_EXP_BIAS: i32 = 127;
 // Shared by native text encoders and the JVM spelling probe.
 #[allow(dead_code)]
 pub fn jdk_double_to_string(value: f64, out: &mut Vec<u8>) {
+    if !value.is_finite() {
+        out.extend_from_slice(exceptional(value.is_infinite(), value.is_sign_negative()));
+    } else if value == 0.0 {
+        out.extend_from_slice(if value.is_sign_negative() {
+            b"-0.0"
+        } else {
+            b"0.0"
+        });
+    } else {
+        finite_nonzero_double_digits(value).get_chars(out);
+    }
+}
+
+/// The numeric value of `BigDecimal.valueOf(double)` on the legacy JDK format.
+/// The coefficient uses the significant digits and omits zero padding from the printed form.
+pub fn jdk_double_decimal_parts(value: f64) -> Option<(i128, i32)> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value == 0.0 {
+        return Some((0, 0));
+    }
+    let decimal = finite_nonzero_double_digits(value);
+    let start = decimal.first_digit_index;
+    let coefficient = decimal.digits[start..start + decimal.n_digits]
+        .iter()
+        .fold(0_i128, |value, digit| value * 10 + i128::from(digit - b'0'));
+    let signed = if decimal.is_negative {
+        -coefficient
+    } else {
+        coefficient
+    };
+    Some((signed, decimal.n_digits as i32 - decimal.dec_exponent))
+}
+
+fn finite_nonzero_double_digits(value: f64) -> BinaryToAsciiBuffer {
     let d_bits = value.to_bits();
     let is_negative = (d_bits & SIGN_BIT_MASK) != 0;
     let mut fract_bits = d_bits & SIGNIF_BIT_MASK;
     let mut bin_exp = ((d_bits & EXP_BIT_MASK) >> EXP_SHIFT) as i32;
-    if bin_exp == (EXP_BIT_MASK >> EXP_SHIFT) as i32 {
-        out.extend_from_slice(exceptional(fract_bits == 0, is_negative));
-        return;
-    }
     let n_significant_bits;
     if bin_exp == 0 {
-        if fract_bits == 0 {
-            out.extend_from_slice(if is_negative { b"-0.0" } else { b"0.0" });
-            return;
-        }
         let leading_zeros = fract_bits.leading_zeros() as i32;
         let shift = leading_zeros - (63 - EXP_SHIFT);
         fract_bits <<= shift;
@@ -58,7 +86,7 @@ pub fn jdk_double_to_string(value: f64, out: &mut Vec<u8>) {
     bin_exp -= EXP_BIAS;
     let mut buffer = BinaryToAsciiBuffer::new(is_negative);
     buffer.dtoa(bin_exp, fract_bits, n_significant_bits);
-    buffer.get_chars(out);
+    buffer
 }
 
 #[allow(dead_code)]

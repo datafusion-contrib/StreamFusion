@@ -101,6 +101,25 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
         == org.apache.flink.streaming.api.CheckpointingMode.EXACTLY_ONCE;
   }
 
+  boolean usesVerifiedRankMapState(RelNode rank) {
+    if (executionEnvironment == null) return false;
+    var explicit = tech.streamfusion.state.CanonicalStateBackend.unwrap(
+        tech.streamfusion.compat.FlinkStateBackendCompat.explicitStateBackend(executionEnvironment));
+    if (explicit != null) {
+      return explicit.getClass() == org.apache.flink.runtime.state.hashmap.HashMapStateBackend.class
+          || explicit instanceof tech.streamfusion.state.RocksDBNativeStateBackend
+              && ((tech.streamfusion.state.RocksDBNativeStateBackend) explicit).usesSerializedMapKeyOrder();
+    }
+    var option = org.apache.flink.configuration.StateBackendOptions.STATE_BACKEND;
+    String nativeFactory = tech.streamfusion.state.RocksDBNativeStateBackendFactory.class.getName();
+    var environment = executionEnvironment.getConfiguration().getOptional(option);
+    var table = ShortcutUtils.unwrapTableConfig(rank).getOptional(option);
+    String backend = table.orElseGet(() -> environment.orElse("hashmap"));
+    // The environment and table may both specify the backend. Require consensus when both do.
+    return environment.map(backend::equals).orElse(true)
+        && ("hashmap".equals(backend) || nativeFactory.equals(backend));
+  }
+
   private static final NativePlannerExtensions EXTENSIONS =
       NativePlannerExtensions.load(StreamPlanScan.class.getClassLoader());
   private static final List<Substitution<?>> REGISTRY = buildRegistry();
@@ -189,6 +208,10 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
   }
 
   private RelNode substitute(RelNode root, Set<String> repeatedSources, boolean finalOutput) {
+    if (variantCrossesBoundary(root, finalOutput)) {
+      recordIslandFallback(root, "VARIANT requires a final Calc and row output");
+      return root;
+    }
     if (CollectionValueIdentity.observesCollectionKeyOrder(root)) {
       recordIslandFallback(root,
           "COLLECT formatting over binary or nested elements requires Flink's JVM key order");
@@ -209,8 +232,8 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
           "legacy binary variable bytes require a final projection or fused scalar consumer");
       return root;
     }
-    Set<RelNode> javaJsonInputs = JsonStringIdentity.finalUnionJsonInputs(root, finalOutput);
-    if (javaJsonInputs == null) {
+    var stringBoundaries = JsonStringIdentity.boundaryProof(root, finalOutput);
+    if (stringBoundaries == null) {
       recordIslandFallback(
           root, "JSON string identity requires a final projection or a fused scalar consumer");
       return root;
@@ -219,8 +242,9 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
     int previousSubstitutions = substitutions;
     int previousFunctionExecutions = functionExecutions.size();
     int previousJvmFunctionOperators = jvmFunctionOperators;
-    RelNode substituted = rewrite(root, new PlanContext(this, repeatedSources, javaJsonInputs));
-    if (!javaJsonInputs.isEmpty() && substituted instanceof ColumnarInput) {
+    RelNode substituted =
+        rewrite(root, new PlanContext(this, repeatedSources, stringBoundaries.projections()));
+    if (stringBoundaries.rowSinkRequired() && substituted instanceof ColumnarInput) {
       substitutions = previousSubstitutions;
       rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
       recordIslandFallback(root, "JSON string identity across UNION requires a row sink");
@@ -231,15 +255,20 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
       var consumer = (ColumnarInput) substituted;
       boolean legacyBinary = !consumer.acceptsVariableWidthBinary()
           && LegacyBinaryResults.reachesSink(root);
-      boolean stringBytes = JsonStringIdentity.projectsBinaryString(root);
+      boolean verifiedByteSink = consumer instanceof tech.streamfusion.planner.ByteStringSink
+          && ((tech.streamfusion.planner.ByteStringSink) consumer).supportsByteStrings(false)
+          && JsonStringIdentity.hasOnlyDirectDecodedByteOutputs(root.getInput(0));
+      boolean stringBytes = !verifiedByteSink && JsonStringIdentity.projectsBinaryString(root);
       boolean collections = !consumer.acceptsCollectionRepresentation()
           && CollectionValueIdentity.requiresRowSink(substituted);
-      if (legacyBinary || stringBytes || collections) {
+      boolean variant = hasVariant(root.getInput(0).getRowType());
+      if (legacyBinary || stringBytes || collections || variant) {
         substitutions = previousSubstitutions;
         rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
         recordIslandFallback(root,
             legacyBinary ? "legacy binary variable bytes require a row sink"
                 : stringBytes ? "binary-backed STRING requires a row sink"
+                : variant ? "VARIANT requires a row sink"
                 : "collection value representation requires a row sink");
         return root;
       }
@@ -301,6 +330,21 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
       return root;
     }
     return transitioned;
+  }
+
+  private static boolean variantCrossesBoundary(RelNode node, boolean finalOutput) {
+    if (node instanceof org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink)
+      return variantCrossesBoundary(node.getInput(0), true);
+    return hasVariant(node.getRowType()) && !(finalOutput && node instanceof org.apache.calcite.rel.core.Calc)
+        || node.getInputs().stream().anyMatch(input -> variantCrossesBoundary(input, false));
+  }
+
+  private static boolean hasVariant(org.apache.calcite.rel.type.RelDataType type) {
+    return "VARIANT".equals(type.getSqlTypeName().name())
+        || type.isStruct() && type.getFieldList().stream().anyMatch(field -> hasVariant(field.getType()))
+        || type.getComponentType() != null && hasVariant(type.getComponentType())
+        || type.getKeyType() != null && hasVariant(type.getKeyType())
+        || type.getValueType() != null && hasVariant(type.getValueType());
   }
 
   private static boolean unconsumedColumnarOutput(RelNode node, boolean columnarConsumer) {
@@ -486,7 +530,7 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
     entries.add(
         Substitution.of(StreamPhysicalRank.class, "topN", TopNMatcher::substitute)
             .keyedState()
-            .matching(TopNMatcher::matches)
+            .matchingWithContext(TopNMatcher::matches)
             .reason(TopNMatcher::unsupportedReason)
             .changelogSafe());
 

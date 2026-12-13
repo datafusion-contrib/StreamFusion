@@ -465,8 +465,9 @@ async-state variant. Its unchanged CDC input includes a delete whose final windo
 insert; the upstream negative-count expectation remains intact.
 `RankITCase.testTopNWithGroupByAndRetract` requires nonempty native updates from both the
 grouped aggregate and Top-N. Its variable-size counterpart, `testTopNWithVariableTopSize`,
-requires the explicit nullable-bound fallback; its aggregated bound also lacks a partition-invariance proof. Top-N input is credited only
-after its native push returns, including when an input coalescer delays that call.
+requires work from both operators for its serialized nullable bound. Flink 1.18's changelog-state
+variant retains its explicit backend fallback. Top-N input is credited after its native push
+returns, including when an input coalescer delays that call.
 `LookupJoinITCase.testJoinTemporalTable` requires a completed native synchronous lookup batch.
 `AsyncLookupJoinITCase.testAsyncJoinTemporalTable` and `testAsyncJoinTemporalTableWithRetry`
 require completed native async lookup batches across every executed backend, object-reuse,
@@ -508,14 +509,10 @@ eight contracted executions and 24 unclassified executions, not 32 accelerated t
 
 The unchanged Table API UDF fixtures also have explicit contracts. Job-parameter lifecycle,
 multiple rich functions, and the code-generation split case require native Calc/filter work.
-Constructor-state, inline and non-static object projection fixtures currently require full host
-fallback with `Calc: unsupported function/operator: AS`, because their retained alias wrappers
-are not admitted. Both heap and RocksDB fixture variants are checked; passing host results are
-not reported as native execution. These contracts measure native operator work, not JNI-call
-frequency or throughput.
-The complete Table API Calc class passes 56 of 57 reported cases, with one upstream skip;
-12 executed cases have contracts (6 native, 6 explicit fallback), leaving 44 executed cases
-unclassified. This is the audit denominator, not an overall acceleration percentage.
+The current Flink 2.2 contracts also require native Calc work for inline and non-static object
+scalar functions. Both heap and RocksDB fixture variants are checked. These contracts measure
+native operator input rows. The earlier Table API Calc audit passed 56 of 57 reported cases,
+with one upstream skip and 12 contracts under the rules of that run.
 
 Validated evidence retains the fixture selector, per-operator native input counts, expected
 contract and recorded fallback reasons. Routes distinguish native work, mixed native work plus
@@ -542,8 +539,8 @@ contract lookup while each invocation retains its full identity. Every executed 
 case needs exactly one matching test/fixture witness; duplicate, missing, stale or unmatched
 links fail the summary. Witness row counts cannot exceed the enclosing invocation's observed
 work. Skipped cases need no fabricated identity. The join publishes exact associations only
-when all links validate, and retains uncontracted row observations without yet assigning them
-a route.
+when all links validate. Uncontracted invocations can also receive a route when their job
+outcomes, graphs and work observations meet the same classifier's requirements.
 
 The observer also records streaming-environment `executeAsync` jobs under the invocation
 that entered submission. Repeated overload callbacks deduplicate by job ID, and a submission
@@ -624,7 +621,9 @@ job IDs cannot contribute results to a later invocation.
 For streaming native routes, every job must succeed and every native operator type in its graph
 must have positive, job-associated work. The initial explicit type list covers Calc, Filter,
 synchronous/asynchronous lookup join, columnar local/global group aggregate, updating join, Top-N and global
-window aggregate. Unsupported native types and counters for types absent from the graph remain
+window aggregate. Additional instrumented operators include temporal, interval and window joins,
+window rank, temporal sort, first-N, changelog normalization, and both deduplication operators.
+Bounded LIMIT supplies its own input witness. Unsupported native types and counters for types absent from the graph remain
 unclassified. Sources, sinks, row/Arrow transposes and columnar key-group routing are permitted
 boundaries. The columnar mini-batch assigner is also a boundary: it forwards Arrow batches
 unchanged and emits scheduling markers without per-row computation. Other resolved Flink operators
@@ -652,8 +651,16 @@ Every linked translation must have succeeded, and every referenced physical-plan
 must come from translation, contain only host roots and record nonempty fallback reasons.
 Missing, duplicate or invalid translation identities, absent reasons, EXPLAIN-only plans and
 native plan roots cannot establish this route. `runtime_fallback_reasons` retains the validated
-reasons by job ID. Native and full-fallback jobs in the same invocation produce `mixed`; a
+reasons by job ID. Mixed jobs retain reasons from their linked translations when available;
+verified native roots may coexist with those reasons. `runtime_job_routes` preserves each
+job's classification even when the invocation contains jobs with different routes. Native
+and full-fallback jobs in the same invocation produce `mixed`; a
 full-fallback job alongside a scan-only job remains full fallback.
+An unclassified invocation includes a `runtime_route_gap` with the first missing or
+inconsistent observation. `runtime_job_route_gaps` identifies contributing jobs and
+retains their specific gaps, such as a missing terminal outcome or unrecognized operator
+class. The summary counts each invocation gap once. These diagnostics preserve the
+unclassified route and do not satisfy a required route contract.
 
 `unmodified_plan` requires a successful host-only streaming job whose linked translations all
 come from planners explicitly created with preservation enabled. The observer binds that choice
@@ -669,6 +676,10 @@ kernel witness. A registered evaluator or a batch callback that declines evaluat
 contributes no rows.
 
 For direct summary calls, use `--sql-inventory <directory> --flink-line 2.2` (or `1.18`).
+The normal hosted runtime shards collect this evidence on both Flink lines and upload the
+per-invocation audit. Each shard checks the exact route requirements for its assigned
+classes. The aggregate gate checks that the shard reports cover the entire versioned
+fixture scope exactly once.
 Add repeatable `--require-runtime-route-prefix <class#method-prefix>` options to declare the
 scope that must have classified runtime evidence. Every matching parameterized case must be
 classified; an empty prefix, a prefix matching no cases, missing inventory or an unclassified
@@ -691,7 +702,7 @@ fixtures require `native` for `changelog=false` and `full_fallback` for `changel
 exact witness is independently checked against the existing execution contract. No upstream test
 configuration is changed to force a preferred route.
 
-The bundled `runtime-route-scope-2.2.json` and `runtime-route-scope-1.18.json` require 209 and 183
+The bundled `runtime-route-scope-2.2.json` and `runtime-route-scope-1.18.json` require 214 and 187
 verified runtime variants respectively. Run them with:
 
 ```sh
@@ -699,15 +710,19 @@ FLINK_VERSION=2.2.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 FLINK_VERSION=1.18.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 ```
 
-The option selects the scope's 78 upstream methods on each line, enables fresh SQL inventory collection/reporting,
-and applies the appropriate scope automatically. Add `FLINK_SUITE_REUSE_BUILD=true` after a
-compatible suite build. A custom `FLINK_SUITE_TEST` selection must still satisfy every required
-variant; omitted variants fail. The audit option requires the runtime suite and cannot be combined
-with runtime sharding. The commands retain complete reports, inventory and the execution audit
-under the suite workspace. CI runs the audit before the first runtime shard on each released
-line, reusing that worker's restored build. It uploads audit evidence before the full shard can
-replace reports. Audit failure fails the worker and the final upstream gate; no extra runners or
-shared-build downloads are added.
+The option selects 83 upstream methods on 2.2 and 82 on 1.18 with fresh SQL inventory
+collection. Local runs using both unchanged released suites passed 216 invocations on
+2.2.1 and 189 on 1.18.1, including all 214 and 187 required runtime variants. The nine
+cast invocations recorded positive native work across their 13 linked jobs. They include
+batch CAST filters and TRY_CAST, streaming numeric-to-BOOLEAN conditions on both releases,
+and a streaming ROW CAST on 2.2.
+
+Add `FLINK_SUITE_REUSE_BUILD=true` after a compatible suite build. A custom
+`FLINK_SUITE_TEST` selection must still satisfy every required variant. The standalone audit
+option requires an unsharded runtime selection and retains the complete reports, inventory
+and execution audit under the suite workspace. CI gathers those artifacts from the ordinary
+runtime shards. Each shard verifies its assigned scope and the final upstream gate checks that
+the shard assignments cover every required variant.
 Each audit must match every listed requirement; missing, duplicate or unclassified required
 variants fail. The execution audit retains the exact matched count and any unrequired early returns.
 The batch `TableSinkITCase#testCollectSinkConfiguration` fixture establishes

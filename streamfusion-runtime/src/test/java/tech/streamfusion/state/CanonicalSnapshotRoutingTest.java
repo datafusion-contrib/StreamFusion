@@ -313,7 +313,7 @@ class CanonicalSnapshotRoutingTest {
                   .update(value);
               return stock.savepoint();
             },
-            nativeCaptures::incrementAndGet);
+            checkpoint -> nativeCaptures.incrementAndGet());
       }
     }
 

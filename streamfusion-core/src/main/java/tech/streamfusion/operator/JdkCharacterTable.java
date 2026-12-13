@@ -15,6 +15,7 @@ public final class JdkCharacterTable {
   private static final Locale LITHUANIAN = Locale.forLanguageTag("lt");
   private static final String DOT_ABOVE = "\u0307";
   private static volatile CaseMappings upperMappings;
+  private static volatile CaseMappings upperUsMappings;
   private static volatile CaseMappings lowerMappings;
   private static volatile CaseMappings wordBreakTables;
 
@@ -39,6 +40,15 @@ public final class JdkCharacterTable {
       }
     }
     return bits;
+  }
+
+  public static long[] printfUpperCaseMappings() {
+    var cached = upperUsMappings;
+    if (cached == null) {
+      cached = new CaseMappings(Locale.US, buildCaseMappings(true, Locale.US));
+      upperUsMappings = cached;
+    }
+    return cached.words;
   }
 
   public static long[] appendCaseMappings(long[] pool, boolean upper) {
@@ -96,6 +106,13 @@ public final class JdkCharacterTable {
   private static long[] caseMappings(boolean upper, Locale locale) {
     CaseMappings cached = upper ? upperMappings : lowerMappings;
     if (cached != null && cached.locale.equals(locale)) return cached.words;
+    var mappings = new CaseMappings(locale, buildCaseMappings(upper, locale));
+    if (upper) upperMappings = mappings;
+    else lowerMappings = mappings;
+    return mappings.words;
+  }
+
+  private static long[] buildCaseMappings(boolean upper, Locale locale) {
     var words = LongStream.builder();
     int mode = caseMode(locale);
     words.accept(mode);
@@ -121,10 +138,7 @@ public final class JdkCharacterTable {
       words.accept(point | ((long) properties << 21));
       words.accept(units);
     }
-    var mappings = new CaseMappings(locale, words.build().toArray());
-    if (upper) upperMappings = mappings;
-    else lowerMappings = mappings;
-    return mappings.words;
+    return words.build().toArray();
   }
 
   private static int caseMode(Locale locale) {

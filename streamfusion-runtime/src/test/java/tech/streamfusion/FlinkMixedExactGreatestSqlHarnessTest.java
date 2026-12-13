@@ -92,10 +92,16 @@ class FlinkMixedExactGreatestSqlHarnessTest {
   }
 
   @Test
-  void lowerScaleAndUnverifiedCallsKeepGeneratedParity() throws Exception {
+  void totalScaleReductionAndUnaryBranchesUseNativeComparison() throws Exception {
     Supplier<TableEnvironment> factory = () -> environment(38, 38, false, true);
-    BuiltinFunctionParity.assertParity(factory,
-        "SELECT id,GREATEST(d,n),LEAST(d,n),CAST(GREATEST(d,n) AS STRING) FROM src");
+    String sql = "SELECT id,GREATEST(d,n),LEAST(ABS(d),n+CAST(1 AS BIGINT)) FROM src";
+    var table = factory.get();
+    assertPureNative(table, NativePlanner.install(table), sql);
+    BuiltinFunctionParity.assertParity(factory, sql);
+  }
+
+  @Test
+  void unverifiedCallsKeepGeneratedParity() throws Exception {
     BuiltinFunctionParity.assertParity(() -> environment(18, 2, false, false),
         "SELECT GREATEST(ABS(d),n),GREATEST(d+d,n) FROM src");
     NativeFailureParity.run(() -> environment(18, 2, false, false),

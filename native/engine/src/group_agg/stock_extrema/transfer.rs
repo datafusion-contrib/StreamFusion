@@ -241,7 +241,7 @@ pub(in crate::group_agg) trait ExtremaStore:
         None
     }
 }
-impl ExtremaStore for MemoryStateStore<GroupKeyState> {}
+impl ExtremaStore for MemoryGroupStore {}
 
 #[cfg(feature = "rocksdb-state")]
 impl ExtremaStore for RocksGroupStore {

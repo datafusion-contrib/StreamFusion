@@ -74,20 +74,130 @@ pub fn parse_java_float<T: JavaFloat>(s: &str) -> Option<T> {
     parse_java_float_body::<T>(decimal)
 }
 
+/// SQL CAST also admits the hexadecimal Java floating-point literal grammar.
+pub fn parse_java_sql_float<T: JavaFloat>(text: &str) -> Option<T> {
+    let text = trim_java(text);
+    let (negative, unsigned) = if let Some(value) = text.strip_prefix('-') {
+        (true, value)
+    } else {
+        (false, text.strip_prefix('+').unwrap_or(text))
+    };
+    if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        parse_java_hex_float::<T>(hex, negative)
+    } else {
+        parse_java_float(text)
+    }
+}
+
+fn parse_java_hex_float<T: JavaFloat>(text: &str, negative: bool) -> Option<T> {
+    let (mantissa, exponent) = text.split_once(['p', 'P'])?;
+    let exponent = exponent
+        .strip_suffix(['f', 'F', 'd', 'D'])
+        .unwrap_or(exponent);
+    let (exponent_digits, exponent_sign) = if let Some(digits) = exponent.strip_prefix('-') {
+        (digits, -1)
+    } else {
+        (exponent.strip_prefix('+').unwrap_or(exponent), 1)
+    };
+    if exponent_digits.is_empty() {
+        return None;
+    }
+    let exponent = exponent_digits.bytes().try_fold(0i64, |value, digit| {
+        digit.is_ascii_digit().then(|| {
+            value
+                .saturating_mul(10)
+                .saturating_add(i64::from(digit - b'0'))
+        })
+    })? * exponent_sign;
+
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut bits = 0;
+    let mut bit_count = 0;
+    let mut retained = 0;
+    let mut sticky = false;
+    for digit in whole.bytes().chain(fraction.bytes()) {
+        let digit = u64::from(char::from(digit).to_digit(16)?);
+        if bit_count == 0 {
+            bit_count = i64::from(u64::BITS - digit.leading_zeros());
+            bits = digit;
+            retained = bit_count;
+        } else {
+            bit_count += 4;
+            if retained <= T::FRACTION_BITS + 1 {
+                bits = (bits << 4) | digit;
+                retained += 4;
+            } else {
+                sticky |= digit != 0;
+            }
+        }
+    }
+
+    let sign = u64::from(negative) << (T::EXPONENT_BITS + T::FRACTION_BITS);
+    if bits == 0 {
+        return Some(T::from_ieee_bits(sign));
+    }
+    let bias = (1i64 << (T::EXPONENT_BITS - 1)) - 1;
+    let normal_exponent = exponent
+        .saturating_sub(4 * fraction.len() as i64)
+        .saturating_add(bit_count - 1);
+    let infinity = ((1u64 << T::EXPONENT_BITS) - 1) << T::FRACTION_BITS;
+    if normal_exponent > bias {
+        return Some(T::from_ieee_bits(sign | infinity));
+    }
+    let stored_exponent = (normal_exponent + bias).max(1);
+    let significant = T::FRACTION_BITS + 1;
+    let keep = significant + (normal_exponent + bias - stored_exponent);
+    if keep < 0 {
+        return Some(T::from_ieee_bits(sign));
+    }
+    // Round the retained bits to nearest-even. A discarded non-zero nibble acts as a sticky bit.
+    let rounded = if keep >= retained {
+        bits << (keep - retained)
+    } else {
+        let shift = retained - keep;
+        let prefix = bits >> shift;
+        let halfway = 1u64 << (shift - 1);
+        let remainder = bits & ((halfway << 1) - 1);
+        prefix
+            + u64::from(remainder > halfway || remainder == halfway && (sticky || prefix & 1 != 0))
+    };
+    let base_exponent = ((stored_exponent - 1) as u64) << T::FRACTION_BITS;
+    Some(T::from_ieee_bits(sign | (base_exponent + rounded)))
+}
+
 pub trait JavaFloat: std::str::FromStr + Copy {
     const NAN: Self;
     const INFINITY: Self;
     const NEG_INFINITY: Self;
+    const EXPONENT_BITS: i64;
+    const FRACTION_BITS: i64;
+    fn from_ieee_bits(bits: u64) -> Self;
 }
 impl JavaFloat for f32 {
     const NAN: f32 = f32::NAN;
     const INFINITY: f32 = f32::INFINITY;
     const NEG_INFINITY: f32 = f32::NEG_INFINITY;
+    const EXPONENT_BITS: i64 = 8;
+    const FRACTION_BITS: i64 = 23;
+    fn from_ieee_bits(bits: u64) -> Self {
+        f32::from_bits(bits as u32)
+    }
 }
 impl JavaFloat for f64 {
     const NAN: f64 = f64::NAN;
     const INFINITY: f64 = f64::INFINITY;
     const NEG_INFINITY: f64 = f64::NEG_INFINITY;
+    const EXPONENT_BITS: i64 = 11;
+    const FRACTION_BITS: i64 = 52;
+    fn from_ieee_bits(bits: u64) -> Self {
+        f64::from_bits(bits)
+    }
 }
 
 fn parse_java_float_body<T: JavaFloat>(t: &str) -> Option<T> {

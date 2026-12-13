@@ -38,12 +38,19 @@ class MixedExactGreatestEncodingTest {
         {"d DECIMAL(4,2), n INT", "GREATEST(d,n)"},
         {"d DECIMAL(18,2), n BIGINT", "GREATEST(d,n)"},
         {"d DECIMAL(19,19), n INT", "GREATEST(n,d)"},
-        {"d DECIMAL(38,38) NOT NULL, n INT", "GREATEST(d,n)"},
-        {"d DECIMAL(18,2) NOT NULL, n INT", "GREATEST(ABS(d),n)"},
         {"d DECIMAL(18,2) NOT NULL, n INT", "GREATEST(d+d,n)"}}) {
       var encoded = encode(project(pair[0], pair[1]));
       assertEquals(17, encoded.kinds()[0], Arrays.toString(pair));
       assertFalse(encoded.jvmFunctionCalls().isEmpty());
+    }
+  }
+
+  @Test
+  void totalCoercionsWithRoomForRoundingCarryUseNativeComparison() {
+    for (String expression : List.of("GREATEST(d,n)", "LEAST(n+1,ABS(d))")) {
+      var encoded = encode(project("d DECIMAL(38,38) NOT NULL, n INT", expression));
+      assertEquals(6, encoded.kinds()[0], expression);
+      assertEquals(List.of(), encoded.jvmFunctionCalls(), expression);
     }
   }
 

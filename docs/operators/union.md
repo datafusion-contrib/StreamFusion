@@ -46,6 +46,9 @@ original UTF-16 inside their generated expression as described in [Calc](calc-fi
 Direct binary-to-character CAST and TRY_CAST use the same serialized boundary. An implicit
 VARCHAR widening in a UNION branch keeps the bounded cast's result before serialization.
 Padding and overlay projections also use this row-sink boundary and retain their native Calc.
+Both branches can feed a grouping exchange when their edited keys satisfy the
+[serialized grouping contract](group-by.md). The native union forwards each branch's
+rows without changing their representation.
 Affected legacy `BINARY(n)` casts and Flink 1.18 `ENCODE` can forward their physical variable-width
 vectors through the final union. The row sink sees the actual bytes and the original SQL type.
 
@@ -55,10 +58,10 @@ valid lazy Java strings encode losslessly, and materialized ASCII strings must m
 exactly. Malformed UTF-16 and mismatched caches retain their original units. This marker is internal,
 is distinct in the planner's reuse digest, and does not change general string or collection handling.
 
-A non-final optimizer block, a consumer above the union, JSON_QUERY, composed character
+A non-final optimizer block, a consumer above a JSON-derived union, JSON_QUERY, composed character
 results, or a native columnar sink retains the identity fallback. Stock Flink can distinguish
 surrogate keys from a literal `?` during grouping even when their final sink encodings match.
-Grouping, joining and sorting retain Flink's evaluation. See
+JSON-derived STRING grouping, joining and sorting retain Flink's evaluation. See
 [#239](https://github.com/datafusion-contrib/StreamFusion/issues/239) for the wider SQL/JSON scope.
 
 ## Fallback

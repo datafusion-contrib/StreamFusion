@@ -11,10 +11,11 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.flink.table.api.TableConfig;
 import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.planner.common.ExpressionKind;
 
 class LegacyNumericCastAdmissionTest {
   @Test
-  void onlyDirectVerifiedCastsReceiveTheNativeBatchShortcut() throws Exception {
+  void directNumericCastsPreserveTheConfiguredModeAndComposedOperandFallback() throws Exception {
     var types = new JavaTypeFactoryImpl();
     var rex = new RexBuilder(types);
     for (var source : List.of(types.createSqlType(SqlTypeName.FLOAT),
@@ -23,15 +24,17 @@ class LegacyNumericCastAdmissionTest {
           ? types.createSqlType(SqlTypeName.DOUBLE) : types.createSqlType(SqlTypeName.DECIMAL, 10, 1);
       var cast = rex.makeCall(target, FlinkSqlOperatorTable.CAST,
           List.of(rex.makeInputRef(source, 0)));
-      assertEquals(42, encode(cast, true).kinds()[0], cast.toString());
-      assertEquals(17, encode(cast, false).kinds()[0], cast.toString());
+      assertEquals(ExpressionKind.NUMERIC_CAST.code(), encode(cast, true).kinds()[0], cast.toString());
+      var modernKind = source.getSqlTypeName() == SqlTypeName.CHAR
+          ? ExpressionKind.TEXT_FLOAT : ExpressionKind.UDF;
+      assertEquals(modernKind.code(), encode(cast, false).kinds()[0], cast.toString());
     }
     var number = types.createSqlType(SqlTypeName.DOUBLE);
     var sum = rex.makeCall(number, SqlStdOperatorTable.PLUS,
         List.of(rex.makeInputRef(number, 0), rex.makeInputRef(number, 1)));
     var composed = rex.makeCall(types.createSqlType(SqlTypeName.DECIMAL, 15, 4),
         FlinkSqlOperatorTable.CAST, List.of(sum));
-    assertEquals(17, encode(composed, true).kinds()[0],
+    assertEquals(ExpressionKind.UDF.code(), encode(composed, true).kinds()[0],
         "A composed operand must execute before its cast");
   }
 

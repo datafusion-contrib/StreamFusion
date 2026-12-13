@@ -139,6 +139,66 @@ pub(crate) fn build_expr(
             crate::flink_functions::random::function(arg & 1 != 0, arg & 2 != 0, arg & 4 != 0)
                 .call(children)
         }
+        ExpressionKind::FloatingRound => {
+            let children = (0..child_counts[node])
+                .map(|_| {
+                    build_expr(
+                        schema,
+                        kinds,
+                        payload,
+                        child_counts,
+                        longs,
+                        doubles,
+                        strings,
+                        cursor,
+                    )
+                })
+                .collect();
+            crate::flink_functions::floating_round::function(
+                (child_counts[node] == 1).then(|| (arg >> 2) as i32 + i32::from(i16::MIN)),
+                arg & 1 != 0,
+                arg & 2 != 0,
+            )
+            .call(children)
+        }
+        ExpressionKind::TextFloat | ExpressionKind::FloatToString => {
+            let child = build_expr(
+                schema,
+                kinds,
+                payload,
+                child_counts,
+                longs,
+                doubles,
+                strings,
+                cursor,
+            );
+            let function = if kind == ExpressionKind::TextFloat {
+                crate::flink_functions::floating_text::parse(arg & 1 != 0, arg & 2 != 0)
+            } else {
+                crate::flink_functions::floating_text::format(arg as i32)
+            };
+            function.call(vec![child])
+        }
+        ExpressionKind::ParsedDecimal => {
+            let child = build_expr(
+                schema,
+                kinds,
+                payload,
+                child_counts,
+                longs,
+                doubles,
+                strings,
+                cursor,
+            );
+            let decimal = arg & 0xffff;
+            crate::flink_functions::decimal_from_text::function(
+                (decimal / 100) as u8,
+                (decimal % 100) as i8,
+                arg & (1 << 16) != 0,
+                arg & (1 << 17) != 0,
+            )
+            .call(vec![child])
+        }
         ExpressionKind::StringToInteger | ExpressionKind::IntegerToString => {
             let child = build_expr(
                 schema,
@@ -519,7 +579,7 @@ pub(crate) fn build_expr(
             }
             crate::flink_functions::jdk_case::represented_case(longs.get(arg..)).call(children)
         }
-        ExpressionKind::RepresentedStringEdit => {
+        ExpressionKind::RepresentedStringEdit | ExpressionKind::SerializedStringEdit => {
             let count = child_counts[node] as usize;
             let mut children = Vec::with_capacity(count * 2);
             for _ in 0..count {
@@ -535,8 +595,12 @@ pub(crate) fn build_expr(
                 ));
             }
             append_string_caches(schema, &mut children, count);
-            crate::flink_functions::string_fusion::represented_edit(payload[node], count)
-                .call(children)
+            crate::flink_functions::string_fusion::represented_edit(
+                payload[node],
+                count,
+                kind == ExpressionKind::SerializedStringEdit,
+            )
+            .call(children)
         }
         ExpressionKind::RepresentedStringLength => {
             let string = build_expr(
@@ -553,6 +617,57 @@ pub(crate) fn build_expr(
             build_typed_call(schema, scalar_op::CHAR_LENGTH, vec![bytes])
         }
         ExpressionKind::RepresentedStringComparison => {
+            let first = *cursor;
+            let is_padding = |index: usize| {
+                kinds.get(index).copied() == Some(ExpressionKind::RepresentedStringEdit as i64)
+                    && matches!(payload[index], scalar_op::LPAD | scalar_op::RPAD)
+                    && child_counts[index] == 3
+                    && child_counts
+                        .get(index + 1..index + 4)
+                        .is_some_and(|children| children.iter().all(|&count| count == 0))
+            };
+            let input = ExpressionKind::InputRef as i64;
+            let comparison = payload[node] & 0xff;
+            if matches!(comparison, scalar_op::EQUAL | scalar_op::NOT_EQUAL) {
+                let padding = if payload[node] & 0x200 != 0
+                    && is_padding(first)
+                    && kinds.get(first + 4) == Some(&input)
+                {
+                    Some((first, first + 4))
+                } else if payload[node] & 0x100 != 0
+                    && kinds[first] == input
+                    && is_padding(first + 1)
+                {
+                    Some((first + 1, first))
+                } else {
+                    None
+                };
+                if let Some((padding, target)) = padding.filter(|&(padding, target)| {
+                    kinds[padding + 1] == input && payload[padding + 1] == payload[target]
+                }) {
+                    *cursor = padding + 1;
+                    let mut children = (0..3)
+                        .map(|_| {
+                            build_expr(
+                                schema,
+                                kinds,
+                                payload,
+                                child_counts,
+                                longs,
+                                doubles,
+                                strings,
+                                cursor,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    *cursor = (*cursor).max(target + 1);
+                    append_string_caches(schema, &mut children, 3);
+                    return crate::flink_functions::string_fusion::padding_source_equality(
+                        comparison == scalar_op::NOT_EQUAL,
+                    )
+                    .call(children);
+                }
+            }
             let mut children = (0..2)
                 .map(|_| {
                     build_expr(
@@ -640,6 +755,7 @@ pub(crate) fn build_expr(
         ExpressionKind::Udf
         | ExpressionKind::RowUdf
         | ExpressionKind::DecimalRoundText
+        | ExpressionKind::DecimalRuntimeRoundCast
         | ExpressionKind::NumericCast
         | ExpressionKind::CertifiedBuiltin => {
             let id = longs[arg] as i32;
@@ -678,19 +794,67 @@ pub(crate) fn build_expr(
                 return crate::flink_functions::byte_string_text::blank_function(DataType::Utf8)
                     .call(children);
             }
+            if kind == ExpressionKind::CertifiedBuiltin && id == -1 {
+                if let Some(function) = crate::flink_functions::verified_arm_math(longs[arg + 2]) {
+                    let args = children
+                        .into_iter()
+                        .map(|child| {
+                            use datafusion::prelude::Expr;
+                            let Expr::Column(column) = &child else {
+                                // Computed operands enter the certificate as DOUBLE.
+                                return child;
+                            };
+                            match schema.field_with_name(&column.name).unwrap().data_type() {
+                                DataType::Float64 => child,
+                                DataType::Decimal128(_, _) => {
+                                    crate::flink_functions::decimal_float::function(false)
+                                        .call(vec![child])
+                                }
+                                _ => Expr::Cast(datafusion::logical_expr::Cast::new(
+                                    Box::new(child),
+                                    DataType::Float64,
+                                )),
+                            }
+                        })
+                        .collect();
+                    return function.call(args);
+                }
+            }
             let mut function = JvmUdf::new(id, return_type, row_result);
             if kind == ExpressionKind::CertifiedBuiltin
-                && longs[arg + 2] == certified_op::HALF_POWER
+                && matches!(
+                    longs[arg + 2],
+                    certified_op::HALF_POWER
+                        | certified_op::HALF_POWER_INTEGER
+                        | certified_op::HALF_POWER_DECIMAL
+                )
             {
                 assert_eq!(count, 1, "certified half-power arity");
-                if crate::flink_functions::worker_has_verified_half_power() {
-                    return build_call(scalar_op::HALF_POWER, children);
+                let certificate = longs[arg + 2];
+                if id == -1
+                    || certificate == certified_op::HALF_POWER
+                        && crate::flink_functions::worker_has_verified_half_power()
+                {
+                    let input = children.pop().unwrap();
+                    let input = match certificate {
+                        certified_op::HALF_POWER_DECIMAL => {
+                            crate::flink_functions::decimal_float::function(false).call(vec![input])
+                        }
+                        certified_op::HALF_POWER_INTEGER => datafusion::prelude::Expr::Cast(
+                            datafusion::logical_expr::Cast::new(Box::new(input), DataType::Float64),
+                        ),
+                        _ => input,
+                    };
+                    return build_call(scalar_op::HALF_POWER, vec![input]);
                 }
                 // Retain Flink's generated Math.pow on workers with a different rounding path.
                 return datafusion::logical_expr::ScalarUDF::new_from_impl(function).call(children);
             }
-            if kind == ExpressionKind::DecimalRoundText {
-                function.decimal_round_text = Some(longs[arg + 2] != 0);
+            if matches!(
+                kind,
+                ExpressionKind::DecimalRoundText | ExpressionKind::DecimalRuntimeRoundCast
+            ) {
+                function.decimal_runtime_round = Some(longs[arg + 2] != 0);
             }
             function.numeric_cast = kind == ExpressionKind::NumericCast;
             if kind == ExpressionKind::CertifiedBuiltin {
@@ -698,7 +862,11 @@ pub(crate) fn build_expr(
                 let cache_count = match longs[arg + 2] {
                     certified_op::SPLIT_INDEX_INTEGER => 1, // Integer SPLIT_INDEX needs only the source string cache.
                     certified_op::SHA2_RUNTIME => 0, // SHA2 hashes bytes without consulting decoded string caches.
-                    certified_op::ROUND_INTEGER | certified_op::TRUNCATE_INTEGER => 0,
+                    certified_op::ROUND_INTEGER
+                    | certified_op::TRUNCATE_INTEGER
+                    | certified_op::ROUND_FLOATING
+                    | certified_op::TRUNCATE_FLOATING_JDK11
+                    | certified_op::TRUNCATE_FLOATING_JDK17 => 0,
                     _ => count,
                 };
                 append_string_caches(schema, &mut children, cache_count);
@@ -988,6 +1156,9 @@ fn build_typed_call(
     args: Vec<datafusion::prelude::Expr>,
 ) -> datafusion::prelude::Expr {
     use datafusion::logical_expr::ExprSchemable;
+    if op == scalar_op::BYTE_STRING_CASE {
+        return build_call(scalar_op::CASE, args);
+    }
     if op == scalar_op::CASE {
         if let Some(fused) = build_case_concat(schema, &args) {
             return fused;
@@ -2351,7 +2522,9 @@ pub(crate) fn remainder_38_digits(
         .is_none_or(|value| value >= 10_u128.pow(38))
         && q.magnitude().to_str_radix(10).trim_end_matches('0').len() > 38
     {
-        return datafusion::common::exec_err!("Division impossible");
+        return Err(datafusion::error::DataFusionError::External(Box::new(
+            streamfusion_bridge::FlinkException::arithmetic("Division impossible".into()),
+        )));
     }
     let sm = s1.max(s2) as i64;
     let r = BigInt::from(a) * BigInt::from(10u8).pow((sm - s1 as i64) as u32)
@@ -2401,9 +2574,14 @@ impl datafusion::logical_expr::ScalarUDFImpl for DecimalDivide {
             check_legacy_integer_cast(a, limits[0])?;
             check_legacy_integer_cast(b, limits[1])?;
             if b == 0 {
-                return Err(datafusion::error::DataFusionError::Execution(
-                    "Division by zero".to_string(),
-                ));
+                let message = if a == 0 {
+                    "Division undefined"
+                } else {
+                    "Division by zero"
+                };
+                return Err(datafusion::error::DataFusionError::External(Box::new(
+                    streamfusion_bridge::FlinkException::arithmetic(message.into()),
+                )));
             }
             if !self.modulo {
                 if let Some((value, scale)) = compact_quotient_38(a, s1, b, s2) {
@@ -2969,7 +3147,7 @@ pub(crate) struct JvmUdf {
     return_type: DataType,
     signature: datafusion::logical_expr::Signature,
     row_result: bool,
-    decimal_round_text: Option<bool>,
+    decimal_runtime_round: Option<bool>,
     numeric_cast: bool,
     certified_builtin: Option<(i64, usize)>,
 }
@@ -2980,7 +3158,7 @@ impl JvmUdf {
             id,
             return_type,
             row_result,
-            decimal_round_text: None,
+            decimal_runtime_round: None,
             numeric_cast: false,
             certified_builtin: None,
             signature: datafusion::logical_expr::Signature::variadic_any(if row_result {
@@ -3056,6 +3234,58 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
         };
         let mut string_caches = Vec::new();
         if let Some((operation, count)) = self.certified_builtin {
+            use crate::flink_functions::{runtime_json_path, RuntimeJsonProjection};
+            let runtime_json = match operation {
+                certified_op::JSON_VALUE_RUNTIME_PATH => Some(RuntimeJsonProjection::Value),
+                certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY => {
+                    Some(RuntimeJsonProjection::LegacyValue)
+                }
+                certified_op::JSON_QUERY_RUNTIME_PATH => Some(RuntimeJsonProjection::Query),
+                _ => None,
+            };
+            if let Some(projection) = runtime_json {
+                if let Some(output) =
+                    runtime_json_path(&arrays[..count], &arrays[count..], projection)
+                {
+                    return Ok(ColumnarValue::Array(output));
+                }
+            }
+            if matches!(
+                operation,
+                certified_op::JSON_RAW_ARRAY_ABSENT
+                    | certified_op::JSON_RAW_ARRAY_NULL
+                    | certified_op::JSON_RAW_OBJECT_ABSENT
+                    | certified_op::JSON_RAW_OBJECT_NULL
+            ) {
+                if let Some(output) = crate::flink_functions::json_raw_constructor::evaluate(
+                    &arrays[..count],
+                    &arrays[count..],
+                    matches!(
+                        operation,
+                        certified_op::JSON_RAW_OBJECT_ABSENT | certified_op::JSON_RAW_OBJECT_NULL
+                    ),
+                    matches!(
+                        operation,
+                        certified_op::JSON_RAW_ARRAY_ABSENT | certified_op::JSON_RAW_OBJECT_ABSENT
+                    ),
+                ) {
+                    return Ok(ColumnarValue::Array(output));
+                }
+            }
+            if matches!(
+                operation,
+                certified_op::ROUND_FLOATING
+                    | certified_op::TRUNCATE_FLOATING_JDK11
+                    | certified_op::TRUNCATE_FLOATING_JDK17
+            ) {
+                if let Some(output) = crate::flink_functions::floating_round::certified(
+                    &arrays[..count],
+                    operation != certified_op::ROUND_FLOATING,
+                    operation == certified_op::TRUNCATE_FLOATING_JDK17,
+                ) {
+                    return output.map(ColumnarValue::Array);
+                }
+            }
             if (certified_op::REGEXP..=certified_op::RTRIM).contains(&operation)
                 || (certified_op::ENCODE_CHARSET..=certified_op::DECODE_CHARSET_LEGACY_BOM)
                     .contains(&operation)
@@ -3080,10 +3310,16 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
             }
             arrays.truncate(count);
         }
-        if let Some(truncate) = self.decimal_round_text {
-            if let Some(output) =
-                crate::flink_functions::decimal_round_text::evaluate(&arrays, truncate)
-            {
+        if let Some(truncate) = self.decimal_runtime_round {
+            use crate::flink_functions::decimal_round_text;
+            let output = match self.return_type {
+                DataType::Decimal128(precision, scale) => {
+                    decimal_round_text::normalize(&arrays, truncate, precision, scale)
+                }
+                DataType::Utf8 => decimal_round_text::evaluate(&arrays, truncate),
+                _ => decimal_round_text::cast_integral(&arrays, truncate, &self.return_type),
+            };
+            if let Some(output) = output {
                 return Ok(ColumnarValue::Array(output));
             }
         }
@@ -4022,6 +4258,156 @@ mod certified_builtin_tests {
                 result.column(0).as_ref(),
                 &StringArray::from(vec![Some(expected), None])
             );
+        }
+    }
+
+    #[test]
+    fn compiled_raw_json_constructors_use_rust_without_a_registered_evaluator() {
+        let input = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec![
+                Some(r#"{"z":[true,1.2300],"a":null}"#),
+                None,
+            ])) as ArrayRef,
+        )])
+        .unwrap();
+        for (operation, key, columns, result, empty) in [
+            (
+                certified_op::JSON_RAW_ARRAY_ABSENT,
+                None,
+                1,
+                r#"[{"a":null,"z":[true,1.2300]}]"#,
+                "[]",
+            ),
+            (
+                certified_op::JSON_RAW_OBJECT_ABSENT,
+                Some("x"),
+                1,
+                r#"{"x":{"a":null,"z":[true,1.2300]}}"#,
+                "{}",
+            ),
+            (
+                certified_op::JSON_RAW_ARRAY_ABSENT,
+                None,
+                2,
+                r#"[{"a":null,"z":[true,1.2300]},{"a":null,"z":[true,1.2300]}]"#,
+                "[]",
+            ),
+        ] {
+            let mut kinds = vec![ExpressionKind::CertifiedBuiltin as i64];
+            if key.is_some() {
+                kinds.push(ExpressionKind::LitString as i64);
+            }
+            kinds.extend(std::iter::repeat_n(
+                ExpressionKind::InputRef as i64,
+                columns,
+            ));
+            let mut child_counts = vec![0; kinds.len()];
+            child_counts[0] = kinds.len() as i64 - 1;
+            let mut calc = CalcExpression {
+                payload: vec![0; kinds.len()],
+                kinds,
+                child_counts,
+                longs: vec![i64::from(i32::MAX), 0, operation],
+                doubles: vec![],
+                strings: key.into_iter().map(|value| Some(value.into())).collect(),
+                projection_roots: vec![0],
+                condition_root: -1,
+                output_names: vec!["raw".into()],
+                compiled: None,
+            };
+            assert_eq!(
+                calc.evaluate(input.clone()).column(0).as_ref(),
+                &StringArray::from(vec![result, empty])
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_runtime_json_path_uses_rust_without_a_registered_evaluator() {
+        let input = RecordBatch::try_from_iter([
+            (
+                "s",
+                Arc::new(StringArray::from(vec![
+                    Some(r#"{"a":[1,"last"],"b":true}"#),
+                    Some(r#"{"a":[1,"last"],"b":true}"#),
+                    Some("malformed"),
+                    None,
+                    Some(r#"{"a":[1.2300,"last"],"b":true}"#),
+                ])) as ArrayRef,
+            ),
+            (
+                "p",
+                Arc::new(StringArray::from(vec![
+                    "strict $.a[-1]",
+                    "$.b",
+                    "lax $.a",
+                    "$",
+                    "$.a",
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let represented =
+            RecordBatch::try_from_iter(input.schema().fields().iter().zip(input.columns()).map(
+                |(field, column)| {
+                    let strings = column.as_any().downcast_ref::<StringArray>().unwrap();
+                    let units = strings
+                        .iter()
+                        .map(|text| text.map(|text| text.encode_utf16().collect::<Vec<_>>()))
+                        .collect::<Vec<_>>();
+                    let java = streamfusion_bridge::string_cache::string_cache_array(
+                        units.iter().map(Option::as_deref),
+                    );
+                    let fields = vec![
+                        Field::new("utf8", DataType::Utf8, true).with_metadata(
+                            [("streamfusion.nested-string".into(), "1".into())].into(),
+                        ),
+                        Field::new("java", java.data_type().clone(), true),
+                        Field::new("array_copy_class", DataType::Int8, true),
+                    ];
+                    let array: ArrayRef = Arc::new(StructArray::new(
+                        fields.into(),
+                        vec![
+                            column.clone(),
+                            Arc::new(java),
+                            Arc::new(arrow::array::Int8Array::from(vec![0; strings.len()])),
+                        ],
+                        strings.nulls().cloned(),
+                    ));
+                    (field.name(), array)
+                },
+            ))
+            .unwrap();
+        let expected_value = [Some("last"), Some("true"), None, None, None];
+        let expected_query = [None, None, None, None, Some(r#"[1.2300,"last"]"#)];
+        for (operation, expected) in [
+            (certified_op::JSON_VALUE_RUNTIME_PATH, expected_value),
+            (certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY, expected_value),
+            (certified_op::JSON_QUERY_RUNTIME_PATH, expected_query),
+        ] {
+            let mut calc = CalcExpression {
+                kinds: vec![
+                    ExpressionKind::CertifiedBuiltin as i64,
+                    ExpressionKind::InputRef as i64,
+                    ExpressionKind::InputRef as i64,
+                ],
+                payload: vec![0, 0, 1],
+                child_counts: vec![2, 0, 0],
+                longs: vec![i64::from(i32::MAX), 0, operation],
+                doubles: vec![],
+                strings: vec![],
+                projection_roots: vec![0],
+                condition_root: -1,
+                output_names: vec!["v".into()],
+                compiled: None,
+            };
+            for batch in [&input, &represented] {
+                assert_eq!(
+                    calc.evaluate(batch.clone()).column(0).as_ref(),
+                    &StringArray::from_iter(expected)
+                );
+            }
         }
     }
 

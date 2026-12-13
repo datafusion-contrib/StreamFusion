@@ -70,7 +70,9 @@ class JsonStringIdentityTest {
 
     var union = LogicalUnion.create(List.of(calc, calc), true);
     assertFalse(JsonStringIdentity.crossesOperatorBoundary(union, true));
-    assertTrue(JsonStringIdentity.finalUnionJsonInputs(union, true).contains(calc));
+    var proof = JsonStringIdentity.boundaryProof(union, true);
+    assertTrue(proof.projections().contains(calc));
+    assertTrue(proof.rowSinkRequired());
     assertTrue(JsonStringIdentity.crossesOperatorBoundary(union, false));
     assertTrue(JsonStringIdentity.crossesOperatorBoundary(
         LogicalUnion.create(List.of(calc, calc), false), true));

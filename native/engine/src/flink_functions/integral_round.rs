@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use arrow::array::{new_null_array, Array, ArrayRef};
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Int16Type, Int32Type, Int64Type, Int8Type};
 use datafusion::common::{cast::as_primitive_array, exec_err, Result, ScalarValue};
 use datafusion::logical_expr::{
@@ -97,6 +98,22 @@ pub(super) fn positioned_array(
     position: &ArrayRef,
     truncate: bool,
 ) -> Result<ArrayRef> {
+    rounding_array::<false>(input, position, truncate)
+}
+
+pub(super) fn certified_array(
+    input: &ArrayRef,
+    position: &ArrayRef,
+    truncate: bool,
+) -> Result<ArrayRef> {
+    rounding_array::<true>(input, position, truncate)
+}
+
+fn rounding_array<const CERTIFIED: bool>(
+    input: &ArrayRef,
+    position: &ArrayRef,
+    truncate: bool,
+) -> Result<ArrayRef> {
     if input.len() != position.len() {
         return exec_err!("Integer rounding inputs must have equal lengths");
     }
@@ -107,21 +124,36 @@ pub(super) fn positioned_array(
     macro_rules! integer {
         ($type:ty, $native:ty) => {{
             let input = as_primitive_array::<$type>(input)?;
+            let nulls = NullBuffer::union(input.nulls(), position.nulls());
             let mut values = Vec::with_capacity(input.len());
             for row in 0..input.len() {
-                if input.is_null(row) || position.is_null(row) {
-                    values.push(None);
+                if nulls.as_ref().is_some_and(|mask| mask.is_null(row)) {
+                    values.push(0);
                     continue;
                 }
                 let digits = position.value(row);
-                if !verified_position(digits, truncate) {
+                let value = input.value(row) as i64;
+                let verified = if CERTIFIED {
+                    // A zero coefficient never constructs a power of ten in BigDecimal.
+                    // Limit nonzero values to bounded powers so huge positions retain Java's
+                    // range/resource-dependent failure semantics.
+                    value == 0 || digits >= -1024 && (truncate || digits <= 1024)
+                } else {
+                    verified_position(digits, truncate)
+                };
+                if !verified {
                     return exec_err!("Integer rounding position is outside the verified range");
                 }
-                values.push(Some(
-                    positioned_round(input.value(row) as i64, digits, truncate) as $native,
-                ));
+                values.push(if value == 0 {
+                    0
+                } else {
+                    positioned_round(value, digits, truncate) as $native
+                });
             }
-            Arc::new(arrow::array::PrimitiveArray::<$type>::from_iter(values)) as ArrayRef
+            Arc::new(arrow::array::PrimitiveArray::<$type>::new(
+                values.into(),
+                nulls,
+            )) as ArrayRef
         }};
     }
     Ok(match input.data_type() {

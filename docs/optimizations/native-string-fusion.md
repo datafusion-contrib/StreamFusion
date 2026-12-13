@@ -327,6 +327,41 @@ retains their measurements. For Flink 2.2.1, ns/row:
 | LPAD, ASCII, cached | 161.73 [154.25-179.81] | 101.96 [99.35-142.76] | 98.05 [94.63-101.43] |
 | OVERLAY, supplementary, cold | 385.86 [383.32-393.65] | 174.10 [170.17-182.57] | 178.74 [174.55-184.61] |
 
+## Comparing padding with its source {#padding-source-comparison}
+
+Equality and inequality between a verified LPAD or RPAD and its original input
+can compare UTF-16 lengths after checking the arguments for NULL, a negative
+width or an empty pad. Padding to the input length preserves its UTF-16 units.
+Truncation or growth changes the length. The comparison can therefore skip
+constructing the padded string and its Arrow buffers for either outcome.
+
+On an Apple M4 with Flink 2.2.1, Temurin 17.0.17 and release Rust with mimalloc,
+the comparison used a 264-byte nominal source width and a runtime pad. Every
+seventh input was NULL. The measurements ran in each engine's runtime over
+prepared Arrow or RowData and consumed the Boolean results. The table reports
+the median and range in nanoseconds per row across five timed trials following
+five alternating warmups. The previous column measures the generated evaluator
+through native Calc, including its callback and allocation costs.
+
+| LPAD source comparison | Stock Flink | Previous evaluator | Native |
+| --- | ---: | ---: | ---: |
+| 1,024 rows, cached ASCII | 86.8 [83.7–94.1] | 209.6 [198.8–270.7] | 15.6 [15.4–16.2] |
+| 1,024 rows, cached supplementary characters | 96.0 [87.7–120.6] | 361.1 [248.3–416.4] | 18.6 [16.7–25.0] |
+| 1,024 rows, binary-only supplementary characters | 235.3 [232.5–244.4] | 287.8 [280.7–333.0] | 15.1 [15.0–15.6] |
+| 16 rows, cached ASCII | 230.9 [219.8–354.7] | 4,329 [2,760–5,260] | 58.9 [58.2–60.5] |
+
+The first native implementation materialized the UTF-16 result and its encoded
+bytes. In the corresponding 1,024-row profiles it took 134 ns per cached ASCII
+row, 122 ns per cached supplementary row and 303 ns per binary-only
+supplementary row. All three profiles lost to their stock controls.
+
+The complete job used two million Unicode rows and `LPAD(s,n,'X') = s` with
+lengths 323–325. It timed the row source, both native transposes and the row
+blackhole sink. After two warmups the three measured jobs took 1.027
+[1.022–1.042] seconds in stock Flink and 1.377 [1.367–1.392] seconds in native
+Calc. The preceding native path took 2.249 [2.247–2.249] seconds alongside a
+1.011 [1.007–1.014] second stock control in its invocation.
+
 ## Reproduce
 
 From the repository root, using JDK 17 and the pinned Rust toolchain:
@@ -348,6 +383,8 @@ native/target/release/examples/string_fusion 20 ascii 32 true 1024 128 8 9 nativ
 # Growing replacement, binary-only supplementary input and padding:
 native/target/release/examples/string_fusion 27 emoji 264 false 1024 128 8 9 flink 4
 native/target/release/examples/string_fusion 27 emoji 264 false 1024 128 8 9 native 4
+# Runtime comparison against the producer's source:
+native/target/release/examples/string_fusion 20 emoji 264 false 1024 80 5 5 all 0 false alias
 ```
 
 Each command starts a fresh JVM. Operation codes 20/21/22 are LPAD/RPAD/OVERLAY

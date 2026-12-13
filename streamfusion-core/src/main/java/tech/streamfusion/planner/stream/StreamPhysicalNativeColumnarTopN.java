@@ -39,6 +39,12 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
   // Update-fast mode: the unique-key columns identifying the row a record replaces (null otherwise).
   private final int[] rowKeyColumns;
   private final boolean generateUpdateBefore;
+  private boolean tiedRowKeyOrder;
+
+  StreamPhysicalNativeColumnarTopN withTiedRowKeyOrder(boolean enabled) {
+    tiedRowKeyOrder = enabled;
+    return this;
+  }
 
   public StreamPhysicalNativeColumnarTopN(
       RelOptCluster cluster,
@@ -170,7 +176,7 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
         rowKeyColumns,
         generateUpdateBefore,
         firstBound,
-        nonTimeRowNumber);
+        nonTimeRowNumber).withTiedRowKeyOrder(tiedRowKeyOrder);
   }
 
   private static boolean followsStockMiniBatchGroup(RelNode node) {
@@ -206,6 +212,7 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
             : FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), rowKeyColumns),
         FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), partitionColumns),
         firstBound,
-        nonTimeRowNumber).withStockRetractingState(stockRetractingState);
+        nonTimeRowNumber).withStockRetractingState(stockRetractingState)
+            .withTiedRowKeyOrder(tiedRowKeyOrder);
   }
 }

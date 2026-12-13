@@ -73,6 +73,25 @@ pub extern "system" fn Java_tech_streamfusion_Native_version<'local>(
     version_probe(env)
 }
 
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_armMathWorker(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jboolean {
+    cfg!(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "macos")
+    )) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_linuxX64HalfPowerWorker(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jboolean {
+    cfg!(all(target_arch = "x86_64", target_os = "linux")) as jboolean
+}
+
 /// The engine's live-handle breakdown, e.g. `SessionAggregator=1,GroupAggregator=2` — empty once every
 /// engine handle has been closed. The test harness also queries each loaded extension, so a
 /// missing close call fails the test naming the leaking type instead of slowly growing RSS.

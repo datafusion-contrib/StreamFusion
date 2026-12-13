@@ -213,6 +213,18 @@
 
     <profiles>
         <profile>
+            <id>benchmarks</id>
+            <dependencies>
+                <!-- The Flink checkpoint REST statistics use the released histogram API. -->
+                <dependency>
+                    <groupId>org.apache.commons</groupId>
+                    <artifactId>commons-math3</artifactId>
+                    <version>3.6.1</version>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
             <id>flink-1.18</id>
             <dependencies>
                 <dependency>

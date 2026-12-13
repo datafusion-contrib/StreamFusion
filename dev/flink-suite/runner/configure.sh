@@ -32,6 +32,11 @@ else
   KAFKA_CONNECTOR_TAG="v${KAFKA_CONNECTOR_VERSION}"
 fi
 readonly KAFKA_CONNECTOR_TAG
+KAFKA_RELEASE_PROFILE=""
+if [[ "${KAFKA_CONNECTOR_VERSION}" == "5.0.0" ]]; then
+  KAFKA_RELEASE_PROFILE=apache-upstream-releases
+fi
+readonly KAFKA_RELEASE_PROFILE
 readonly PAIMON_VERSION="${PAIMON_VERSION:-${PAIMON_DEFAULT_VERSION}}"
 readonly PAIMON_TAG="${PAIMON_TAG:-release-${PAIMON_VERSION}}"
 case "${PAIMON_TAG}" in
@@ -70,6 +75,9 @@ readonly UNSHADED_SQL_PARSER_JAR="${SUITE_ROOT}/flink-sql-parser-${FLINK_VERSION
 readonly UNSHADED_SQL_PARSER_POM="${SUITE_ROOT}/flink-sql-parser-${FLINK_VERSION}-effective.pom"
 readonly SUITE_MODE="${1:-runtime}"
 RUNTIME_AUDIT_SCOPE=""
+if [[ "${SUITE_MODE}" == "runtime" && -n "${FLINK_SUITE_SHARD:-}" ]]; then
+  RUNTIME_AUDIT_SCOPE="${REPO_ROOT}/dev/flink-suite/runtime-route-scope-${FLINK_LINE}.json"
+fi
 if [[ "${FLINK_SUITE_RUNTIME_AUDIT:-false}" == "true" ]]; then
   if [[ "${SUITE_MODE}" != "runtime" ]]; then
     echo "FLINK_SUITE_RUNTIME_AUDIT requires the runtime suite." >&2

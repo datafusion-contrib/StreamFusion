@@ -266,6 +266,64 @@ class FlinkFromBase64SqlHarnessTest {
   }
 
   @Test
+  void runtimeComparisonsUseBytesEvenWhenTheOtherStringHasACache() throws Exception {
+    var type = ROW(FIELD("encoded", STRING()), FIELD("candidate", STRING()));
+    var rows = List.of(
+        Row.of("8J+YgA==", "\ue000"),
+        Row.of("7aCA", "\ufffd"),
+        Row.of("/w==", "?"),
+        Row.of("AA==", "\0"),
+        Row.of("YQ==", "a"),
+        Row.of("", ""),
+        Row.of(null, "a"),
+        Row.of("YQ==", null));
+    String sql = "SELECT FROM_BASE64(encoded) = candidate,"
+        + " FROM_BASE64(encoded) <> candidate, FROM_BASE64(encoded) < candidate,"
+        + " candidate <= FROM_BASE64(encoded), FROM_BASE64(encoded) > candidate,"
+        + " candidate >= FROM_BASE64(encoded) FROM src";
+    var runs =
+        NativeFailureParity.run(() -> BuiltinFunctionParity.environment(type, rows), sql);
+    runs.assertSuccess(NativeFailureParity.Route.NATIVE);
+    var table = BuiltinFunctionParity.environment(type, rows);
+    var scan = NativePlanner.install(table);
+    table.explainSql(sql);
+    assertTrue(
+        scan.functionExecutions().stream()
+            .anyMatch(route -> route.contains("FROM_BASE64") && route.contains("jvm=[]")),
+        scan.explainSummary());
+  }
+
+  @Test
+  void conditionalBytesAndBoundedCastsPreserveDecodingAndLaziness() throws Exception {
+    var type = ROW(FIELD("chosen", BOOLEAN()), FIELD("encoded", STRING()));
+    var rows = List.of(
+        Row.of(true, "/w=="), Row.of(true, "AAD/"), Row.of(true, ""),
+        Row.of(true, null), Row.of(false, "!A"), Row.of(null, "A"));
+    String value = "CASE WHEN chosen THEN FROM_BASE64(encoded) ELSE '?' END";
+    String sql = "SELECT TO_BASE64(" + value + "), CAST(" + value + " AS BINARY(2)),"
+        + " TRY_CAST(" + value + " AS VARBINARY(2)), " + value + " IS NULL FROM src";
+    java.util.function.Supplier<TableEnvironment> input = () -> {
+      var table = BuiltinFunctionParity.environment(type, rows);
+      table.getConfig().set("table.exec.legacy-cast-behaviour", "DISABLED");
+      return table;
+    };
+    var comparison = NativeFailureParity.run(input, sql);
+    comparison.assertSuccess(NativeFailureParity.Route.NATIVE);
+    for (String expression : List.of(
+        "TO_BASE64(" + value + ")",
+        "CAST(" + value + " AS BINARY(2))",
+        "TRY_CAST(" + value + " AS VARBINARY(2))",
+        value + " IS NULL")) {
+      var table = input.get();
+      var scan = NativePlanner.install(table);
+      String plan = table.explainSql("SELECT " + expression + " FROM src");
+      assertTrue(scan.functionExecutions().stream()
+          .anyMatch(route -> route.contains("FROM_BASE64") && route.contains("jvm=[]")),
+          expression + "\n" + plan + "\n" + scan.explainSummary());
+    }
+  }
+
+  @Test
   void finalUnionPreservesBytesAtTheRowBoundary() throws Exception {
     var values = List.of("/w==", "7aCA", "AA==", "8J+YgA==", "wA==", "YQ==", "Pw==", "");
     String sql = "SELECT id, FROM_BASE64(v) AS decoded FROM src WHERE MOD(id, 2) = 0"

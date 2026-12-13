@@ -74,6 +74,8 @@ impl Fixture {
                     row_key: ByteKey::from(index.to_le_bytes().as_slice()),
                     stored_kind: (index % 4) as i8,
                     ts_ms: 100 + index as i64,
+                    inner_rank: 0,
+                    dirty: false,
                 })
                 .collect(),
             first_rank_end: None,

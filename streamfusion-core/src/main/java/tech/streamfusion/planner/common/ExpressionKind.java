@@ -57,7 +57,13 @@ public enum ExpressionKind {
   REPRESENTED_STRING_COMPARISON(54),
   STRING_TRIM(55),
   ZONED_ROUND(56),
-  REPRESENTED_STRING_CASE_SELECT(57);
+  REPRESENTED_STRING_CASE_SELECT(57),
+  SERIALIZED_STRING_EDIT(58),
+  DECIMAL_RUNTIME_ROUND_CAST(59),
+  PARSED_DECIMAL(60),
+  TEXT_FLOAT(61),
+  FLOAT_TO_STRING(62),
+  FLOATING_ROUND(63);
 
   private final int code;
 
@@ -125,6 +131,12 @@ public enum ExpressionKind {
       case 55: return STRING_TRIM;
       case 56: return ZONED_ROUND;
       case 57: return REPRESENTED_STRING_CASE_SELECT;
+      case 58: return SERIALIZED_STRING_EDIT;
+      case 59: return DECIMAL_RUNTIME_ROUND_CAST;
+      case 60: return PARSED_DECIMAL;
+      case 61: return TEXT_FLOAT;
+      case 62: return FLOAT_TO_STRING;
+      case 63: return FLOATING_ROUND;
       default: throw new IllegalArgumentException("Unknown ExpressionKind code: " + code);
     }
   }

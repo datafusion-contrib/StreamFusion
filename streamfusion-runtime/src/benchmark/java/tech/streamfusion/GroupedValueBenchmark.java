@@ -26,12 +26,18 @@ class GroupedValueBenchmark {
   private static final boolean SINGLE = Boolean.getBoolean("grouped.value.single");
   private static final boolean MIXED = Boolean.getBoolean("grouped.value.mixed");
   private static final boolean RECORD_COUNT = Boolean.getBoolean("grouped.value.recordCount");
+  private static final boolean PERCENTILE = Boolean.getBoolean("grouped.value.percentile");
+  private static final boolean PERCENTILE_ARRAY = Boolean.getBoolean("grouped.value.percentileArray");
   private static final boolean EXPECT_NATIVE =
       Boolean.parseBoolean(System.getProperty("grouped.value.expectNative", "true"));
   private static final boolean TWO_PHASE =
       Boolean.parseBoolean(System.getProperty("grouped.value.twoPhase", Boolean.toString(SINGLE)));
   private static final String SQL =
-      SINGLE
+      PERCENTILE
+          ? "INSERT INTO sink SELECT k, PERCENTILE(v, "
+              + (PERCENTILE_ARRAY ? "ARRAY[0.75, 0.25, 0.5]" : "0.5")
+              + ") FROM inputs GROUP BY k"
+          : SINGLE
           ? "INSERT INTO sink SELECT k, SINGLE_VALUE(v)"
               + (MIXED ? ", AVG(k), COUNT(DISTINCT k)" : "")
               + " FROM inputs GROUP BY k"
@@ -57,7 +63,8 @@ class GroupedValueBenchmark {
     if (RECORD_COUNT && (SINGLE || !DISTINCT))
       throw new IllegalArgumentException("Record count requires DISTINCT first/last");
     for (String type :
-        System.getProperty("grouped.value.types", DISTINCT || SINGLE ? "STRING" : "BIGINT,STRING")
+        System.getProperty(
+                "grouped.value.types", PERCENTILE ? "BIGINT" : DISTINCT || SINGLE ? "STRING" : "BIGINT,STRING")
             .split(",")) {
       String plan = NativePlanner.explain(environment(type), SQL);
       if (EXPECT_NATIVE
@@ -400,6 +407,13 @@ class GroupedValueBenchmark {
         "inputs",
         RETRACT ? table.fromChangelogStream(source, schema) : table.fromDataStream(source, schema));
     String sqlType = dataType.getLogicalType().asSerializableString();
+    if (PERCENTILE) {
+      table.executeSql(
+          "CREATE TABLE sink (k INT, percentile "
+              + (PERCENTILE_ARRAY ? "ARRAY<DOUBLE>" : "DOUBLE")
+              + ") WITH ('connector' = 'blackhole')");
+      return table;
+    }
     table.executeSql(
         "CREATE TABLE sink (k INT, first_v "
             + sqlType

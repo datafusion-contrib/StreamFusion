@@ -118,7 +118,7 @@ final class RegularJoinMatcher {
     }
     RexNode expanded =
         ExpressionPlanning.expandSearch(join.getCluster().getRexBuilder(), null, condition.get());
-    return ExpressionPlanning.encode(expanded, join);
+    return ExpressionPlanning.encodeJoinPredicate(expanded, join);
   }
 
   static int[] leftKeys(StreamPhysicalJoin join) {
@@ -203,6 +203,8 @@ final class RegularJoinMatcher {
     Map<Integer, Long> hintTtls = FlinkCompat.joinStateTtl(join.getHints());
     // Columnar (Arrow in/out); keep each side's keyed shuffle columnar where it sits on a
     // columnar producer, else the transition pass transposes at the boundary.
+    EncodedExpression predicate = RegularJoinMatcher.nonEquiPredicate(join);
+    if (predicate != null) ctx.functionExecution("Join residual", predicate);
     return new StreamPhysicalNativeColumnarUpdatingJoin(
         join.getCluster(),
         join.getTraitSet(),
@@ -213,7 +215,7 @@ final class RegularJoinMatcher {
         rightKeys,
         filterNulls(join),
         RegularJoinMatcher.joinTypeCode(join),
-        RegularJoinMatcher.nonEquiPredicate(join),
+        predicate,
         leftJoinKeyUnique,
         rightJoinKeyUnique,
         leftInsertOnly,

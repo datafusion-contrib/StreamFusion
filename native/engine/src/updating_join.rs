@@ -176,8 +176,7 @@ impl<'a> InnerJoinCandidates<'a> {
     }
 }
 
-/// The resident default backend for a join side (see `state/` for the seam).
-pub(crate) type MemoryJoinStore = MemoryStateStore<JoinBucket>;
+pub(crate) use store::MemoryJoinStore;
 
 /// The join persistent backend: one store per side over one shared DB (see
 /// `RocksStore::create_pair`), each under the raw bucket codec.
@@ -1875,38 +1874,17 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
         } else {
             self.right_ttl_ms
         }) > 0;
-        let mut out = Vec::with_capacity(4096);
-        out.extend_from_slice(COMPACT_JOIN_SNAPSHOT_MAGIC);
-        out.push(if with_ttl {
-            COMPACT_JOIN_SNAPSHOT_TTL
-        } else {
-            0
-        });
-        for key in selected {
-            let bucket = state
-                .get(&key.0)
-                .expect("snapshot key remains in join state");
-            snapshot_put_u32(&mut out, key.0.len());
-            out.extend_from_slice(&key.0);
-            snapshot_put_u32(&mut out, bucket.len());
-            for (row, meta) in bucket.iter() {
-                snapshot_put_u32(&mut out, row.0.len());
-                out.extend_from_slice(&row.0);
-                out.extend_from_slice(&meta.count.to_le_bytes());
-                out.extend_from_slice(&meta.num_assoc.to_le_bytes());
-                if with_ttl {
-                    out.extend_from_slice(&meta.last_write_ms.to_le_bytes());
-                }
-            }
-        }
-        out
-    }
-
-    fn snapshot_parts(left: Vec<u8>, right: Vec<u8>) -> Vec<u8> {
-        let mut out = (left.len() as u32).to_le_bytes().to_vec();
-        out.extend_from_slice(&left);
-        out.extend_from_slice(&right);
-        out
+        encode_join_side(
+            selected.iter().map(|key| {
+                (
+                    key,
+                    state
+                        .get(&key.0)
+                        .expect("snapshot key remains in join state"),
+                )
+            }),
+            with_ttl,
+        )
     }
 
     fn compose_partitions(
@@ -1921,13 +1899,84 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
             .map(|group| {
                 (
                     group,
-                    Self::snapshot_parts(
+                    compose_join_sides(
                         left.remove(&group).unwrap_or_default(),
                         right.remove(&group).unwrap_or_default(),
                     ),
                 )
             })
             .collect()
+    }
+}
+
+fn encode_join_side<'a>(
+    entries: impl Iterator<Item = (&'a ByteKey, &'a JoinBucket)>,
+    with_ttl: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(COMPACT_JOIN_SNAPSHOT_MAGIC);
+    out.push(if with_ttl {
+        COMPACT_JOIN_SNAPSHOT_TTL
+    } else {
+        0
+    });
+    for (key, bucket) in entries {
+        snapshot_put_u32(&mut out, key.0.len());
+        out.extend_from_slice(&key.0);
+        snapshot_put_u32(&mut out, bucket.len());
+        for (row, meta) in bucket.iter() {
+            snapshot_put_u32(&mut out, row.0.len());
+            out.extend_from_slice(&row.0);
+            out.extend_from_slice(&meta.count.to_le_bytes());
+            out.extend_from_slice(&meta.num_assoc.to_le_bytes());
+            if with_ttl {
+                out.extend_from_slice(&meta.last_write_ms.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn compose_join_sides(left: Vec<u8>, right: Vec<u8>) -> Vec<u8> {
+    let mut out = (left.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(&left);
+    out.extend_from_slice(&right);
+    out
+}
+
+#[derive(Default)]
+struct JoinCheckpointPartition {
+    left: Vec<(ByteKey, Arc<JoinBucket>)>,
+    right: Vec<(ByteKey, Arc<JoinBucket>)>,
+}
+
+struct JoinCheckpoint {
+    partitions: BTreeMap<i32, JoinCheckpointPartition>,
+    left_ttl: bool,
+    right_ttl: bool,
+}
+
+impl crate::state::heap_checkpoint::HeapCheckpointView for JoinCheckpoint {
+    fn key_groups(&self) -> Vec<i32> {
+        self.partitions.keys().copied().collect()
+    }
+
+    fn encode(&self, key_group: i32) -> Option<Vec<u8>> {
+        let partition = self.partitions.get(&key_group)?;
+        let side = |rows: &[(ByteKey, Arc<JoinBucket>)], with_ttl| {
+            if rows.is_empty() {
+                Vec::new()
+            } else {
+                encode_join_side(
+                    rows.iter().map(|(key, bucket)| (key, bucket.as_ref())),
+                    with_ttl,
+                )
+            }
+        };
+        Some(compose_join_sides(
+            side(&partition.left, self.left_ttl),
+            side(&partition.right, self.right_ttl),
+        ))
     }
 }
 
@@ -1998,6 +2047,34 @@ impl UpdatingJoiner<RocksJoinStore> {
 /// The raw keyed-state snapshot/restore surface exists only on the memory backend — a persistent
 /// store checkpoints through its own commit path instead of materializing the key space.
 impl UpdatingJoiner {
+    pub(crate) fn capture_snapshot(
+        &self,
+        max_parallelism: usize,
+    ) -> impl crate::state::heap_checkpoint::HeapCheckpointView + 'static {
+        let group =
+            |key: &ByteKey| flink_key_group(hash_bytes_by_words(&key.0), max_parallelism) as i32;
+        let mut partitions: BTreeMap<i32, JoinCheckpointPartition> = BTreeMap::new();
+        for (key, bucket) in self.left_state.shared_values() {
+            partitions
+                .entry(group(key))
+                .or_default()
+                .left
+                .push((key.clone(), Arc::clone(bucket)));
+        }
+        for (key, bucket) in self.right_state.shared_values() {
+            partitions
+                .entry(group(key))
+                .or_default()
+                .right
+                .push((key.clone(), Arc::clone(bucket)));
+        }
+        JoinCheckpoint {
+            partitions,
+            left_ttl: self.left_ttl_ms > 0,
+            right_ttl: self.right_ttl_ms > 0,
+        }
+    }
+
     /// One side's multiset as raw state bytes, one compact blob per key group, the group one hash
     /// of the stored key's bytes per entry (that encoding's hash IS Flink's key-group input).
     fn side_snapshot_groups(
@@ -2031,7 +2108,7 @@ impl UpdatingJoiner {
             .side_snapshot_groups(false, 1)
             .remove(&0)
             .unwrap_or_default();
-        Self::snapshot_parts(left, right)
+        compose_join_sides(left, right)
     }
 
     pub(crate) fn snapshot_partitions(&self, max_parallelism: usize) -> BTreeMap<i32, Vec<u8>> {
@@ -2432,6 +2509,19 @@ pub extern "system" fn Java_tech_streamfusion_Native_pushRightUpdatingJoiner<'lo
             Ok(()) => (),
             Err(e) => throw_memory_limit(&mut env, &e.to_string()),
         }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_captureUpdatingJoinerSnapshot<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    max_parallelism: jint,
+) -> jlong {
+    crate::bridge::jni_guard(env, move |_| {
+        let join = unsafe { &*(handle as *const UpdatingJoiner) };
+        crate::state::heap_checkpoint::into_handle(join.capture_snapshot(max_parallelism as usize))
     })
 }
 

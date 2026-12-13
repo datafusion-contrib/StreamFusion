@@ -156,6 +156,10 @@ fn main() {
         "-Dsf.integral.wholeCalc={}",
         std::env::var("SF_INTEGRAL_WHOLE_CALC").is_ok()
     );
+    let worker_arm_math_option = format!(
+        "-Dsf.integral.workerArmMath={}",
+        std::env::var("SF_INTEGRAL_WORKER_ARM_MATH").is_ok()
+    );
     let secondary = std::env::var("SF_INTEGRAL_SECONDARY_TYPE").unwrap_or_default();
     let secondary_option = format!("-Dsf.integral.secondaryType={secondary}");
     let legacy_option = format!(
@@ -178,6 +182,7 @@ fn main() {
         .option(&previous_native_option)
         .option(&expression_option)
         .option(&whole_calc_option)
+        .option(&worker_arm_math_option)
         .option(&secondary_option)
         .option(&legacy_option)
         .option("-Xmx1g")
@@ -288,21 +293,28 @@ fn main() {
             _ => panic!("Unsupported integer-expression input {element}"),
         }
     };
+    let corpus = std::env::var("SF_INTEGRAL_CORPUS").unwrap_or_default();
     let values = (0..rows).map(|i| (!nullable || i % 7 != 0).then(|| value(element, i)));
     let input: ArrayRef = match element {
         "ARRAY<INT>" | "ARRAY<VARCHAR(128)>" | "ROW<z INT,a VARCHAR(128)>" => {
             json_container_input(element, rows, nullable)
         }
         "VARCHAR(4096)" => {
-            let corpus = std::env::var("SF_INTEGRAL_CORPUS").unwrap_or_default();
             let documents: Vec<String> = (0..rows).map(|row| json_text(row, &corpus)).collect();
             Arc::new(StringArray::from_iter((0..rows).map(|i| {
                 (!nullable || i % 7 != 0).then_some(documents[i].as_str())
             })))
         }
-        "DOUBLE" => Arc::new(Float64Array::from_iter(
-            (0..rows).map(|i| (!nullable || i % 7 != 0).then(|| double_value(i))),
-        )),
+        "DOUBLE" => Arc::new(Float64Array::from_iter((0..rows).map(|i| {
+            (!nullable || i % 7 != 0).then(|| {
+                let value = double_value(i);
+                if corpus == "floating-runtime-round" && !value.is_finite() {
+                    2.675
+                } else {
+                    value
+                }
+            })
+        }))),
         "BOOLEAN" => Arc::new(BooleanArray::from_iter(
             (0..rows).map(|i| (!nullable || i % 7 != 0).then_some(i % 2 == 0)),
         )),
@@ -351,6 +363,8 @@ fn main() {
             let maximum = 10_i128.pow(precision as u32) - 1;
             let decimal_truth =
                 std::env::var("SF_INTEGRAL_CORPUS").is_ok_and(|value| value == "decimal-truth");
+            let arm_decimal =
+                std::env::var("SF_INTEGRAL_CORPUS").as_deref() == Ok("arm-decimal-math");
             let epochs = (std::env::var("SF_INTEGRAL_CORPUS").as_deref() == Ok("decimal-epoch"))
                 .then(|| decimal_epoch_coefficients(precision, scale));
             let values = (0..rows).map(|row| {
@@ -358,6 +372,7 @@ fn main() {
                     return (!nullable || row % 7 != 0).then(|| values[row % values.len()]);
                 }
                 (!nullable || row % 7 != 0).then(|| match row % 17 {
+                    _ if arm_decimal => (row % 99999) as i128,
                     0 => maximum,
                     1 => -maximum,
                     2 if decimal_truth => 0,
@@ -384,14 +399,69 @@ fn main() {
         let values =
             (0..rows).map(|i| (!nullable || i % 11 != 0).then(|| value(&secondary, i + 3)));
         let input: ArrayRef = match secondary.as_str() {
-            "INT" => Arc::new(Int32Array::from_iter(values.map(|v| v.map(|v| v as i32)))),
-            "BIGINT" => Arc::new(Int64Array::from_iter(values)),
-            "VARCHAR(4096)" => {
-                let corpus = std::env::var("SF_INTEGRAL_CORPUS").unwrap_or_default();
-                Arc::new(StringArray::from_iter((0..rows).map(|row| {
-                    (!nullable || row % 11 != 0).then(|| json_text(row + 3, &corpus))
+            "TINYINT" => Arc::new(Int8Array::from_iter(values.map(|v| v.map(|v| v as i8)))),
+            "SMALLINT" => Arc::new(Int16Array::from_iter(values.map(|v| v.map(|v| v as i16)))),
+            "INT" if corpus == "floating-runtime-round" => {
+                Arc::new(Int32Array::from_iter((0..rows).map(|row| {
+                    (!nullable || row % 11 != 0).then(|| ((row + 3) % 17) as i32 - 8)
                 })))
             }
+            "INT" => Arc::new(Int32Array::from_iter(values.map(|v| v.map(|v| v as i32)))),
+            "BIGINT" => Arc::new(Int64Array::from_iter(values)),
+            "DOUBLE" => {
+                Arc::new(Float64Array::from_iter((0..rows).map(|i| {
+                    (!nullable || i % 11 != 0).then(|| double_value(i + 3))
+                })))
+            }
+            "VARCHAR(4096)" => Arc::new(StringArray::from_iter((0..rows).map(|row| {
+                (!nullable || row % 11 != 0).then(|| {
+                    if corpus == "json-runtime-path" {
+                        ["strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]"][(row + 3) % 5]
+                            .into()
+                    } else if corpus == "json-runtime-query" {
+                        ["strict $.b", "lax $.u", "$.b", "$.missing", "$.u"][(row + 3) % 5].into()
+                    } else if corpus == "json-numeric-filter" {
+                        [
+                            "$.a[?(@.z > 0)]",
+                            "$.a[?(@.z <= 0)]",
+                            "strict $.a[?(@.z >= 1)]",
+                            "lax $.a[?(@.z < -1)]",
+                            "$.missing[?(@.z>0)]",
+                        ][(row + 3) % 5]
+                            .into()
+                    } else if corpus == "json-runtime-value-size" {
+                        [
+                            "$.a.length()",
+                            "lax $.a.size()",
+                            "$.a[0,2].z",
+                            "$.a[*].z",
+                            "$['a'][0]['z']",
+                        ][(row + 3) % 5]
+                            .into()
+                    } else if corpus == "json-runtime-member" {
+                        [
+                            "$.a['n','z']",
+                            r#"$.a["z","n","n","absent"]"#,
+                            "$.a['absent','missing']",
+                            "lax $.a.length()",
+                            "$.a.size()",
+                        ][(row + 3) % 5]
+                            .into()
+                    } else if corpus == "json-terminal-selector" {
+                        [
+                            "$.a[*]",
+                            "$.a[0,-1,1]",
+                            "lax $.a[-3:]",
+                            "$.a[*].z",
+                            "$.a[?(@.z)]",
+                            "$.a..z",
+                        ][(row + 3) % 6]
+                            .into()
+                    } else {
+                        json_text(row + 3, &corpus)
+                    }
+                })
+            }))),
             _ => panic!("Unsupported secondary exact-numeric input {secondary}"),
         };
         fields.push(Field::new("n", input.data_type().clone(), nullable));
@@ -445,6 +515,7 @@ fn main() {
                 Some("SMALLINT") => &DataType::Int16,
                 Some("INTEGER") => &DataType::Int32,
                 Some("BIGINT") => &DataType::Int64,
+                Some("DOUBLE") => &DataType::Float64,
                 Some("TIMESTAMP_WITH_LOCAL_TIME_ZONE") => &timestamp_output,
                 _ => batch.column(0).data_type(),
             }
@@ -614,6 +685,24 @@ fn json_text(row: usize, corpus: &str) -> String {
     ];
 
     match corpus {
+        "json-raw" => format!(r#"{{"z":{row},"a":[true,1.2300,null],"p":"text"}}"#),
+        "json-runtime-path" | "json-runtime-query" => {
+            format!(r#"{{"n":{row},"b":[false,"text"],"u":{{"z":12.30}}}}"#)
+        }
+        "json-runtime-member" => format!(r#"{{"a":{{"z":[{row},null],"n":1.25}}}}"#),
+        "json-numeric-filter" | "json-terminal-selector" | "json-runtime-value-size" => {
+            format!(
+                r#"{{"a":[{{"z":{row}.25}},{{"z":-{row}}},{{"z":"2"}},{{"n":true}}],"p":"text"}}"#
+            )
+        }
+        "cast-text" => match row % 7 {
+            0 => "-1.005".into(),
+            1 => "bad".into(),
+            2 => "00.00999e+2".into(),
+            3 => "0x1.3p-9".into(),
+            4 => "  .3  ".into(),
+            _ => format!("{row}.005"),
+        },
         "base64" => ["YWJj", "/w==", "7aCA", "AA==", "YQ==", ""][row % 6].into(),
         "regex-prefix" => ["plain suffix", "no plain", "\nplain", "plain", ""][row % 5].into(),
         "json-query-wide" => {

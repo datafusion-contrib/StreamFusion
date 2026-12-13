@@ -60,23 +60,46 @@ class IntegralRoundPositionEncodingTest {
   }
 
   @Test
-  void runtimeExtremeAndUnverifiedProducersStayGenerated() {
+  void totalRuntimePositionsReachTheNativeBatchCertificate() {
+    var type = types.createSqlType(SqlTypeName.INTEGER);
+    var value = rex.makeInputRef(type, 0);
+    var position = rex.makeInputRef(type, 1);
+    var computed = rex.makeCall(type, FlinkSqlOperatorTable.PLUS,
+        List.of(position, rex.makeExactLiteral(BigDecimal.ONE, type)));
+    for (var operator : List.of(FlinkSqlOperatorTable.ROUND, FlinkSqlOperatorTable.TRUNCATE)) {
+      for (var digits : List.of(position, computed)) {
+        var call = rex.makeCall(type, operator, List.of(value, digits));
+        var encoded = RexExpression.encodeProjections(List.of(call), List.of("v"));
+        assertNotNull(encoded);
+        assertEquals(tech.streamfusion.planner.common.ExpressionKind.CERTIFIED_BUILTIN.code(),
+            encoded.kinds()[0]);
+        assertEquals(operator == FlinkSqlOperatorTable.ROUND
+            ? tech.streamfusion.planner.common.CertifiedOp.ROUND_INTEGER
+            : tech.streamfusion.planner.common.CertifiedOp.TRUNCATE_INTEGER, encoded.longs()[2]);
+      }
+    }
+  }
+
+  @Test
+  void extremeLiteralsAndFallibleProducersStayGenerated() {
     var type = types.createSqlType(SqlTypeName.INTEGER);
     var input = rex.makeInputRef(type, 0);
     for (RexNode position :
         List.of(
-            rex.makeInputRef(type, 1),
             rex.makeExactLiteral(BigDecimal.valueOf(-39), type),
             rex.makeExactLiteral(BigDecimal.valueOf(Integer.MAX_VALUE), type))) {
       assertGenerated(type, input, position);
     }
     var scale = rex.makeExactLiteral(BigDecimal.valueOf(-1), type);
     for (var operation : List.of(FlinkSqlOperatorTable.DIVIDE, FlinkSqlOperatorTable.MOD)) {
-      var unsafe = rex.makeCall(type, operation, List.of(input, rex.makeExactLiteral(BigDecimal.ONE, type)));
-      assertGenerated(type, rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, unsafe)), scale);
-      assertGenerated(type, unsafe, rex.makeNullLiteral(type));
+      for (RexNode divisor :
+          List.of(rex.makeExactLiteral(BigDecimal.ZERO, type), rex.makeInputRef(type, 1))) {
+        var unsafe = rex.makeCall(type, operation, List.of(input, divisor));
+        assertGenerated(type, rex.makeCall(type, FlinkSqlOperatorTable.PLUS, List.of(input, unsafe)), scale);
+        assertGenerated(type, unsafe, rex.makeNullLiteral(type));
+      }
     }
-    assertGenerated(
+    assertNative(
         type,
         rex.makeCast(type, rex.makeCast(types.createSqlType(SqlTypeName.SMALLINT), input)),
         scale);

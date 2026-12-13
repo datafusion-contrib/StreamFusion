@@ -657,6 +657,18 @@ impl RetractTopN {
 /// INNER updating join with join-key uniqueness on both sides and optional logical bundling.
 pub struct UniqueUpdatingJoin(UpdatingJoiner);
 
+pub struct HeapCapture(Box<dyn crate::state::heap_checkpoint::HeapCheckpointView>);
+
+impl HeapCapture {
+    pub fn encode(&self) -> BTreeMap<i32, Vec<u8>> {
+        self.0
+            .key_groups()
+            .into_iter()
+            .map(|group| (group, self.0.encode(group).expect("captured partition")))
+            .collect()
+    }
+}
+
 impl UniqueUpdatingJoin {
     pub fn new(schema: SchemaRef, mini_batch: bool) -> Self {
         UniqueUpdatingJoin(
@@ -691,6 +703,10 @@ impl UniqueUpdatingJoin {
             .values()
             .map(Vec::len)
             .sum()
+    }
+
+    pub fn capture_heap(&self, max_parallelism: usize) -> HeapCapture {
+        HeapCapture(Box::new(self.0.capture_snapshot(max_parallelism)))
     }
 }
 
@@ -1855,6 +1871,18 @@ impl AppendTopN {
 impl GroupBy {
     pub fn snapshot(&mut self) -> Vec<Vec<u8>> {
         self.0.snapshot_partitions(1, &[-1]).into_values().collect()
+    }
+
+    pub fn snapshot_partitions(&mut self, max_parallelism: usize) -> BTreeMap<i32, Vec<u8>> {
+        self.0.snapshot_partitions(max_parallelism, &[-1])
+    }
+
+    pub fn capture_heap(&self, max_parallelism: usize) -> HeapCapture {
+        HeapCapture(Box::new(
+            self.0
+                .capture_snapshot(max_parallelism)
+                .expect("settled aggregate"),
+        ))
     }
     pub fn restore(snapshot: &[Vec<u8>]) -> Self {
         Self(GroupAggregator::restore_partitions(

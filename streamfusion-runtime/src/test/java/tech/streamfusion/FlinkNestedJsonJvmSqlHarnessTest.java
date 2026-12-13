@@ -53,15 +53,14 @@ class FlinkNestedJsonJvmSqlHarnessTest {
   void nestedInputsAndOutputsPreserveTheirExpectedEvaluationRoute(String projection) throws Exception {
     String sql = compatibleQuery("SELECT id, " + projection + " FROM inputs", false);
     String plan = NativePlanner.explain(environment(false), sql);
-    boolean nativeQuery =
-        !tech.streamfusion.compat.FlinkTestCapabilities.DYNAMIC_JSON_QUERY
-            && (projection.equals("a, r, JSON_QUERY(s, p)")
-                || projection.equals("aa, ar, JSON_QUERY(s, p)"));
+    boolean directQuery = projection.equals("a, r, JSON_QUERY(s, p)")
+        || projection.equals("aa, ar, JSON_QUERY(s, p)");
     assertTrue(plan.contains("NativeCalc"), plan);
     boolean nativeString = projection.startsWith("JSON_STRING(");
-    if (nativeQuery || nativeString) {
+    if (directQuery || nativeString) {
       assertTrue(plan.contains("nativeFunctions=[" + (nativeString ? "JSON_STRING" : "JSON_QUERY") + "]"), plan);
-      assertTrue(plan.contains("jvmFunctions=[]"), plan);
+      boolean runtimeFallback = directQuery && tech.streamfusion.compat.FlinkTestCapabilities.DYNAMIC_JSON_QUERY;
+      assertTrue(plan.contains(runtimeFallback ? "jvmFunctions=[JSON_QUERY]" : "jvmFunctions=[]"), plan);
     } else {
       assertTrue(plan.contains("jsonEvaluation=[JVM]"), plan);
     }

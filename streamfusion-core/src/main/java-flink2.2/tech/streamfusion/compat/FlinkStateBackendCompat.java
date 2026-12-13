@@ -31,6 +31,11 @@ public abstract class FlinkStateBackendCompat implements StateBackend {
 
   protected final StateBackend delegate;
 
+  protected final boolean hasEmbeddedRocksDBDelegate() {
+    return delegate.getClass() == EmbeddedRocksDBStateBackend.class;
+  }
+
+
   public static org.apache.flink.configuration.Configuration configuration(ReadableConfig config) {
     return org.apache.flink.configuration.Configuration.fromMap(config.toMap());
   }

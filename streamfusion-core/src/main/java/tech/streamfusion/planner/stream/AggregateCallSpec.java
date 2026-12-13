@@ -137,6 +137,11 @@ final class AggregateCallSpec {
   }
 
   static int baseKind(AggregateCall call, RelDataType input, boolean retracting) {
+    if (tech.streamfusion.compat.FlinkCompat.isBuiltinPercentile(call.getAggregation())) {
+      return call.getType().getSqlTypeName() == SqlTypeName.ARRAY
+          ? GroupAggregateKind.PERCENTILE_ARRAY
+          : GroupAggregateKind.PERCENTILE;
+    }
     int collection = collectionKind(call);
     if (collection >= 0) return collection;
     switch (call.getAggregation().getKind()) {
@@ -200,6 +205,8 @@ final class AggregateCallSpec {
   }
 
   static int auxiliaryColumn(AggregateCall call) {
+    if (tech.streamfusion.compat.FlinkCompat.isBuiltinPercentile(call.getAggregation())
+        && call.getArgList().size() >= 2) return call.getArgList().get(1);
     if (call.getArgList().size() != 2) return -1;
     switch (call.getAggregation().getKind()) {
       case JSON_OBJECTAGG:
@@ -209,6 +216,11 @@ final class AggregateCallSpec {
       default:
         return -1;
     }
+  }
+
+  int frequencyColumn() {
+    return (kind == GroupAggregateKind.PERCENTILE || kind == GroupAggregateKind.PERCENTILE_ARRAY)
+            && call.getArgList().size() == 3 ? call.getArgList().get(2) : -1;
   }
 
   private static int physicalValueCode(AggregateCall call, RelDataType input) {

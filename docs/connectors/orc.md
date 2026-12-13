@@ -47,6 +47,10 @@ column sizes plus encoding overhead. This is not a hard Flink managed-memory res
 
 ## Configuration and types
 
+Filesystem sink `OPTIONS` hints override the declared table options before native admission
+and writer construction, including on Flink 1.18. The effective path, format settings and
+writer parallelism match the stock factory without changing the original catalog table.
+
 Use normal `'format' = 'orc'` filesystem settings or Paimon's `'file.format' = 'orc'`.
 Filesystem settings preserve DDL-over-Hadoop precedence, including Hive aliases. Paimon keeps its
 own option resolution; explicit `orc.compress` overrides per-file compression. Shared filesystem

@@ -113,6 +113,7 @@ if [[ "${SUITE_MODE}" == "state" ]]; then
 fi
 if [[ "${SUITE_MODE}" == "kafka" ]]; then
   MAVEN_TEST_ARGS+=(
+    ${KAFKA_RELEASE_PROFILE:+-P"${KAFKA_RELEASE_PROFILE}"}
     -f "${KAFKA_CONNECTOR_ROOT}/flink-connector-kafka/pom.xml"
     -Dflink.version="${FLINK_VERSION}"
     -Dflink.surefire.baseArgLine="${FLINK_MODULE_CONFIG}"

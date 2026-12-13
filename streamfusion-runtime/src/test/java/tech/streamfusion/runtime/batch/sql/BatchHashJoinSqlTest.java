@@ -7,8 +7,45 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.List;
 import org.apache.flink.configuration.Configuration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class BatchHashJoinSqlTest {
+  @ParameterizedTest
+  @ValueSource(strings = {"NestedLoopJoin,SortMergeJoin", "HashJoin,NestedLoopJoin"})
+  void generatedSqlJsonResidualUsesSerializedJoinCandidates(String disabled) throws Exception {
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      metrics.setAsContext(new Configuration(), 2, 128L << 20);
+      var config = new Configuration();
+      config.setString("execution.batch.adaptive.auto-parallelism.enabled", "false");
+      config.setString("table.exec.resource.default-parallelism", "2");
+      config.setString("table.optimizer.join.broadcast-threshold", "-1");
+      config.setString("table.exec.disabled-operators", disabled);
+      var stock = BatchSqlTestSupport.environment(false, 31, config);
+      var nativeEnv = BatchSqlTestSupport.environment(true, 31, config);
+      for (var env : List.of(stock, nativeEnv)) {
+        env.executeSql("CREATE VIEW docs AS SELECT id,MOD(id,3) k, CASE MOD(id,4) "
+            + "WHEN 0 THEN '{\"a\":7}' WHEN 1 THEN '{\"b\":8}' WHEN 2 THEN 'broken' "
+            + "ELSE CAST(NULL AS STRING) END AS j FROM input WHERE id<12");
+        env.executeSql("CREATE VIEW paths AS SELECT id,MOD(id,3) k, CASE MOD(id,4) "
+            + "WHEN 0 THEN '$.a' WHEN 1 THEN '$.b' WHEN 2 THEN '$[' ELSE 'lax $.missing' "
+            + "END AS p, CASE MOD(id,4) WHEN 0 THEN 7 WHEN 1 THEN 8 WHEN 2 THEN -2 "
+            + "ELSE -1 END AS expected FROM input WHERE id BETWEEN 12 AND 23");
+      }
+      String sql = "SELECT d.id,p.id FROM docs d LEFT JOIN paths p ON d.k=p.k "
+          + "AND JSON_VALUE(d.j,p.p RETURNING INT DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) "
+          + "=p.expected ORDER BY d.id,p.id";
+      String plan = tech.streamfusion.planner.NativePlanner.explain(nativeEnv, sql);
+      assertTrue(plan.contains("NativeJoin"), plan);
+      var result = nativeEnv.executeSql(sql);
+      var job = result.getJobClient().orElseThrow().getJobID().toString();
+      assertEquals(BatchSqlTestSupport.collect(stock.executeSql(sql)), BatchSqlTestSupport.collect(result));
+      assertTrue(metrics.recordsIn(job, "NativeJoin") > 0);
+    } finally {
+      tech.streamfusion.compat.FlinkTestContexts.clearForRemoteSubmission();
+    }
+  }
+
   @Test
   void boundedHashAndBroadcastJoinsKeepNullsDuplicatesAndOuterRows() throws Exception {
     try (var metrics = new RecoveryExecutionMetrics()) {
