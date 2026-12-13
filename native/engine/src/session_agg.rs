@@ -68,6 +68,8 @@ pub(crate) struct SessionAggregator {
     next_timer_deadline: i64,
     admission: Option<admission::SessionAdmission>,
     aggregates: Vec<WindowAggregate>,
+    live_count: Option<usize>,
+    visible_aggregates: usize,
     // Keyed by the arrow-row memcomparable key encoding, like the other aggregators (see
     // `TumblingAggregator::key_converter`).
     sessions: HashMap<OwnedRow, BTreeMap<i64, Session>>,
@@ -123,6 +125,14 @@ impl SessionAggregator {
             next_timer_deadline: i64::MIN,
             admission: None,
             aggregates: build_aggregates(&kinds, &value_types),
+            live_count: kinds.iter().position(|&kind| {
+                matches!(
+                    kind,
+                    crate::aggregates::LIVE_COUNT | crate::aggregates::HIDDEN_LIVE_COUNT
+                )
+            }),
+            visible_aggregates: kinds.len()
+                - usize::from(kinds.last() == Some(&crate::aggregates::HIDDEN_LIVE_COUNT)),
             sessions: HashMap::default(),
             key_converter: None,
             key_types: Vec::new(),
@@ -244,6 +254,9 @@ impl SessionAggregator {
     pub(crate) fn update(&mut self, batch: &RecordBatch) -> Result<(), DataFusionError> {
         self.require_complete_canonical_import()?;
         let ts = column_i64(batch, "ts");
+        let changes = self
+            .live_count
+            .and_then(|_| batch.column_by_name(ROW_KIND_COLUMN));
         // One value column per aggregate (value0, value1, …); each accumulator reads its own.
         let values: Vec<&ArrayRef> = (0..self.aggregates.len())
             .map(|i| {
@@ -363,12 +376,17 @@ impl SessionAggregator {
                 }
             }
             let mut rows = accepted;
-            rows.sort_by_key(|&row| ts.value(row as usize));
+            // A retraction can change which accumulator is selected before the next row merges
+            // another window. Keep those updates in arrival order.
+            if changes.is_none() {
+                rows.sort_by_key(|&row| ts.value(row as usize));
+            }
             let mut run_start = 0;
             while run_start < rows.len() {
                 let mut run_end = run_start + 1;
                 let mut last_ts = ts.value(rows[run_start] as usize);
-                while run_end < rows.len()
+                while changes.is_none()
+                    && run_end < rows.len()
                     && ts.value(rows[run_end] as usize) <= last_ts + self.gap_millis
                 {
                     last_ts = ts.value(rows[run_end] as usize);
@@ -381,6 +399,9 @@ impl SessionAggregator {
                 let mut run_rows = rows[run_start..run_end].to_vec();
                 run_rows.sort_unstable();
                 let indices = UInt32Array::from(run_rows);
+                let run_changes = changes
+                    .map(|kinds| take(kinds, &indices, None))
+                    .transpose()?;
                 let run_values: Vec<Option<ArrayRef>> = values
                     .iter()
                     .zip(&timestamps)
@@ -445,11 +466,13 @@ impl SessionAggregator {
                             .update_rows(column, indices.values())?;
                         continue;
                     }
-                    accumulator
-                        .update_batch(std::slice::from_ref(
-                            run_values[i].as_ref().expect("selected values"),
-                        ))
-                        .expect("update");
+                    let values = run_values[i].as_ref().expect("selected values");
+                    match &run_changes {
+                        Some(kinds) => {
+                            accumulator.update_batch(&[values.clone(), kinds.clone()])?
+                        }
+                        None => accumulator.update_batch(std::slice::from_ref(values))?,
+                    }
                 }
                 let session = Session { end, accumulators };
                 if track {
@@ -487,7 +510,7 @@ impl SessionAggregator {
 
     /// The fired-session output batch `[key.., window_start, window_end, result0..]`.
     fn emitted_batch(&self, rows: Vec<(OwnedRow, i64, i64, Vec<ScalarValue>)>) -> RecordBatch {
-        let n = self.aggregates.len();
+        let n = self.visible_aggregates;
         let keys: Vec<OwnedRow> = rows.iter().map(|(key, ..)| key.clone()).collect();
         let starts: Vec<i64> = rows.iter().map(|(_, start, ..)| *start).collect();
         let ends: Vec<i64> = rows.iter().map(|(_, _, end, _)| *end).collect();
@@ -911,8 +934,7 @@ impl SessionAggregator {
                     let state: Vec<ArrayRef> = (column..column + count)
                         .map(|c| batch.column(c).slice(row, 1))
                         .collect();
-                    accumulator
-                        .merge_batch(&state)
+                    restore_accumulator_state(accumulator, &state)
                         .expect("failed to restore session");
                     column += count;
                 }

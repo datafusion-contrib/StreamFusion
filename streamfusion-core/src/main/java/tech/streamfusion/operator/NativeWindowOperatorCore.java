@@ -557,17 +557,7 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
       int windowStartColumn,
       int windowEndColumn,
       int[] valueColumns,
-      int[] keyColumns,
-      int[] keyTypes) {
-    updateColumnarAttached(
-        in, windowStartColumn, windowEndColumn, valueColumns, keyColumns, keyTypes, false);
-  }
-
-  protected final void updateColumnarAttached(
-      VectorSchemaRoot in,
-      int windowStartColumn,
-      int windowEndColumn,
-      int[] valueColumns,
+      int[] filterColumns,
       int[] keyColumns,
       int[] keyTypes,
       boolean finalPhase) {
@@ -576,6 +566,7 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
     BigIntVector windowEnd = new BigIntVector("window_end", allocator);
     FieldVector[] values = new FieldVector[valueColumns.length];
     FieldVector[] srcValues = new FieldVector[valueColumns.length];
+    BitVector[] filters = new BitVector[valueColumns.length];
     boolean[] sharedValues = new boolean[valueColumns.length];
     FieldVector[] keys = new FieldVector[keyColumns.length];
     List<FieldVector> vectors = new ArrayList<>();
@@ -584,7 +575,10 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
     for (int a = 0; a < valueColumns.length; a++) {
       values[a] = newValueVector("value" + a, valueTypes[a]);
       srcValues[a] = valueColumns[a] < 0 ? null : in.getFieldVectors().get(valueColumns[a]);
-      sharedValues[a] =
+      if (filterColumns != null && filterColumns[a] >= 0) {
+        filters[a] = (BitVector) in.getVector(filterColumns[a]);
+      }
+      sharedValues[a] = filters[a] == null &&
           values[a] instanceof BigIntVector
               && srcValues[a] instanceof BigIntVector
               && srcValues[a].getAllocator().getRoot() == allocator.getRoot();
@@ -594,6 +588,12 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
       keys[j] = newKeyVector("key" + j, keyTypes[j]);
       vectors.add(keys[j]);
     }
+    TinyIntVector sourceKinds = (TinyIntVector) in.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
+    TinyIntVector changes =
+        sourceKinds == null
+            ? null
+            : new TinyIntVector(RowDataArrowConverter.ROW_KIND_COLUMN, allocator);
+    if (changes != null) vectors.add(changes);
     TimestampAccessor srcStart = new TimestampAccessor(in.getVector(windowStartColumn));
     TimestampAccessor srcEnd = new TimestampAccessor(in.getVector(windowEndColumn));
     try (VectorSchemaRoot root = new VectorSchemaRoot(vectors);
@@ -613,9 +613,12 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
         windowEnd.setSafe(
             i,
             usesLocalWindowBounds() ? srcEnd.getMillis(i) : toEpochFromLocal(srcEnd.getMillis(i)));
+        if (changes != null) changes.setSafe(i, sourceKinds.get(i));
         for (int a = 0; a < valueColumns.length; a++) {
           if (sharedValues[a]) continue;
-          if (valueColumns[a] < 0) {
+          if (filters[a] != null && (filters[a].isNull(i) || filters[a].get(i) == 0)) {
+            values[a].setNull(i);
+          } else if (valueColumns[a] < 0) {
             ((BigIntVector) values[a]).setSafe(i, 1L); // COUNT(*): a non-null constant counts rows
           } else {
             copyValue(values[a], i, srcValues[a], valueTypes[a]);

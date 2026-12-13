@@ -75,22 +75,57 @@ final class GlobalWindowAggregateMatcher {
     }
     boolean retracting = !WindowAggregateMatcher.insertOnlyInput(aggregate);
     if (retracting) {
-      if (attached
-          || !windowing.isRowtime()
+      if (!windowing.isRowtime()
           || !WindowAggregateMatcher.supportedRetractingAggregates(
-              aggregate.aggCalls(), aggregate.inputRowTypeOfLocalAgg())) {
+              aggregate.aggCalls(), aggregate.inputRowTypeOfLocalAgg(), true, true, true)) {
         return "global window aggregate: retracting input requires grouping-only,"
             + " numeric SUM/AVG or numeric COUNT";
       }
-      int fields = WindowAggregateMatcher.partialFieldCount(aggregate.aggCalls(), true);
       int[] retractKinds = WindowAggregateMatcher.retractingKinds(aggregate.aggCalls());
-      fields += retractKinds.length - aggregate.aggCalls().size();
+      int fields = retractKinds.length - aggregate.aggCalls().size();
+      for (int i = 0; i < aggregate.aggCalls().size(); i++) {
+        fields += nativePartialWidth(aggregate.aggCalls().apply(i), true);
+      }
       if (inputType.getFieldCount() != grouping.length + fields + 1) {
         return "global window aggregate: retracting accumulator partial layout differs from Flink";
       }
       int[] columns = partialColumns(aggregate);
       for (int i = 0; i < aggregate.aggCalls().size(); i++) {
         AggregateCall call = aggregate.aggCalls().apply(i);
+        if (call.isDistinct()) {
+          var value = inputType.getFieldList().get(columns[i]).getType();
+          var counts = inputType.getFieldList().get(columns[i] + 1).getType();
+          var cardinality = inputType.getFieldList().get(columns[i] + 2).getType();
+          var original = aggregate.inputRowTypeOfLocalAgg().getFieldList()
+              .get(call.getArgList().get(0)).getType().getSqlTypeName();
+          if (value.getSqlTypeName() != SqlTypeName.ARRAY
+              || value.getComponentType().getSqlTypeName() != original
+              || counts.getSqlTypeName() != SqlTypeName.ARRAY
+              || counts.getComponentType().getSqlTypeName() != SqlTypeName.BIGINT
+              || cardinality.getSqlTypeName() != SqlTypeName.BIGINT) {
+            return "global window aggregate: counted DISTINCT requires value and count partials";
+          }
+          continue;
+        }
+        if (WindowAggregateMatcher.isExtreme(call)) {
+          var original = aggregate.inputRowTypeOfLocalAgg().getFieldList()
+              .get(call.getArgList().get(0)).getType();
+          var selected = inputType.getFieldList().get(columns[i]).getType();
+          var size = inputType.getFieldList().get(columns[i] + 1).getType();
+          var values = inputType.getFieldList().get(columns[i] + 2).getType();
+          var counts = inputType.getFieldList().get(columns[i] + 3).getType();
+          if (!org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(
+                  selected, original)
+              || size.getSqlTypeName() != SqlTypeName.BIGINT
+              || values.getSqlTypeName() != SqlTypeName.ARRAY
+              || !org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(
+                  values.getComponentType(), original)
+              || counts.getSqlTypeName() != SqlTypeName.ARRAY
+              || counts.getComponentType().getSqlTypeName() != SqlTypeName.BIGINT) {
+            return "global window aggregate: retracting extrema require typed value and count partials";
+          }
+          continue;
+        }
         SqlTypeName partialType;
         if (call.getAggregation().getKind() == SqlKind.AVG) {
           switch (call.getType().getSqlTypeName()) {
@@ -242,10 +277,15 @@ final class GlobalWindowAggregateMatcher {
     for (int i = 0; i < columns.length; i++) {
       columns[i] = base;
       base +=
-          WindowAggregateMatcher.partialWidth(
+          nativePartialWidth(
               aggregate.aggCalls().apply(i), !WindowAggregateMatcher.insertOnlyInput(aggregate));
     }
     return columns;
+  }
+
+  private static int nativePartialWidth(AggregateCall call, boolean retracting) {
+    if (retracting && WindowAggregateMatcher.isExtreme(call)) return 4;
+    return retracting && call.isDistinct() ? 3 : WindowAggregateMatcher.partialWidth(call, retracting);
   }
 
   static int sliceEndColumn(StreamPhysicalGlobalWindowAggregate aggregate) {

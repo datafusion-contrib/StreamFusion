@@ -62,6 +62,8 @@ public final class CanonicalFixtureFactory
       ConfigOptions.key("insert-only").booleanType().defaultValue(false);
   private static final ConfigOption<Boolean> UPSERT =
       ConfigOptions.key("upsert").booleanType().defaultValue(false);
+  private static final ConfigOption<Boolean> UTF8 =
+      ConfigOptions.key("utf8").booleanType().defaultValue(true);
 
   private static final ConfigOption<Integer> PARALLELISM =
       ConfigOptions.key("parallelism").intType().noDefaultValue();
@@ -78,7 +80,7 @@ public final class CanonicalFixtureFactory
 
   @Override
   public Set<ConfigOption<?>> optionalOptions() {
-    return Set.of(INPUT, READY, LIMIT, OUTPUT, WITNESS, INSERT_ONLY, UPSERT, PARALLELISM);
+    return Set.of(INPUT, READY, LIMIT, OUTPUT, WITNESS, INSERT_ONLY, UPSERT, PARALLELISM, UTF8);
   }
 
   @Override
@@ -92,6 +94,7 @@ public final class CanonicalFixtureFactory
         Boolean.parseBoolean(options.getOrDefault("upsert", "false")),
         options.containsKey("parallelism") ? Integer.valueOf(options.get("parallelism")) : null,
         (RowType) context.getPhysicalRowDataType().getLogicalType());
+    if (!Boolean.parseBoolean(options.getOrDefault("utf8", "true"))) return source;
     // Stock savepoint workers load the fixture without StreamFusion on the classpath.
     Class<?> contract;
     try {

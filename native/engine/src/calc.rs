@@ -319,7 +319,12 @@ pub(crate) struct CalcExpression {
 
 impl CalcExpression {
     fn is_row_udf(&self) -> bool {
-        self.projection_roots.len() == 1 && self.kinds[self.projection_roots[0]] == 38
+        use crate::expression_protocol::ExpressionKind;
+        self.projection_roots.len() == 1
+            && matches!(
+                ExpressionKind::from_code(self.kinds[self.projection_roots[0]]),
+                Some(ExpressionKind::RowUdf | ExpressionKind::CertifiedRowBuiltin)
+            )
     }
 
     fn compiled(&mut self, schema: &SchemaRef) -> &CompiledCalc {

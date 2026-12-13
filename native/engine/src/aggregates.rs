@@ -1,5 +1,6 @@
 use crate::expression_protocol::{group_aggregate_kind, window_aggregate_kind};
 mod shared_snapshot;
+use crate::group_agg::WindowExtremeAccumulator;
 use crate::*;
 
 pub(crate) mod canonical_distinct;
@@ -620,6 +621,7 @@ pub(crate) enum WindowAggregate {
     Builtin(AggregateFunctionExpr),
     FloatingDistinctCount(AggregateFunctionExpr, DataType),
     CountedDistinct(DataType),
+    RetractingExtreme { minimum: bool, value_type: DataType },
     IntegerAvg(DataType),
     WrappingIntSum,
     WrappingNarrowSum(DataType),
@@ -640,7 +642,10 @@ pub(crate) enum WindowAggregate {
 impl WindowAggregate {
     pub(crate) fn state_requires_restore(&self) -> bool {
         match self {
-            Self::Count | Self::CountedDistinct(_) | Self::FloatingSum(_) => false,
+            Self::Count
+            | Self::CountedDistinct(_)
+            | Self::FloatingSum(_)
+            | Self::RetractingExtreme { .. } => false,
             Self::Builtin(aggregate)
                 if !aggregate.is_distinct()
                     && matches!(aggregate.fun().name(), "sum" | "count" | "min" | "max") =>
@@ -674,6 +679,12 @@ impl WindowAggregate {
     fn new(kind: i64, value_type: &DataType) -> Self {
         match (kind, value_type) {
             (COUNT_DISTINCT_WITH_COUNTS, _) => WindowAggregate::CountedDistinct(value_type.clone()),
+            (window_aggregate_kind::RETRACT_MIN | window_aggregate_kind::RETRACT_MAX, _) => {
+                WindowAggregate::RetractingExtreme {
+                    minimum: kind == window_aggregate_kind::RETRACT_MIN,
+                    value_type: value_type.clone(),
+                }
+            }
             (
                 window_aggregate_kind::SUM_ZERO,
                 DataType::Int8
@@ -790,6 +801,10 @@ impl WindowAggregate {
             WindowAggregate::CountedDistinct(value_type) => {
                 Box::new(CountedDistinctAccumulator::new(value_type))
             }
+            WindowAggregate::RetractingExtreme {
+                minimum,
+                value_type,
+            } => Box::new(WindowExtremeAccumulator::new(value_type, *minimum)),
             WindowAggregate::Builtin(aggregate) => aggregate
                 .create_accumulator()
                 .expect("failed to create accumulator"),
@@ -837,6 +852,9 @@ impl WindowAggregate {
         match self {
             WindowAggregate::CountedDistinct(value_type) => {
                 CountedDistinctAccumulator::fields(value_type)
+            }
+            WindowAggregate::RetractingExtreme { value_type, .. } => {
+                WindowExtremeAccumulator::fields(value_type)
             }
             WindowAggregate::Count => vec![Field::new("count", DataType::Int64, false)],
             WindowAggregate::ZeroSum(_) => vec![Field::new("sum", self.result_type(), true)],
@@ -895,6 +913,7 @@ impl WindowAggregate {
     /// The aggregate's output type (e.g. int64 for a sum of int64, float64 for a sum of float64).
     pub(crate) fn result_type(&self) -> DataType {
         match self {
+            WindowAggregate::RetractingExtreme { value_type, .. } => value_type.clone(),
             WindowAggregate::CountedDistinct(_) => DataType::Int64,
             WindowAggregate::Count => DataType::Int64,
             WindowAggregate::ZeroSum(value_type) => {
@@ -1099,6 +1118,16 @@ pub(crate) fn snapshot_accumulator_state(
     state
 }
 
+pub(crate) fn window_group_is_live(
+    live_count: Option<usize>,
+    accumulators: &mut [Box<dyn Accumulator>],
+) -> Result<bool, DataFusionError> {
+    match live_count {
+        Some(index) => Ok(accumulators[index].evaluate()? != ScalarValue::Int64(Some(0))),
+        None => Ok(true),
+    }
+}
+
 pub(crate) fn restore_accumulator_state(
     accumulator: &mut Box<dyn Accumulator>,
     states: &[ArrayRef],
@@ -1110,6 +1139,10 @@ pub(crate) fn restore_accumulator_state(
         .downcast_mut::<CountedDistinctAccumulator>()
     {
         counted.restore_exact(states)
+    } else if let Some(extreme) =
+        (accumulator.as_mut() as &mut dyn std::any::Any).downcast_mut::<WindowExtremeAccumulator>()
+    {
+        extreme.restore_exact(states)
     } else {
         accumulator.merge_batch(states)
     }

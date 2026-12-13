@@ -99,8 +99,9 @@ impl CountedDistinctAccumulator {
             return Err(invalid("expected values, counters and cardinality"));
         }
         for (state, field) in states.iter().zip(Self::fields(&self.value_type)) {
+            // Arrow Java names the child of an exchanged ListVector "$data$".
             if state.len() != states[0].len()
-                || state.data_type() != field.data_type()
+                || !state.data_type().equals_datatype(field.data_type())
                 || state.null_count() != 0
             {
                 return Err(invalid("invalid accumulator state schema"));

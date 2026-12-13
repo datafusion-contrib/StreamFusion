@@ -44,11 +44,19 @@ final class TemporalExpressionSemantics {
   /**
    * Translates a Java {@code DateTimeFormatter} pattern to restricted strftime tokens, or null if
    * it uses any field the translation can't reproduce byte-for-byte. Only zero-padded numeric
-   * fields (the unambiguous ones) and literal separators are admitted; text fields, fractional
-   * seconds, am/pm, zones, and single-letter (non-padded) fields fall back. Plain timestamps use a
+   * fields (the unambiguous ones) and literal separators are admitted; text fields,
+   * am/pm, zones, and single-letter (non-padded) fields fall back. Plain timestamps use a
    * Java-compatible numeric renderer; the opt-in LTZ path uses Chrono.
    */
   static String toChronoFormat(String pattern) {
+    return translateDateFormat(pattern, false);
+  }
+
+  static String toNumericDateFormat(String pattern) {
+    return translateDateFormat(pattern, true);
+  }
+
+  private static String translateDateFormat(String pattern, boolean fractionalSeconds) {
     if (pattern == null || pattern.isEmpty()) {
       return null;
     }
@@ -102,7 +110,9 @@ final class TemporalExpressionSemantics {
             token = "%S";
             break;
           default:
-            return null;
+            int digits = j - i;
+            if (!fractionalSeconds || c != 'S' || digits > 9) return null;
+            token = "%" + digits + "f";
         }
         out.append(token);
         i = j;

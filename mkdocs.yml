@@ -149,6 +149,7 @@ nav:
       - Scalar functions: benchmarks/scalar-functions.md
       - Native collection signatures: benchmarks/native-collections.md
       - Certified scalar kernels: benchmarks/native-certified-scalars.md
+      - Native SQL and state updates: benchmarks/native-sql-updates-2026-12-13.md
       - Collection aggregates: benchmarks/collection-aggregates.md
       - Native date-partition Calc: benchmarks/native-sync-calc.md
       - Nested Java scalars: benchmarks/nested-scalars.md

@@ -43,7 +43,9 @@ class FlinkFromUnixTimeSqlHarnessTest {
     4102444800L - 7200,
     4102444800L - 3600 - 1,
     4102444800L - 3600,
-    4102444800L
+    4102444800L,
+    java.time.Instant.parse("2601-06-01T00:00:00Z").getEpochSecond(),
+    java.time.Instant.parse("3001-06-01T00:00:00Z").getEpochSecond()
   };
 
   @ParameterizedTest
@@ -67,6 +69,13 @@ class FlinkFromUnixTimeSqlHarnessTest {
         "SELECT FROM_UNIXTIME(n), FROM_UNIXTIME(n, 'yyyyMMddHHmm'), "
             + "FROM_UNIXTIME(n, 'yyyy-MM-dd''T''HH:mm:ss''|😀'''), "
             + "FROM_UNIXTIME(i, 'yyyyMMddHHmm'), FROM_UNIXTIME(n, '') FROM src");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"America/New_York", "Europe/Paris", "Australia/Sydney"})
+  void recurringZoneFormattingUsesOnlyNativeFunctions(String zone) {
+    assertEntirelyNative(NativeFailureParity.run(() -> environment(zone),
+        "SELECT FROM_UNIXTIME(n), FROM_UNIXTIME(n, 'yyyyMMddHHmm') FROM src"));
   }
 
   @ParameterizedTest
@@ -136,6 +145,15 @@ class FlinkFromUnixTimeSqlHarnessTest {
         "SELECT FROM_UNIXTIME(n, p), FROM_UNIXTIME(n, 'EEEE MMMM dd yyyy'), "
             + "FROM_UNIXTIME(n, CAST(NULL AS STRING)), "
             + "CHAR_LENGTH(FROM_UNIXTIME(n, 'yyyyMMddHHmm')) FROM src");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"UTC", "GMT+05:30", "GMT-12:00"})
+  void dynamicNumericFormatsRespectTheFixedSessionOffset(String zone) throws Exception {
+    NativeParity.assertParity(
+        () -> environment(zone),
+        "SELECT FROM_UNIXTIME(n, CASE WHEN MOD(i,2) = 0 THEN p ELSE 'yyyy-MM-dd HH:mm:ss' END), "
+            + "FROM_UNIXTIME(n, p) FROM src");
   }
 
   @Test

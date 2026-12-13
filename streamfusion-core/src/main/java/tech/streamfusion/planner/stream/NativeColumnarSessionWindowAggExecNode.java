@@ -33,6 +33,7 @@ public class NativeColumnarSessionWindowAggExecNode extends ExecNodeBase<ArrowBa
   private final long gapMillis;
   private final int timeColumn;
   private final int[] valueColumns;
+  private int[] filterColumns;
   private final int[] keyColumns;
   private final int[] valueTypes;
   private final int[] aggregateKinds;
@@ -81,6 +82,11 @@ public class NativeColumnarSessionWindowAggExecNode extends ExecNodeBase<ArrowBa
     this.keyTimestampPrecisions = keyTimestampPrecisions;
   }
 
+  NativeColumnarSessionWindowAggExecNode withFilters(int[] filters) {
+    this.filterColumns = filters;
+    return this;
+  }
+
   @Override
   @SuppressWarnings("unchecked")
   protected Transformation<ArrowBatch> translateToPlanInternal(
@@ -115,7 +121,7 @@ public class NativeColumnarSessionWindowAggExecNode extends ExecNodeBase<ArrowBa
                 outputType,
                 proctime,
                 keyTimestampPrecisions,
-                maxParallelism),
+                maxParallelism).withFilters(filterColumns),
             ArrowBatchTypeInformation.INSTANCE,
             input.getParallelism(),
             false);

@@ -2,6 +2,7 @@ package tech.streamfusion.planner;
 
 import java.text.DecimalFormat;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -9,7 +10,7 @@ import java.util.TimeZone;
 import java.util.TreeSet;
 import java.util.Locale;
 
-/** Compiles numeric patterns and the running JDK's finite TimeZone offset history. */
+/** Compiles numeric patterns and the running JDK's TimeZone offset history. */
 final class NativeUnixTimeFormat {
   private static final long JDK_HISTORY_START = -2208988800000L; // 1900-01-01 UTC
   private static final long JDK_HISTORY_END = 2145916799000L; // 2037-12-31 23:59:59 UTC
@@ -66,7 +67,7 @@ final class NativeUnixTimeFormat {
         || ((DecimalFormat) numbersCandidate).getDecimalFormatSymbols().getZeroDigit() != '0')
       return null;
 
-    String offsets = encodeOffsets(zoneId);
+    String offsets = encodeCalendarOffsets(zoneId);
     return offsets == null ? null : offsets + "|" + pattern;
   }
 
@@ -103,6 +104,41 @@ final class NativeUnixTimeFormat {
       boundaries.add(end);
     }
     return encodeHistory(zone, boundaries, Long.MIN_VALUE);
+  }
+
+  static String encodeDateTimeFormatterOffsets(ZoneId zone) {
+    var rules = zone.getRules();
+    var explicit = rules.getTransitions();
+    var recurring = rules.getTransitionRules();
+    var boundaries = new TreeSet<Long>();
+    for (var transition : explicit) boundaries.add(transition.getInstant().toEpochMilli());
+    if (!recurring.isEmpty()) {
+      if (boundaries.isEmpty() || boundaries.last() >= CYCLE_START) return null;
+      long lastExplicit = boundaries.last();
+      int lastYear = Instant.ofEpochMilli(lastExplicit).atOffset(ZoneOffset.UTC).getYear();
+      // The recurring Gregorian rules repeat every 400 years. Include the neighboring
+      // rule years because a local transition near midnight may cross a UTC year boundary.
+      for (int year = lastYear - 1; year <= FIRST_CYCLE_YEAR + 400; year++) {
+        for (var rule : recurring) {
+          long at = rule.createTransition(year).getInstant().toEpochMilli();
+          if (at > lastExplicit && at < CYCLE_END) boundaries.add(at);
+        }
+      }
+      if (!rules.getOffset(Instant.ofEpochMilli(CYCLE_START))
+          .equals(rules.getOffset(Instant.ofEpochMilli(CYCLE_END)))) return null;
+    }
+    // DATE_FORMAT uses java.time and sees historical offsets before the legacy 1900 boundary.
+    int offset = rules.getOffset(Instant.ofEpochMilli(Long.MIN_VALUE)).getTotalSeconds() * 1000;
+    var encoded = new StringBuilder().append(offset);
+    for (long at : boundaries) {
+      int next = rules.getOffset(Instant.ofEpochMilli(at)).getTotalSeconds() * 1000;
+      if (next != offset) {
+        encoded.append(',').append(at).append(':').append(next);
+        offset = next;
+      }
+    }
+    if (!recurring.isEmpty()) encoded.append('~').append(CYCLE_START).append(':').append(CYCLE_LENGTH);
+    return encoded.toString();
   }
 
   static String encodeCalendarOffsets(String zoneId) {

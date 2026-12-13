@@ -1,5 +1,5 @@
 use super::*;
-use arrow::array::Float64Array;
+use arrow::array::{Float64Array, ListArray};
 
 fn columns(value: &mut CountedDistinctAccumulator) -> Vec<ArrayRef> {
     value
@@ -109,6 +109,28 @@ fn pane_merge_combines_counts_and_counts_each_positive_value_once() {
         vec!["Int64(10):3", "Int64(20):1", "Int64(30):2"]
     );
     assert_eq!(entries(&right), vec!["Int64(10):1", "Int64(30):2"]);
+}
+
+#[test]
+fn pane_merge_accepts_arrow_java_list_child_names() {
+    let mut local = CountedDistinctAccumulator::new(&DataType::Int64);
+    local
+        .update_batch(&[Arc::new(Int64Array::from(vec![10, 10, 20]))])
+        .unwrap();
+    let mut partial = columns(&mut local);
+    for column in &mut partial[..2] {
+        let list = as_list_array(column).unwrap();
+        *column = Arc::new(ListArray::new(
+            Arc::new(Field::new("$data$", DataType::Int64, true)),
+            list.offsets().clone(),
+            list.values().clone(),
+            list.nulls().cloned(),
+        ));
+    }
+    let mut global = CountedDistinctAccumulator::new(&DataType::Int64);
+    global.merge_batch(&partial).unwrap();
+    assert_eq!(global.evaluate().unwrap(), ScalarValue::Int64(Some(2)));
+    assert_eq!(entries(&global), vec!["Int64(10):2", "Int64(20):1"]);
 }
 
 #[test]

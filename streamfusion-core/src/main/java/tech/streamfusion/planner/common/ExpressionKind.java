@@ -63,7 +63,9 @@ public enum ExpressionKind {
   PARSED_DECIMAL(60),
   TEXT_FLOAT(61),
   FLOAT_TO_STRING(62),
-  FLOATING_ROUND(63);
+  FLOATING_ROUND(63),
+  ZONED_DATE_FORMAT(64),
+  CERTIFIED_ROW_BUILTIN(65);
 
   private final int code;
 
@@ -137,6 +139,8 @@ public enum ExpressionKind {
       case 61: return TEXT_FLOAT;
       case 62: return FLOAT_TO_STRING;
       case 63: return FLOATING_ROUND;
+      case 64: return ZONED_DATE_FORMAT;
+      case 65: return CERTIFIED_ROW_BUILTIN;
       default: throw new IllegalArgumentException("Unknown ExpressionKind code: " + code);
     }
   }

@@ -1,20 +1,25 @@
 package tech.streamfusion;
 
 import static org.apache.flink.table.api.DataTypes.*;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.planner.PhysicalPlanScan;
 
 class FlinkCollectionStringBuiltinsSqlHarnessTest {
   @Test
   void regexArraysRetainCapturesNullElementsAndInvalidPatterns() throws Exception {
     tech.streamfusion.compat.FlinkTestCapabilities.requireSqlFunction("REGEXP_EXTRACT_ALL");
-    BuiltinFunctionParity.assertParity(this::regexEnvironment,
+    var mixed = BuiltinFunctionParity.assertParity(this::regexEnvironment,
         "SELECT REGEXP_EXTRACT_ALL(s,p,n), REGEXP_EXTRACT_ALL(s,p), "
             + "REGEXP_EXTRACT_ALL(s,p,n)[1], CARDINALITY(REGEXP_EXTRACT_ALL(s,p,n)) FROM src");
+    assertTrue(mixed.functionExecutions().stream().anyMatch(assignment ->
+        assignment.contains("native=[], jvm=") && assignment.contains("REGEXP_EXTRACT_ALL")),
+        mixed::explainSummary);
     BuiltinFunctionParity.assertParity(this::regexEnvironment,
         "SELECT REGEXP_EXTRACT_ALL(s,p,n)[1] FROM src "
             + "WHERE CARDINALITY(REGEXP_EXTRACT_ALL(s,p,n)) > 0");
@@ -31,6 +36,68 @@ class FlinkCollectionStringBuiltinsSqlHarnessTest {
         "SELECT STR_TO_MAP(s,p,q) FROM src WHERE STR_TO_MAP(s,p,q)['k1'] IS NOT NULL");
     BuiltinFunctionParity.assertParity(this::mapEnvironment,
         "SELECT STR_TO_MAP(s,p,q) FROM src WHERE n = 99");
+  }
+
+  @Test
+  void standaloneRegexMapsRetainDuplicateValuesAndJavaIterationOrder() throws Exception {
+    var scan = BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(
+        ROW(FIELD("s", STRING()), FIELD("p", STRING()), FIELD("q", STRING())),
+        List.of(Row.of("BB=1,Aa=b,BB=2,,c", ",", "="),
+            Row.of("without", ",", "="), Row.of("a::b", "", ":"),
+            Row.of("", "[", "["), Row.of(null, ",", "="), Row.of("a", null, "="))),
+        "SELECT STR_TO_MAP(s,p,q) FROM src");
+    assertCertified(scan, "STR_TO_MAP");
+  }
+
+  @Test
+  void standaloneRegexExtractAllRetainsNullableCapturesAndEmptyArrays() throws Exception {
+    tech.streamfusion.compat.FlinkTestCapabilities.requireSqlFunction("REGEXP_EXTRACT_ALL");
+    var scan = BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(
+        ROW(FIELD("s", STRING())),
+        List.of(Row.of("aaa"), Row.of("abc"), Row.of(""), Row.of((Object) null))),
+        "SELECT REGEXP_EXTRACT_ALL(s,'(a)?',1) FROM src");
+    assertCertified(scan, "REGEXP_EXTRACT_ALL");
+  }
+
+  @Test
+  void cardinalityOfRegexMapsPreservesJavaSplitLimitsAndDuplicateKeys() throws Exception {
+    var scan = BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(
+        ROW(FIELD("s", STRING()), FIELD("p", STRING()), FIELD("q", STRING())),
+        List.of(
+            Row.of("k=v,k=last,,", ",", "="),
+            Row.of(",k=v,,q", ",", "="),
+            Row.of(",,,", ",", "="),
+            Row.of("", "[", "["),
+            Row.of("abc", "", ""),
+            Row.of("foo==bar=foo", "=", "="),
+            Row.of(null, ",", ":"),
+            Row.of("a", null, ":"))),
+        "SELECT CARDINALITY(STR_TO_MAP(s,p,q)), CARDINALITY(STR_TO_MAP(s)) FROM src");
+    assertCertified(scan, "STR_TO_MAP");
+  }
+
+  @Test
+  void cardinalityOfRegexArraysRetainsUnmatchedGroupsAndInvalidIndices() throws Exception {
+    tech.streamfusion.compat.FlinkTestCapabilities.requireSqlFunction("REGEXP_EXTRACT_ALL");
+    var scan = BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(
+        ROW(FIELD("s", STRING()), FIELD("p", STRING()), FIELD("n", BIGINT())),
+        List.of(
+            Row.of("aa b", "(a)?", 1L),
+            Row.of("z", "(a)", 1L),
+            Row.of("a", "(a)", 0L),
+            Row.of("a", "(a)", 2L),
+            Row.of("a", "(a)", -1L),
+            Row.of("a", "(a)", 4294967296L),
+            Row.of("abc", "a", null))),
+        "SELECT CARDINALITY(REGEXP_EXTRACT_ALL(s,p,n)), "
+            + "CARDINALITY(REGEXP_EXTRACT_ALL(s,p)) FROM src");
+    assertCertified(scan, "REGEXP_EXTRACT_ALL");
+  }
+
+  private static void assertCertified(PhysicalPlanScan scan, String function) {
+    assertTrue(scan.functionExecutions().stream()
+        .anyMatch(assignment -> assignment.contains("native=[" + function + "]")),
+        scan::explainSummary);
   }
 
   @Test

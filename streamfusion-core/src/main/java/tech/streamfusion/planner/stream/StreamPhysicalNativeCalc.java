@@ -197,6 +197,22 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
         kinds, payload, childCounts, longs, projectionRoots, conditionRoot, input, getRowType(), used);
   }
 
+  BitSet representedPassthrough(BitSet input) {
+    if (udfBinding != null && !udfBinding.isEmpty()
+        || conditionRoot >= 0 && ByteStringInputs.readsRepresentedInput(
+            conditionRoot, kinds, payload, childCounts, input)) return null;
+    var output = new BitSet();
+    for (int column = 0; column < projectionRoots.length; column++) {
+      int root = projectionRoots[column];
+      if (kinds[root] == ExpressionKind.INPUT_REF.code()) {
+        if (input.get(payload[root])) output.set(column);
+      } else if (ByteStringInputs.readsRepresentedInput(root, kinds, payload, childCounts, input)) {
+        return null;
+      }
+    }
+    return output;
+  }
+
   StreamPhysicalNativeCalc withAdaptiveText(
       RelNode input, BitSet byteStrings, boolean representedStrings, BitSet outputs,
       boolean exitsToRows) {
@@ -336,16 +352,20 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
         adaptiveText);
   }
 
+  AdaptiveTextCalcExecNode adaptiveExecNode(org.apache.flink.configuration.ReadableConfig config) {
+    return new AdaptiveTextCalcExecNode(
+        config, getRelDetailedDescription(),
+        FlinkTypeFactory$.MODULE$.toLogicalRowType(getInput().getRowType()),
+        FlinkTypeFactory$.MODULE$.toLogicalRowType(getRowType()),
+        kinds, payload, childCounts, longs, doubles, strings, projectionRoots, conditionRoot,
+        outputNames, udfBinding, adaptiveText.inputs, adaptiveText.outputs, adaptiveText.fallback,
+        adaptiveText.fallbackLongs, adaptiveText.generatedOnly, adaptiveText.rowExit);
+  }
+
   @Override
   public ExecNode<?> translateToExecNode() {
     if (adaptiveText != null) {
-      return new AdaptiveTextCalcExecNode(
-          ShortcutUtils.unwrapTableConfig(this), getRelDetailedDescription(),
-          FlinkTypeFactory$.MODULE$.toLogicalRowType(getInput().getRowType()),
-          FlinkTypeFactory$.MODULE$.toLogicalRowType(getRowType()),
-          kinds, payload, childCounts, longs, doubles, strings, projectionRoots, conditionRoot,
-          outputNames, udfBinding, adaptiveText.inputs, adaptiveText.outputs, adaptiveText.fallback,
-          adaptiveText.fallbackLongs, adaptiveText.generatedOnly, adaptiveText.rowExit);
+      return adaptiveExecNode(ShortcutUtils.unwrapTableConfig(this));
     }
     return new NativeCalcExecNode(
         ShortcutUtils.unwrapTableConfig(this),

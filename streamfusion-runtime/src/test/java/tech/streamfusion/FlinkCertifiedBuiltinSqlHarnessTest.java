@@ -28,6 +28,27 @@ class FlinkCertifiedBuiltinSqlHarnessTest {
   }
 
   @Test
+  void regexQuantifiersAndAbsoluteAnchorsMatchReleasedFlink() throws Exception {
+    BuiltinFunctionParity.assertParity(
+        () -> BuiltinFunctionParity.environment(
+            ROW(FIELD("s", STRING()), FIELD("p", STRING())),
+            Arrays.asList(
+                Row.of("aaaa", "a{2,3}"),
+                Row.of("xaaaa", "(?:a{2,3}?)"),
+                Row.of("aaaa", "(a+?)a"),
+                Row.of("abc", "a?bc"),
+                Row.of("abc", "\\Aabc\\z"),
+                Row.of("abc\n", "\\Aabc\\z"),
+                Row.of("aaab", "a{2,}b"),
+                Row.of("abc", "(z{1,2})|abc"),
+                Row.of("abc", "a{0,2}?"),
+                Row.of(null, "abc"),
+                Row.of("abc", null))),
+        "SELECT REGEXP(s,p), REGEXP_REPLACE(s,p,'$1'), "
+            + "REGEXP_EXTRACT(s,p,0), REGEXP_EXTRACT(s,p,1) FROM src");
+  }
+
+  @Test
   void regexPositionsAndCountsPreserveJavaEmptyMatchProgression() throws Exception {
     tech.streamfusion.compat.FlinkTestCapabilities.requireSqlFunction("REGEXP_COUNT");
     BuiltinFunctionParity.assertParity(
@@ -49,6 +70,116 @@ class FlinkCertifiedBuiltinSqlHarnessTest {
                     Row.of(null, "%", "!"))),
         "SELECT s LIKE p ESCAPE e, s NOT LIKE p ESCAPE e, s SIMILAR TO p, s NOT SIMILAR TO p FROM"
             + " src");
+  }
+
+  @Test
+  void likeEscapeMatchesUnicodeCodePointsAndJavaLineTerminators() throws Exception {
+    BuiltinFunctionParity.assertParity(
+        () -> BuiltinFunctionParity.environment(
+            ROW(FIELD("s", STRING()), FIELD("p", STRING()), FIELD("e", STRING())),
+            Arrays.asList(
+                Row.of("厦🙂门", "厦_门", "界"),
+                Row.of("厦🙂门", "厦__门", "界"),
+                Row.of("🙂界_", "_界界界_", "界"),
+                Row.of("🙂ab界", "%_b界", "!"),
+                Row.of("🙂ab界", "%_x界", "!"),
+                Row.of("\u2028", "_", "!"),
+                Row.of("\u0085", "%", "!"))),
+        "SELECT s LIKE p ESCAPE e, s NOT LIKE p ESCAPE e FROM src");
+  }
+
+  @Test
+  void timestampParsingPreservesSmartCalendarAndDynamicNumericFormats() throws Exception {
+    BuiltinFunctionParity.assertParity(
+        () -> BuiltinFunctionParity.environment(
+            ROW(FIELD("s", STRING()), FIELD("p", STRING())),
+            Arrays.asList(
+                Row.of("1969-12-31 23:59:59.123456789", "yyyy-MM-dd HH:mm:ss.SSSSSSSSS"),
+                Row.of("2001-02-31 24:00:00", "yyyy-MM-dd HH:mm:ss"),
+                Row.of("2000-02-29", "yyyy-MM-dd"),
+                Row.of("2024-01-02 03:04:05", null),
+                Row.of(null, "yyyy/MM/dd"))),
+        "SELECT TO_TIMESTAMP(s), TO_TIMESTAMP(s,p) FROM src");
+  }
+
+  @Test
+  void formattedStringEpochsPreserveFractionalPrecisionAndFixedOffsets() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(tech.streamfusion.compat.CanonicalTestCompat.flink22(),
+        "released Flink 1.18 has no text TO_TIMESTAMP_LTZ overload");
+    BuiltinFunctionParity.assertParity(
+        () -> BuiltinFunctionParity.environment(
+            ROW(FIELD("s", STRING()), FIELD("z", STRING())),
+            Arrays.asList(
+                Row.of("1969-12-31 23:59:59.123456789", "+01:00"),
+                Row.of("1970-01-01 00:00:00.555555555", "-11:00"),
+                Row.of("2001-02-31 24:00:00.000000000", "UTC"),
+                Row.of(null, "UTC"))),
+        "SELECT TO_TIMESTAMP_LTZ(s), TO_TIMESTAMP_LTZ(s,'yyyy-MM-dd HH:mm:ss.SSSSSSSSS'), "
+            + "TO_TIMESTAMP_LTZ(s,'yyyy-MM-dd HH:mm:ss.SSSSSSSSS',z) FROM src");
+  }
+
+  @Test
+  void legacyNumericFormatsAndFixedZoneConversionsMatchFlink() throws Exception {
+    BuiltinFunctionParity.assertParity(
+        () -> BuiltinFunctionParity.environment(
+            ROW(FIELD("s", STRING()), FIELD("p", STRING()), FIELD("z", STRING())),
+            Arrays.asList(
+                Row.of("1969-12-31 23:59:59", "yyyy-MM-dd HH:mm:ss", "GMT-04:00"),
+                Row.of("2000-02-29 08:12:04", "yyyy-MM-dd HH:mm:ss", "GMT+05:30"),
+                Row.of("2024-01-02 00:00:00", "yyyy-MM-dd HH:mm:ss", "UTC"),
+                Row.of(null, "yyyy/MM/dd", null))),
+        "SELECT TO_DATE(s,p), UNIX_TIMESTAMP(s), UNIX_TIMESTAMP(s,p), "
+            + "CONVERT_TZ(s,z,'GMT+02:00') FROM src");
+  }
+
+  @Test
+  void dynamicNumericDateFormatsPreserveQuotesAndFractions() throws Exception {
+    BuiltinFunctionParity.assertParity(
+        () -> BuiltinFunctionParity.environment(
+            ROW(FIELD("t", TIMESTAMP(9)), FIELD("p", STRING())),
+            Arrays.asList(
+                Row.of(java.time.LocalDateTime.parse("1969-12-31T23:59:59.123456789"),
+                    "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS"),
+                Row.of(java.time.LocalDateTime.parse("2000-02-29T08:12:04.123"), "yyMMdd 'o''clock'"),
+                Row.of(null, "ss.S"),
+                Row.of(java.time.LocalDateTime.parse("2024-01-02T00:00:00"), null))),
+        "SELECT DATE_FORMAT(t,p) FROM src");
+  }
+
+  @Test
+  void temporalCastsPreservePrecisionAcrossEpochAndNulls() throws Exception {
+    BuiltinFunctionParity.assertParity(
+        () -> BuiltinFunctionParity.environment(
+            ROW(FIELD("d", STRING()), FIELD("t", STRING()), FIELD("s", STRING()),
+                FIELD("ts", TIMESTAMP(9))),
+            Arrays.asList(
+                Row.of("1969-12-31", "23:59:59", "1969-12-31 23:59:59.000000001",
+                    java.time.LocalDateTime.parse("1969-12-31T23:59:59.120340001")),
+                Row.of("2000-02-29", "01:02:03", "2000-02-29 01:02:03.123456789",
+                    java.time.LocalDateTime.parse("2000-02-29T01:02:03")),
+                Row.of(null, null, null, null))),
+        "SELECT CAST(d AS DATE), CAST(t AS TIME), CAST(s AS TIMESTAMP(0)), "
+            + "CAST(s AS TIMESTAMP(3)), TRY_CAST(s AS TIMESTAMP(9)), CAST(ts AS STRING) FROM src");
+  }
+
+  @Test
+  void bmpRegexUsesJavaCharacterClassesAndUtf16Positions() throws Exception {
+    var input = Arrays.asList(
+        Row.of("厦🙂门", "门"),
+        Row.of("厦门 １2", "\\d"),
+        Row.of("厦门 １2", "\\w"),
+        Row.of("é汉", ".."),
+        Row.of("\u2028中", "."),
+        Row.of("abcé", "[a-zé]+"),
+        Row.of("é", ""),
+        Row.of(null, "é"));
+    var type = ROW(FIELD("s", STRING()), FIELD("p", STRING()));
+    BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, input),
+        "SELECT REGEXP(s,p), REGEXP_EXTRACT(s,p,0), REGEXP_REPLACE(s,p,'X') FROM src");
+    if (tech.streamfusion.compat.CanonicalTestCompat.flink22()) {
+      BuiltinFunctionParity.assertParity(() -> BuiltinFunctionParity.environment(type, input),
+          "SELECT REGEXP_INSTR(s,p), REGEXP_COUNT(s,p) FROM src");
+    }
   }
 
   @Test

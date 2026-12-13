@@ -376,7 +376,7 @@ fn record_join_probe_reuses_more_than_eight_mib_within_shared_budget() {
     attach_pool(&mut disk, &pool);
     let input = batch(&[(Some(1), -1, 0)]);
     let (_, right) = disk.stores_mut();
-    right.prepare_inner_probe(&input, &[0], &[-1]).unwrap();
+    right.prepare_probe_records(&input, &[0], &[-1]).unwrap();
     assert!(right.cache_bound > 8 << 20);
     assert_eq!(
         right
@@ -494,7 +494,7 @@ fn record_join_probe_skips_expired_payload_and_retries_denied_record() {
     }
     let busy = MemoryConsumer::new("pending-output-test").register(&pool);
     busy.try_resize(48 << 10).unwrap();
-    let mut probe = store.inner_probe(key).unwrap();
+    let mut probe = store.probe_records(key).unwrap();
     assert!(matches!(
         probe.next().unwrap(),
         Err(DataFusionError::ResourcesExhausted(_))
@@ -629,6 +629,149 @@ fn record_join_probe_cache_profile() {
 }
 
 #[test]
+fn degree_bearing_joins_keep_association_updates_visible_with_and_without_probe_cache() {
+    for kind in [
+        JoinKind::LeftOuter,
+        JoinKind::RightOuter,
+        JoinKind::FullOuter,
+        JoinKind::Semi,
+        JoinKind::Anti,
+    ] {
+        for cache_budget in [0usize, 1 << 20] {
+            let dir = Directory::new("degree-bearing");
+            let (left, right) = RocksStore::create_pair(
+                config(&dir.0.join("state"), 20),
+                20,
+                (JoinStateCodec, JoinStateCodec),
+            )
+            .unwrap();
+            let make = || {
+                UpdatingJoiner::new(vec![0], vec![0], kind, schema(), schema(), None)
+                    .with_filter_nulls(vec![0])
+                    .with_state_ttl(20, 20)
+            };
+            let mut resident = make();
+            let mut left = RocksJoinStore::new(left, true);
+            let mut right = RocksJoinStore::new(right, true);
+            left.probe_cache_bytes = Some(cache_budget);
+            right.probe_cache_bytes = Some(cache_budget);
+            let mut disk = make()
+                .with_backend(left, right)
+                .with_read_through_budget(1 << 24)
+                .unwrap();
+            step(
+                &mut disk,
+                &mut resident,
+                &[
+                    (Some(1), 20, 0),
+                    (Some(1), 20, 0),
+                    (Some(1), 21, 0),
+                    (None, 22, 0),
+                ],
+                true,
+                1,
+            );
+            step(
+                &mut disk,
+                &mut resident,
+                &[(Some(1), 30, 0), (Some(1), 31, 0), (None, 32, 0)],
+                false,
+                2,
+            );
+            step(
+                &mut disk,
+                &mut resident,
+                &[
+                    (Some(1), 30, 3),
+                    (Some(1), 31, 1),
+                    (Some(1), 33, 2),
+                    (Some(1), 33, 3),
+                ],
+                false,
+                3,
+            );
+            step(
+                &mut disk,
+                &mut resident,
+                &[(Some(1), 20, 3), (Some(1), 21, 3), (None, 22, 3)],
+                true,
+                4,
+            );
+            step(&mut disk, &mut resident, &[(Some(1), 41, 0)], false, 26);
+            step(
+                &mut disk,
+                &mut resident,
+                &[(Some(1), 42, 0), (Some(1), 43, 0)],
+                true,
+                27,
+            );
+            let (left, right) = disk.stores_mut();
+            let mut count = 0;
+            for store in [left, right] {
+                store
+                    .visit_rows(&mut |_, _, _| {
+                        count += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert!(count >= 3);
+        }
+    }
+}
+
+#[test]
+fn mini_batch_record_join_preserves_durable_rows_and_bundle_replacements() {
+    let dir = Directory::new("mini-batch-records");
+    let mut disk = persistent(&dir.0.join("state"), true, (30, 30)).with_mini_batch(true);
+    let mut resident = memory(true, (30, 30)).with_mini_batch(true);
+    for (clock, inputs) in [
+        (
+            1,
+            vec![
+                (false, vec![(Some(1), 100, 0)]),
+                (true, vec![(Some(1), 10, 0)]),
+            ],
+        ),
+        (
+            2,
+            vec![
+                (true, vec![(Some(1), 10, 1), (Some(1), 11, 2)]),
+                (true, vec![(Some(1), 11, 1), (Some(1), 12, 2)]),
+            ],
+        ),
+        (15, vec![(false, vec![(Some(1), 100, 3)])]),
+        (
+            45,
+            vec![
+                (true, vec![(Some(1), 13, 2)]),
+                (false, vec![(Some(1), 101, 0)]),
+            ],
+        ),
+    ] {
+        for (left, rows) in inputs {
+            step(&mut disk, &mut resident, &rows, left, clock);
+        }
+        assert_eq!(
+            multiset(&disk.flush_mini_batch().unwrap()),
+            multiset(&resident.flush_mini_batch().unwrap()),
+            "clock={clock}",
+        );
+    }
+    let (left, right) = disk.stores_mut();
+    for store in [left, right] {
+        let mut rows = Vec::new();
+        store
+            .visit_rows(&mut |_, _, meta| {
+                rows.push(meta.count);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rows, vec![1]);
+    }
+}
+
+#[test]
 fn record_join_unique_retractions_clear_different_payloads() {
     for unique in [false, true] {
         for left in [false, true] {
@@ -643,6 +786,118 @@ fn record_join_unique_retractions_clear_different_payloads() {
                 let actual = disk.push(&probe, !left, 0).unwrap();
                 assert_eq!(actual.num_rows(), usize::from(!unique));
                 assert_eq!(multiset(&actual), multiset(&expected));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release-only production outer JOIN layout comparison"]
+fn outer_join_storage_profile() {
+    use crate::state::rocks_store::join_record_tests::measured_store;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, TrackConsumersPool};
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    use rocksdb::statistics::Ticker;
+
+    for (shape, keys, depth, unique) in [
+        ("hot", 1, 4096, false),
+        ("uniform", 128, 32, false),
+        ("unique", 4096, 1, true),
+    ] {
+        let left: Vec<_> = (0..keys)
+            .flat_map(|key| (0..depth).map(move |value| (Some(key), value, 0)))
+            .collect();
+        let right: Vec<_> = (0..keys).map(|key| (Some(key), 5000, 0)).collect();
+        let edits: Vec<_> = (0..64)
+            .map(|index| {
+                let key = Some(index % keys);
+                let value = if shape == "hot" { index } else { 0 };
+                batch(&[(key, value, 3), (key, value + depth, 0)])
+            })
+            .collect();
+        for trial in -2_i32..5 {
+            let mut policies = [
+                ("bucket", false, false),
+                ("records", true, true),
+                ("selected", !unique, false),
+            ];
+            policies.rotate_left(trial.rem_euclid(3) as usize);
+            for (policy, left_index, right_index) in policies {
+                let dir = Directory::new(&format!("outer-profile-{shape}-{trial}-{policy}"));
+                let (left_store, left_stats) = measured_store(&dir.0.join("left"));
+                let (right_store, right_stats) = measured_store(&dir.0.join("right"));
+                let pool = Arc::new(TrackConsumersPool::new(
+                    GreedyMemoryPool::new(64 << 20),
+                    4.try_into().unwrap(),
+                ));
+                let mut join = UpdatingJoiner::new(
+                    vec![0],
+                    vec![0],
+                    JoinKind::FullOuter,
+                    schema(),
+                    schema(),
+                    None,
+                )
+                .with_unique_join_keys(unique, true)
+                .with_backend(
+                    RocksJoinStore::new(left_store, left_index),
+                    RocksJoinStore::new(right_store, right_index),
+                );
+                for (rows, side) in [(&left, true), (&right, false)] {
+                    for chunk in rows.chunks(128) {
+                        join.push(&batch(chunk), side, 0).unwrap();
+                    }
+                }
+                attach_pool(&mut join, &(pool.clone() as Arc<dyn MemoryPool>));
+                let flush = |join: &mut UpdatingJoiner<RocksJoinStore>| {
+                    let (left, right) = join.stores_mut();
+                    left.inner.db.flush().unwrap();
+                    right.inner.db.flush().unwrap();
+                };
+                flush(&mut join);
+                let stats = |ticker| {
+                    left_stats.get_ticker_count(ticker) + right_stats.get_ticker_count(ticker)
+                };
+                let metrics = [
+                    Ticker::FlushWriteBytes,
+                    Ticker::CompactWriteBytes,
+                    Ticker::CompactReadBytes,
+                    Ticker::BytesWritten,
+                    Ticker::BlockCacheBytesRead,
+                ];
+                let before = metrics.map(stats);
+                set_perf_stats(PerfStatsLevel::EnableTimeExceptForMutex);
+                let mut perf = PerfContext::default();
+                perf.reset();
+                let start = std::time::Instant::now();
+                let mut emitted = 0;
+                for edit in &edits {
+                    let result = join.push(edit, true, 0).unwrap();
+                    emitted += result.num_rows();
+                    std::hint::black_box(result);
+                }
+                let elapsed = start.elapsed().as_secs_f64();
+                let reads = perf.metric(PerfMetric::BlockReadByte);
+                let write_ns = perf.metric(PerfMetric::WriteMemtableTime);
+                set_perf_stats(PerfStatsLevel::Disable);
+                assert_eq!(emitted, if depth == 1 { 256 } else { 128 });
+                flush(&mut join);
+                if trial >= 0 {
+                    let differences = metrics
+                        .map(stats)
+                        .into_iter()
+                        .zip(before)
+                        .map(|(after, before)| after - before)
+                        .collect::<Vec<_>>();
+                    let peak = pool
+                        .metrics()
+                        .iter()
+                        .map(|consumer| consumer.peak)
+                        .sum::<usize>();
+                    println!(
+                        "OUTER_JOIN_PROFILE,{shape},{policy},{trial},{elapsed:.8},{emitted},{reads},{write_ns},{peak},{differences:?}"
+                    );
+                }
             }
         }
     }

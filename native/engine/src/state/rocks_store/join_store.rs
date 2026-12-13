@@ -1,11 +1,12 @@
 use super::*;
-use crate::updating_join::{JoinProbe, JoinRowRef, JoinStateStore};
+use crate::updating_join::{JoinProbe, JoinRecordUpdate, JoinRowRef, JoinStateStore};
 
 const RECORD_MARKER: &[u8] = b"\xff\xff\xff\xffJOIN\x01";
 
 struct RecordIndex {
     prefix: Vec<u8>,
     write_ms: i64,
+    committed_marker: Option<i64>,
 }
 
 struct Point {
@@ -13,7 +14,7 @@ struct Point {
     current: Option<RowMeta>,
 }
 
-/// Immediate INNER joins use record-level state. Other families retain their bucket store.
+/// Per-record storage lazily migrates legacy buckets on access.
 pub(crate) struct RocksJoinStore {
     inner: RocksStore<JoinStateCodec>,
     records: bool,
@@ -110,7 +111,7 @@ impl RocksJoinStore {
         let prefix = self.prefix(key);
         let value = db.get_pinned(&db_key).map_err(re)?;
         let mut write_ms = 0;
-        if let Some(value) = value {
+        if let Some(value) = value.as_ref() {
             let ttl_prefix = self.inner.value_prefix_len();
             if value.len() < ttl_prefix {
                 return Err(invalid_record());
@@ -167,8 +168,14 @@ impl RocksJoinStore {
                 writes.finish()?;
             }
         }
-        self.indices
-            .insert(ByteKey::from(key), RecordIndex { prefix, write_ms });
+        self.indices.insert(
+            ByteKey::from(key),
+            RecordIndex {
+                prefix,
+                write_ms,
+                committed_marker: value.as_ref().map(|_| write_ms),
+            },
+        );
         Ok(())
     }
 
@@ -285,8 +292,10 @@ impl RocksJoinStore {
                 present
             };
             if present {
-                markers.put(self.inner.db_key(&key.0), self.marker(index.write_ms))?;
-            } else {
+                if index.committed_marker != Some(index.write_ms) {
+                    markers.put(self.inner.db_key(&key.0), self.marker(index.write_ms))?;
+                }
+            } else if index.committed_marker.is_some() {
                 markers.delete(self.inner.db_key(&key.0))?;
             }
         }
@@ -596,7 +605,7 @@ impl JoinStateStore for RocksJoinStore {
         }
     }
 
-    fn prepare_inner_input(
+    fn prepare_input_records(
         &mut self,
         batch: &RecordBatch,
         keys: &[usize],
@@ -642,7 +651,7 @@ impl JoinStateStore for RocksJoinStore {
         Ok(())
     }
 
-    fn prepare_inner_probe(
+    fn prepare_probe_records(
         &mut self,
         batch: &RecordBatch,
         keys: &[usize],
@@ -661,7 +670,7 @@ impl JoinStateStore for RocksJoinStore {
         Ok(())
     }
 
-    fn inner_probe(&self, key: &[u8]) -> Result<JoinProbe<'_>, DataFusionError> {
+    fn probe_records(&self, key: &[u8]) -> Result<JoinProbe<'_>, DataFusionError> {
         if !self.records {
             return Ok(self.inner.get(key).map_or(JoinProbe::Empty, |bucket| {
                 JoinProbe::Resident(bucket.iter())
@@ -689,15 +698,15 @@ impl JoinStateStore for RocksJoinStore {
             started: false,
             done: false,
             ttl: StateTtl::new(self.inner.config.ttl_ms, self.inner.now_ms),
+            points: &self.points,
         }))
     }
 
-    fn apply_inner_input(
+    fn apply_record_update(
         &mut self,
         key: &[u8],
         payload: &[u8],
-        kind: i8,
-        unique: bool,
+        update: JoinRecordUpdate,
         ttl: StateTtl,
     ) -> Result<bool, DataFusionError> {
         if !self.records {
@@ -707,7 +716,11 @@ impl JoinStateStore for RocksJoinStore {
         self.scratch.clear();
         self.scratch.extend_from_slice(&index.prefix);
         self.scratch.extend_from_slice(payload);
-        if unique {
+        if matches!(
+            update,
+            JoinRecordUpdate::Accumulate { unique: true, .. }
+                | JoinRecordUpdate::Retract { unique: true }
+        ) {
             let prefix = index.prefix.clone();
             self.replaced.insert(prefix.clone());
             for (key, point) in &mut self.points {
@@ -716,38 +729,66 @@ impl JoinStateStore for RocksJoinStore {
                 }
             }
         }
+        if !self.points.contains_key(self.scratch.as_slice()) {
+            // Association updates refer to the opposite side's probed rows. Its matching
+            // rows can come from the cache or from the streaming iterator.
+            self.reserve_work(self.scratch.len().saturating_mul(3).saturating_add(256))?;
+            let meta = if let Some(bucket) = self.probe_cache.get(key) {
+                bucket.get(payload).copied()
+            } else {
+                self.inner
+                    .db
+                    .get_pinned(&self.scratch)
+                    .map_err(re)?
+                    .map(|value| decode_meta(&value))
+                    .transpose()?
+            };
+            self.points.insert(
+                self.scratch.clone(),
+                Point {
+                    original: meta,
+                    current: meta,
+                },
+            );
+        }
         let point = self
             .points
             .get_mut(self.scratch.as_slice())
             .expect("prepared input record");
-        if matches!(kind, 0 | 2) {
-            let mut meta = point
-                .current
-                .filter(|meta| !ttl.expired(meta.last_write_ms))
-                .unwrap_or(RowMeta {
-                    count: 0,
-                    num_assoc: -1,
-                    last_write_ms: 0,
-                });
-            meta.count += 1;
+        let current = point
+            .current
+            .filter(|meta| !ttl.expired(meta.last_write_ms));
+        let mut changed = match update {
+            JoinRecordUpdate::Accumulate { associations, .. } => Some(RowMeta {
+                count: current.map_or(1, |meta| meta.count + 1),
+                num_assoc: associations,
+                last_write_ms: current.map_or(0, |meta| meta.last_write_ms),
+            }),
+            JoinRecordUpdate::Retract { .. } => current.and_then(|mut meta| {
+                meta.count -= 1;
+                (meta.count > 0).then_some(meta)
+            }),
+            JoinRecordUpdate::Associations { count } => Some(RowMeta {
+                count: current.map_or(1, |meta| meta.count),
+                num_assoc: count,
+                last_write_ms: current.map_or(0, |meta| meta.last_write_ms),
+            }),
+        };
+        if let Some(meta) = &mut changed {
             if ttl.enabled() {
                 meta.last_write_ms = ttl.now();
             }
-            point.current = Some(meta);
-        } else if let Some(mut meta) = point.current {
-            meta.count -= 1;
-            if ttl.expired(meta.last_write_ms) || meta.count <= 0 {
-                point.current = None;
-            } else {
-                if ttl.enabled() {
-                    meta.last_write_ms = ttl.now();
-                }
-                point.current = Some(meta);
-            }
-        }
-        if let Some(meta) = point.current {
             let index = self.indices.get_mut(key).unwrap();
             index.write_ms = index.write_ms.max(meta.last_write_ms);
+        }
+        point.current = changed;
+        if let JoinRecordUpdate::Associations { .. } = update {
+            if let Some(bucket) = self.probe_cache.get_mut(key) {
+                *bucket
+                    .get_mut(payload)
+                    .expect("association on a probed row") =
+                    changed.expect("association update preserves the row");
+            }
         }
         Ok(true)
     }
@@ -760,6 +801,7 @@ pub(crate) struct RocksJoinProbe<'a> {
     started: bool,
     done: bool,
     ttl: StateTtl,
+    points: &'a ahash::HashMap<Vec<u8>, Point>,
 }
 
 impl Iterator for RocksJoinProbe<'_> {
@@ -784,14 +826,19 @@ impl Iterator for RocksJoinProbe<'_> {
                     return None;
                 }
             };
-            let meta = match self
-                .iterator
-                .value()
-                .ok_or_else(invalid_record)
-                .and_then(decode_meta)
-            {
-                Ok(meta) => meta,
-                Err(error) => return Some(Err(error)),
+            let meta = if let Some(point) = self.points.get(key) {
+                let Some(meta) = point.current else { continue };
+                meta
+            } else {
+                match self
+                    .iterator
+                    .value()
+                    .ok_or_else(invalid_record)
+                    .and_then(decode_meta)
+                {
+                    Ok(meta) => meta,
+                    Err(error) => return Some(Err(error)),
+                }
             };
             if self.ttl.expired(meta.last_write_ms) || meta.count <= 0 {
                 continue;

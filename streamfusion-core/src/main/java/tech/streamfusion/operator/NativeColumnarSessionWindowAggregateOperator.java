@@ -28,6 +28,7 @@ public class NativeColumnarSessionWindowAggregateOperator extends NativeRowWindo
   private final boolean proctime;
   private final int timeColumn;
   private final int[] valueColumns;
+  private int[] filterColumns;
   private final int[] keyColumns;
   private final int[] keyTypes;
 
@@ -107,6 +108,11 @@ public class NativeColumnarSessionWindowAggregateOperator extends NativeRowWindo
     this.keyColumns = keyColumns;
     this.keyTypes = keyTypes;
     this.proctime = proctime;
+  }
+
+  public NativeColumnarSessionWindowAggregateOperator withFilters(int[] filters) {
+    this.filterColumns = filters;
+    return this;
   }
 
   @Override
@@ -325,11 +331,11 @@ public class NativeColumnarSessionWindowAggregateOperator extends NativeRowWindo
     try (VectorSchemaRoot in = element.getValue().root()) {
       if (proctime) {
         long now = getProcessingTimeService().getCurrentProcessingTime();
-        updateColumnarProctime(in, now, valueColumns, keyColumns, keyTypes);
+        updateColumnarProctime(in, now, valueColumns, filterColumns, keyColumns, keyTypes);
         emitClosedWindows(now); // emit any session the clock has already left behind by a full gap
         registerNextTimer();
       } else {
-        updateColumnar(in, timeColumn, valueColumns, keyColumns, keyTypes);
+        updateColumnar(in, timeColumn, valueColumns, filterColumns, keyColumns, keyTypes);
         reportLateRecords(Native.sessionAggregatorLateDrops(handle));
       }
     }

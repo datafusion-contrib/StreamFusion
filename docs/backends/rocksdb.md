@@ -125,17 +125,18 @@ incremental checkpointing is enabled.
 
 There are also deliberate implementation differences:
 
-Immediate inner JOIN uses record-level point updates and bounded opposite-side probes;
-other families and mini-batched joins retain complete buckets. The access pattern matters:
+Updating JOIN uses record-level point updates for inner, outer, semi, anti and mini-batched
+operators when a join key can retain multiple rows. Immediate inner joins keep their existing
+record layout and bounded opposite-side probes. Newly covered join-key-unique sides retain
+the existing one-row bucket. The access pattern matters:
 an earlier storage-only experiment retained full hydration and regressed from 0.270 s to
 0.655 s despite reducing hot-key logical writes from 262 MiB to 67 KiB per 64 bundles.
 That rejected design remains documented in `.claude/wontdos/61-record-join-full-hydration.md`.
 The selective implementation migrates old buckets lazily and preserves the logical canonical
 savepoint format; the matched Q23 test measured 2.80× over Flink. See
 [record-state execution](../optimizations/rocksdb-write-through.md#record-state-for-immediate-inner-joins).
-The remaining join families and broader storage/memory performance validation
-remain tracked in
-[#244](https://github.com/datafusion-contrib/StreamFusion/issues/244).
+The [release measurements](../benchmarks/native-sql-updates-2026-12-13.md#rocksdb-update-diagnostic)
+compare the update layouts across hot, uniform and unique join keys.
 
 - the group aggregate, changelog normalize, keep-last deduplicate, updating join, the three Top-N
   rankers, the event-time window join, and the aligned event-time window aggregates

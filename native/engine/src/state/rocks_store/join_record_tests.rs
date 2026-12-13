@@ -87,7 +87,7 @@ fn decode_meta(bytes: &[u8]) -> RowMeta {
     }
 }
 
-fn measured_store(path: &std::path::Path) -> (RocksStore<JoinStateCodec>, Options) {
+pub(super) fn measured_store(path: &std::path::Path) -> (RocksStore<JoinStateCodec>, Options) {
     let config = config(path, 0);
     let resolved = FlinkRocksOptions::from_json(&config.options_json).unwrap();
     let (mut options, cache) = resolved.build(None).unwrap();

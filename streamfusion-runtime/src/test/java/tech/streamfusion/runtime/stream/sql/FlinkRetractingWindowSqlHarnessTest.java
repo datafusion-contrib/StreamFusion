@@ -46,6 +46,7 @@ import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.compat.ListCollectors;
@@ -77,7 +78,7 @@ class FlinkRetractingWindowSqlHarnessTest {
     assertEquals(host.rows(), collect(table, sql).rows());
     assertEquals(0, scan.substitutions());
     assertTrue(
-        scan.fallbackReasons().stream().anyMatch(reason -> reason.contains("aligned event-time")),
+        scan.fallbackReasons().stream().anyMatch(reason -> reason.contains("requires a verified window assignment")),
         scan.fallbackReasons().toString());
   }
 
@@ -358,16 +359,85 @@ class FlinkRetractingWindowSqlHarnessTest {
   }
 
   @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"TUMBLE", "SESSION"})
+  void legacyWindowsFoldSignedMembershipAndExtrema(String shape) throws Exception {
+    String time = shape + "(rt, INTERVAL '5' SECOND)";
+    String sql = "SELECT k, " + shape + "_END(rt, INTERVAL '5' SECOND), MIN(v), "
+        + "COUNT(DISTINCT v) FILTER (WHERE v >= 8) FROM ranked GROUP BY k, " + time;
+    var host = collect(environment("ONE_PHASE"), sql).rows();
+    assertTrue(!host.isEmpty(), sql);
+    var table = environment("ONE_PHASE");
+    var scan = NativePlanner.install(table);
+    var result = collect(table, sql);
+    assertEquals(host, result.rows(), sql);
+    assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
+    assertNativeRows(result.job(),
+        shape.equals("SESSION") ? "NativeColumnarSessionWindowAggExecNode"
+            : "NativeColumnarWindowAggExecNode");
+  }
+
+  @Test
+  void sessionWindowsKeepArrivalOrderWhenAChangeBridgesTwoWindows() throws Exception {
+    String sql = "SELECT k, window_start, window_end, MIN(v), MAX(v) FILTER (WHERE v > 10), "
+        + "COUNT(DISTINCT v) FROM TABLE(SESSION(TABLE ranked PARTITION BY k, DESCRIPTOR(rt), "
+        + "INTERVAL '5' SECOND)) GROUP BY k, window_start, window_end";
+    var host = collect(environment("ONE_PHASE"), sql).rows();
+    assertTrue(!host.isEmpty(), sql);
+    var table = environment("ONE_PHASE");
+    var scan = NativePlanner.install(table);
+    var result = collect(table, sql);
+    assertEquals(host, result.rows(), sql);
+    assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
+    assertNativeRows(result.job(), "NativeColumnarSessionWindowAggExecNode");
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"ONE_PHASE", "TWO_PHASE"})
+  void groupByAssignedBoundsSurvivesUpdatesFromTopOne(String phase) throws Exception {
+    String sql = "SELECT k, window_start, window_end, MIN(v), COUNT(DISTINCT v) FROM "
+        + "(SELECT * FROM (SELECT k, v, window_start, window_end, "
+        + "ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS rn "
+        + "FROM TABLE(TUMBLE(TABLE src, DESCRIPTOR(rt), INTERVAL '5' SECOND))) "
+        + "WHERE rn = 1) GROUP BY k, window_start, window_end";
+    var host = collect(environment(phase), sql).rows();
+    assertTrue(!host.isEmpty(), sql);
+    var table = environment(phase);
+    var scan = NativePlanner.install(table);
+    var result = collect(table, sql);
+    assertEquals(host, result.rows(), sql);
+    assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
+    assertNativeRows(result.job(), "NativeColumnarTopNExecNode");
+    assertNativeRows(result.job(), "NativeColumnarGroupAggExecNode");
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+    "ONE_PHASE,false", "TWO_PHASE,false", "ONE_PHASE,true", "TWO_PHASE,true"
+  })
+  void asciiCastExtremaAndDistinctRecoverTheirSignedMembership(String phase, boolean rocks)
+      throws Exception {
+    String value = "CAST(v AS STRING)";
+    String sql = "SELECT k, window_end, MIN(" + value + "), MAX(" + value
+        + ") FILTER (WHERE v > 10), COUNT(DISTINCT " + value + ") "
+        + "FROM TABLE(TUMBLE(TABLE changes, DESCRIPTOR(rt), INTERVAL '5' SECOND)) "
+        + "GROUP BY k, window_start, window_end";
+    assertRecoveredWindowRows(phase, rocks, sql, null);
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void signedSessionMembershipSurvivesRecovery(boolean rocks) throws Exception {
+    String sql = "SELECT k, window_end, MIN(v), MAX(v) FILTER (WHERE v > 10), COUNT(DISTINCT v) "
+        + "FROM TABLE(SESSION(TABLE changes PARTITION BY k, DESCRIPTOR(rt), INTERVAL '5' SECOND)) "
+        + "GROUP BY k, window_start, window_end";
+    assertRecoveredWindowRows("ONE_PHASE", rocks, sql, null);
+  }
+
+  @ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(strings = {"ONE_PHASE", "TWO_PHASE"})
   void unsupportedFilteredWindowsRemainOnFlink(String phase) throws Exception {
     for (String sql :
         List.of(
-            "SELECT k, MIN(v) FILTER (WHERE v > 10) FROM TABLE(TUMBLE(TABLE ranked,"
-                + " DESCRIPTOR(rt), INTERVAL '5' SECOND)) GROUP BY k, window_start, window_end",
-            "SELECT k, MAX(v) FILTER (WHERE v > 10) FROM TABLE(TUMBLE(TABLE ranked,"
-                + " DESCRIPTOR(rt), INTERVAL '5' SECOND)) GROUP BY k, window_start, window_end",
-            "SELECT k, COUNT(DISTINCT v) FILTER (WHERE v > 10) FROM TABLE(TUMBLE(TABLE ranked,"
-                + " DESCRIPTOR(rt), INTERVAL '5' SECOND)) GROUP BY k, window_start, window_end",
             "SELECT k, COUNT(*) FILTER (WHERE v > 10) FROM TABLE(SESSION(TABLE src PARTITION BY k,"
                 + " DESCRIPTOR(rt), INTERVAL '5' SECOND)) GROUP BY k, window_start, window_end",
             "SELECT k, SUM(v) FILTER (WHERE v > 10) FROM src"
@@ -655,6 +725,7 @@ class FlinkRetractingWindowSqlHarnessTest {
   private void assertRecoveredWindowRows(
       String phase, boolean rocks, String sql, List<Row> expected, boolean insertOnly)
       throws Exception {
+    List<Row> reference = expected;
     for (boolean nativeEnabled : new boolean[] {false, true}) {
       String id = UUID.randomUUID().toString();
       RecoveryProof proof = new RecoveryProof();
@@ -698,18 +769,64 @@ class FlinkRetractingWindowSqlHarnessTest {
                     : org.apache.flink.table.connector.ChangelogMode.all()));
         var scan = nativeEnabled ? NativePlanner.install(table) : null;
         Result result = collect(table, sql);
-        assertEquals(expected, result.rows());
+        if (reference == null) {
+          reference = result.rows();
+          assertTrue(!reference.isEmpty(), sql);
+        } else {
+          assertEquals(reference, result.rows(), sql);
+        }
         assertTrue(proof.failed.get(), "failure must follow a completed checkpoint");
         assertEquals(3, proof.restored.get(), "source prefix must restore from checkpoint");
         if (nativeEnabled) {
           assertTrue(scan.substitutions() > 0, scan.fallbackReasons().toString());
           assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
-          assertWindowRows(result.job(), phase);
+          if (sql.contains("SESSION(TABLE")) {
+            assertNativeRows(result.job(), "NativeColumnarSessionWindowAggExecNode");
+          } else {
+            assertWindowRows(result.job(), phase);
+          }
         }
       } finally {
         RECOVERY.remove(id);
       }
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "ONE_PHASE,TUMBLE,false", "TWO_PHASE,TUMBLE,false",
+    "ONE_PHASE,HOP,false", "TWO_PHASE,HOP,false",
+    "ONE_PHASE,CUMULATE,false", "TWO_PHASE,CUMULATE,false",
+    "ONE_PHASE,TUMBLE,true", "TWO_PHASE,TUMBLE,true",
+    "ONE_PHASE,HOP,true", "TWO_PHASE,HOP,true",
+    "ONE_PHASE,CUMULATE,true", "TWO_PHASE,CUMULATE,true"
+  })
+  void filteredDistinctKeepsSignedMembershipAcrossCheckpoint(
+      String phase, String shape, boolean rocks) throws Exception {
+    String interval =
+        shape.equals("TUMBLE")
+            ? "INTERVAL '5' SECOND"
+            : "INTERVAL '5' SECOND, INTERVAL '" + (shape.equals("HOP") ? 10 : 15) + "' SECOND";
+    String sql =
+        "SELECT k, window_end, COUNT(DISTINCT v) FILTER (WHERE v > 10), "
+            + "COUNT(DISTINCT v) FILTER (WHERE v < 20), COUNT(DISTINCT v) FROM TABLE("
+            + shape + "(TABLE changes, DESCRIPTOR(rt), " + interval + ")) "
+            + "GROUP BY k, window_start, window_end";
+    List<Row> expected = new ArrayList<>();
+    int end = shape.equals("TUMBLE") ? 5 : shape.equals("HOP") ? 10 : 15;
+    for (int boundary = 5; boundary <= end; boundary += 5) {
+      LocalDateTime timestamp = LocalDateTime.ofEpochSecond(boundary, 0, ZoneOffset.UTC);
+      expected.addAll(List.of(
+          Row.of(1, timestamp, 1L, 0L, 1L),
+          Row.of(2, timestamp, 0L, 0L, 0L),
+          Row.of(4, timestamp, 0L, 1L, 1L),
+          Row.of(5, timestamp, 0L, 0L, 0L),
+          Row.of(6, timestamp, 0L, 0L, 0L),
+          Row.of(7, timestamp, 1L, 0L, 1L),
+          Row.of(8, timestamp, 1L, 2L, 2L)));
+    }
+    expected.sort(Comparator.comparing(Row::toString));
+    assertRecoveredWindowRows(phase, rocks, sql, expected);
   }
 
   @ParameterizedTest
@@ -749,21 +866,48 @@ class FlinkRetractingWindowSqlHarnessTest {
     var scan = NativePlanner.install(accelerated);
     var result = collect(accelerated, sql);
     assertEquals(host, result.rows(), "raw window changelog differs from Flink");
-    if (!distinct) {
-      assertTrue(scan.substitutions() > 0, scan.fallbackReasons().toString());
-      assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
-      assertNativeRows(result.job(), "NativeColumnarTopNExecNode");
-      assertWindowRows(result.job(), phase);
-      return;
+    assertTrue(scan.substitutions() > 0, scan.fallbackReasons().toString());
+    assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
+    assertNativeRows(result.job(), "NativeColumnarTopNExecNode");
+    assertWindowRows(result.job(), phase);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "ONE_PHASE,TUMBLE,false", "TWO_PHASE,TUMBLE,false",
+    "ONE_PHASE,HOP,false", "TWO_PHASE,HOP,false",
+    "ONE_PHASE,CUMULATE,false", "TWO_PHASE,CUMULATE,false",
+    "ONE_PHASE,TUMBLE,true", "TWO_PHASE,TUMBLE,true",
+    "ONE_PHASE,HOP,true", "TWO_PHASE,HOP,true",
+    "ONE_PHASE,CUMULATE,true", "TWO_PHASE,CUMULATE,true"
+  })
+  void filteredSignedExtremaReplaceTheirWinnerAfterRecovery(String phase, String shape, boolean rocks)
+      throws Exception {
+    String interval =
+        shape.equals("TUMBLE")
+            ? "INTERVAL '5' SECOND"
+            : "INTERVAL '5' SECOND, INTERVAL '" + (shape.equals("HOP") ? 10 : 15) + "' SECOND";
+    String sql =
+        "SELECT k, window_end, MIN(v), MAX(v) FILTER (WHERE v > 10), "
+            + "MIN(CAST(v AS DECIMAL(30,2))), COUNT(DISTINCT CAST(v AS DECIMAL(30,2))) FROM TABLE("
+            + shape + "(TABLE changes, DESCRIPTOR(rt), " + interval + ")) "
+            + "GROUP BY k, window_start, window_end";
+    List<Row> expected = new ArrayList<>();
+    int end = shape.equals("TUMBLE") ? 5 : shape.equals("HOP") ? 10 : 15;
+    for (int boundary = 5; boundary <= end; boundary += 5) {
+      LocalDateTime ts = LocalDateTime.ofEpochSecond(boundary, 0, ZoneOffset.UTC);
+      expected.addAll(List.of(
+          Row.of(1, ts, 20L, 20L, new BigDecimal("20.00"), 1L),
+          Row.of(2, ts, null, null, null, 0L),
+          Row.of(4, ts, 5L, null, new BigDecimal("5.00"), 1L),
+          Row.of(5, ts, null, null, null, 0L),
+          Row.of(6, ts, null, null, null, 0L),
+          Row.of(7, ts, Long.MAX_VALUE, Long.MAX_VALUE,
+              BigDecimal.valueOf(Long.MAX_VALUE).setScale(2), 1L),
+          Row.of(8, ts, 10L, 11L, new BigDecimal("10.00"), 2L)));
     }
-    assertEquals(0, scan.substitutions(), "retracting distinct window must stay on Flink");
-    assertTrue(
-        scan.fallbackReasons().stream()
-            .anyMatch(
-                reason ->
-                    reason.contains(
-                        "retracting input supports only aligned event-time TUMBLE/HOP/CUMULATE")),
-        scan.fallbackReasons().toString());
+    expected.sort(Comparator.comparing(Row::toString));
+    assertRecoveredWindowRows(phase, rocks, sql, expected);
   }
 
   @ParameterizedTest

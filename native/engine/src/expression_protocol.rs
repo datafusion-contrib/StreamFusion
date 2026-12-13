@@ -65,6 +65,8 @@ pub(crate) enum ExpressionKind {
     TextFloat = 61,
     FloatToString = 62,
     FloatingRound = 63,
+    ZonedDateFormat = 64,
+    CertifiedRowBuiltin = 65,
 }
 
 impl ExpressionKind {
@@ -132,6 +134,8 @@ impl ExpressionKind {
             61 => Self::TextFloat,
             62 => Self::FloatToString,
             63 => Self::FloatingRound,
+            64 => Self::ZonedDateFormat,
+            65 => Self::CertifiedRowBuiltin,
             _ => return None,
         })
     }
@@ -221,6 +225,19 @@ pub(crate) mod certified_op {
     pub(crate) const ARM_COS: i64 = 53;
     pub(crate) const ARM_SIN_FUSED: i64 = 54;
     pub(crate) const ARM_COS_FUSED: i64 = 55;
+    pub(crate) const REGEXP_ARRAY_CARDINALITY: i64 = 56;
+    pub(crate) const REGEXP_MAP_CARDINALITY: i64 = 57;
+    pub(crate) const REGEXP_ARRAY_RESULT: i64 = 58;
+    pub(crate) const REGEXP_MAP_RESULT: i64 = 59;
+    pub(crate) const TO_TIMESTAMP_TEXT: i64 = 60;
+    pub(crate) const TO_TIMESTAMP_LTZ_TEXT: i64 = 61;
+    pub(crate) const DATE_FORMAT_RUNTIME_NUMERIC: i64 = 62;
+    pub(crate) const TO_DATE_FORMATTED: i64 = 63;
+    pub(crate) const UNIX_TIMESTAMP_TEXT_UTC: i64 = 64;
+    pub(crate) const CONVERT_TZ_FIXED: i64 = 65;
+    pub(crate) const PARSE_TEMPORAL_CAST: i64 = 66;
+    pub(crate) const FORMAT_TIMESTAMP_CAST: i64 = 67;
+    pub(crate) const FROM_UNIXTIME_RUNTIME_NUMERIC: i64 = 68;
 }
 
 #[allow(dead_code)]
@@ -531,4 +548,6 @@ pub(crate) mod window_aggregate_kind {
     pub(crate) const HIDDEN_LIVE_COUNT: i64 = 12;
     pub(crate) const SUM_ZERO: i64 = 22;
     pub(crate) const COUNT_DISTINCT_WITH_COUNTS: i64 = 43;
+    pub(crate) const RETRACT_MIN: i64 = 44;
+    pub(crate) const RETRACT_MAX: i64 = 45;
 }

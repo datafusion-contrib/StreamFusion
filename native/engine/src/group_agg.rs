@@ -29,6 +29,7 @@ mod string_map_order;
 use decimal_map_order::DecimalMapOrder;
 use java_map_order::JavaMapOrder;
 use mapped_extreme::MappedExtreme;
+pub(crate) use mapped_extreme::WindowExtremeAccumulator;
 use numeric_map_order::NumericMapOrder;
 #[cfg(test)]
 mod floating_tests;

@@ -893,6 +893,68 @@ class NativeColumnarWindowAggregateOperatorTest {
     }
   }
 
+  @Test
+  void attachedBoundsCarrySignedChangesAndAggregateFilters() throws Exception {
+    var operator = new NativeColumnarWindowAggregateOperator(
+        false, 1000, 1000, -1, new int[] {0, -1}, new int[] {3, -1},
+        new int[0], new int[0], new int[] {0, 0},
+        new int[] {NativeWindowOperatorCore.KIND_RETRACT_SUM, NativeWindowOperatorCore.KIND_HIDDEN_LIVE_COUNT},
+        "UTC", false, "UTC", OUTPUT, false, new int[0], MAX_PARALLELISM, 1, 2);
+    var type = RowType.of(new BigIntType(), new TimestampType(3), new TimestampType(3),
+        new org.apache.flink.table.types.logical.BooleanType());
+    var start = TimestampData.fromEpochMillis(0);
+    var end = TimestampData.fromEpochMillis(1000);
+    var rows = List.<RowData>of(
+        GenericRowData.of(2L, start, end, true),
+        GenericRowData.of(5L, start, end, true),
+        GenericRowData.ofKind(org.apache.flink.types.RowKind.UPDATE_BEFORE, 5L, start, end, true),
+        GenericRowData.ofKind(org.apache.flink.types.RowKind.UPDATE_AFTER, 9L, start, end, false));
+    try (BufferAllocator allocator = new RootAllocator();
+        KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch> harness =
+            rawHarness(operator)) {
+      harness.setup(new ArrowBatchSerializer());
+      harness.open();
+      var input = RowDataArrowConverter.write(rows, type, allocator, true);
+      harness.processElement(new StreamRecord<>(new ArrowBatch(input)));
+      harness.processWatermark(new Watermark(1000));
+      assertEquals(List.of(row(2, 0, 1000)), collect(harness));
+    }
+  }
+
+  @Test
+  void proctimeWindowsApplySignedChangesAtTheOperatorClock() throws Exception {
+    var operator = new NativeColumnarWindowAggregateOperator(
+        false, 1000, 1000, 1, new int[] {0, -1}, new int[0], new int[0],
+        new int[] {0, 0},
+        new int[] {NativeWindowOperatorCore.KIND_RETRACT_SUM, NativeWindowOperatorCore.KIND_HIDDEN_LIVE_COUNT},
+        "UTC", OUTPUT, true, new int[0], MAX_PARALLELISM);
+    try (BufferAllocator allocator = new RootAllocator();
+        KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch> harness =
+            rawHarness(operator)) {
+      harness.setup(new ArrowBatchSerializer());
+      harness.open();
+      harness.setProcessingTime(500);
+      var before = event(4, 9000);
+      before.setRowKind(org.apache.flink.types.RowKind.UPDATE_BEFORE);
+      var after = event(7, 10000);
+      after.setRowKind(org.apache.flink.types.RowKind.UPDATE_AFTER);
+      var removed = event(7, 50000);
+      removed.setRowKind(org.apache.flink.types.RowKind.DELETE);
+      var first = RowDataArrowConverter.write(List.of(event(4, 8000), before, after), SCHEMA,
+          allocator, true);
+      harness.processElement(new StreamRecord<>(new ArrowBatch(first)));
+      harness.setProcessingTime(999);
+      assertEquals(List.of(row(7, 0, 1000)), collect(harness));
+
+      harness.setProcessingTime(1100);
+      var second = RowDataArrowConverter.write(List.of(event(7, 8000), removed), SCHEMA,
+          allocator, true);
+      harness.processElement(new StreamRecord<>(new ArrowBatch(second)));
+      harness.setProcessingTime(1999);
+      assertEquals(List.of(), collect(harness));
+    }
+  }
+
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({
     "false,1000,1000",

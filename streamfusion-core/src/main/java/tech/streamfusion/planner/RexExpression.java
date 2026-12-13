@@ -42,6 +42,7 @@ import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalD
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalTableSourceScan;
 import tech.streamfusion.compat.FlinkCompat;
 import tech.streamfusion.operator.EncodedPredicate;
+import tech.streamfusion.operator.NativeUdf;
 import tech.streamfusion.operator.WatermarkExpression;
 import tech.streamfusion.planner.common.Admission;
 import tech.streamfusion.planner.common.CalcOutputTypeCheck;
@@ -202,6 +203,8 @@ final class RexExpression implements EncodedExpression {
   // calendar fields depend on it. Predicate encoders receive their owning relational node too.
   private String sessionZoneId;
   private String calendarZoneOffsets;
+  private String dateFormatOffsets;
+  private boolean dateFormatOffsetsResolved;
   private boolean calendarZoneResolved;
   // A bare predicate without a relational context conservatively declines host-exact numeric casts.
   private Boolean legacyCastBehaviour;
@@ -841,8 +844,7 @@ final class RexExpression implements EncodedExpression {
    */
   private static int[] rowCalcInputColumns(
       int[] kinds, int[] payload, int[] childCounts, int[] projectionRoots, int conditionRoot) {
-    if (!isRowCalc(kinds)
-        || kinds.length < 2
+    if (kinds.length < 2 || kinds[0] != KIND_ROW_UDF
         || conditionRoot >= 0
         || projectionRoots.length != 1
         || projectionRoots[0] != 0
@@ -854,12 +856,15 @@ final class RexExpression implements EncodedExpression {
   }
 
   static boolean isRowCalc(int[] kinds) {
-    return kinds.length > 0 && kinds[0] == KIND_ROW_UDF;
+    return kinds.length > 0 && (kinds[0] == KIND_ROW_UDF
+        || kinds[0] == ExpressionKind.CERTIFIED_ROW_BUILTIN.code());
   }
 
   private void configure(org.apache.flink.table.api.TableConfig tableConfig) {
     sessionZoneId = tableConfig.getLocalTimeZone().getId();
     calendarZoneOffsets = null;
+    dateFormatOffsets = null;
+    dateFormatOffsetsResolved = false;
     calendarZoneResolved = false;
     var expressionConfig = org.apache.flink.table.api.TableConfig.getDefault();
     expressionConfig.setRootConfiguration(tableConfig.getRootConfiguration());
@@ -1364,6 +1369,30 @@ final class RexExpression implements EncodedExpression {
           return reject("row-fused UDF output type is not supported: " + projection.getType());
         projections.add(projection.accept(remap));
       }
+      RexNode originalProjection = condition == null && projections.size() == 1 && !byteBackedRowResult
+          ? program.expandLocalRef(program.getProjectList().get(0)) : null;
+      int regex = directCollectionRegex(originalProjection);
+      if (regex != 0) {
+        // Supply inspected literals to Rust while preserving the original constant expressions
+        // inside Flink's generated evaluator.
+        preserveCollections = true;
+        arguments.clear();
+        types.clear();
+        codes.clear();
+        var references = new ArrayList<RexNode>();
+        var call = (RexCall) originalProjection;
+        for (RexNode operand : call.getOperands()) {
+          references.add(operand instanceof RexLiteral
+              ? operand : new RexInputRef(arguments.size(), operand.getType()));
+          arguments.add(operand);
+          types.add(org.apache.flink.table.planner.calcite.FlinkTypeFactory
+              .toLogicalType(operand.getType()));
+          int code = rowCalcTypeCode(operand.getType(), true);
+          codes.add(code == tech.streamfusion.operator.NativeUdf.TYPE_STRING
+              ? tech.streamfusion.operator.NativeUdf.TYPE_INTERNAL : code);
+        }
+        projections.set(0, call.clone(call.getType(), references));
+      }
       var exactCalls = exactDoubleTruncateCalls(calc);
       if (condition != null) condition = condition.accept(exactCalls);
       projections.replaceAll(projection -> projection.accept(exactCalls));
@@ -1406,9 +1435,11 @@ final class RexExpression implements EncodedExpression {
                   codes.stream().mapToInt(Integer::intValue).toArray(),
                   tech.streamfusion.operator.NativeUdf.TYPE_ROW));
       projectionRoots.add(writer.nodeCount());
-      add(KIND_ROW_UDF, writer.longCount(), Math.max(1, arguments.size()));
+      add(regex == 0 ? KIND_ROW_UDF : ExpressionKind.CERTIFIED_ROW_BUILTIN.code(),
+          writer.longCount(), Math.max(1, arguments.size()));
       writer.appendLong((long) index);
       writer.appendLong((long) writer.stringCount());
+      if (regex != 0) writer.appendLong((long) regex);
       var schema = function.arrowResultSchema();
       writer.appendString(Base64.getEncoder().encodeToString(schema.serializeAsMessage()));
       if (arguments.isEmpty()) {
@@ -1420,10 +1451,30 @@ final class RexExpression implements EncodedExpression {
       nativeFunctionCalls.clear();
       jvmFunctionCalls.clear();
       captureCalcFunctions(calc, jvmFunctionCalls);
+      if (regex != 0) nativeFunctionCalls.add(((RexCall) originalProjection).getOperator().getName());
       return true;
     } catch (Exception unsupported) {
       return reject("host Calc cannot be generated: " + unsupported.getMessage());
     }
+  }
+
+  private int directCollectionRegex(RexNode projection) {
+    if (!(projection instanceof RexCall)) return 0;
+    var call = (RexCall) projection;
+    var operands = call.getOperands();
+    if (operands.stream().anyMatch(operand ->
+        !(operand instanceof RexInputRef || operand instanceof RexLiteral)
+            || rowCalcTypeCode(operand.getType(), true) < 0
+            || JsonStringIdentity.containsSensitiveString(operand))) return 0;
+    int arity = operands.size();
+    if ((arity == 2 || arity == 3)
+        && tech.streamfusion.compat.FlinkCompat.isBuiltinRegexpExtractAll(call.getOperator())) {
+      return CertifiedOp.REGEXP_ARRAY_RESULT;
+    }
+    if ((arity == 1 || arity == 3) && call.getOperator() == FlinkSqlOperatorTable.STR_TO_MAP) {
+      return CertifiedOp.REGEXP_MAP_RESULT;
+    }
+    return 0;
   }
 
   private String reasonOrDefault() {
@@ -2095,6 +2146,13 @@ final class RexExpression implements EncodedExpression {
       return emitVariantCase(call);
     }
     if (hasBoundedBinaryLiteralComparison(call)) return emitBoundedBinaryLiteralComparison(call);
+    // The fused call produces an integer without passing a collection through Arrow.
+    var regexCardinality = NativeStringFusion.regexCardinality(call);
+    if (regexCardinality != null) {
+      if (!emitCertifiedBuiltin(call, regexCardinality.operation, regexCardinality)) return false;
+      nativeFunctionCalls.add(((RexCall) call.getOperands().get(0)).getOperator().getName());
+      return true;
+    }
     boolean primitivePrintfComparison = nativePrimitivePrintfComparison(call);
     if (call.getOperands().stream()
         .anyMatch(
@@ -2308,13 +2366,13 @@ final class RexExpression implements EncodedExpression {
     }
     if (call.getOperator()
         == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.CARDINALITY) {
-      if (!NativeConfig.collectionExpressionsEnabled())
-        return reject("CARDINALITY requires streamfusion.experimental.collectionExpressions=true");
       if (call.getOperands().size() != 1
           || !java.util.Set.of(SqlTypeName.ARRAY, SqlTypeName.MAP)
               .contains(call.getOperands().get(0).getType().getSqlTypeName())) {
         return reject("CARDINALITY requires one ARRAY or MAP operand");
       }
+      if (!NativeConfig.collectionExpressionsEnabled())
+        return reject("CARDINALITY requires streamfusion.experimental.collectionExpressions=true");
       return emitBuiltinCall(call, ScalarOp.CARDINALITY);
     }
     long roundingWidth = nativeRoundingWidth(call);
@@ -2465,9 +2523,22 @@ final class RexExpression implements EncodedExpression {
           precision.getOperands().get(precision.getOperands().size() - 1));
     }
     if (unnestOperand && isNativeUnnestTemporalCast(call)) return emitCast(call);
-    if (nativeUtcDateFormat(call)) {
-      return emitNumericDateFormat(call.getOperands().get(0),
-          ((RexLiteral) call.getOperands().get(1)).getValueAs(String.class));
+    String dateFormat = nativeLtzDateFormatPattern(call);
+    if (dateFormat != null) {
+      RexNode timestamp = call.getOperands().get(0);
+      var zone = java.time.ZoneId.of(sessionZoneId);
+      if (zone.normalized().equals(java.time.ZoneOffset.UTC)) {
+        return emitTranslatedDateFormat(timestamp, dateFormat);
+      }
+      if (!dateFormatOffsetsResolved) {
+        dateFormatOffsets = NativeUnixTimeFormat.encodeDateTimeFormatterOffsets(zone);
+        dateFormatOffsetsResolved = true;
+      }
+      if (dateFormatOffsets != null) {
+        add(ExpressionKind.ZONED_DATE_FORMAT.code(), writer.stringCount(), 1);
+        writer.appendString(dateFormatOffsets + "|" + dateFormat);
+        return emit(timestamp);
+      }
     }
     if (certifiedIntegralRoundingPosition(call)) {
       return emitCertifiedBuiltin(call,
@@ -4952,7 +5023,8 @@ final class RexExpression implements EncodedExpression {
           || call.getOperands().get(0).getType().getSqlTypeName() != SqlTypeName.TIMESTAMP
           || (timestampOperandCandidate = call.getOperands().get(0)) instanceof RexCall
               && needsTemporalFunction(((RexCall) timestampOperandCandidate))
-          || toChronoFormat(((RexLiteral) formatLiteralCandidate).getValueAs(String.class)) == null;
+          || toNumericDateFormat(((RexLiteral) formatLiteralCandidate).getValueAs(String.class))
+              == null;
     }
     if (call.getKind() == SqlKind.EXTRACT) {
       String unit = String.valueOf(((RexLiteral) call.getOperands().get(0)).getValue());
@@ -5219,21 +5291,20 @@ final class RexExpression implements EncodedExpression {
                 || nativeTotalDecimalEpochTimestamp(operand)));
   }
 
-  private boolean nativeUtcDateFormat(RexCall call) {
-    return !unnestOperand
-        && call.getOperator()
-            == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.DATE_FORMAT
-        && call.getOperands().size() == 2
-        && (call.getOperands().get(0) instanceof RexInputRef
-            || nativeTotalEpochTimestamp(call.getOperands().get(0))
-            || nativeTotalDecimalEpochTimestamp(call.getOperands().get(0)))
-        && call.getOperands().get(0).getType().getSqlTypeName()
-            == SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE
-        && call.getOperands().get(1) instanceof RexLiteral
-        && toChronoFormat(((RexLiteral) call.getOperands().get(1)).getValueAs(String.class)) != null
-        && sessionZoneId != null
-        && java.time.ZoneId.of(sessionZoneId).normalized().equals(java.time.ZoneOffset.UTC)
-        && !NativeConfig.allowsIncompatible("DATE_FORMAT");
+  private String nativeLtzDateFormatPattern(RexCall call) {
+    if (unnestOperand || call.getOperator() != FlinkSqlOperatorTable.DATE_FORMAT
+        || call.getOperands().size() != 2 || sessionZoneId == null
+        || NativeConfig.allowsIncompatible("DATE_FORMAT")) {
+      return null;
+    }
+    RexNode timestamp = call.getOperands().get(0);
+    if (timestamp.getType().getSqlTypeName() != SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE
+        || !(timestamp instanceof RexInputRef || nativeTotalEpochTimestamp(timestamp)
+            || nativeTotalDecimalEpochTimestamp(timestamp))
+        || !(call.getOperands().get(1) instanceof RexLiteral)) {
+      return null;
+    }
+    return toNumericDateFormat(((RexLiteral) call.getOperands().get(1)).getValueAs(String.class));
   }
 
   private static boolean nativeTotalEpochTimestamp(RexNode node) {
@@ -5610,13 +5681,14 @@ final class RexExpression implements EncodedExpression {
   private static boolean isJvmKind(int kind) {
     return kind == KIND_UDF
         || kind == KIND_ROW_UDF
+        || kind == ExpressionKind.CERTIFIED_ROW_BUILTIN.code()
         || kind == KIND_DECIMAL_ROUND_TEXT
         || kind == KIND_DECIMAL_RUNTIME_ROUND_CAST
         || kind == KIND_NUMERIC_CAST
         || kind == KIND_CERTIFIED_BUILTIN;
   }
 
-  private static int certifiedBuiltin(RexCall call) {
+  private int certifiedBuiltin(RexCall call) {
     if (certifiedPrintf(call)) return CertifiedOp.PRINTF;
     if (call.getOperands().stream()
         .anyMatch(arg -> !(arg instanceof RexInputRef) && !(arg instanceof RexLiteral))) return 0;
@@ -5631,10 +5703,46 @@ final class RexExpression implements EncodedExpression {
                         .getValueAs(String.class)
                         .chars()
                         .anyMatch(c -> c >= 0xd800 && c <= 0xdfff))) return 0;
+    int temporalCast = certifiedTemporalCast(call);
+    if (temporalCast != 0) return temporalCast;
     int trim = isDynamicTrim(call) ? explicitTrimDirection(call) : 0;
     if (trim != 0) return trim;
     if (call.getKind() == SqlKind.LIKE && call.getOperands().size() == 3) return CertifiedOp.LIKE_WITH_ESCAPE;
     if (call.getKind() == SqlKind.SIMILAR) return CertifiedOp.SIMILAR;
+    var operands = call.getOperands();
+    if (call.getOperator() == FlinkSqlOperatorTable.FROM_UNIXTIME && operands.size() == 2
+        && SqlTypeFamily.INTEGER.contains(operands.get(0).getType())
+        && isCharacter(operands.get(1)) && sessionZoneId != null) {
+      var zone = java.util.TimeZone.getTimeZone(java.time.ZoneId.of(sessionZoneId));
+      var normalized = zone.toZoneId().normalized();
+      if (normalized instanceof java.time.ZoneOffset) {
+        int offsetSeconds = ((java.time.ZoneOffset) normalized).getTotalSeconds();
+        if (offsetSeconds % 60 == 0) {
+          return CertifiedOp.FROM_UNIXTIME_RUNTIME_NUMERIC | offsetSeconds / 60 << 16;
+        }
+      }
+    }
+    if (call.getOperator() == FlinkSqlOperatorTable.DATE_FORMAT
+        && operands.size() == 2 && operands.get(0).getType().getSqlTypeName() == SqlTypeName.TIMESTAMP
+        && operands.get(1) instanceof RexInputRef) {
+      return CertifiedOp.DATE_FORMAT_RUNTIME_NUMERIC;
+    }
+    if (!operands.isEmpty() && operands.stream().allMatch(ExpressionTypeSemantics::isCharacter)) {
+      if (call.getOperator() == FlinkSqlOperatorTable.TO_DATE && operands.size() == 2)
+        return CertifiedOp.TO_DATE_FORMATTED;
+      if (call.getOperator() == FlinkSqlOperatorTable.CONVERT_TZ && operands.size() == 3)
+        return CertifiedOp.CONVERT_TZ_FIXED;
+      if (call.getOperator() == FlinkSqlOperatorTable.UNIX_TIMESTAMP && operands.size() <= 2
+          && sessionZoneId != null
+          && java.time.ZoneId.of(sessionZoneId).normalized().equals(java.time.ZoneOffset.UTC))
+        return CertifiedOp.UNIX_TIMESTAMP_TEXT_UTC;
+
+      if (call.getOperator() == FlinkSqlOperatorTable.TO_TIMESTAMP && operands.size() <= 2)
+        return CertifiedOp.TO_TIMESTAMP_TEXT;
+      if (tech.streamfusion.compat.FlinkCompat.isBuiltinEpochTimestamp(call.getOperator())
+          && operands.size() <= 3)
+        return CertifiedOp.TO_TIMESTAMP_LTZ_TEXT;
+    }
     switch (call.getOperator().getName().toUpperCase(Locale.ROOT)) {
       case "REGEXP":
         return CertifiedOp.REGEXP;
@@ -5664,6 +5772,37 @@ final class RexExpression implements EncodedExpression {
                 && call.getOperands().get(2).getType().getSqlTypeName() == SqlTypeName.INTEGER
             ? CertifiedOp.SPLIT_INDEX_INTEGER
             : 0;
+      default:
+        return 0;
+    }
+  }
+
+  private int certifiedTemporalCast(RexCall call) {
+    if (unnestOperand || call.getOperands().size() != 1
+        || call.getKind() != SqlKind.CAST && call.getOperator() != FlinkSqlOperatorTable.TRY_CAST) {
+      return 0;
+    }
+    var source = call.getOperands().get(0).getType();
+    var target = call.getType();
+    boolean utc = sessionZoneId != null
+        && java.time.ZoneId.of(sessionZoneId).normalized().equals(java.time.ZoneOffset.UTC);
+    switch (target.getSqlTypeName()) {
+      case DATE:
+      case TIME:
+      case TIMESTAMP:
+      case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+        if (!SqlTypeFamily.CHARACTER.contains(source)
+            || target.getSqlTypeName() == SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE && !utc) return 0;
+        int precision = Math.max(target.getPrecision(), 0);
+        return precision <= 9 ? CertifiedOp.PARSE_TEMPORAL_CAST | precision << 16 : 0;
+      case VARCHAR:
+        if (target.getPrecision() != Integer.MAX_VALUE
+            || source.getSqlTypeName() != SqlTypeName.TIMESTAMP
+                && (source.getSqlTypeName() != SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE || !utc)
+            || source.getPrecision() < 0 || source.getPrecision() > 9) return 0;
+        return CertifiedOp.FORMAT_TIMESTAMP_CAST | source.getPrecision() << 16
+            | (tech.streamfusion.compat.FlinkCompat.TIMESTAMP_CAST_PRESERVES_SIGNIFICANT_FRACTIONS
+                ? 1 << 20 : 0);
       default:
         return 0;
     }
@@ -5939,6 +6078,7 @@ final class RexExpression implements EncodedExpression {
   private boolean emitCertifiedBuiltin(
       RexCall call, int operation, NativeStringFusion fusion, RexInputRef hiveTrimInput) {
     if (!validateHostStringInputs(call)) return false;
+    int certificate = operation & 0xffff;
     boolean trim = operation >= CertifiedOp.TRIM && operation <= CertifiedOp.RTRIM;
     boolean sqlTrim = trim && isRuntimeSqlTrim(call);
     List<RexNode> operands =
@@ -5954,6 +6094,8 @@ final class RexExpression implements EncodedExpression {
       codes[i] = hostCastTypeCode(operand.getType());
       if (codes[i] < 0) return emitHostExpression(call, fusion != null, false);
       if ((fusion != null || trim || hiveTrimInput != null
+              || certificate >= CertifiedOp.TO_TIMESTAMP_TEXT && certificate <= CertifiedOp.PARSE_TEMPORAL_CAST
+              || certificate == CertifiedOp.FROM_UNIXTIME_RUNTIME_NUMERIC
               || operation >= CertifiedOp.ENCODE_CHARSET && operation <= CertifiedOp.DECODE_CHARSET_LEGACY_BOM)
           && codes[i] == tech.streamfusion.operator.NativeUdf.TYPE_STRING) {
         codes[i] = tech.streamfusion.operator.NativeUdf.TYPE_INTERNAL;
@@ -5990,9 +6132,14 @@ final class RexExpression implements EncodedExpression {
               byteTrimResult);
       for (var dependency : function.functions()) if (!claimUdfEvaluation(dependency)) return false;
       var eval = FlinkExpressionFunction.class.getMethod("eval", Object[].class);
-      index = addUdf(hiveTrimInput == null
-          ? tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(function, eval, codes, returnCode)
-          : tech.streamfusion.operator.NativeUdf.Descriptor.forUtf8CertifiedFunction(function, eval, codes, returnCode));
+      if (hiveTrimInput != null) {
+        index = addUdf(NativeUdf.Descriptor.forUtf8CertifiedFunction(function, eval, codes, returnCode));
+      } else if (operation >= CertifiedOp.TO_DATE_FORMATTED && operation <= CertifiedOp.CONVERT_TZ_FIXED
+          || certificate == CertifiedOp.FROM_UNIXTIME_RUNTIME_NUMERIC) {
+        index = addUdf(NativeUdf.Descriptor.forLegacyCalendarCertifiedFunction(function, eval, codes, returnCode));
+      } else {
+        index = addUdf(NativeUdf.Descriptor.forFunction(function, eval, codes, returnCode));
+      }
     } catch (Exception e) {
       return reject("certified builtin evaluator unavailable: " + e.getMessage());
     }
@@ -6751,10 +6898,14 @@ final class RexExpression implements EncodedExpression {
   }
 
   private boolean emitNumericDateFormat(RexNode timestamp, String javaPattern) {
-    String chrono = toChronoFormat(javaPattern);
+    String chrono = toNumericDateFormat(javaPattern);
     if (chrono == null) {
       return reject("DATE_FORMAT: unsupported format pattern");
     }
+    return emitTranslatedDateFormat(timestamp, chrono);
+  }
+
+  private boolean emitTranslatedDateFormat(RexNode timestamp, String chrono) {
     add(KIND_CALL, ScalarOp.DATE_FORMAT, 2);
     if (!emit(timestamp)) {
       return false;

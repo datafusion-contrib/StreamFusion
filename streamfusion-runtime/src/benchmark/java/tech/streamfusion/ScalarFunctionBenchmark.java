@@ -237,6 +237,11 @@ class ScalarFunctionBenchmark {
               TextTimeBenchmarkInputs.baselineType("tt_fixed_bytes")),
           new Query(
               "REGEXP_EXTRACT_ALL", "text", "REGEXP_EXTRACT_ALL(s, '(a)', 1)", "ARRAY<STRING>"),
+          new Query(
+              "REGEXP_EXTRACT_ALL_CARDINALITY", "text",
+              "CARDINALITY(REGEXP_EXTRACT_ALL(s, '(a)', 1))", "INT"),
+          new Query(
+              "STR_TO_MAP_CARDINALITY", "text", "CARDINALITY(STR_TO_MAP(s, ' ', '_'))", "INT"),
           new Query("HASH_CODE_STRING", "text", "HASH_CODE(s)", "INT"),
           new Query("HASH_CODE_BIGINT", "bigint", "HASH_CODE(n)", "INT"),
           new Query("HASH_CODE_DECIMAL", "tt_decimal", "HASH_CODE(n)", "INT"),

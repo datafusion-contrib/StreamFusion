@@ -50,6 +50,9 @@ pub(crate) fn create_updating_joiner(
     let joiner = stores.and_then(|(left_store, right_store)| {
         let left = left_keys;
         let right = right_keys;
+        // Immediate INNER keeps its existing record layout and can reopen those checkpoints.
+        // In the other join families a join-key-unique side has at most one durable row.
+        let indexed_inner = JoinKind::from_code(join_type) == JoinKind::Inner && !mini_batch;
         UpdatingJoiner::new(
             left,
             right,
@@ -64,8 +67,8 @@ pub(crate) fn create_updating_joiner(
         .with_mini_batch(mini_batch)
         .with_state_ttl(left_state_ttl_millis, right_state_ttl_millis)
         .with_backend(
-            RocksJoinStore::new(left_store, join_type == 0 && !mini_batch),
-            RocksJoinStore::new(right_store, join_type == 0 && !mini_batch),
+            RocksJoinStore::new(left_store, indexed_inner || !left_join_key_unique),
+            RocksJoinStore::new(right_store, indexed_inner || !right_join_key_unique),
         )
         .with_read_through_budget(memory_budget_bytes)
     });

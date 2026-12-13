@@ -74,6 +74,27 @@ final class NativeStringFusion {
     return null;
   }
 
+  static NativeStringFusion regexCardinality(RexCall consumer) {
+    if (consumer.getOperator()
+            != org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.CARDINALITY
+        || consumer.getOperands().size() != 1
+        || !(consumer.getOperands().get(0) instanceof RexCall)) return null;
+    var producer = (RexCall) consumer.getOperands().get(0);
+    if (!producer.getOperands().stream().allMatch(
+        operand -> leaf(operand) && !JsonStringIdentity.containsSensitiveString(operand))) return null;
+    int arity = producer.getOperands().size();
+    if ((arity == 2 || arity == 3)
+        && tech.streamfusion.compat.FlinkCompat.isBuiltinRegexpExtractAll(producer.getOperator())) {
+      return new NativeStringFusion(consumer, producer, 0, CertifiedOp.REGEXP_ARRAY_CARDINALITY);
+    }
+    if ((arity == 1 || arity == 3)
+        && producer.getOperator()
+            == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.STR_TO_MAP) {
+      return new NativeStringFusion(consumer, producer, 0, CertifiedOp.REGEXP_MAP_CARDINALITY);
+    }
+    return null;
+  }
+
   RexCall expression(List<RexNode> references) {
     int count = producer.getOperands().size();
     RexCall nested = producer.clone(producer.getType(), references.subList(0, count));

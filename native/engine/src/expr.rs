@@ -750,16 +750,43 @@ pub(crate) fn build_expr(
             strings,
             cursor,
         )]),
+        ExpressionKind::ZonedDateFormat => {
+            let (offsets, pattern) = strings[arg]
+                .as_deref()
+                .and_then(|encoded| encoded.split_once('|'))
+                .expect("zoned DATE_FORMAT pattern and offset history");
+            let offsets = crate::flink_functions::calendar::CalendarOffsets::decode(offsets)
+                .expect("verified DATE_FORMAT offset history");
+            datafusion::logical_expr::ScalarUDF::new_from_impl(DateFormat::new(Some(offsets))).call(
+                vec![
+                    build_expr(
+                        schema,
+                        kinds,
+                        payload,
+                        child_counts,
+                        longs,
+                        doubles,
+                        strings,
+                        cursor,
+                    ),
+                    logical_lit(ScalarValue::Utf8(Some(pattern.to_owned()))),
+                ],
+            )
+        }
         // A JVM UDF node: `arg` indexes the long pool at [udf id, return-type code]; the children are the
         // argument expressions. Builds a JvmUdf scalar function that upcalls the JVM per batch.
         ExpressionKind::Udf
         | ExpressionKind::RowUdf
+        | ExpressionKind::CertifiedRowBuiltin
         | ExpressionKind::DecimalRoundText
         | ExpressionKind::DecimalRuntimeRoundCast
         | ExpressionKind::NumericCast
         | ExpressionKind::CertifiedBuiltin => {
             let id = longs[arg] as i32;
-            let row_result = kind == ExpressionKind::RowUdf;
+            let row_result = matches!(
+                kind,
+                ExpressionKind::RowUdf | ExpressionKind::CertifiedRowBuiltin
+            );
             let return_type = if row_result {
                 encoded_field_type(
                     strings[longs[arg + 1] as usize]
@@ -857,7 +884,10 @@ pub(crate) fn build_expr(
                 function.decimal_runtime_round = Some(longs[arg + 2] != 0);
             }
             function.numeric_cast = kind == ExpressionKind::NumericCast;
-            if kind == ExpressionKind::CertifiedBuiltin {
+            if matches!(
+                kind,
+                ExpressionKind::CertifiedBuiltin | ExpressionKind::CertifiedRowBuiltin
+            ) {
                 function.certified_builtin = Some((longs[arg + 2], count));
                 let cache_count = match longs[arg + 2] {
                     certified_op::SPLIT_INDEX_INTEGER => 1, // Integer SPLIT_INDEX needs only the source string cache.
@@ -1367,7 +1397,7 @@ pub(crate) fn build_call(
         }
         scalar_op::DATE_FORMAT => {
             // DATE_FORMAT(ts, fmt): fmt is the already-translated chrono pattern (see DateFormat).
-            return datafusion::logical_expr::ScalarUDF::new_from_impl(DateFormat::new())
+            return datafusion::logical_expr::ScalarUDF::new_from_impl(DateFormat::new(None))
                 .call(args);
         }
         scalar_op::REGEXP_EXTRACT => {
@@ -2742,11 +2772,13 @@ impl CompiledFormat {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DateFormat {
     signature: datafusion::logical_expr::Signature,
+    offsets: Option<crate::flink_functions::calendar::CalendarOffsets>,
 }
 
 impl DateFormat {
-    fn new() -> Self {
+    fn new(offsets: Option<crate::flink_functions::calendar::CalendarOffsets>) -> Self {
         Self {
+            offsets,
             signature: datafusion::logical_expr::Signature::variadic_any(
                 datafusion::logical_expr::Volatility::Immutable,
             ),
@@ -2771,7 +2803,7 @@ impl datafusion::logical_expr::ScalarUDFImpl for DateFormat {
         use datafusion::logical_expr::ColumnarValue;
         let rows = args.number_rows;
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let times = crate::flink_functions::map_timestamp_millis(&arrays[0], |millis| millis)?;
+        let times = streamfusion_bridge::timestamp::TimestampColumn::try_new(arrays[0].as_ref())?;
         let formats = arrow::compute::cast(&arrays[1], &DataType::Utf8)?;
         let formats = formats
             .as_any()
@@ -2785,7 +2817,12 @@ impl datafusion::logical_expr::ScalarUDFImpl for DateFormat {
                 builder.append_null();
                 continue;
             }
-            compiled.format_into(&mut buf, times.value(row), formats.value(row))?;
+            let timestamp = times.value(row)?;
+            let offset = self
+                .offsets
+                .as_ref()
+                .map_or(0, |zone| zone.offset(timestamp.millis()));
+            compiled.format_into(&mut buf, timestamp, offset, formats.value(row))?;
             builder.append_value(&buf);
         }
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
@@ -3293,6 +3330,9 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
                     operation,
                     certified_op::ROUND_INTEGER | certified_op::TRUNCATE_INTEGER
                 )
+                || (certified_op::REGEXP_ARRAY_CARDINALITY
+                    ..=certified_op::FROM_UNIXTIME_RUNTIME_NUMERIC)
+                    .contains(&(operation & 0xffff))
             {
                 if let Some(output) = crate::flink_functions::certified::evaluate(
                     operation,
@@ -3719,6 +3759,48 @@ mod integer_rounding_tests {
 mod certified_builtin_tests {
     use super::*;
     use crate::calc::CalcExpression;
+
+    #[test]
+    fn compiled_regex_cardinality_executes_without_a_jvm_evaluator() {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "text",
+                Arc::new(StringArray::from(vec![Some("ababa"), Some("bb"), None])) as ArrayRef,
+            ),
+            (
+                "pattern",
+                Arc::new(StringArray::from(vec!["(a)", "(a)", "(a)"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let expr = try_compile_expr(
+            &batch.schema(),
+            &[
+                ExpressionKind::CertifiedBuiltin as i64,
+                ExpressionKind::InputRef as i64,
+                ExpressionKind::InputRef as i64,
+            ],
+            &[0, 0, 1],
+            &[2, 0, 0],
+            &[
+                i64::from(i32::MAX),
+                2,
+                certified_op::REGEXP_ARRAY_CARDINALITY,
+            ],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            expr.evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+                .as_ref(),
+            &Int32Array::from(vec![Some(3), Some(0), None])
+        );
+    }
 
     #[test]
     fn hive_trim_certificate_lowers_only_enabled_utf8_input() {
@@ -4259,6 +4341,54 @@ mod certified_builtin_tests {
                 &StringArray::from(vec![Some(expected), None])
             );
         }
+    }
+
+    #[test]
+    fn compiled_temporal_certificates_complete_without_jvm_calls() {
+        let input = RecordBatch::try_from_iter([
+            (
+                "seconds",
+                Arc::new(arrow::array::Int64Array::from(vec![
+                    Some(-1),
+                    None,
+                    Some(0),
+                ])) as ArrayRef,
+            ),
+            (
+                "pattern",
+                Arc::new(StringArray::from(vec![
+                    Some("yyyy-MM-dd HH:mm:ss"),
+                    Some("yyyyMMdd"),
+                    Some("yyyyMMddHHmm"),
+                ])),
+            ),
+        ])
+        .unwrap();
+        let offset_minutes = 330;
+        let mut calc = CalcExpression {
+            kinds: vec![ExpressionKind::CertifiedBuiltin as i64, 0, 0],
+            payload: vec![0, 0, 1],
+            child_counts: vec![2, 0, 0],
+            longs: vec![
+                999,
+                0,
+                certified_op::FROM_UNIXTIME_RUNTIME_NUMERIC | (offset_minutes << 16),
+            ],
+            doubles: vec![],
+            strings: vec![],
+            projection_roots: vec![0],
+            condition_root: -1,
+            output_names: vec!["v".into()],
+            compiled: None,
+        };
+        assert_eq!(
+            calc.evaluate(input).column(0).as_ref(),
+            &StringArray::from(vec![
+                Some("1970-01-01 05:29:59"),
+                None,
+                Some("197001010530")
+            ])
+        );
     }
 
     #[test]
