@@ -716,8 +716,12 @@ strings. Direct character TRY_CAST uses the same identity rule in legacy mode an
 for verified modern widening. A target length of 2,147,483,647 preserves the text
 in either mode. Modern bounded CHAR/VARCHAR casts apply width and padding
 in Rust to verified ASCII numeric and Boolean formatters. The same proofs cover
-those casts in CASE branches and length expressions. Sink length and NOT NULL
-enforcement remain separate downstream contracts.
+those casts in CASE branches and length expressions. A direct character projection
+can use the native truncation and padding kernel when its input producer guarantees
+UTF-8. The kernel reads the bytes directly and emits an ordinary Arrow string vector
+for downstream operators. Other inputs retain Flink's generated cast. Sink length and
+NOT NULL enforcement remain separate downstream contracts.
+[Bounded character projection measurements](../benchmarks/scalar-functions.md#bounded-character-projections).
 Legacy FLOAT/DOUBLE to DECIMAL is admitted by default. A direct unary cast first tries a native
 batch kernel: adjacent binary floating values, multiplied by an exact power of ten with outward
 rounding, bound every round-tripping decimal representation the running JDK could choose. Only

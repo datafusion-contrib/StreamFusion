@@ -189,6 +189,9 @@ output checksums.
 | Prepared, 16 rows per batch, 8,192 rows (ms) | 1.127 | 1.267 | 1.301 | 0.615 |
 | Prepared, 1,024 rows per batch, 65,536 rows (ms) | 10.331 | 2.618 | 10.113 | 2.013 |
 
+With the verified UTF-8 input check in place, the same complete job used the native
+projection and took 0.616 s against 0.789 s for stock Flink.
+
 Select `-Dnative.scalar.cases=text_character_width` for complete jobs. For
 prepared runs, use nullable binary `VARCHAR(4096)` with
 `SF_INTEGRAL_EXPRESSION='CAST(v AS CHAR(8)),TRY_CAST(v AS VARCHAR(4))'`.

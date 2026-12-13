@@ -221,6 +221,7 @@ final class RexExpression implements EncodedExpression {
   private boolean aliasedFunctionInput;
   private boolean skipMapKeyCaches;
   private boolean javaStringInputs;
+  private boolean verifiedCharacterWidthInputs;
   private boolean byteBackedTrimInputs;
   private final BitSet casedTrimInputs = new BitSet();
   private final BitSet previouslyEditedStringInputs = new BitSet();
@@ -731,11 +732,12 @@ final class RexExpression implements EncodedExpression {
     encoder.javaStringInputs = HostStringInputs.areJavaBacked(input);
     // The streaming transpose can carry the original bytes and Java caches from a row scan.
     var stringSource = forwardingStringSource(input);
+    encoder.verifiedCharacterWidthInputs = HostStringInputs.guaranteesUtf8(stringSource);
     encoder.byteBackedTrimInputs =
         calc instanceof org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalCalc
             && stringSource instanceof org.apache.calcite.rel.core.TableScan
             && !(stringSource instanceof ColumnarOutput)
-            && !HostStringInputs.guaranteesUtf8(stringSource);
+            && !encoder.verifiedCharacterWidthInputs;
     encoder.pairwiseStringComparisons = usesPairwiseStringComparison(calc);
     encoder.aliasedFunctionInput = JvmFunctionConversions.aliasedProducer(calc.getInput());
     return encoder;
@@ -4778,7 +4780,7 @@ final class RexExpression implements EncodedExpression {
         && resultType.getPrecision() != Integer.MAX_VALUE
         && (targetType == SqlTypeName.CHAR || resultType.getPrecision() < sourceType.getPrecision())
         && !org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(sourceType, resultType)
-        && (call.getOperands().get(0) instanceof RexInputRef
+        && (verifiedCharacterWidthInputs && call.getOperands().get(0) instanceof RexInputRef
             || JsonStringIdentity.isNonNullCharacterLiteral(call.getOperands().get(0)))) {
       int width = targetType == SqlTypeName.CHAR ? -resultType.getPrecision() : resultType.getPrecision();
       // CAST is a typed SQL projection and must expose an ordinary VARCHAR Arrow vector

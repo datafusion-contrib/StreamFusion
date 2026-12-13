@@ -4775,3 +4775,13 @@ prepared,candidate_char_transport,text_character_width,1024,65536,12,false,flink
 prepared,candidate_char_transport,text_character_width,1024,65536,12,false,native,2.008291,10671104
 prepared,candidate_char_transport,text_character_width,1024,65536,13,false,native,2.013334,10671104
 prepared,candidate_char_transport,text_character_width,1024,65536,13,false,flink,10.706000,10671104
+job,candidate_verified_utf8,text_character_width,,1000000,0,true,Flink,1044.060,
+job,candidate_verified_utf8,text_character_width,,1000000,0,true,StreamFusion,746.687,
+job,candidate_verified_utf8,text_character_width,,1000000,1,true,StreamFusion,606.166,
+job,candidate_verified_utf8,text_character_width,,1000000,1,true,Flink,788.143,
+job,candidate_verified_utf8,text_character_width,,1000000,2,false,Flink,790.061,
+job,candidate_verified_utf8,text_character_width,,1000000,2,false,StreamFusion,615.988,
+job,candidate_verified_utf8,text_character_width,,1000000,3,false,StreamFusion,615.974,
+job,candidate_verified_utf8,text_character_width,,1000000,3,false,Flink,787.761,
+job,candidate_verified_utf8,text_character_width,,1000000,4,false,Flink,788.828,
+job,candidate_verified_utf8,text_character_width,,1000000,4,false,StreamFusion,610.349,

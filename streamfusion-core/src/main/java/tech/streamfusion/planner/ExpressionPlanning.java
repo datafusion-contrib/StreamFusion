@@ -19,6 +19,7 @@ import tech.streamfusion.planner.common.Admission;
 import tech.streamfusion.planner.common.CertifiedOp;
 import tech.streamfusion.planner.common.EncodedExpression;
 import tech.streamfusion.planner.common.ExpressionKind;
+import tech.streamfusion.planner.common.ScalarOp;
 
 /** Shared expression admission without exposing the mutable encoder or stream rewrite rules. */
 public final class ExpressionPlanning {
@@ -53,6 +54,7 @@ public final class ExpressionPlanning {
           || kind == ExpressionKind.REPRESENTED_STRING_CASE.code()
           || kind == ExpressionKind.REPRESENTED_STRING_EDIT.code()
           || kind == ExpressionKind.SERIALIZED_STRING_EDIT.code()
+              && payload[i] != ScalarOp.CHARACTER_CAST_WIDTH
           || kind == ExpressionKind.STRING_TRIM.code()
           || kind == ExpressionKind.CERTIFIED_BUILTIN.code()
               && certifiedNeedsOriginalStrings((int) longs[payload[i] + 2])) {
