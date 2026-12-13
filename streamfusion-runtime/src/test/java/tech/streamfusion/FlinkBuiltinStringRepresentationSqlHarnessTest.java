@@ -121,17 +121,20 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"bytes", "array", "map", "text", "reentry"})
+  @ValueSource(strings = {"bytes", "array", "map", "text", "reentry", "row-field"})
   void calcPreservesUnverifiedStringBytesAtRowIngress(
       String form, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
     boolean map = form.equals("map");
     boolean nested = map || form.equals("array");
     boolean text = form.equals("text");
+    boolean rowField = form.equals("row-field");
     boolean reentry = form.equals("reentry");
     var arrayType = DataTypes.ARRAY(DataTypes.STRING());
-    var stringType = map ? DataTypes.MAP(DataTypes.STRING(), arrayType)
+    var stringType = rowField ? DataTypes.ROW(DataTypes.FIELD("val", DataTypes.STRING()))
+        : map ? DataTypes.MAP(DataTypes.STRING(), arrayType)
         : nested ? arrayType : DataTypes.STRING();
-    String sqlType = map ? "MAP<STRING, ARRAY<STRING>>" : nested ? "ARRAY<STRING>" : "STRING";
+    String sqlType = rowField ? "ROW<val STRING>"
+        : map ? "MAP<STRING, ARRAY<STRING>>" : nested ? "ARRAY<STRING>" : "STRING";
     var input = directory.resolve("input.csv");
     var type = (org.apache.flink.table.types.logical.RowType) DataTypes.ROW(
         DataTypes.FIELD("s", stringType), DataTypes.FIELD("n", DataTypes.INT()))
@@ -145,7 +148,9 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
       Object value = null;
       if (bytes != null) {
         var string = BinaryStringData.fromBytes(bytes);
-        if (nested) {
+        if (rowField) {
+          value = org.apache.flink.table.data.GenericRowData.of(string);
+        } else if (nested) {
           var array = new org.apache.flink.table.data.GenericArrayData(new Object[] {string, null});
           value = map ? new org.apache.flink.table.data.GenericMapData(Map.of(string, array)) : array;
         } else {
@@ -159,7 +164,7 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
     }
     java.nio.file.Files.write(input, inputRows);
     var outputType = (org.apache.flink.table.types.logical.RowType) DataTypes.ROW(
-        DataTypes.FIELD("s", stringType), DataTypes.FIELD("encoded", DataTypes.STRING()))
+        DataTypes.FIELD("s", rowField ? DataTypes.STRING() : stringType), DataTypes.FIELD("encoded", DataTypes.STRING()))
         .getLogicalType();
     var outputSerializer =
         new org.apache.flink.table.runtime.typeutils.RowDataSerializer(outputType);
@@ -181,7 +186,8 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
         table.executeSql("CREATE TABLE source_table (s " + sqlType + ", n INT) WITH ("
             + "'connector'='canonical-fixture', 'insert-only'='true', 'utf8'='false',"
             + "'input'='" + input + "', 'ready'='" + directory.resolve("ready") + "')");
-        table.executeSql("CREATE TABLE output_table (s " + sqlType + ", encoded STRING) WITH ("
+        table.executeSql("CREATE TABLE output_table (s " + (rowField ? "STRING" : sqlType)
+            + ", encoded STRING) WITH ("
             + "'connector'='canonical-fixture', 'output'='" + output
             + "', 'witness'='" + directory.resolve(route + "-witness")
             + "')");
@@ -190,6 +196,10 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
                 : text ? "CASE WHEN s LIKE '厦_%' ESCAPE '!' THEN 'match' ELSE 'miss' END"
                 : "TO_BASE64(CONCAT(s, '!'))")
             + " FROM source_table WHERE n <> 6";
+        if (rowField) {
+          sql = "INSERT INTO output_table SELECT source_table.s.val, 'field' "
+              + "FROM source_table WHERE n <> 6";
+        }
         if (reentry) {
           table.getConfig().set("streamfusion.operator.groupAggregate.enabled", "false");
           sql = "INSERT INTO output_table SELECT s, TO_BASE64(CONCAT(s, '!')) "
@@ -202,7 +212,7 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
         } else {
           String portable = table.compilePlanSql(sql).asJsonString();
           var plan = table.loadPlan(PlanReference.fromJsonString(portable));
-          if (nativeRun) {
+          if (nativeRun && !rowField) {
             String explain = plan.explain();
             assertTrue(explain.contains("NativeCalc"), explain);
             if (reentry) assertCalcAboveGroupAggregate(explain);
@@ -210,7 +220,7 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
           submitted = plan.execute();
         }
         submitted.await();
-        if (nativeRun && !(reentry && route.equals("ordinary"))) {
+        if (nativeRun && !rowField && !(reentry && route.equals("ordinary"))) {
           var jobId = submitted.getJobClient().orElseThrow().getJobID().toString();
           assertTrue(metrics.recordsIn(jobId, "NativeCalc") > 0
                   || route.equals("ordinary") && metrics.recordsIn(jobId, "NativeFilter") > 0,
@@ -250,7 +260,9 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
     assertEquals(results.get(0), results.get(1));
     assertEquals(results.get(0), results.get(2));
     if (!text) {
-      var expected = nested
+      var expected = rowField
+          ? List.of("/w==:field", "QeQ=:field", "AA==:field", ":field", "NULL", "5Y6m6Zeo:field")
+          : nested
           ? List.of("/w==:array", "QeQ=:array", "AA==:array", ":array", "NULL", "5Y6m6Zeo:array")
           : List.of("/w==:/yE=", "QeQ=:QeQh", "AA==:ACE=", ":IQ==", "NULL", "5Y6m6Zeo:5Y6m6ZeoIQ==");
       assertEquals(expected.stream().sorted().collect(java.util.stream.Collectors.toList()), results.get(1));

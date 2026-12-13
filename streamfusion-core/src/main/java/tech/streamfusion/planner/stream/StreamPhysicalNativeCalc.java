@@ -225,7 +225,13 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
         if (byteStrings.get(column)) needed.set(column);
       }
     }
-    if (needed.isEmpty()) return null;
+    // Adaptive UTF-8 validation accepts scalar STRING buffers, including their cache wrappers.
+    // A nested-field expression needs Flink's original row evaluation.
+    var inputFields = input.getRowType().getFieldList();
+    if (needed.isEmpty() || needed.stream()
+        .anyMatch(column -> !SqlTypeFamily.CHARACTER.contains(inputFields.get(column).getType()))) {
+      return null;
+    }
     boolean rowExit = representedStrings || preservesCollections();
     for (var field : outputRowType.getFieldList()) {
       var type = field.getType();
