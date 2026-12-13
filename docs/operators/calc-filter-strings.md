@@ -358,7 +358,8 @@ native operators that only see the resulting ordinary Arrow columns. Surviving b
 STRING columns can leave through the final row exit. Passthrough projections
 preserve the original bytes and their optional Java UTF-16 caches. Ordinary and reloaded
 plans can forward nested collections with byte-backed string leaves through a numeric filter
-into a row consumer. The compiled-plan lowering can also enter a native Calc after a stock
+into a row consumer. Expressions that read these unverified nested fields keep Flink evaluation.
+The compiled-plan lowering can also enter a native Calc after a stock
 operator with unverified row output. Compatible byte operations run directly. Text expressions
 validate their input ranges and retain Flink evaluation for malformed bytes and cache-sensitive
 rows. The serialized plan uses stock Flink node definitions.
