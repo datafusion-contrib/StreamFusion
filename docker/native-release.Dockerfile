@@ -1,5 +1,5 @@
 # Keep the libc and C++ symbol floor below the official Flink 1.18 image (Ubuntu 22.04).
-FROM rust:1.94-bullseye
+FROM rust:1.95-bullseye
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
@@ -20,3 +20,10 @@ RUN cargo build --release --workspace --features mimalloc \
          if nm -D --defined-only "$library" | grep -q ' Java_tech_streamfusion_Native_'; then exit 70; fi; \
          cp "$library" "/workspace/out/$extension/"; \
        done
+
+ARG INCLUDE_HUDI=false
+RUN if [ "$INCLUDE_HUDI" = true ]; then \
+      cargo build --locked --release --lib --manifest-path hudi/Cargo.toml --target-dir target \
+      && mkdir -p /workspace/out/hudi \
+      && cp target/release/libstreamfusion_hudi.so /workspace/out/hudi/; \
+    fi

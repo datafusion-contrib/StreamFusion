@@ -164,6 +164,9 @@ public final class NativeHudiSource
     boolean incremental = FlinkOptions.QUERY_TYPE_INCREMENTAL.equals(query);
     boolean readOptimized = FlinkOptions.QUERY_TYPE_READ_OPTIMIZED.equals(query);
     boolean windowed = streaming || incremental;
+    boolean cdc = conf.get(FlinkOptions.CDC_ENABLED) && windowed;
+    boolean intermediate = conf.get(FlinkOptions.CHANGELOG_ENABLED) && mor && streaming;
+    boolean skipMerge = FlinkOptions.REALTIME_SKIP_MERGE.equals(conf.get(FlinkOptions.MERGE_TYPE));
     if (!conf.get(FlinkOptions.READ_SOURCE_V2_ENABLED)
         || !(FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(query)
             || incremental
@@ -174,8 +177,8 @@ public final class NativeHudiSource
     if (windowed && (!table.populateMetaFields() || table.getTableVersion().versionCode() != 9))
       throw new IllegalArgumentException(
           "Incremental Hudi reads require version-9 commit metadata");
-    if (conf.get(FlinkOptions.CDC_ENABLED)
-        || conf.get(FlinkOptions.CHANGELOG_ENABLED) && !(mor && streaming)
+    if (conf.get(FlinkOptions.CDC_ENABLED) && !cdc
+        || conf.get(FlinkOptions.CHANGELOG_ENABLED) && !intermediate
         || !conf.get(FlinkOptions.READ_UTC_TIMEZONE)
         || table.getBootstrapBasePath().isPresent()
         || !residualFilters && !source.getPredicates().isEmpty()
@@ -203,13 +206,18 @@ public final class NativeHudiSource
             "read.streaming.check-interval",
             "read.start-commit",
             "read.end-commit",
-            "read.commits.limit");
+            "read.commits.limit",
+            FlinkOptions.MERGE_TYPE.key(),
+            FlinkOptions.READ_CDC_FROM_CHANGELOG.key());
     for (String key : conf.toMap().keySet())
       if ((key.startsWith("read.") && !allowed.contains(key))
           || key.startsWith("hoodie.datasource.read.")
           || key.startsWith("parquet.")
           || key.startsWith("hoodie.parquet.encryption."))
         throw new IllegalArgumentException("Hudi source option is not admitted: " + key);
+    if (cdc || intermediate && skipMerge) return HudiMorReadPlan.validateChangelog(source, output);
+    if (!FlinkOptions.REALTIME_PAYLOAD_COMBINE.equals(conf.get(FlinkOptions.MERGE_TYPE)))
+      throw new IllegalArgumentException("Hudi snapshot requires the payload-combine reader");
     if (!NativeParquet.isLoaded())
       throw new IllegalArgumentException("Native Parquet module is unavailable");
     var selected = incremental && !streaming ? boundedIncrementalSplits(source) : null;

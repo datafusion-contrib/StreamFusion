@@ -1,21 +1,24 @@
 [package]
-name = "streamfusion-hudi-preview"
+name = "streamfusion-hudi"
 version = "0.1.0-rc5"
 edition = "2021"
+license = "Apache-2.0"
 publish = false
 
 # Hudi and StreamFusion use different Arrow versions. The C Data Interface
-# is the only boundary between the preview library and the host.
+# is the only boundary between this library and the host.
+
+# hudi-rs and the engine use incompatible versions of native zstd bindings.
 [workspace]
 
 [lib]
-name = "streamfusion_hudi_preview"
+name = "streamfusion_hudi"
 crate-type = ["cdylib"]
 
 [dependencies]
 arrow = { version = "59", default-features = false, features = ["ffi"] }
 futures = "0.3"
-hudi-core = { git = "https://github.com/jordepic/hudi-rs.git", rev = "4cc86fb31f299df9d37e98cc204ba1fe8f69713d", default-features = false }
+hudi-core = { git = "https://github.com/jordepic/hudi-rs.git", rev = "4a7df6b5f317bea3e0c018e977efafe786f30c63", default-features = false }
 jni = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

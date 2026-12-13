@@ -66,6 +66,75 @@ class HudiFamilyCoverageTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"OP_KEY_ONLY", "DATA_BEFORE", "DATA_BEFORE_AFTER", "MOR_INFERRED"})
+  void fullCdcCarriesBeforeAndAfterRowsInBoundedAndContinuousReads(String mode) throws Exception {
+    var path = temporary.resolve("cdc");
+    boolean inferred = "MOR_INFERRED".equals(mode);
+    var stockWriter = environment(inferred, false);
+    String tableType = inferred ? "MERGE_ON_READ" : "COPY_ON_WRITE";
+    var writeOptions = new java.util.HashMap<String, String>();
+    writeOptions.put("write.operation", "upsert");
+    writeOptions.put("cdc.enabled", "true");
+    if (inferred) {
+      writeOptions.put("index.type", "BUCKET");
+      writeOptions.put("hoodie.bucket.index.num.buckets", "4");
+    } else {
+      writeOptions.put("cdc.supplemental.logging.mode", mode);
+    }
+    stockWriter.executeSql(ddl("target", path, tableType, writeOptions));
+    await(stockWriter, "INSERT INTO target VALUES (1,'old',10)");
+    await(stockWriter, "INSERT INTO target VALUES (1,'new',20)");
+    var latest = lastCompletion(path);
+    var expected = List.of("+U[11, new, 20]", "-U[11, old, 10]");
+    for (boolean streaming : new boolean[] {false, true}) {
+      var options = new java.util.HashMap<>(writeOptions);
+      options.put("cdc.enabled", "true");
+      if (inferred) options.put("read.cdc.from.changelog", "false");
+      options.put("read.start-commit", latest);
+      if (streaming) {
+        options.put("read.streaming.enabled", "true");
+        options.put("read.streaming.check-interval", "1");
+      } else {
+        options.put("hoodie.datasource.query.type", "incremental");
+        options.put("read.end-commit", latest);
+      }
+      for (boolean nativeExecution : new boolean[] {false, true}) {
+        var sql = environment(false, nativeExecution);
+        sql.executeSql(ddl("changes", path, tableType, options));
+        String statement = "SELECT id+10,payload,ts FROM changes";
+        if (nativeExecution) assertPlan(sql, statement, "NativeHudiSource");
+        assertEquals(
+            expected,
+            streaming ? takeRows(sql, statement, expected.size()) : query(sql, statement),
+            () -> mode + ", continuous=" + streaming + ", native=" + nativeExecution);
+      }
+    }
+  }
+
+  private static List<String> takeRows(TableEnvironment sql, String statement, int count)
+      throws Exception {
+    var result = sql.executeSql(statement);
+    try (var rows = result.collect()) {
+      var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+      try {
+        return executor
+            .submit(
+                () -> {
+                  var selected = new ArrayList<String>();
+                  for (int i = 0; i < count; i++) selected.add(rows.next().toString());
+                  Collections.sort(selected);
+                  return selected;
+                })
+            .get(45, TimeUnit.SECONDS);
+      } finally {
+        executor.shutdownNow();
+      }
+    } finally {
+      NativeHudiSourceTest.awaitStopped(result);
+    }
+  }
+
   @Test
   void readOptimizedSkipsMorLogsInBothPlanners() throws Exception {
     var path = temporary.resolve("base-only");

@@ -15,8 +15,10 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.source.reader.BatchRecords;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
+import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.util.HoodieSchemaConverter;
@@ -62,6 +64,9 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
     try {
       skip = split.getConsumed();
       if (openNative(split)) return;
+      if (usesNativeChangelog()) {
+        throw new IOException("Admitted Hudi changelog split requires the hudi-rs reader");
+      }
       if (morSchema != null) {
         merged =
             new HudiMorFileGroup(
@@ -107,9 +112,10 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
   private boolean openNative(HoodieSourceSplit split) throws IOException {
     String base = conf.get(FlinkOptions.PATH);
     boolean streaming = conf.get(FlinkOptions.READ_AS_STREAMING);
+    boolean changelog = usesNativeChangelog();
     var range = split.getInstantRange();
     if (base == null
-        || morSchema != null && streaming
+        || morSchema != null && streaming && !changelog
         || range.isPresent() && !(range.get() instanceof InstantRange.ExactMatchRange)
         || !HudiRs.supportsStorage(base)
         || !HudiRs.supportsArrowTypes(output)) return false;
@@ -135,6 +141,11 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
                 "readOptimized",
                     FlinkOptions.QUERY_TYPE_READ_OPTIMIZED.equals(
                         conf.get(FlinkOptions.QUERY_TYPE))));
+    if (split instanceof HoodieCdcSourceSplit) {
+      request.put("cdcSplits", HudiRs.cdcSplits(root, (HoodieCdcSourceSplit) split));
+    } else if (changelog && !conf.get(FlinkOptions.CDC_ENABLED)) {
+      request.put("changelogMergeType", conf.get(FlinkOptions.MERGE_TYPE));
+    }
     range.ifPresent(
         value -> request.put("instants", ((InstantRange.ExactMatchRange) value).getInstants()));
     var physical =
@@ -144,6 +155,12 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
                 org.apache.hudi.common.schema.HoodieSchema.parse(morSchema));
     nativeReader = new HudiRs.Reader(request, HudiTypes.encoderSchema(physical));
     return true;
+  }
+
+  private boolean usesNativeChangelog() {
+    return OptionsResolver.emitChangelog(conf)
+        && (conf.get(FlinkOptions.CDC_ENABLED)
+            || FlinkOptions.REALTIME_SKIP_MERGE.equals(conf.get(FlinkOptions.MERGE_TYPE)));
   }
 
   @Override

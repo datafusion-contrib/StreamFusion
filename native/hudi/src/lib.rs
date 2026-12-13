@@ -4,11 +4,17 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, Int64Builder, StructArray};
+use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, Int64Builder, Int8Array, StructArray};
+use arrow::buffer::ScalarBuffer;
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::ffi::{from_ffi, to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::record_batch::RecordBatch;
-use futures::{stream::BoxStream, StreamExt};
+use futures::{
+    stream::{self, BoxStream},
+    StreamExt, TryStreamExt,
+};
+use hudi_core::cdc::{CdcFileSplit, ChangelogBatch};
+use hudi_core::file_group::file_slice::FileSlicePaths;
 use hudi_core::file_group::reader::FileGroupReader;
 use hudi_core::table::ReadOptions;
 use hudi_core::write::{AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder};
@@ -316,6 +322,82 @@ pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_abortWriter(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ReadSlice {
+    base_file: Option<String>,
+    logs: Vec<String>,
+}
+
+impl From<ReadSlice> for FileSlicePaths {
+    fn from(slice: ReadSlice) -> Self {
+        Self {
+            base_file: slice.base_file,
+            log_files: slice.logs,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CdcSplit {
+    instant: String,
+    inference: String,
+    files: Vec<String>,
+    before: Option<ReadSlice>,
+    after: Option<ReadSlice>,
+}
+
+impl CdcSplit {
+    fn into_split(self) -> Result<(String, CdcFileSplit)> {
+        let mut files = self.files;
+        let single_path = || format!("CDC {} requires one file", self.inference);
+        let split = match self.inference.as_str() {
+            "AS_IS" => CdcFileSplit::AsIs {
+                cdc_files: files,
+                before_file_slice: self.before.map(Into::into),
+                after_file_slice: self.after.map(Into::into),
+            },
+            "BASE_FILE_INSERT" if files.len() == 1 => {
+                CdcFileSplit::BaseFileInsert(files.pop().ok_or_else(single_path)?)
+            }
+            "LOG_FILE" if files.len() == 1 => CdcFileSplit::LogFile {
+                log_file: files.pop().ok_or_else(single_path)?,
+                before_file_slice: self.before.map(Into::into).unwrap_or_default(),
+            },
+            "BASE_FILE_DELETE" | "REPLACE_COMMIT" => {
+                let before = self
+                    .before
+                    .map(Into::into)
+                    .ok_or_else(|| format!("CDC {} requires a before slice", self.inference))?;
+                if self.inference == "BASE_FILE_DELETE" {
+                    CdcFileSplit::BaseFileDelete(before)
+                } else {
+                    CdcFileSplit::ReplaceCommit(before)
+                }
+            }
+            _ => return Err(format!("invalid Hudi CDC split {}", self.inference).into()),
+        };
+        Ok((self.instant, split))
+    }
+}
+
+fn with_row_kinds(batch: ChangelogBatch) -> hudi_core::error::Result<RecordBatch> {
+    // The hudi-rs operation codes and Flink RowKinds have the same byte representation.
+    let operations = Int8Array::new(
+        ScalarBuffer::from(batch.operations.values().inner().clone()),
+        batch.operations.nulls().cloned(),
+    );
+    let mut fields = batch.rows.schema().fields().to_vec();
+    let mut columns = batch.rows.columns().to_vec();
+    fields.push(Arc::new(Field::new("$row_kind$", DataType::Int8, false)));
+    columns.push(Arc::new(operations));
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ReadRequest {
     base_uri: String,
     options: HashMap<String, String>,
@@ -325,6 +407,8 @@ struct ReadRequest {
     projection: Vec<String>,
     rows: usize,
     read_optimized: bool,
+    changelog_merge_type: Option<String>,
+    cdc_splits: Option<Vec<CdcSplit>>,
 }
 
 struct Reader {
@@ -373,11 +457,45 @@ pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_openReader(
                 "hoodie.read.use.read_optimized.mode",
                 request.read_optimized.to_string(),
             );
-        let stream = runtime()?.block_on(reader.read_file_slice_from_paths_stream(
-            &request.base_file,
-            request.logs,
-            &options,
-        ))?;
+        let stream = if let Some(splits) = request.cdc_splits {
+            let splits = splits
+                .into_iter()
+                .map(CdcSplit::into_split)
+                .collect::<Result<Vec<_>>>()?;
+            stream::iter(splits)
+                .then(move |(instant, split)| {
+                    let reader = reader.clone();
+                    let options = options.clone();
+                    async move {
+                        reader
+                            .read_cdc_file_split_stream(&instant, &split, &options)
+                            .await
+                    }
+                })
+                .try_flatten()
+                .and_then(|batch| async move { with_row_kinds(batch) })
+                .boxed()
+        } else if let Some(merge_type) = request.changelog_merge_type {
+            let options = options.with_hudi_option("hoodie.datasource.merge.type", merge_type);
+            let slice = FileSlicePaths {
+                base_file: (!request.base_file.is_empty()).then_some(request.base_file),
+                log_files: request.logs,
+            };
+            runtime()?
+                .block_on(
+                    reader
+                        .with_emit_delete(true)
+                        .read_changelog_stream(&slice, &options),
+                )?
+                .and_then(|batch| async move { with_row_kinds(batch) })
+                .boxed()
+        } else {
+            runtime()?.block_on(reader.read_file_slice_from_paths_stream(
+                &request.base_file,
+                request.logs,
+                &options,
+            ))?
+        };
         Ok(Box::into_raw(Box::new(Reader {
             stream,
             pending: None,

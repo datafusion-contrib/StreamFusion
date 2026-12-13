@@ -1,21 +1,21 @@
 # Apache Hudi
 
-**Status: experimental, partial sources and Parquet append/MOR upsert sinks.**
+**Status: experimental.**
 
-The opt-in [hudi-rs integration preview](hudi-rs-preview.md) reports 18 of 20 SQL workload families with a batch and streaming coverage matrix.
+See the [coverage matrix](hudi-rs-preview.md) for the 20 tracked SQL workload families and their supported modes.
 
 The optional `streamfusion-hudi-flink1.18` module targets the released Hudi 1.2.1
 Flink 1.18 bundle. There is no released Hudi Flink 2.2 bundle. Build with
 `-Phudi,flink-1.18`; the module rejects other Flink lines. Install the matching
 StreamFusion loader/core, `streamfusion-hudi-flink1.18`,
 `streamfusion-parquet-flink1.18`, and Hudi's normal
-`hudi-flink1.18-bundle-1.2.1` JAR. The connector adds no native library or Rust
-storage client; it uses the independently deployed Parquet module.
-Its Java-only JAR includes the project license and planner service registration.
+`hudi-flink1.18-bundle-1.2.1` JAR. The Hudi module packages its own native
+library for hudi-rs, and the remaining readers and append path also use
+the independently deployed Parquet module.
 
 ## Bounded snapshot source
 
-In the streaming SQL runtime, native planning admits bounded COPY_ON_WRITE
+Both SQL runtimes admit bounded COPY_ON_WRITE
 Parquet snapshot reads using Hudi's Source V2 (`read.source-v2.enabled=true`).
 Payload types include BOOLEAN, INT, BIGINT, FLOAT, DOUBLE, DECIMAL,
 STRING/VARCHAR, BINARY/VARBINARY, DATE, TIME through millisecond precision,
@@ -77,9 +77,8 @@ The public adapter also accepts Hudi's inferred incremental query type in stream
 mode. It retains the stock insert-only post-image behavior; delete/change emission
 is outside this admission.
 
-Tables without metadata, other table versions, CDC/changelog mode, bounded
-incremental queries, end-commit windows and other unverified discovery options
-retain the stock source. The same source schema/projection restrictions apply.
+The continuous snapshot path requires version-9 commit metadata and an open-ended
+commit window. Bounded incremental and changelog queries use their own admission rules. The same source schema/projection restrictions apply.
 
 ## MOR snapshot and continuous sources
 
@@ -107,7 +106,7 @@ checkpoint serializers. With `changelog.enabled=true`, Hudi chooses the winning
 operation, including key-only deletes. Generated delete-key metadata is encoded
 into Arrow key columns, with NULLs in other projected columns. Existing payloads
 remain Arrow views. Start-commit and discovery options follow continuous COW
-admission. CDC and stored intermediate-change logs retain the stock path.
+admission. The local hudi-rs reader handles eligible bounded MOR snapshots and incremental reads.
 Row kinds follow Hudi's public engine-record iterator. Updates can appear as
 `INSERT` post-images under this released source contract.
 
@@ -125,6 +124,16 @@ to its configured local spill implementation. The budget accounts for twice the
 retained Arrow bytes to cover output gathering. Exceeding it fails the task.
 Payload spilling is outside the current adapter. Forced-spill tests verify that
 the same Arrow batch survives control serialization and projection.
+
+## Changelog sources
+
+For local version-9 tables with supported scalar schemas, Hudi Java selects
+the files and hudi-rs emits Arrow batches with Flink row kinds. Stored
+intermediate reads preserve the operations and values in Avro logs from
+within one commit. Full CDC emits inserts, deletes, and before/after
+images. CDC can use supplemental logs or infer changes from file slices.
+Both use the streaming SQL planner, including bounded incremental CDC.
+Split recovery replays the file group and resumes at the emitted row offset.
 
 ## Immutable COW append sink
 
@@ -177,21 +186,10 @@ Nullable event-ordering schemas stay stock: a stock-oracle delete/reinsert test
 observed Hudi writing the previous row's version for a NULL delete version, while
 the Arrow view preserves NULL. The adapter does not reproduce stale field bytes.
 
-The Parquet log boundary uses Hudi's original `HoodieFlinkParquetDataBlock`. The adapter
-buffers up to 4,096 row references in Hudi iterator order. The shared Arrow
-interleave kernel gathers their payload columns in Rust, preserving order across
-source batches and repeated positions. Java builds only the five generated
-metadata columns for these dense rows; Rust encodes the combined Arrow batch. Hudi retains log
-framing, delete-block construction, append I/O and commits. Actual encoded footer
-metadata supplies column statistics; footer inspection borrows the in-memory
-encoded bytes through Hudi's existing in-memory input adapter. Tests cover nullable
-Boolean/string payloads, metadata alignment,
-selected row order, four codecs and iterator/payload failure cleanup. The released
-1.2.1 log serialization helper has no writer cleanup on iterator failure, so the
-adapter retains its small control loop with scoped encoder ownership.
-Log encoding retains Hudi's default Parquet row-group and page sizes. Each
-simultaneous encoder reserves twice its row-group size plus a transfer buffer;
-four active writers therefore need a larger task off-heap budget than one.
+For eligible local targets, hudi-rs stages MOR log writes and COW base-file
+rewrites. Java chooses the file group, instant, and write token, creates
+markers, and commits the returned write status. Arrow batches carry the payload,
+record keys and delete flags through the staging boundary.
 
 The graph adapter retains Hudi's original SIMPLE bucket index and writer coordinator.
 When Flink requires sink materialization, the existing native sink materializer
@@ -201,15 +199,9 @@ materialized changelog. The planner retains its ordinary materialization decisio
 Java's original routing assigns file groups using borrowed key views. Each Java
 bucket retains Arrow batch references and a bitset of its selected row positions.
 Hudi's buffer map and bucket metadata are accessed only for the pinned release.
-With precombine enabled, Hudi's original deduplication helper and buffered record
-merger select winners before log encoding. The shared Arrow record context retains
-stable payload references through `seal` and binary-row conversion requests.
-No payload is copied into binary rows. This also preserves Hudi's ordinary
-delete/reinsert behavior when precombine is disabled.
-Original batch/checkpoint flushes drain stable borrowed row views into
-the existing Java write client, which generates metadata and ordered key-delete
-blocks. Payload encoding remains Rust Parquet. No merge, index or spill algorithm
-is copied. Hudi's actual buffer pool and Flink's paged serializer retain control
+hudi-rs handles precombine and the ordered log blocks. Disabling precombine
+retains all mutations within the original buffer flush boundaries.
+Hudi's actual buffer pool and Flink's paged serializer retain control
 of page allocation, fullness, preemption and retry boundaries. A version-pinned
 serializer hook skips payload writes; encoded string lengths come from Arrow
 offsets, without decoding strings. Java allocates the same control pages as stock,
@@ -255,8 +247,8 @@ groups become visible; Hudi retains all commit and index decisions.
 upsert pipeline against stock Flink and the previous native-source/Calc plus stock
 sink. It retains planning, storage I/O, routing, Java metadata, native encoding and
 commit costs, checks nine stock-reader aggregates, and verifies actual Parquet
-footers. The Java-only sink uses the existing engine and Parquet libraries; it
-has no dependency on the Rust MOR reader or its separate DSO.
+footers. The historical results below use the previous Java write path with the
+shared Parquet encoder.
 
 Two warmups and five rotating trials per engine use the documented release
 libraries, one writer, 8 GiB heap and 1 GiB task off-heap. Each input has two event
@@ -287,27 +279,18 @@ excluded. A fresh complete 200k comparison supplies the table above.
 
 The following retain the stock connector:
 
-- Read-optimized and bounded incremental queries, CDC and stored intermediate-change logs.
 - Continuous reads without version-9 metadata, end-commit windows and unverified discovery options.
 - Legacy sources, bootstrap tables, source watermarks and metadata columns.
 - Tables without an initialized, completed snapshot.
 - Pushed limits, nested or zero-column projections, and other payload types.
 - Requested schema-on-read evolution, mismatched physical file schemas, non-UTC read
   conversion, bounded commit-range options, and unverified read/Parquet reader options.
-- Batch-runtime SQL scans and portable compiled-plan source lowering.
-- COW upserts and other unverified sinks;
-  state/Bloom/consistent-hashing indexes and unverified payload policies.
-  Index operations, compaction and clustering remain Java-owned.
+- Portable compiled-plan source lowering.
+- Unverified sink options including Bloom and consistent hashing. Index operations,
+  compaction and clustering remain Java-owned.
 - Sinks that drop partition columns from their physical payload, or override the
   write schema with columns/types different from the declared table. Native reads
   also require each requested partition column to exist in its physical files.
-
-Both MOR directions use released Java Hudi's merge/index/transaction machinery
-with Arrow payload references and the existing Rust Parquet codec. The earlier
-released-`hudi-core 0.6.0` local-view prototype passed snapshot/recovery checks but
-remained slower than the previous SF reader pipeline. Its continuous delete
-emission is explicitly unimplemented. The Java reader context supplies that
-operation contract through Hudi's existing merger.
 
 ## Validation
 

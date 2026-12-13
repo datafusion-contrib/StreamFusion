@@ -2,6 +2,9 @@ package tech.streamfusion.hudi;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.nio.file.Paths;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import org.apache.arrow.c.ArrowArray;
@@ -9,18 +12,21 @@ import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
+import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.storage.StoragePath;
 import tech.streamfusion.NativeExtensionLoader;
 import tech.streamfusion.format.ColumnarFileCodec;
 import tech.streamfusion.operator.NativeAllocator;
 
-/** Arrow C Data boundary for the local hudi-rs preview library. */
+/** Arrow C Data boundary for the native hudi-rs library. */
 final class HudiRs {
   private static final ObjectMapper JSON = new ObjectMapper();
 
   private static final class Library {
     static {
-      NativeExtensionLoader.load(HudiRs.class, "hudi_preview", HudiRs::nativeBuildVersion);
+      NativeExtensionLoader.load(HudiRs.class, "hudi", HudiRs::nativeBuildVersion);
     }
 
     static boolean loaded() {
@@ -65,11 +71,45 @@ final class HudiRs {
   static String relative(String root, String file) {
     var base = new StoragePath(root).toUri();
     var path = new StoragePath(file).toUri();
-    var parent = java.nio.file.Paths.get(base.getPath()).toAbsolutePath().normalize();
-    var child = java.nio.file.Paths.get(path.getPath()).toAbsolutePath().normalize();
+    if (path.getScheme() != null && !path.getScheme().equals("file"))
+      throw new IllegalArgumentException("Expected a local Hudi split path: " + file);
+    var parent = Paths.get(base.getPath()).toAbsolutePath().normalize();
+    var child = parent.resolve(path.getPath()).normalize();
     if (!child.startsWith(parent) || child.equals(parent))
       throw new IllegalArgumentException("Hudi split path is outside the table: " + file);
     return parent.relativize(child).toString();
+  }
+
+  static List<Map<String, Object>> cdcSplits(String root, HoodieCdcSourceSplit split) {
+    return java.util.Arrays.stream(split.getChanges())
+        .map(change -> cdcSplit(root, change))
+        .collect(java.util.stream.Collectors.toList());
+  }
+
+  private static Map<String, Object> cdcSplit(String root, HoodieCDCFileSplit split) {
+    var request = new HashMap<String, Object>();
+    request.put("instant", split.getInstant());
+    request.put("inference", split.getCdcInferCase().name());
+    request.put(
+        "files",
+        split.getCdcFiles().stream()
+            .map(path -> relative(root, path))
+            .collect(java.util.stream.Collectors.toList()));
+    split.getBeforeFileSlice().ifPresent(slice -> request.put("before", fileSlice(root, slice)));
+    split.getAfterFileSlice().ifPresent(slice -> request.put("after", fileSlice(root, slice)));
+    return request;
+  }
+
+  private static Map<String, Object> fileSlice(String root, FileSlice slice) {
+    var paths = new HashMap<String, Object>();
+    slice.getBaseFile().ifPresent(base -> paths.put("baseFile", relative(root, base.getPath())));
+    paths.put(
+        "logs",
+        slice
+            .getLogFiles()
+            .map(log -> relative(root, log.getPath().toString()))
+            .collect(java.util.stream.Collectors.toList()));
+    return paths;
   }
 
   static Map<String, String> options(org.apache.hudi.common.config.HoodieConfig config) {

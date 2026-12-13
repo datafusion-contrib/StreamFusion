@@ -2004,6 +2004,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 [[package]]
 name = "hudi-core"
 version = "0.8.0-dev"
+source = "git+https://github.com/jordepic/hudi-rs.git?rev=4a7df6b5f317bea3e0c018e977efafe786f30c63#4a7df6b5f317bea3e0c018e977efafe786f30c63"
 dependencies = [
  "apache-avro",
  "apache-avro-derive",
@@ -4940,7 +4941,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e51f1e89f093f99e7432c491c382b88a6860a5adbe6bf02574bf0a08efff1978"
 
 [[package]]
-name = "streamfusion-hudi-preview"
+name = "streamfusion-hudi"
 version = "0.1.0-rc5"
 dependencies = [
  "arrow",

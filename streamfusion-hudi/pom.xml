@@ -10,8 +10,10 @@
     <name>StreamFusion Hudi</name>
     <properties>
         <hudi.version>1.2.1</hudi.version>
-        <native.build.skip>true</native.build.skip>
-        <native.test.resource.skip>true</native.test.resource.skip>
+        <native.cargo.packages>--locked --manifest-path hudi/Cargo.toml --target-dir target</native.cargo.packages>
+        <native.release.allocator.args />
+        <native.library>streamfusion_hudi</native.library>
+        <native.resource.path>tech/streamfusion/native/hudi</native.resource.path>
     </properties>
     <dependencies>
         <dependency>
@@ -60,6 +62,14 @@
             </resource>
             <resource>
                 <directory>src/main/resources</directory>
+            </resource>
+            <resource>
+                <directory>${native.resource.directory}</directory>
+                <targetPath>${native.resource.path}</targetPath>
+                <includes>
+                    <include>lib${native.library}.so</include>
+                    <include>lib${native.library}.dylib</include>
+                </includes>
             </resource>
         </resources>
         <plugins>
@@ -111,6 +121,21 @@
         </plugins>
     </build>
     <profiles>
+        <profile>
+            <id>universal</id>
+            <build>
+                <resources>
+                    <resource>
+                        <directory>${project.basedir}/../native/target/universal/hudi</directory>
+                        <targetPath>tech/streamfusion/native/hudi</targetPath>
+                        <includes>
+                            <include>**/libstreamfusion_hudi.so</include>
+                            <include>**/libstreamfusion_hudi.dylib</include>
+                        </includes>
+                    </resource>
+                </resources>
+            </build>
+        </profile>
         <profile>
             <id>hudi-nexmark</id>
             <dependencies>

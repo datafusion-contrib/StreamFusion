@@ -24,7 +24,7 @@ fi
 native_extensions="core fluss kafka json csv raw avro protobuf parquet orc paimon"
 case "$flink_line" in
   2.2) maven_profiles=dist,universal,release,delta,paimon,iceberg,doris; native_extensions="$native_extensions iceberg" ;;
-  1.18) maven_profiles=dist,universal,release,paimon,hudi,flink-1.18 ;;
+  1.18) maven_profiles=dist,universal,release,paimon,hudi,flink-1.18; native_extensions="$native_extensions hudi" ;;
   *) echo "unsupported Flink line: $flink_line" >&2; exit 64 ;;
 esac
 if [ "$with_maxcompute" = true ]; then
@@ -64,7 +64,12 @@ native_package() {
 }
 
 build_target_libraries() {
+  if [ "$flink_line" = 1.18 ]; then
+    (cd "$native_dir" && cargo build --locked --release --lib \
+      --manifest-path hudi/Cargo.toml --target-dir "$native_dir/target/release-staging" "$@")
+  fi
   for build_extension in $native_extensions; do
+    [ "$build_extension" != hudi ] || continue
     native_package "$build_extension"
     set -- "$@" -p "$native_package_name"
   done
@@ -133,7 +138,9 @@ stage_linux_libraries() {
   }
 
   trap cleanup_container EXIT HUP INT TERM
-  docker build --platform "$platform" --tag "$image" \
+  include_hudi=false
+  [ "$flink_line" != 1.18 ] || include_hudi=true
+  docker build --platform "$platform" --tag "$image" --build-arg "INCLUDE_HUDI=$include_hudi" \
     --file "$repo_root/docker/native-release.Dockerfile" "$native_dir"
   container=$(docker create --platform "$platform" "$image")
   for extension in $native_extensions; do

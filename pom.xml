@@ -80,6 +80,7 @@
         <!-- Native build: debug by default for a fast correctness loop. The `bench` profile flips
              both of these to a release build, which benchmarks must use (debug Rust is far slower). -->
         <native.profile>debug</native.profile>
+        <native.release.allocator.args>--features mimalloc</native.release.allocator.args>
         <!-- Each module selects its Cargo package; bin/build-release.sh stages the deployment DSOs. -->
         <native.cargo.args>build</native.cargo.args>
         <native.cargo.packages>-p streamfusion</native.cargo.packages>
@@ -921,7 +922,7 @@
                 <sf.benchmarkJvmArgs>-Dstreamfusion.exchange.zeroCopyLocal=false</sf.benchmarkJvmArgs>
                 <sf.testExceptionJvmArgs></sf.testExceptionJvmArgs>
                 <native.profile>release</native.profile>
-                <native.cargo.args>build --release --features mimalloc</native.cargo.args>
+                <native.cargo.args>build --release ${native.release.allocator.args}</native.cargo.args>
             </properties>
         </profile>
         <!-- Produces the deployable, performance-oriented runtime payload. Callers may override
@@ -930,7 +931,7 @@
             <id>dist</id>
             <properties>
                 <native.profile>release</native.profile>
-                <native.cargo.args>build --release --features mimalloc</native.cargo.args>
+                <native.cargo.args>build --release ${native.release.allocator.args}</native.cargo.args>
             </properties>
         </profile>
         <!-- Packages the resource tree staged by bin/build-release.sh. It deliberately does not
