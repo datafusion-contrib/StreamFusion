@@ -27,7 +27,8 @@ final class BasicTypeBenchmark {
     long rows = Long.getLong("basic.rows", 2_000_000L);
     int warmup = Integer.getInteger("basic.warmup", 2);
     int runs = Integer.getInteger("basic.runs", 5);
-    boolean expectNative = Boolean.parseBoolean(System.getProperty("basic.expectNative", "true"));
+    String nativeExpectation = System.getProperty("basic.expectNative", "true");
+    Boolean expectNative = "auto".equals(nativeExpectation) ? null : Boolean.valueOf(nativeExpectation);
     double[][] times = new double[2][runs];
     try (var metrics = new RecoveryExecutionMetrics()) {
       for (int trial = 0; trial < warmup + runs; trial++) {
@@ -68,6 +69,9 @@ final class BasicTypeBenchmark {
               .schema(Schema.newBuilder().fromResolvedSchema(query.getResolvedSchema()).build()).build());
           String insert = "INSERT INTO sink " + sql;
           String plan = table.explainSql(insert);
+          if (engine == 1 && expectNative == null) {
+            expectNative = plan.contains(operator);
+          }
           if (engine == 1 && expectNative) {
             if (!plan.contains(operator) || !plan.contains("RowDataToArrow") || !plan.contains("ArrowToRowData")
                 || (twoPhase && !plan.contains("NativeColumnarLocalGroupAggregate"))) {

@@ -1,6 +1,7 @@
 use crate::aggregates::{RAW_SUM_PARTIAL, RETRACTING_DECIMAL_SUM};
 use crate::expression_protocol::group_aggregate_kind;
 use crate::*;
+use std::collections::BTreeMap;
 
 mod canonical;
 mod collection_agg;
@@ -1174,7 +1175,7 @@ impl GroupKeyState {
 }
 
 /// The resident default backend for the group store (see `state/` for the seam).
-pub(crate) type MemoryGroupStore = MemoryStateStore<GroupKeyState>;
+pub(crate) type MemoryGroupStore = crate::state::SharedMemoryStateStore<GroupKeyState>;
 
 /// The group aggregate's persistent backend: the generic persistent store under the group row codec.
 
@@ -4174,12 +4175,29 @@ impl GroupAggregator {
     #[cfg(test)]
     pub(crate) fn snapshot(&mut self) -> Vec<u8> {
         let selected: Vec<ByteKey> = self.store.keys().cloned().collect();
-        self.snapshot_keys(&selected)
+        self.snapshot_keys(&self.snapshot_layout(), &selected)
     }
 }
 
-impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
-    fn snapshot_keys(&self, selected: &[ByteKey]) -> Vec<u8> {
+struct GroupSnapshotLayout {
+    kinds: Vec<i64>,
+    value_types: Vec<DataType>,
+    result_types: Vec<DataType>,
+    state_types: Vec<DataType>,
+    distinct_modes: Vec<Option<bool>>,
+    preserve_distinct_state: Vec<bool>,
+    ttl_on: bool,
+}
+
+impl GroupSnapshotLayout {
+    fn wide_distinct_sum(&self, i: usize) -> bool {
+        wide_distinct_sum(self.kinds[i], &self.value_types[i])
+    }
+
+    fn encode<'a>(
+        &self,
+        selected: impl Iterator<Item = (&'a ByteKey, &'a GroupKeyState)>,
+    ) -> Vec<u8> {
         let num_agg = self.kinds.len();
         let mut encoded_keys: Vec<&[u8]> = Vec::new();
         let mut records: Vec<i64> = Vec::new();
@@ -4195,11 +4213,11 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
         let mut distinct_keys = Vec::new();
         let mut distinct_sources = Vec::new();
         let mut distinct_values = Vec::new();
-        for key in selected {
-            let state = self
-                .store
-                .get(&key.0)
-                .expect("snapshot key remains in group state");
+        let mut absent = Vec::new();
+        for (key, state) in selected {
+            if !state.accumulator_present {
+                absent.push(key.0.as_ref());
+            }
             encoded_keys.push(&key.0);
             records.push(state.records);
             write_timestamps.push(state.last_write_ms);
@@ -4330,7 +4348,7 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
         }
         // The TTL timestamps ride a trailing column only while TTL is on, so a TTL-off snapshot
         // stays byte-identical to the pre-TTL format (and disabling TTL sheds the timestamps).
-        if self.ttl_ms > 0 {
+        if self.ttl_on {
             fields.push(Field::new(TTL_TS_COLUMN, DataType::Int64, false));
             columns.push(Arc::new(Int64Array::from(write_timestamps)));
         }
@@ -4427,11 +4445,6 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
                 .unwrap(),
             );
         }
-        let absent: Vec<_> = selected
-            .iter()
-            .filter(|key| !self.store.get(&key.0).unwrap().accumulator_present)
-            .map(|key| key.0.as_ref())
-            .collect();
         if !absent.is_empty() {
             batches.push(
                 RecordBatch::try_from_iter(vec![(
@@ -4442,6 +4455,78 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
             );
         }
         write_framed(&batches)
+    }
+}
+
+fn wide_distinct_sum(kind: i64, value_type: &DataType) -> bool {
+    kind == group_aggregate_kind::SUM_ZERO_DISTINCT
+        || kind == group_aggregate_kind::SUM_DISTINCT && ordered_distinct_type(value_type)
+}
+
+impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
+    fn snapshot_layout(&self) -> GroupSnapshotLayout {
+        GroupSnapshotLayout {
+            kinds: self.kinds.clone(),
+            value_types: self.value_types.clone(),
+            result_types: self.result_types.clone(),
+            state_types: self.state_types.clone(),
+            distinct_modes: self.distinct_modes.clone(),
+            preserve_distinct_state: self.preserve_distinct_state.clone(),
+            ttl_on: self.ttl_ms > 0,
+        }
+    }
+
+    fn snapshot_keys(&self, layout: &GroupSnapshotLayout, selected: &[ByteKey]) -> Vec<u8> {
+        layout.encode(selected.iter().map(|key| {
+            (
+                key,
+                self.store
+                    .get(&key.0)
+                    .expect("snapshot key remains in group state"),
+            )
+        }))
+    }
+}
+
+struct GroupCheckpoint {
+    layout: GroupSnapshotLayout,
+    partitions: BTreeMap<i32, Vec<(ByteKey, Arc<GroupKeyState>)>>,
+}
+
+impl crate::state::heap_checkpoint::HeapCheckpointView for GroupCheckpoint {
+    fn key_groups(&self) -> Vec<i32> {
+        self.partitions.keys().copied().collect()
+    }
+
+    fn encode(&self, key_group: i32) -> Option<Vec<u8>> {
+        let entries = self.partitions.get(&key_group)?;
+        Some(
+            self.layout
+                .encode(entries.iter().map(|(key, state)| (key, state.as_ref()))),
+        )
+    }
+}
+
+impl GroupAggregator {
+    pub(crate) fn capture_snapshot(
+        &self,
+        max_parallelism: usize,
+    ) -> Option<impl crate::state::heap_checkpoint::HeapCheckpointView + 'static> {
+        if self.staged_keys() != 0 || !self.deferred_batches.is_empty() {
+            return None;
+        }
+        let mut partitions: BTreeMap<i32, Vec<(ByteKey, Arc<GroupKeyState>)>> = BTreeMap::new();
+        for (key, state) in self.store.shared_values() {
+            let group = flink_key_group(hash_bytes_by_words(&key.0), max_parallelism) as i32;
+            partitions
+                .entry(group)
+                .or_default()
+                .push((key.clone(), Arc::clone(state)));
+        }
+        Some(GroupCheckpoint {
+            layout: self.snapshot_layout(),
+            partitions,
+        })
     }
 }
 
@@ -4480,9 +4565,10 @@ impl GroupAggregator {
             keys_by_group.entry(group).or_default().push(key);
         }
 
+        let layout = self.snapshot_layout();
         let snapshots = keys_by_group
             .iter()
-            .map(|(&group, keys)| (group, self.snapshot_keys(keys)))
+            .map(|(&group, keys)| (group, self.snapshot_keys(&layout, keys)))
             .collect();
         self.snapshot_cache = Some(GroupSnapshotCache {
             max_parallelism,
@@ -4538,9 +4624,7 @@ impl GroupAggregator {
 
 impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
     fn wide_distinct_sum(&self, i: usize) -> bool {
-        self.kinds[i] == group_aggregate_kind::SUM_ZERO_DISTINCT
-            || self.kinds[i] == group_aggregate_kind::SUM_DISTINCT
-                && ordered_distinct_type(&self.value_types[i])
+        wide_distinct_sum(self.kinds[i], &self.value_types[i])
     }
 
     /// Decodes one raw key-group snapshot blob into the backing store through the state seam, so
@@ -4913,9 +4997,10 @@ impl GroupAggregator<RocksGroupStore> {
         &mut self,
     ) -> Result<BTreeMap<i32, Vec<u8>>, DataFusionError> {
         let keys = self.store.canonical_keys_by_group()?;
+        let layout = self.snapshot_layout();
         let partitions = keys
             .iter()
-            .map(|(&group, selected)| (group, self.snapshot_keys(selected)))
+            .map(|(&group, selected)| (group, self.snapshot_keys(&layout, selected)))
             .collect();
         self.store.finish_canonical_scan();
         Ok(partitions)
@@ -6494,6 +6579,21 @@ pub extern "system" fn Java_tech_streamfusion_Native_flushGroupAggregator<'local
             Ok(out) => export_record_batch(out, out_array_address, out_schema_address),
             Err(error) => throw_group_update_error(&mut env, error),
         }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_captureGroupAggregatorSnapshot<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    max_parallelism: jint,
+) -> jlong {
+    crate::bridge::jni_guard(env, move |_| {
+        let aggregator = unsafe { &*(handle as *const GroupAggregator) };
+        aggregator
+            .capture_snapshot(max_parallelism as usize)
+            .map_or(0, crate::state::heap_checkpoint::into_handle)
     })
 }
 

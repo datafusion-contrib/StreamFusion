@@ -22,6 +22,60 @@ import tech.streamfusion.runtime.common.NativeParity;
 class FlinkBooleanStringCastSqlHarnessTest {
   @ParameterizedTest
   @MethodSource("castModes")
+  void floatingArithmeticPredicatesKeepNativeBooleanFormatting(String operator, boolean legacy)
+      throws Exception {
+    String sql = String.format(
+        "SELECT id,%1$s((x+y)/y > x AS STRING),%1$s((x-y) <= (x*y) AS VARCHAR(4)),"
+            + "%1$s((x*y) IS NULL AS CHAR(8)),%1$s(NOT((x/y) = y) AS CHAR(4)),"
+            + "%1$s(CAST(x+y AS DOUBLE) <> CAST(x-y AS DOUBLE) AS VARCHAR(3)) FROM src",
+        operator);
+    double[] edges = {0.0, -0.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+        Double.MIN_VALUE, Double.MIN_NORMAL, Double.MAX_VALUE, 0.5, -3.25, 1.17549435e-38};
+    for (boolean single : new boolean[] {false, true}) {
+      var rows = new ArrayList<Row>();
+      var random = new java.util.Random(405781L);
+      for (int id = 0; id < 5003; id++) {
+        double x = id < edges.length * edges.length ? edges[id / edges.length]
+            : Math.scalb(random.nextDouble() - 0.5, random.nextInt(300) - 150);
+        double y = id < edges.length * edges.length ? edges[id % edges.length]
+            : Math.scalb(random.nextDouble() - 0.5, random.nextInt(300) - 150);
+        rows.add(Row.of(id,
+            id % 97 == 96 ? null : single ? (Object) (float) x : x,
+            id % 101 == 100 ? null : single ? (Object) (float) y : y));
+      }
+      var type = single ? FLOAT() : DOUBLE();
+      assertRuntimeCasts(sql, legacy, ROW(FIELD("id", INT()), FIELD("x", type), FIELD("y", type)), rows);
+    }
+  }
+
+  @ParameterizedTest
+  @MethodSource("castModes")
+  void nullableDecimalArithmeticPredicatesKeepNativeBooleanFormatting(String operator, boolean legacy)
+      throws Exception {
+    String sql = ("SELECT id,CAST((x+y) <= (x-y) AS STRING),CAST((x*y) > (y*y) AS CHAR(8)),"
+        + "CAST(((x*y)*x) IS NULL AS VARCHAR(4)) FROM src").replace("CAST(", operator + "(");
+    for (boolean wide : new boolean[] {false, true}) {
+      var type = wide ? DECIMAL(38,18) : DECIMAL(18,3);
+      var rows = new ArrayList<Row>();
+      var random = new java.util.Random(23984581L);
+      for (int id = 0; id < 5003; id++) {
+        long x = random.nextLong();
+        long y = random.nextLong();
+        rows.add(Row.of(id, id % 23 == 22 ? null : decimalPredicateValue(wide, x, y),
+            id % 27 == 26 ? null : decimalPredicateValue(wide, y, y / 13)));
+      }
+      assertRuntimeCasts(sql, legacy, ROW(FIELD("id", INT()), FIELD("x", type), FIELD("y", type)), rows);
+    }
+  }
+
+  private static java.math.BigDecimal decimalPredicateValue(boolean wide, long x, long y) {
+    if (!wide) return java.math.BigDecimal.valueOf(x % 1_000_000_000_000_000_000L, 3);
+    return new java.math.BigDecimal(
+        java.math.BigInteger.valueOf(x).multiply(java.math.BigInteger.valueOf(y)), 18);
+  }
+
+  @ParameterizedTest
+  @MethodSource("castModes")
   void runtimeBooleanCastsConsumeNativeWorkAcrossBatches(String operator, boolean legacy) throws Exception {
     String sql = "SELECT id,CAST(b AS STRING),CAST(b AS VARCHAR(1)),CAST(b AS VARCHAR(3)),"
         + "CAST(b AS VARCHAR(4)),CAST(b AS VARCHAR(5)),CAST(b AS VARCHAR(8)),"
@@ -40,7 +94,9 @@ class FlinkBooleanStringCastSqlHarnessTest {
             + "CAST(b IS NOT TRUE AS CHAR(8)),CAST(b IS FALSE AS VARCHAR(4)),"
             + "CAST(b IS NOT FALSE AS STRING),CAST(b IS NULL AS CHAR(8)),"
             + "CAST(b IS NOT NULL AS STRING),CAST((NOT b) OR (c IS TRUE) AS CHAR(8)),"
-            + "CAST(b AND c AND (b OR NOT c) AS STRING) FROM src")
+            + "CAST(b AND c AND (b OR NOT c) AS STRING),"
+            + "CAST(CASE WHEN b IS NULL THEN c ELSE NOT b END AS CHAR(8)),"
+            + "CAST(COALESCE(b,c) AS VARCHAR(4)) FROM src")
                 .replace("CAST(", operator + "("), legacy);
   }
 

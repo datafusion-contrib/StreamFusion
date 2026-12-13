@@ -5,6 +5,7 @@ import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.flink.runtime.state.CheckpointableKeyedStateBackend;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
@@ -182,6 +183,13 @@ public class NativeColumnarGroupAggregateOperator extends AbstractNativeStateful
     return directRocksDBState()
         ? Native.snapshotRocksDBGroupAggregatorPartitions(handle)
         : snapshotRawPartitions();
+  }
+
+  @Override
+  protected boolean writeAsyncMemorySnapshot(
+      CheckpointableKeyedStateBackend<?> backend, long timerDeadline, long checkpointId) throws Exception {
+    return captureAsyncMemorySnapshot(backend, timerDeadline, checkpointId,
+        () -> Native.captureGroupAggregatorSnapshot(handle, maxParallelism()));
   }
 
   @Override

@@ -1,3 +1,4 @@
+use crate::state::heap_checkpoint::HeapCheckpointView;
 use crate::*;
 use arrow::array::{Float32Array, Float64Array, Int32Builder, Int8Builder};
 
@@ -1830,20 +1831,25 @@ impl RetractableTopNRanker<RocksTopNStore> {
     }
 }
 
-/// Immutable append-only Top-N view captured at an aligned checkpoint barrier. Payload rows are
+/// Immutable Top-N view captured at an aligned checkpoint barrier. Payload rows are
 /// shared through their existing Arcs; only the small partition and sort keys are copied. IPC is
 /// deliberately deferred until Flink's heap-state serializer runs on the async checkpoint thread.
-struct AppendTopNSnapshot {
+struct TopNSnapshot<R> {
     schema: SchemaRef,
     ttl_on: bool,
-    partitions: BTreeMap<i32, Vec<(ByteKey, TopNPartition)>>,
+    partitions: BTreeMap<i32, Vec<(ByteKey, TopNPartition<R>)>>,
 }
 
-impl AppendTopNSnapshot {
-    fn capture(ranker: &TopNRanker, max_parallelism: usize) -> Option<Self> {
-        let schema = ranker.schema.clone()?;
-        let mut partitions: BTreeMap<i32, Vec<(ByteKey, TopNPartition)>> = BTreeMap::new();
-        for (key, buffer) in ranker.groups.iter() {
+impl<R: Clone> TopNSnapshot<R> {
+    fn capture(
+        schema: Option<&SchemaRef>,
+        groups: &MemoryStateStore<TopNPartition<R>>,
+        ttl_on: bool,
+        max_parallelism: usize,
+    ) -> Option<Self> {
+        let schema = schema?.clone();
+        let mut partitions: BTreeMap<i32, Vec<(ByteKey, TopNPartition<R>)>> = BTreeMap::new();
+        for (key, buffer) in groups.iter() {
             if !buffer.has_state() {
                 continue;
             }
@@ -1855,18 +1861,46 @@ impl AppendTopNSnapshot {
         }
         Some(Self {
             schema,
-            ttl_on: ranker.ttl_ms > 0,
+            ttl_on,
             partitions,
         })
     }
+}
+
+enum TopNCheckpoint {
+    Ranked(TopNSnapshot<TopNRow>),
+    Updatable(TopNSnapshot<UpdatableRow>),
+}
+
+impl HeapCheckpointView for TopNCheckpoint {
+    fn key_groups(&self) -> Vec<i32> {
+        match self {
+            Self::Ranked(snapshot) => snapshot.partitions.keys().copied().collect(),
+            Self::Updatable(snapshot) => snapshot.partitions.keys().copied().collect(),
+        }
+    }
 
     fn encode(&self, key_group: i32) -> Option<Vec<u8>> {
-        let entries = self.partitions.get(&key_group)?;
-        Some(write_raw_topn_snapshot_partition(
-            entries.iter().map(|(key, rows)| (key, rows)),
-            &self.schema,
-            self.ttl_on,
-        ))
+        match self {
+            Self::Ranked(snapshot) => Some(write_raw_topn_snapshot_partition(
+                snapshot
+                    .partitions
+                    .get(&key_group)?
+                    .iter()
+                    .map(|(key, rows)| (key, rows)),
+                &snapshot.schema,
+                snapshot.ttl_on,
+            )),
+            Self::Updatable(snapshot) => Some(write_raw_updatable_snapshot_partition(
+                snapshot
+                    .partitions
+                    .get(&key_group)?
+                    .iter()
+                    .map(|(key, rows)| (key, rows)),
+                &snapshot.schema,
+                snapshot.ttl_on,
+            )),
+        }
     }
 }
 
@@ -4510,10 +4544,29 @@ impl TopNHandle {
         }
     }
 
-    fn capture_append_snapshot(&self, max_parallelism: usize) -> Option<AppendTopNSnapshot> {
+    fn capture_snapshot(&self, max_parallelism: usize) -> Option<TopNCheckpoint> {
         match self {
-            TopNHandle::Append(ranker) => AppendTopNSnapshot::capture(ranker, max_parallelism),
-            TopNHandle::Retract(_) | TopNHandle::UpdateFast(_) => None,
+            TopNHandle::Append(ranker) => TopNSnapshot::capture(
+                ranker.schema.as_ref(),
+                &ranker.groups,
+                ranker.ttl_ms > 0,
+                max_parallelism,
+            )
+            .map(TopNCheckpoint::Ranked),
+            TopNHandle::Retract(ranker) => TopNSnapshot::capture(
+                ranker.schema.as_ref(),
+                &ranker.groups,
+                ranker.ttl_ms > 0,
+                max_parallelism,
+            )
+            .map(TopNCheckpoint::Ranked),
+            TopNHandle::UpdateFast(ranker) => TopNSnapshot::capture(
+                ranker.schema.as_ref(),
+                &ranker.groups,
+                ranker.ttl_ms > 0,
+                max_parallelism,
+            )
+            .map(TopNCheckpoint::Updatable),
         }
     }
 
@@ -5989,8 +6042,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_snapshotTopNRankerPartition
     })
 }
 
-/// Captures an immutable append-only Top-N checkpoint view. A zero return asks Java to use the
-/// synchronous compatibility path (empty/uninitialized state or a non-append ranker).
+/// Captures an immutable Top-N checkpoint view. A zero return represents uninitialized state.
 #[no_mangle]
 pub extern "system" fn Java_tech_streamfusion_Native_captureTopNRankerSnapshot<'local>(
     env: JNIEnv<'local>,
@@ -6001,55 +6053,8 @@ pub extern "system" fn Java_tech_streamfusion_Native_captureTopNRankerSnapshot<'
     crate::bridge::jni_guard(env, move |_env| {
         let ranker = unsafe { &*(handle as *const TopNHandle) };
         ranker
-            .capture_append_snapshot(max_parallelism as usize)
-            .map_or(0, |snapshot| Box::into_raw(Box::new(snapshot)) as jlong)
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_tech_streamfusion_Native_topNRankerSnapshotKeyGroups<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    snapshot_handle: jlong,
-) -> jni::sys::jintArray {
-    crate::bridge::jni_guard(env, move |env| {
-        let snapshot = unsafe { &*(snapshot_handle as *const AppendTopNSnapshot) };
-        let groups: Vec<jint> = snapshot.partitions.keys().copied().collect();
-        let output = env
-            .new_int_array(groups.len() as i32)
-            .expect("allocate top-n snapshot key groups");
-        env.set_int_array_region(&output, 0, &groups)
-            .expect("write top-n snapshot key groups");
-        output.into_raw()
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_tech_streamfusion_Native_encodeTopNRankerSnapshotPartition<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    snapshot_handle: jlong,
-    key_group: jint,
-) -> jbyteArray {
-    crate::bridge::jni_guard(env, move |env| {
-        let snapshot = unsafe { &*(snapshot_handle as *const AppendTopNSnapshot) };
-        let payload = snapshot
-            .encode(key_group)
-            .unwrap_or_else(|| panic!("top-n snapshot has no key group {key_group}"));
-        env.byte_array_from_slice(&payload)
-            .expect("allocate encoded top-n snapshot partition")
-            .into_raw()
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_tech_streamfusion_Native_closeTopNRankerSnapshot<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    snapshot_handle: jlong,
-) {
-    crate::bridge::jni_guard(env, move |_env| unsafe {
-        drop(from_handle::<AppendTopNSnapshot>(snapshot_handle));
+            .capture_snapshot(max_parallelism as usize)
+            .map_or(0, crate::state::heap_checkpoint::into_handle)
     })
 }
 

@@ -292,7 +292,8 @@ final class ByteStringInputs {
       next = markUtf8Inputs(next, kinds, payload, children, input, needed,
           kind == ExpressionKind.STRING_TRIM && i == 0 ? new BitSet() : arguments);
     }
-    int operation = kind == ExpressionKind.CALL ? payload[node] : -1;
+    int operation = kind == ExpressionKind.CALL || kind == ExpressionKind.REPRESENTED_STRING_EDIT
+        || kind == ExpressionKind.SERIALIZED_STRING_EDIT ? payload[node] : -1;
     if (kind == ExpressionKind.STRING_TRIM || returnsByteString(operation)) {
       resultBytes.or(arguments);
     } else if (!acceptsByteStringInput(kind, operation)) {
@@ -356,6 +357,10 @@ final class ByteStringInputs {
       case BINARY_CAST:
       case CAST_NARROW:
       case CAST_DECIMAL:
+      case PARSED_DECIMAL:
+      case TEXT_FLOAT:
+      case FLOAT_TO_STRING:
+      case FLOATING_ROUND:
       case DECIMAL_DIVIDE:
       case DECIMAL_MOD:
       case DECIMAL_ADD:
@@ -370,7 +375,8 @@ final class ByteStringInputs {
       default:
         return null;
     }
-    int operation = kind == ExpressionKind.CALL ? payload[node] : -1;
+    int operation = kind == ExpressionKind.CALL || kind == ExpressionKind.REPRESENTED_STRING_EDIT
+        || kind == ExpressionKind.SERIALIZED_STRING_EDIT ? payload[node] : -1;
     int next = node + 1;
     boolean hasByteInput = false;
     boolean byteTrimSource = false;
@@ -393,15 +399,17 @@ final class ByteStringInputs {
 
   private static boolean acceptsByteStringInput(ExpressionKind kind, int operation) {
     switch (kind) {
+      case REPRESENTED_STRING_EDIT:
+      case SERIALIZED_STRING_EDIT:
+        return operation != ScalarOp.CHARACTER_CAST_WIDTH;
       case STRING_COMPARISON:
       case STRING_FUSION:
       case REPRESENTED_STRING_CASE:
-      case REPRESENTED_STRING_EDIT:
-      case SERIALIZED_STRING_EDIT:
       case REPRESENTED_STRING_LENGTH:
       case REPRESENTED_STRING_COMPARISON:
       case STRING_TRIM:
       case BINARY_CAST:
+      case PARSED_DECIMAL:
         return true;
       default:
         return acceptsByteStringInput(operation);

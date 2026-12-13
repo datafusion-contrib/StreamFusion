@@ -63,8 +63,12 @@ class FlinkDecimalCastOverflowSqlHarnessTest {
             assertEquals(expectedTypes, types);
             assertEquals(expected, actual);
             assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
-            if (!nullable) assertTrue(scan.functionExecutions().toString().contains("jvm=[CAST"),
-                scan.functionExecutions().toString());
+            assertTrue(scan.functionExecutions().stream()
+                .anyMatch(route -> route.contains("native=[CAST")), scan.explainSummary());
+            String expectedJvm = nullable ? "jvm=[CAST]"
+                : precision == 18 ? "jvm=[]" : "jvm=[MOD, CAST, ABS, -]";
+            assertTrue(scan.functionExecutions().stream()
+                .anyMatch(route -> route.contains(expectedJvm)), scan.explainSummary());
             RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
           } else {
             expectedTypes = types;
@@ -124,10 +128,9 @@ class FlinkDecimalCastOverflowSqlHarnessTest {
     var runs = NativeFailureParity.run(() -> environment(legacy, false),
         "SELECT " + cast + "(d/(id-id) AS STRING) FROM src");
     assertNotNull(runs.host().rootCause(), runs.toString());
-    // Unverified TRY_CAST operands retain the released Flink path.
+    // The operand's division fails before either character conversion runs.
     runs.assertFailure(runs.host().rootCause().getClass(),
-        NativeFailureParity.Phase.ROW_EVALUATION,
-        cast.equals("CAST") ? NativeFailureParity.Route.NATIVE : NativeFailureParity.Route.FALLBACK);
+        NativeFailureParity.Phase.ROW_EVALUATION, NativeFailureParity.Route.NATIVE);
   }
 
   @ParameterizedTest

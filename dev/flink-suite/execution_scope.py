@@ -5,7 +5,7 @@ ROUTES = {'native', 'mixed', 'full_fallback', 'batch_host_only', 'unmodified_pla
           'scan_only', 'host_failure', 'job_failure', 'skipped'}
 
 
-def validate(audit, path, line):
+def validate(audit, path, line, classes=None):
     scope = json.loads(path.read_text())
     if (not isinstance(scope, dict) or type(scope.get('schema_version')) is not int
             or scope['schema_version'] not in (1, 2)
@@ -46,6 +46,8 @@ def validate(audit, path, line):
         if key in seen:
             raise ValueError('Duplicate runtime route requirement')
         seen.add(key)
+    if classes is not None:
+        requirements = [item for item in requirements if item['test'].split('#', 1)[0] in classes]
     report = dict(flink_line=line, requirements=requirements, selected_cases=[])
     audit['scope']['runtime_route_scope'] = report
     problems = []

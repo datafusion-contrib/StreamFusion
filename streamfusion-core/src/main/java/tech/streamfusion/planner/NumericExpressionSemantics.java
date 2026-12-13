@@ -3,6 +3,8 @@ package tech.streamfusion.planner;
 import static tech.streamfusion.planner.ExpressionTypeSemantics.*;
 
 import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
 import java.util.List;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.type.RelDataType;
@@ -15,6 +17,7 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
+import tech.streamfusion.compat.FlinkCompat;
 import tech.streamfusion.planner.common.CastTarget;
 import tech.streamfusion.planner.common.ScalarOp;
 
@@ -96,7 +99,10 @@ final class NumericExpressionSemantics {
     return nativeBooleanFormattingOperand(
         operand,
         producer -> nativeNumericBooleanTextProducer(producer)
-            || nativeDirectFloatingPredicate(producer));
+            || nativeFloatingPredicate(producer)
+            || nativeDecimalPredicate(producer,
+                value -> nativeDirectDecimalOperand(value)
+                    || value.getType().isNullable() && nativeDecimalFormattingArithmetic(value, true)));
   }
 
   static boolean nativeBooleanTextOperand(RexNode operand) {
@@ -109,7 +115,7 @@ final class NumericExpressionSemantics {
         || nativeDirectDecimalPredicate(producer);
   }
 
-  private static boolean nativeDirectFloatingPredicate(RexCall call) {
+  private static boolean nativeFloatingPredicate(RexCall call) {
     switch (call.getKind()) {
       case IS_NULL:
       case IS_NOT_NULL:
@@ -126,9 +132,30 @@ final class NumericExpressionSemantics {
       default:
         return false;
     }
-    return call.getOperands().stream().allMatch(operand ->
-        (operand instanceof RexInputRef || operand instanceof RexLiteral)
-            && SqlTypeFamily.APPROXIMATE_NUMERIC.contains(operand.getType()));
+    return call.getOperands().stream().allMatch(NumericExpressionSemantics::nativeFloatingPredicateOperand);
+  }
+
+  static boolean nativeFloatingPredicateOperand(RexNode operand) {
+    if (!SqlTypeFamily.APPROXIMATE_NUMERIC.contains(operand.getType())) return false;
+    if (operand instanceof RexInputRef || operand instanceof RexLiteral) return true;
+    if (!(operand instanceof RexCall)) return false;
+    RexCall call = (RexCall) operand;
+    switch (call.getKind()) {
+      case PLUS:
+      case MINUS:
+      case TIMES:
+      case DIVIDE:
+        return call.getOperands().size() == 2
+            && call.getOperands().stream().allMatch(arg ->
+                arg.getType().getSqlTypeName() == operand.getType().getSqlTypeName()
+                    && nativeFloatingPredicateOperand(arg));
+      case CAST:
+        return operand.getType().getSqlTypeName() == SqlTypeName.DOUBLE
+            && call.getOperands().size() == 1
+            && nativeFloatingPredicateOperand(call.getOperands().get(0));
+      default:
+        return false;
+    }
   }
 
   static int nativePrintf(RexCall call) {
@@ -233,25 +260,20 @@ final class NumericExpressionSemantics {
         || call.getType().getSqlTypeName() != SqlTypeName.DECIMAL) return null;
     RexNode integer = nativeIntegerTextProducer(call.getOperands().get(0));
     if (integer == null) return null;
-    int digits;
-    switch (integer.getType().getSqlTypeName()) {
-      case TINYINT:
-        digits = 3;
-        break;
-      case SMALLINT:
-        digits = 5;
-        break;
-      case INTEGER:
-        digits = 10;
-        break;
-      case BIGINT:
-        digits = 19;
-        break;
-      default:
-        return null;
-    }
+    int digits = integerDigits(integer.getType().getSqlTypeName());
     // Full-width capacity makes parsing total; integer text has no extra leading zeros.
-    return call.getType().getPrecision() - call.getType().getScale() >= digits ? integer : null;
+    return digits > 0 && call.getType().getPrecision() - call.getType().getScale() >= digits
+        ? integer : null;
+  }
+
+  private static int integerDigits(SqlTypeName type) {
+    switch (type) {
+      case TINYINT: return 3;
+      case SMALLINT: return 5;
+      case INTEGER: return 10;
+      case BIGINT: return 19;
+      default: return -1;
+    }
   }
 
   static int nativePrimitiveCase(RexCall call) {
@@ -398,6 +420,11 @@ final class NumericExpressionSemantics {
     if (!(node instanceof RexCall)) return false;
     var call = (RexCall) node;
     if (additionalProducer.test(call)) return true;
+    if ("COALESCE".equals(call.getOperator().getName())
+        && FlinkCompat.scalarFunction(call.getOperator()) == null) {
+      return call.getOperands().stream()
+          .allMatch(operand -> nativeBooleanFormattingOperand(operand, additionalProducer));
+    }
     switch (call.getKind()) {
       case IS_NULL:
       case IS_NOT_NULL:
@@ -417,6 +444,9 @@ final class NumericExpressionSemantics {
         return call.getOperands().size() >= 2
             && call.getOperands().stream()
                 .allMatch(operand -> nativeBooleanFormattingOperand(operand, additionalProducer));
+      case CASE:
+        return call.getOperands().stream()
+            .allMatch(operand -> nativeBooleanFormattingOperand(operand, additionalProducer));
       case SEARCH:
         return call.getOperands().size() == 2
             && SqlTypeFamily.INTEGER.contains(call.getOperands().get(0).getType())
@@ -775,17 +805,104 @@ final class NumericExpressionSemantics {
     if (!(node instanceof RexCall)) return false;
     RexCall call = (RexCall) node;
     if (arithmeticUnary && (nativeDecimalAbs(call) || nativeDecimalNegate(call))) return true;
-    if (isDecimalArithmetic(call)
-        && (call.getKind() == SqlKind.PLUS
-            || call.getKind() == SqlKind.MINUS
-            || call.getKind() == SqlKind.TIMES)) {
-      return call.getOperands().stream()
-          .allMatch(operand -> nativeDecimalFormattingArithmetic(operand, arithmeticUnary));
+    if (isDecimalArithmetic(call) && call.getOperands().size() == 2) {
+      return call.getOperands().stream().allMatch(operand ->
+          nativeDecimalFormattingArithmetic(operand, arithmeticUnary)
+              || SqlTypeFamily.INTEGER.contains(operand.getType()) && nativeIntegralOperand(operand));
     }
     return nativeDecimalUnaryOperand(
             node, org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.ABS)
         || nativeDecimalUnaryOperand(
             node, org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.UNARY_MINUS);
+  }
+
+  static boolean nonNullDecimalArithmetic(RexNode node) {
+    var result = node.getType();
+    if (result.getSqlTypeName() != SqlTypeName.DECIMAL || result.isNullable()) return false;
+    if (node instanceof RexInputRef || node instanceof RexLiteral) return true;
+    if (!(node instanceof RexCall)) return false;
+    var call = (RexCall) node;
+    var operands = call.getOperands();
+    if (nativeDecimalAbs(call) || nativeDecimalNegate(call)) {
+      return nonNullDecimalArithmetic(operands.get(0));
+    }
+    if (call.getKind() == SqlKind.CAST && operands.size() == 1) {
+      var input = operands.get(0).getType();
+      return result.getPrecision() >= input.getPrecision()
+          && result.getScale() == input.getScale()
+          && nonNullDecimalArithmetic(operands.get(0));
+    }
+    if (operands.size() != 2) return false;
+    var left = operands.get(0).getType();
+    var right = operands.get(1).getType();
+    if (call.getKind() == SqlKind.DIVIDE || call.getKind() == SqlKind.MOD) {
+      return hasNonNullDecimalDivision(call)
+          && operands.stream().allMatch(NumericExpressionSemantics::nonNullDecimalArithmetic);
+    }
+    if (!operands.stream().allMatch(NumericExpressionSemantics::nonNullExactArithmeticOperand)) {
+      return false;
+    }
+    int leftScale = left.getSqlTypeName() == SqlTypeName.DECIMAL ? left.getScale() : 0;
+    int rightScale = right.getSqlTypeName() == SqlTypeName.DECIMAL ? right.getScale() : 0;
+    int leftInteger = left.getSqlTypeName() == SqlTypeName.DECIMAL
+        ? left.getPrecision() - leftScale : integerDigits(left.getSqlTypeName());
+    int rightInteger = right.getSqlTypeName() == SqlTypeName.DECIMAL
+        ? right.getPrecision() - rightScale : integerDigits(right.getSqlTypeName());
+    int scale;
+    int integerDigits;
+    switch (call.getKind()) {
+      case PLUS:
+      case MINUS:
+        scale = Math.max(leftScale, rightScale);
+        integerDigits = Math.max(leftInteger, rightInteger) + 1;
+        break;
+      case TIMES:
+        scale = leftScale + rightScale;
+        integerDigits = leftInteger + rightInteger;
+        break;
+      default:
+        return false;
+    }
+    // Released precision caps can leave a nominally NOT NULL arithmetic
+    // expression with a NULL overflow result. Account for every operand's
+    // integral digits and the carry without reducing its fractional scale.
+    return result.getScale() >= scale
+        && result.getPrecision() - result.getScale() >= integerDigits;
+  }
+
+  private static boolean nonNullExactArithmeticOperand(RexNode operand) {
+    var type = operand.getType();
+    if (type.getSqlTypeName() == SqlTypeName.DECIMAL) return nonNullDecimalArithmetic(operand);
+    return !type.isNullable() && integerDigits(type.getSqlTypeName()) > 0
+        && nativeIntegralOperand(operand);
+  }
+
+  private static boolean hasNonNullDecimalDivision(RexCall call) {
+    if (!hasTotalDecimalDivision(call)) return false;
+    var left = call.getOperands().get(0).getType();
+    var divisor = ((RexLiteral) call.getOperands().get(1)).getValueAs(BigDecimal.class).abs();
+    BigDecimal largestDividend = BigDecimal.ONE
+        .scaleByPowerOfTen(left.getPrecision() - left.getScale())
+        .subtract(BigDecimal.ONE.scaleByPowerOfTen(-left.getScale()));
+    // Flink rounds division to 38 significant digits before rounding to the declared scale.
+    // Both operations are monotone in magnitude for a fixed divisor. Remainder is bounded by
+    // the smaller operand in absolute value, and hasTotalDecimalDivision checks its quotient.
+    BigDecimal bound = call.getKind() == SqlKind.DIVIDE
+        ? largestDividend.divide(divisor, new MathContext(38, RoundingMode.HALF_UP))
+        : largestDividend.min(divisor);
+    var result = call.getType();
+    return bound.setScale(result.getScale(), RoundingMode.HALF_UP).precision() <= result.getPrecision();
+  }
+
+  static boolean hasTotalDecimalDivision(RexCall call) {
+    RexNode right = call.getOperands().get(1);
+    if (!(right instanceof RexLiteral) || ((RexLiteral) right).isNull()
+        || right.getType().getSqlTypeName() != SqlTypeName.DECIMAL
+        || ((RexLiteral) right).getValueAs(BigDecimal.class).signum() == 0) return false;
+    var left = call.getOperands().get(0).getType();
+    return left.getSqlTypeName() == SqlTypeName.DECIMAL
+        && (call.getKind() != SqlKind.MOD
+            || left.getPrecision() - left.getScale() + right.getType().getScale() <= 38);
   }
 
   static boolean nativeIntegralAbs(RexCall call) {
@@ -1006,6 +1123,7 @@ final class NumericExpressionSemantics {
       RexNode operand = call.getOperands().get(0);
       if (operand.getType().getSqlTypeName() == SqlTypeName.DECIMAL
           && !operand.getType().isNullable()
+          && !nonNullDecimalArithmetic(operand)
           && !nativeDecimalUnaryOperand(
               operand, org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.ABS)
           && !nativeDecimalUnaryOperand(
@@ -1044,6 +1162,7 @@ final class NumericExpressionSemantics {
       return false;
     }
     return isDecimalArithmetic(call) && !call.getType().isNullable()
+            && !nonNullDecimalArithmetic(call)
         || call.getOperands().stream()
             .anyMatch(NumericExpressionSemantics::containsNonNullableDecimalArithmetic);
   }

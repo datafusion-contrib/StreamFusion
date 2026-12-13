@@ -71,6 +71,13 @@ impl FlinkException {
         }
     }
 
+    pub fn array_index_out_of_bounds(index: usize, length: usize) -> Self {
+        Self {
+            class: "java/lang/ArrayIndexOutOfBoundsException",
+            message: format!("Index {index} out of bounds for length {length}"),
+        }
+    }
+
     pub fn no_such_element() -> Self {
         Self {
             class: "java/util/NoSuchElementException",

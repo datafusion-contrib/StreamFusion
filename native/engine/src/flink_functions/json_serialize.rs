@@ -11,20 +11,26 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
-pub(super) fn function() -> ScalarUDF {
+pub(super) fn function(legacy_decimal: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(JsonString {
+        legacy_decimal,
         signature: Signature::user_defined(Volatility::Immutable),
     })
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct JsonString {
+    legacy_decimal: bool,
     signature: Signature,
 }
 
 impl ScalarUDFImpl for JsonString {
     fn name(&self) -> &str {
-        "flink_json_string"
+        if self.legacy_decimal {
+            "flink_legacy_json_string"
+        } else {
+            "flink_json_string"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -50,9 +56,12 @@ impl ScalarUDFImpl for JsonString {
         let scalar = matches!(input, ColumnarValue::Scalar(_));
         let input = input.to_array(if scalar { 1 } else { args.number_rows })?;
         let values = if supported(input.data_type()) {
-            JsonInput::Scalar(JsonColumn::new(&input)?)
+            JsonInput::Scalar(JsonColumn::with_format(&input, self.legacy_decimal, false)?)
         } else {
-            JsonInput::Container(super::json_container::JsonContainer::new(&input)?)
+            JsonInput::Container(super::json_container::JsonContainer::new(
+                &input,
+                self.legacy_decimal,
+            )?)
         };
         let nulls = input.logical_nulls();
         let mut output = StringBuilder::with_capacity(input.len(), input.len() * 16);
@@ -101,7 +110,7 @@ pub(super) fn supported(datatype: &DataType) -> bool {
 pub(super) enum JsonColumn<'a> {
     Null,
     String(&'a StringArray),
-    RawObject(&'a StringArray),
+    RawJson(&'a StringArray),
     Boolean(&'a BooleanArray),
     Int8(&'a Int8Array),
     Int16(&'a Int16Array),
@@ -111,14 +120,16 @@ pub(super) enum JsonColumn<'a> {
         values: &'a Decimal128Array,
         scale: usize,
         divisor: u128,
+        legacy: bool,
     },
 }
 
 impl<'a> JsonColumn<'a> {
-    pub(super) fn new(input: &'a ArrayRef) -> Result<Self> {
+    pub(super) fn with_format(input: &'a ArrayRef, legacy: bool, raw: bool) -> Result<Self> {
         use datafusion::common::cast::*;
         Ok(match input.data_type() {
             DataType::Null => Self::Null,
+            DataType::Utf8 if raw => Self::RawJson(as_string_array(input)?),
             DataType::Utf8 => Self::String(as_string_array(input)?),
             DataType::Boolean => Self::Boolean(as_boolean_array(input)?),
             DataType::Int8 => Self::Int8(as_int8_array(input)?),
@@ -129,6 +140,7 @@ impl<'a> JsonColumn<'a> {
                 values: as_decimal128_array(input)?,
                 scale: *scale as usize,
                 divisor: 10u128.pow(*scale as u32),
+                legacy,
             },
             other => return exec_err!("Unverified JSON scalar type: {other}"),
         })
@@ -138,7 +150,7 @@ impl<'a> JsonColumn<'a> {
         match self {
             Self::Null => out.write_str("null"),
             Self::String(values) => crate::json_string::write_json_string(out, values.value(row)),
-            Self::RawObject(values) => out.write_str(values.value(row)),
+            Self::RawJson(values) => out.write_str(values.value(row)),
             Self::Boolean(values) => {
                 out.write_str(if values.value(row) { "true" } else { "false" })
             }
@@ -150,7 +162,15 @@ impl<'a> JsonColumn<'a> {
                 values,
                 scale,
                 divisor,
-            } => write_decimal(out, values.value(row), *scale, *divisor),
+                legacy,
+            } => {
+                let value = values.value(row);
+                if *legacy {
+                    write_legacy_decimal(out, value, *scale as i32)
+                } else {
+                    write_decimal(out, value, *scale, *divisor)
+                }
+            }
         }
     }
 }
@@ -180,6 +200,74 @@ fn write_decimal(out: &mut impl Write, value: i128, scale: usize, divisor: u128)
     }
 }
 
+// Jackson 2.14 strips trailing zeroes before it creates a DecimalNode.
+fn write_legacy_decimal(out: &mut impl Write, value: i128, mut scale: i32) -> fmt::Result {
+    if value == 0 {
+        return out.write_char('0');
+    }
+    let mut magnitude = value.unsigned_abs();
+    while magnitude % 10 == 0 {
+        magnitude /= 10;
+        scale -= 1;
+    }
+    if scale >= 0 {
+        let value = if value < 0 {
+            -(magnitude as i128)
+        } else {
+            magnitude as i128
+        };
+        return write_decimal(out, value, scale as usize, 10u128.pow(scale as u32));
+    }
+    if value < 0 {
+        out.write_char('-')?;
+    }
+    let width = magnitude.ilog10() as usize;
+    let divisor = 10u128.pow(width as u32);
+    write!(out, "{}", magnitude / divisor)?;
+    if width > 0 {
+        write!(out, ".{:0width$}", magnitude % divisor)?;
+    }
+    write!(out, "E+{}", width as i32 - scale)
+}
+
+pub(super) struct ConstructorPolicy<'a> {
+    pub absent: bool,
+    pub legacy_decimal: bool,
+    raw: &'a [u8],
+}
+
+impl<'a> ConstructorPolicy<'a> {
+    pub fn parse(value: &'a ColumnarValue, field_count: usize) -> Result<Self> {
+        let ColumnarValue::Scalar(ScalarValue::Utf8(Some(policy))) = value else {
+            return exec_err!("JSON constructor requires a literal NULL policy");
+        };
+        let (policy, raw) = policy.split_once(':').unwrap_or((policy, ""));
+        let (policy, legacy_decimal) = match policy.strip_prefix("LEGACY_") {
+            Some(policy) => (policy, true),
+            None => (policy, false),
+        };
+        let absent = match policy {
+            "ABSENT" => true,
+            "NULL" => false,
+            _ => return exec_err!("Unknown JSON constructor NULL policy"),
+        };
+        if !raw.is_empty()
+            && (raw.len() != field_count || !raw.bytes().all(|b| matches!(b, b'0' | b'1')))
+        {
+            return exec_err!("Invalid JSON constructor raw argument mask");
+        }
+        Ok(Self {
+            absent,
+            legacy_decimal,
+            raw: raw.as_bytes(),
+        })
+    }
+
+    pub fn raw(&self, index: usize) -> bool {
+        self.raw.get(index) == Some(&b'1')
+    }
+}
+
 pub(super) fn write_error(error: fmt::Error) -> datafusion::common::DataFusionError {
     datafusion::common::exec_datafusion_err!("JSON serialization failed: {error}")
 }
@@ -205,7 +293,7 @@ mod tests {
             ColumnarValue::Array(values) => values.len(),
             _ => 3,
         };
-        function()
+        function(false)
             .invoke_with_args(ScalarFunctionArgs {
                 args: vec![input],
                 arg_fields: vec![],
@@ -258,7 +346,7 @@ mod tests {
     #[test]
     fn unverified_types_and_wrong_arity_return_errors() {
         for types in [vec![], vec![DataType::Float64], vec![DataType::Utf8; 2]] {
-            assert!(function().coerce_types(&types).is_err());
+            assert!(function(false).coerce_types(&types).is_err());
         }
     }
 

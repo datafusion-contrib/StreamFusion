@@ -82,15 +82,13 @@ impl ScalarUDFImpl for JsonValue {
         else {
             return exec_err!("JSON_VALUE expects input, path and EMPTY/ERROR policies");
         };
-        let path_text = literal(path)?.ok_or_else(|| {
-            datafusion::common::exec_datafusion_err!("JSON_VALUE requires a path")
-        })?;
-        let path = Path::parse(path_text, literal(unicode)?.unwrap_or("")).ok_or_else(|| {
-            datafusion::common::exec_datafusion_err!("Unsupported JSON_VALUE path")
-        })?;
+        let unicode = literal(unicode)?.unwrap_or("");
+        let mut paths = super::json_path::PathInputs::new(path, |text| Path::parse(text, unicode))?;
         let empty = Behavior::new(empty, empty_default, self.return_type)?;
         let error = Behavior::new(error, error_default, self.return_type)?;
-        let scalar = matches!(input, ColumnarValue::Scalar(_)) && !super::json_path::scheduled();
+        let scalar = matches!(input, ColumnarValue::Scalar(_))
+            && matches!(path, ColumnarValue::Scalar(_))
+            && !super::json_path::scheduled();
         let input = input.to_array(if scalar { 1 } else { args.number_rows })?;
         let represented = input.as_any().downcast_ref::<StructArray>();
         let caches = represented
@@ -109,19 +107,23 @@ impl ScalarUDFImpl for JsonValue {
                     output.append(Value::Null, legacy)?;
                     continue;
                 };
+                let Some(path) = paths.path(row)? else {
+                    output.append(Value::Null, legacy)?;
+                    continue;
+                };
                 let original = caches
                     .as_ref()
                     .and_then(|cache| cache.value(row))
                     .filter(|units| !units.iter().copied().eq(document.encode_utf16()))
                     .map(escaped_document);
                 let parsed = match original.as_ref() {
-                    Some(original) => reader.read_escaped(&path, &original.text, &original.escapes),
-                    None => reader.read(&path, document),
+                    Some(original) => reader.read_escaped(path, &original.text, &original.escapes),
+                    None => reader.read(path, document),
                 };
                 let value = match parsed {
-                    Ok(Value::Missing | Value::Null) => empty.apply("EMPTY")?,
-                    Ok(Value::Container) if path.lax => empty.apply("EMPTY")?,
-                    Ok(Value::Container) | Err(()) => error.apply("ERROR")?,
+                    Ok(Value::Missing | Value::Null) => empty.apply("EMPTY", legacy)?,
+                    Ok(Value::Container) if path.lax => empty.apply("EMPTY", legacy)?,
+                    Ok(Value::Container) | Err(()) => error.apply("ERROR", legacy)?,
                     Ok(value) => value,
                 };
                 // Flink casts the returned Java object after applying EMPTY/ERROR policies.
@@ -165,13 +167,24 @@ impl<'a> Behavior<'a> {
         }
     }
 
-    fn apply(&self, mode: &str) -> Result<Value<'_>> {
+    fn apply(&self, mode: &str, legacy: bool) -> Result<Value<'_>> {
         match self {
             Self::Null => Ok(Value::Null),
+            Self::Error if mode == "EMPTY" => Err(empty_result("JSON_VALUE", legacy)),
             Self::Error => exec_err!("JSON_VALUE {mode} result is not allowed"),
             Self::Default(value) => Ok(*value),
         }
     }
+}
+
+pub(super) fn empty_result(function: &str, legacy: bool) -> datafusion::common::DataFusionError {
+    let message = format!("Empty result of {function} function is not allowed");
+    let exception = if legacy {
+        streamfusion_bridge::FlinkException::flink_runtime(message)
+    } else {
+        streamfusion_bridge::FlinkException::table_runtime(message)
+    };
+    datafusion::common::DataFusionError::External(Box::new(exception))
 }
 
 enum Output {
@@ -382,7 +395,7 @@ mod tests {
         assert!(invoke(input, "ERROR", "DEFAULT")
             .unwrap_err()
             .to_string()
-            .contains("JSON_VALUE EMPTY"));
+            .contains("Empty result of JSON_VALUE function is not allowed"));
         assert!(function().coerce_types(&[]).is_err());
     }
 }

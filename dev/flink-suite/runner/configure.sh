@@ -75,6 +75,9 @@ readonly UNSHADED_SQL_PARSER_JAR="${SUITE_ROOT}/flink-sql-parser-${FLINK_VERSION
 readonly UNSHADED_SQL_PARSER_POM="${SUITE_ROOT}/flink-sql-parser-${FLINK_VERSION}-effective.pom"
 readonly SUITE_MODE="${1:-runtime}"
 RUNTIME_AUDIT_SCOPE=""
+if [[ "${SUITE_MODE}" == "runtime" && -n "${FLINK_SUITE_SHARD:-}" ]]; then
+  RUNTIME_AUDIT_SCOPE="${REPO_ROOT}/dev/flink-suite/runtime-route-scope-${FLINK_LINE}.json"
+fi
 if [[ "${FLINK_SUITE_RUNTIME_AUDIT:-false}" == "true" ]]; then
   if [[ "${SUITE_MODE}" != "runtime" ]]; then
     echo "FLINK_SUITE_RUNTIME_AUDIT requires the runtime suite." >&2

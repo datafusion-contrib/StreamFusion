@@ -3,6 +3,7 @@ use crate::*;
 
 pub(crate) mod canonical_context;
 pub(crate) mod canonical_memory;
+pub(crate) mod heap_checkpoint;
 pub(crate) mod ttl;
 pub(crate) use ttl::*;
 
@@ -173,5 +174,70 @@ impl<V> MemoryStateStore<V> {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&ByteKey, &V)> {
         self.map.iter()
+    }
+}
+
+/// A resident key's value can be shared with an immutable checkpoint at the mailbox barrier.
+#[derive(Clone)]
+pub(crate) struct SharedMemoryStateStore<V>(MemoryStateStore<std::sync::Arc<V>>);
+
+impl<V> Default for SharedMemoryStateStore<V> {
+    fn default() -> Self {
+        Self(MemoryStateStore::default())
+    }
+}
+
+impl<V> SharedMemoryStateStore<V> {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &ByteKey> {
+        self.0.keys()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&ByteKey, &V)> {
+        self.shared_values()
+            .map(|(key, value)| (key, value.as_ref()))
+    }
+
+    pub(crate) fn shared_values(&self) -> impl Iterator<Item = (&ByteKey, &std::sync::Arc<V>)> {
+        self.0.iter()
+    }
+}
+
+impl<V: Clone> KeyedStateStore<V> for SharedMemoryStateStore<V> {
+    #[inline]
+    fn contains(&self, key: &[u8]) -> bool {
+        self.0.contains(key)
+    }
+
+    #[inline]
+    fn get(&self, key: &[u8]) -> Option<&V> {
+        self.0.get(key).map(std::sync::Arc::as_ref)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
+        self.0.get_mut(key).map(std::sync::Arc::make_mut)
+    }
+
+    #[inline]
+    fn get_mut_if<F: FnOnce(&V) -> bool>(&mut self, key: &[u8], admit: F) -> Option<&mut V> {
+        self.0
+            .get_mut_if(key, |value| admit(value))
+            .map(std::sync::Arc::make_mut)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: ByteKey, value: V) -> &mut V {
+        std::sync::Arc::get_mut(self.0.insert(key, std::sync::Arc::new(value)))
+            .expect("new state value")
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &[u8]) {
+        self.0.remove(key);
+    }
+
+    fn retain_live(&mut self, keep: &mut dyn FnMut(&[u8], &mut V) -> bool) {
+        self.0
+            .retain_live(&mut |key, value| keep(key, std::sync::Arc::make_mut(value)));
     }
 }

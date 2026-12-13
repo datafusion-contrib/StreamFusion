@@ -97,10 +97,14 @@ def verify(plan, shard, audit):
         expected = plan["expected_cases"][name]
         if counts[name] != expected:
             raise ValueError(f"{name}: expected {expected} test cases including skips, got {counts[name]}")
-    return {"plan": plan_digest(plan), "shard": shard, "classes": sorted(selected), "cases": counts}
+    report = {"plan": plan_digest(plan), "shard": shard, "classes": sorted(selected), "cases": counts}
+    scope = audit.get("scope", {}).get("runtime_route_scope")
+    if scope is not None:
+        report["runtime_routes"] = scope["requirements"]
+    return report
 
 
-def aggregate(plan, reports):
+def aggregate(plan, reports, route_scope=None):
     by_shard = {}
     for path in reports.rglob("shard-coverage.json"):
         coverage = json.loads(path.read_text())
@@ -117,9 +121,18 @@ def aggregate(plan, reports):
         for name in coverage["classes"]:
             if name in plan["expected_cases"] and counts.get(name, 0) != plan["expected_cases"][name]:
                 raise ValueError(f"Shard {shard} lost test invocations for {name}")
+        if route_scope is not None:
+            classes = set(coverage["classes"])
+            expected = [item for item in route_scope["cases"] if item["test"].split("#", 1)[0] in classes]
+            if coverage.get("runtime_routes") != expected:
+                raise ValueError(f"Shard {shard} lost or changed its exact runtime route scope")
         by_shard[shard] = coverage
     if set(by_shard) != set(range(1, SHARDS + 1)):
         raise ValueError(f"Missing runtime shards: {sorted(set(range(1, SHARDS + 1)) - by_shard.keys())}")
+    if route_scope is not None:
+        verified = sum(len(report["runtime_routes"]) for report in by_shard.values())
+        if verified != len(route_scope["cases"]):
+            raise ValueError("Runtime route scope contains cases outside the verified shard classes")
     return sum(sum(report["cases"].values()) for report in by_shard.values())
 
 
@@ -144,6 +157,7 @@ def main():
             action.add_argument("--output", type=Path, required=True)
         if command == "aggregate":
             action.add_argument("--reports", type=Path, required=True)
+            action.add_argument("--runtime-route-scope", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "record":
@@ -162,7 +176,8 @@ def main():
                 args.output.write_text(json.dumps(result, indent=2) + "\n")
                 print(f"Shard {args.shard}: verified {sum(result['cases'].values())} test cases")
             else:
-                print(f"All four runtime shards accounted for: {aggregate(plan, args.reports)} test cases")
+                route_scope = json.loads(args.runtime_route_scope.read_text()) if args.runtime_route_scope else None
+                print(f"All four runtime shards accounted for: {aggregate(plan, args.reports, route_scope)} test cases")
     except (ValueError, KeyError, OSError) as error:
         parser.exit(1, f"Runtime coverage failed: {error}\n")
 

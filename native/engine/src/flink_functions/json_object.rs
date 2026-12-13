@@ -6,7 +6,7 @@ use datafusion::logical_expr::{
 };
 use std::fmt::Write;
 
-use super::json_serialize::{finish, supported, write_error, JsonColumn};
+use super::json_serialize::{finish, supported, write_error, ConstructorPolicy, JsonColumn};
 
 pub(super) fn function() -> ScalarUDF {
     ScalarUDF::new_from_impl(JsonObject {
@@ -52,14 +52,10 @@ impl ScalarUDFImpl for JsonObject {
         let Some((policy, fields)) = args.args.split_first() else {
             return exec_err!("JSON_OBJECT requires a NULL policy");
         };
-        let absent = match literal(policy)? {
-            "ABSENT" => true,
-            "NULL" => false,
-            _ => return exec_err!("Unknown JSON_OBJECT NULL policy"),
-        };
         if fields.len() % 2 != 0 {
             return exec_err!("JSON_OBJECT requires key/value pairs");
         }
+        let policy = ConstructorPolicy::parse(policy, fields.len() / 2)?;
         let scalar = fields
             .iter()
             .all(|value| matches!(value, ColumnarValue::Scalar(_)));
@@ -73,7 +69,10 @@ impl ScalarUDFImpl for JsonObject {
         }
         let values: Vec<_> = arrays
             .iter()
-            .map(|(_, array)| JsonColumn::new(array))
+            .enumerate()
+            .map(|(index, (_, array))| {
+                JsonColumn::with_format(array, policy.legacy_decimal, policy.raw(index))
+            })
             .collect::<Result<_>>()?;
         // NullArray has no physical bitmap; logical nulls also cover folded typed NULL literals.
         let nulls: Vec<_> = arrays
@@ -104,7 +103,7 @@ impl ScalarUDFImpl for JsonObject {
             for (key, indices) in &groups {
                 let selected = indices.iter().rev().find(|&&index| {
                     let value_row = if arrays[index].0 { 0 } else { row };
-                    !absent
+                    !policy.absent
                         || !nulls[index]
                             .as_ref()
                             .is_some_and(|mask| mask.is_null(value_row))

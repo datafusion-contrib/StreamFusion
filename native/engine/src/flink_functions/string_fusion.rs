@@ -267,6 +267,13 @@ impl ScalarUDFImpl for RepresentedEdit {
             return printf_character(source, format, args.number_rows, self.serialized);
         }
         let source = Strings::new(&operands[0], caches.first()).ok_or_else(invalid)?;
+        if self.operation == scalar_op::CHARACTER_CAST_WIDTH {
+            let width = Integers::new(&operands[1])
+                .and_then(|width| width.value(0))
+                .and_then(|width| i32::try_from(width).ok())
+                .ok_or_else(invalid)?;
+            return character_cast_width(source, width, args.number_rows, self.serialized);
+        }
         if self.operation == scalar_op::PRINTF_TEXT_PREFIX {
             let format = Integers::new(&operands[1]).ok_or_else(invalid)?;
             return printf_text_prefix(source, format, args.number_rows, self.serialized);
@@ -359,6 +366,66 @@ impl ScalarUDFImpl for RepresentedEdit {
         }
         output.finish()
     }
+}
+
+fn character_cast_width(
+    source: Strings<'_>,
+    width: i32,
+    rows: usize,
+    serialized: bool,
+) -> Result<ColumnarValue> {
+    let limit = width.unsigned_abs() as usize;
+    let mut output = JavaStringOutput::new(rows, !serialized);
+    for row in 0..rows {
+        let Some(source) = source.comparison_value(row) else {
+            output.append(None)?;
+            continue;
+        };
+        let TextValue::Utf8(text) = source.text else {
+            return datafusion::common::exec_err!("Character CAST requires verified UTF-8");
+        };
+        let mut count = 0;
+        let end = if text.is_ascii() {
+            count = text.len().min(limit);
+            count
+        } else {
+            text.char_indices()
+                .find_map(|(index, _)| {
+                    if count == limit {
+                        Some(index)
+                    } else {
+                        count += 1;
+                        None
+                    }
+                })
+                .unwrap_or(text.len())
+        };
+        let padding = if width < 0 { limit - count } else { 0 };
+        let cache = if end == text.len() && padding == 0 {
+            source.utf16
+        } else {
+            None
+        };
+        super::check_string_capacity(
+            output.bytes.values_slice().len(),
+            end.saturating_add(padding),
+        )?;
+        output.bytes.write_str(&text[..end])?;
+        for _ in 0..padding {
+            output.bytes.write_char(' ')?;
+        }
+        output.bytes.append_value("");
+        if let Some(cache) = cache {
+            output.check_unit_capacity(cache.len())?;
+        }
+        if let Some(builder) = output.cache.as_mut() {
+            if let Some(cache) = cache {
+                builder.values().append_slice(cache);
+            }
+            builder.append(cache.is_some());
+        }
+    }
+    output.finish()
 }
 
 fn printf_text_prefix(

@@ -5364,6 +5364,7 @@ dependencies = [
  "futures",
  "itoa",
  "jni",
+ "libm",
  "libmimalloc-sys",
  "log",
  "lz4_flex 0.13.1",

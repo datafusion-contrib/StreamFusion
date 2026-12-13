@@ -1069,13 +1069,12 @@ remain unchanged; new grammar does not require another Rust parser extension. EX
 marks the generated route with `jsonEvaluation=[JVM]`. A native Calc marker identifies the
 columnar operator, not the language evaluating its JSON expressions.
 
-The generated route covers JSON_QUERY outside its definite-path projection gate below,
-dynamic JSON_VALUE/JSON_QUERY paths, recursive
-descent, filters, slices, multi-selectors, path functions, and invalid paths handled by
-Flink's policies. It also admits additional JSON_STRING/JSON_OBJECT/JSON_ARRAY scalar types and nested
-constructors, dynamic defaults, nullable-boolean consumers, and short-circuited error or
-typed-conversion expressions that the native encoder declines. JSON_VALUE with `ERROR ON EMPTY`
-or `ERROR ON ERROR` always uses this generated route, including direct projections, so its
+The generated route covers unrestricted runtime paths, invalid paths and selectors,
+filters and path functions outside the native projection coverage below.
+It also admits additional JSON constructor value types, JSON(value), dynamic defaults,
+nullable-boolean consumers, and short-circuited error or
+typed-conversion expressions that the native encoder declines. JSON_VALUE with `ERROR ON ERROR`
+uses this generated route, including direct projections, so its
 exception class, message and policy precedence match Flink. A mixed Calc moves together
 to preserve Flink's row order, shared UDF instances, filter-before-projection behavior and
 Jackson buffer history. There is one JSON JVM callback per Arrow batch per Calc; row
@@ -1166,9 +1165,32 @@ query through Flink in 0.332 [0.328–0.335] seconds, alongside a 0.336
 ### JSON_QUERY {#json_query}
 
 Final VARCHAR projections over a direct character field or literal use Rust for verified literal
-definite paths: root, member names (including quoted/escaped names), and signed array indexes.
+paths through root, member names (including quoted/escaped names), and signed array indexes.
+A CASE with a non-failing predicate and supported non-null literal paths in every branch can
+choose a path per row. Native JSON_VALUE also accepts this form. JSON_QUERY paths still require
+the released planner to accept the expression.
+A definite prefix can end in a wildcard, array-index union, one- or two-sided array slice, or
+quoted member-name union. A member union returns an object with the found names, including
+JSON null values. It keeps selector order on 1.18 and sorts by Java UTF-16 order on 2.2.
+Terminal recursive member and wildcard selectors visit descendants in source order.
+A member-existence filter includes matching objects even when the member contains JSON null.
+Filters such as `$.a[?(@.n >= 1)]` support `<`, `<=`, `>`, `>=`, `==` and `!=` on a named
+member and a signed INT literal. JSON numeric comparisons use the released 1.18 double
+conversion and the exact 2.2 decimal comparison. Equality also matches a JSON string whose
+decoded text is the canonical integer spelling. Inequality includes missing members and
+values of other types. A filter can project a chain of named members, such as
+`$.a[?(@.n==1)].details.name`. Projection skips missing members and retains explicit
+JSON null. Terminal `length()` and `size()` read array or object size and apply the scalar wrapper
+policy.
+Object wildcards traverse values in original insertion order. A wildcard can be followed by
+a chain of named members, skipping branches without the requested member and retaining
+explicit JSON null matches. Index unions retain duplicates,
+and slices follow Jayway's signed-index rules, including its separate handling of one-sided
+negative bounds. Array selectors return arrays. The SQL wrapper applies to the selected array or object.
 The default WITHOUT ARRAY WRAPPER, CONDITIONAL ARRAY WRAPPER and UNCONDITIONAL ARRAY WRAPPER are
 native, with NULL, EMPTY ARRAY or EMPTY OBJECT independently specified ON EMPTY and ON ERROR.
+ERROR ON EMPTY raises the exception class and message from the selected Flink release.
+ERROR ON ERROR retains generated Flink evaluation.
 Strict/lax mode, SQL NULLs, JSON null, missing selections, wrong-type selections, duplicate members
 and validation of unselected values retain the released Flink behavior. Empty filtered batches
 do not evaluate the projection.
@@ -1195,9 +1217,9 @@ by the JVM. SQL NULLs and filtered-out rows do not grow the buffer, and empty fi
 skip the entire schedule.
 
 On Flink 2.2, multiple readers with JSON calls in the condition, computed document inputs or
-non-final/conditional consumers retain generated row-major evaluation. A native parser combined
-with a JVM evaluator also retains that route because a callback can change shared recycler
-state. These restrictions protect successful values near Jackson's numeric token limits,
+non-final/conditional consumers retain generated row-major evaluation. Mixed programs with
+a parser and a JVM evaluator also retain that route when a callback can change shared
+recycler state. These restrictions protect successful values near Jackson's numeric token limits,
 independently of competing exception order. They apply to JSON_VALUE, JSON_EXISTS and IS JSON
 as well as JSON_QUERY. The scoped correctness repair is tracked in
 [#608](https://github.com/datafusion-contrib/StreamFusion/issues/608); remaining native coverage
@@ -1207,10 +1229,21 @@ computed/conditional readers; compatible direct reader projections can share the
 Mixed expressions whose kernels cannot consume the represented string carrier stay generated;
 their types are checked during encoding, before physical-plan substitution.
 
-Dynamic/NULL paths, wildcards, index/member unions, slices, recursive descent, filters, path
-functions, ERROR policies, computed document inputs, ARRAY return types, unverified container
-boundaries in other projections, and non-final string
-consumers retain the generated route. The intermediate STRING identity restriction remains the
+On Flink 2.2, `JSON_QUERY(s,p)` over direct character columns can use the runtime
+path grammar of [JSON_VALUE](#json_value) and terminal bracket wildcards, wildcard member
+chains, signed index unions and slices, recursive descent, and member-existence and numeric
+filters with optional named-member projection on a definite path. Terminal unions of
+quoted ASCII identifiers keep selected object members. Terminal `length()` and `size()`
+use the scalar result policy. The certified projection uses WITHOUT ARRAY WRAPPER and
+both NULL policies. It
+serializes selected arrays and objects and applies the released strict/lax mode to missing
+paths and scalar results. It reads ordinary and represented Arrow string columns, checking
+cached Java text before evaluation. Other batches retain the generated evaluator.
+
+Unrestricted runtime paths, literal NULL paths, unverified continuations after branching selectors,
+additional filter and function arguments, ERROR ON ERROR, computed document inputs, ARRAY return types,
+unverified container boundaries in other projections, and non-final string consumers use the
+generated route. The intermediate STRING identity restriction remains the
 same as JSON_VALUE, including non-final operator boundaries. Non-Calc expression encoders do not
 admit this new JSON_QUERY kernel.
 
@@ -1233,14 +1266,14 @@ escaping: quote/backslash and ASCII controls are escaped, other controls use upp
 `\u00XX`, and slashes and Unicode remain unescaped. Integer widths retain their exact
 decimal spelling. Output is written directly into the Arrow string builder.
 
-DECIMAL retains its declared scale and trailing zeros, using Jackson's BigDecimal spelling:
-`1.2300` remains `1.2300`, while sufficiently small values use scientific notation
-(`0.000000100` becomes `1.00E-7`). Precision and scale through 38 are native, including NULLs.
+Flink 2.2 keeps the declared DECIMAL scale and trailing zeros. For example, `1.2300`
+remains `1.2300` and `0.000000100` becomes `1.00E-7`. Flink 1.18 strips trailing
+zeros and follows BigDecimal notation, including `30.0000` as `3E+1`. Both rules
+support precision and scale through 38.
 
 Final Calc projections over direct ARRAY/ROW input columns also serialize in Rust. Containers
 may nest through 32 levels with nullable elements/fields and character, BOOLEAN, TINYINT,
-SMALLINT, INTEGER or BIGINT leaves. Flink 2.2 additionally admits DECIMAL leaves; 1.18's
-different decimal normalization retains generated evaluation. Outer containers may be nullable
+SMALLINT, INTEGER, BIGINT or DECIMAL leaves. Outer containers may be nullable
 or NOT NULL. Empty arrays and nested NULLs retain their distinct JSON spelling. ROW members
 sort by Java UTF-16 field-name order on both released lines; nested changelog metadata is not
 serialized. The schema and escaped keys are prepared once per batch, and values write directly
@@ -1266,8 +1299,8 @@ serialize that type. The same typed-NULL rule applies to JSON_OBJECT values.
 ### JSON_OBJECT {#json_object}
 
 Literal, non-null character keys with character, BOOLEAN, TINYINT, SMALLINT, INTEGER,
-BIGINT, or DECIMAL scalar values are native. DECIMAL uses the same scale-preserving
-formatting as JSON_STRING, including scientific notation. Keys must contain well-formed
+BIGINT, or DECIMAL scalar values are native. DECIMAL uses the selected Flink line's
+formatting as described for JSON_STRING. Keys must contain well-formed
 Unicode. The default NULL ON NULL writes JSON null values; ABSENT ON NULL skips them. Duplicate keys retain
 the last inserted value, so an absent NULL does not overwrite an earlier non-null value.
 Objects with no surviving entries produce `{}`, never SQL NULL.
@@ -1276,16 +1309,16 @@ Keys are sorted in Java UTF-16 order, matching Flink's Jackson serializer even w
 and supplementary characters mix. Keys and values use the same escaping as JSON_STRING.
 Each batch reuses escaped keys and scalar parameters while writing directly to Arrow.
 
-Dynamic/NULL keys, additional scalar value types, and direct nested JSON_OBJECT, JSON_ARRAY
-or JSON(value) expressions use the generated Calc, including the host's failures. An ordinary string containing JSON text is quoted.
+Directly nested JSON_OBJECT and JSON_ARRAY calls supply raw elements for admitted values.
+Dynamic/NULL keys, additional value types and JSON(value) expressions use generated Calc
+evaluation, including the host's failures. Ordinary strings containing JSON text are quoted.
 No compatibility opt-in is needed.
 
 ### JSON_ARRAY {#json_array}
 
 Flat arrays of character, BOOLEAN, TINYINT, SMALLINT, INTEGER and BIGINT scalar arguments
-execute in Rust. DECIMAL precision/scale through 38 is also native on Flink 2.2, sharing
-the exact scale-preserving/scientific rendering of JSON_STRING. Released 1.18's different
-decimal rendering retains the generated evaluator. Argument order and repeated values
+execute in Rust. DECIMAL precision and scale through 38 use the applicable JSON_STRING
+formatting on both releases. Argument order and repeated values
 are preserved. The default ABSENT ON NULL omits SQL NULL elements; explicit NULL ON NULL
 writes JSON nulls. Empty or entirely omitted arrays return `[]`, never SQL NULL. NULL
 arguments must retain a supported scalar type.
@@ -1294,11 +1327,19 @@ The kernel prepares typed column views and scalar arguments once per batch, then
 each result directly into the Arrow string builder with the existing Jackson-compatible
 scalar serializer. It handles sliced validity, constant/column mixtures and empty inputs
 without building per-row JSON trees or calling the JVM. Ordinary scalar consumers and
-CASE-selected strings remain ordinary string values. An array with a single directly nested,
-admitted `JSON_OBJECT` emits the object's native output as a raw array element. For example,
-`JSON_ARRAY(JSON_OBJECT('id' VALUE id))` produces `[{"id":1}]` for `id = 1`. Other nested
-constructors, mixed lists with a nested object, and unverified types retain their existing routes. Remaining JSON
-kernel coverage is tracked by [#506](https://github.com/datafusion-contrib/StreamFusion/issues/506).
+CASE-selected strings remain ordinary string values. Admitted direct JSON_OBJECT and JSON_ARRAY
+arguments contribute raw JSON alongside scalar elements, including in nested constructors.
+For `id = 1`, `JSON_ARRAY(JSON_OBJECT('id' VALUE id), '[]')` produces `[{"id":1},"[]"]`.
+
+On Flink 2.2, final `JSON_ARRAY(JSON(s), JSON(t), ...)` and
+`JSON_OBJECT('key' VALUE JSON(s))` projections over direct character columns can
+parse and normalize ASCII documents of at most 4,000 characters in Rust.
+An array of raw values keeps argument order, including repeated columns. The object's
+single key is a non-NULL literal. Both constructors keep JSON null and apply their NULL
+policy to SQL NULL and blank input.
+Batches containing invalid, longer or unverified represented documents use the
+generated evaluator with the original input. Other JSON(value) contexts retain
+generated evaluation. [Remaining JSON kernel coverage](https://github.com/datafusion-contrib/StreamFusion/issues/506).
 
 The [scalar-array qualification](../benchmarks/scalar-functions.md#flat-scalar-json_array-2026-11-06)
 records both released lines/JDKs, actual consumed Rust execution, previous-path controls
@@ -1321,8 +1362,8 @@ opt-in is needed. This validates the document directly, without applying JSON pa
 ### JSON_VALUE {#json_value}
 
 The direct Rust kernel is enabled by default for the following verified shapes; no compatibility
-opt-in is needed. `ERROR ON EMPTY` and `ERROR ON ERROR` use the generated Calc so failures retain
-Flink's exact exception class and message. Outside a Calc, these throwing policies stay on the host.
+opt-in is needed. `ERROR ON EMPTY` preserves the released exception class and message.
+`ERROR ON ERROR` uses the generated Calc. Outside a Calc, these throwing policies stay on the host.
 The fused JVM consumer path below retains Flink's own selector and policy rules.
 
 Character input with a non-null literal path is native for the following selectors.
@@ -1360,8 +1401,20 @@ a literal newline selects a newline in the member name. The decoded name must st
 well-formed Unicode; the existing canonical encoding carries control characters safely to Rust.
 Recursive descent, filters, slices, member-name unions, invalid/incomplete Unicode
 escapes, unescaped ASCII controls inside bracket-quoted names,
-unpaired surrogates and dynamic paths fall back. Quoted `'*'` is an ordinary member name,
+and unpaired surrogates fall back. Quoted `'*'` is an ordinary member name,
 not a wildcard.
+
+A final VARCHAR projection of `JSON_VALUE(s, p)` with direct character columns
+and NULL policies can evaluate runtime paths in Rust. It accepts the root, ASCII
+identifier members in dot or bracket notation, signed array indexes of up to nine
+digits, bracket wildcards and index unions, and lowercase strict/lax mode prefixes.
+Terminal `length()` and `size()` return the array length or count of distinct object
+keys as text. The other selectors use the same scalar result policy as the literal-path
+kernel.
+It retains Flink's evaluator for unverified path syntax and documents outside
+the short ASCII subset. A compatible runtime-path projection can share its Calc
+with projections that do not consume the Jackson token buffer. Multiple readers
+with a generated evaluator use Flink's row-major schedule on Flink 2.2.
 
 **Wildcards** (`$.*`, `$[*]`, `$.a[-1][*]`) compose with native member/index selectors,
 including continuations such as `$.a[*].b[-1]` and repeated wildcards such as `$[*][*].b`.
@@ -1381,8 +1434,9 @@ The native readers track that collection result without allocating its elements,
 JSON_VALUE nor JSON_EXISTS exposes them. SQL parity covers empty/single/multiple matches,
 scalar/null inputs, nested signed indexes, duplicate ancestors, escaped names, typed defaults,
 all error policies, predicates and independent definite/wildcard projections. Retained operator
-metrics verify 5,003 rows entering and leaving native Calc. Recursive descent, filters, slices,
-member-name unions, path functions and branching JSON_QUERY use the generated Calc described above.
+metrics verify 5,003 rows entering and leaving native Calc. JSON_VALUE and JSON_EXISTS
+use generated evaluation for recursive descent, filters, slices, member-name unions and path
+functions. JSON_QUERY covers the terminal selectors described above.
 
 The wildcard benchmark reads `$.a[*]` from 32-element arrays with 264 bytes of padding.
 Release/mimalloc on an Apple M1 Max, one million rowwise inputs, two warmups and five alternating

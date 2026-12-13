@@ -1,6 +1,11 @@
 //! SQL/JSON paths and first-document parsing for Flink's Jackson/Jayway runtime.
 
+use arrow::array::{Array, ArrayRef, StringArray, StringBuilder, StructArray};
+use arrow::datatypes::DataType;
+use datafusion::common::{cast::as_string_array, DataFusionError, Result as DataFusionResult};
+use datafusion::logical_expr::ColumnarValue;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 mod simd;
 pub(super) use simd::Reader;
@@ -9,7 +14,513 @@ pub(super) use runtime::scheduled;
 pub(crate) use runtime::with_projection_readers;
 pub(super) use runtime::with_reader;
 mod query;
-pub(super) use query::{write_container, write_scalar};
+pub(super) use query::{write_container, write_scalar, write_selection, Selection, SelectionWrite};
+
+pub(super) const INITIAL_TOKEN_BUFFER: usize = 4000;
+
+pub(super) fn java_cache(
+    array: Option<&ArrayRef>,
+) -> Option<streamfusion_bridge::JavaStringCacheColumn<'_>> {
+    array
+        .filter(|array| array.data_type() != &DataType::Null)
+        .map(streamfusion_bridge::JavaStringCacheColumn::new)
+}
+
+pub(super) fn short_ascii_json(text: &str, original: Option<&[u16]>) -> bool {
+    text.len() <= INITIAL_TOKEN_BUFFER
+        && text.is_ascii()
+        && !text.contains("\\u")
+        && original.is_none_or(|units| units.iter().copied().eq(text.encode_utf16()))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RuntimeJsonProjection {
+    Value,
+    LegacyValue,
+    Query,
+}
+
+pub(super) struct RuntimeStringColumn<'a> {
+    text: &'a StringArray,
+    represented: Option<&'a StructArray>,
+    original: Option<streamfusion_bridge::JavaStringCacheColumn<'a>>,
+}
+
+impl<'a> RuntimeStringColumn<'a> {
+    pub(super) fn new(array: &'a ArrayRef, cache: Option<&'a ArrayRef>) -> Option<Self> {
+        let represented = array.as_any().downcast_ref::<StructArray>();
+        let text = match represented {
+            Some(array) => array.columns().first()?,
+            None => array,
+        };
+        let original = represented
+            .and_then(|array| array.columns().get(1))
+            .or(cache);
+        Some(Self {
+            text: as_string_array(text).ok()?,
+            represented,
+            original: java_cache(original),
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub(super) fn byte_len(&self) -> usize {
+        self.text.values().len()
+    }
+
+    pub(super) fn value(&self, row: usize) -> Option<&'a str> {
+        (!self.represented.is_some_and(|array| array.is_null(row)) && self.text.is_valid(row))
+            .then(|| self.text.value(row))
+    }
+
+    pub(super) fn is_supported(&self, row: usize, text: &str) -> bool {
+        short_ascii_json(
+            text,
+            self.original.as_ref().and_then(|cache| cache.value(row)),
+        )
+    }
+}
+
+/// Runtime projections use NULL for failed or empty lookups. Admitted documents
+/// cannot grow Jackson's token buffer, so the caller may replay the batch on Flink.
+pub(crate) fn runtime_json_path(
+    inputs: &[ArrayRef],
+    caches: &[ArrayRef],
+    projection: RuntimeJsonProjection,
+) -> Option<ArrayRef> {
+    let [document, path] = inputs else {
+        return None;
+    };
+    let documents = RuntimeStringColumn::new(document, caches.first())?;
+    let paths = RuntimeStringColumn::new(path, caches.get(1))?;
+    let query = matches!(projection, RuntimeJsonProjection::Query);
+    let mut resolved = PathInputs {
+        literal: None,
+        values: Some(paths.text),
+        parsed: ahash::HashMap::default(),
+        parse: |path| runtime_projection_path(path, query),
+    };
+    let legacy = matches!(projection, RuntimeJsonProjection::LegacyValue);
+    let mut reader = Reader::new(INITIAL_TOKEN_BUFFER).with_legacy_semantics(legacy);
+    let rows = documents.len();
+    let mut output = StringBuilder::with_capacity(rows, rows * 8);
+    for row in 0..rows {
+        let (Some(document), Some(path)) = (documents.value(row), paths.value(row)) else {
+            output.append_null();
+            continue;
+        };
+        if !documents.is_supported(row, document) || !paths.is_supported(row, path) {
+            return None;
+        }
+        let (path, selection) = resolved.path(row).ok()??;
+        if matches!(selection, Some(Selection::Length)) && !query {
+            match reader.read_selection_parent(path, document, &[]) {
+                Ok(Some(Value::CapturedContainer(raw))) => {
+                    let size = query::container_size(raw, legacy)?;
+                    let mut buffer = itoa::Buffer::new();
+                    let text = buffer.format(size);
+                    super::check_string_capacity(output.values_slice().len(), text.len()).ok()?;
+                    output.append_value(text);
+                }
+                _ => output.append_null(),
+            }
+        } else if let Some(selection) = selection {
+            append_runtime_selection(&mut reader, path, selection, document, &mut output)?;
+        } else if query {
+            append_runtime_query(&mut reader, path, document, &mut output)?;
+        } else {
+            let value = reader.read(path, document).ok();
+            let text = value.as_ref().and_then(Value::text);
+            super::check_string_capacity(
+                output.values_slice().len(),
+                text.as_deref().map_or(0, str::len),
+            )
+            .ok()?;
+            output.append_option(text.as_deref());
+        }
+    }
+    Some(Arc::new(output.finish()))
+}
+
+fn runtime_projection_path(path: &str, query: bool) -> Option<(Path<'_>, Option<Selection>)> {
+    if let Some(path) = runtime_ascii_path(path, !query) {
+        return Some((path, None));
+    }
+    if let Some(prefix) = path
+        .strip_suffix(".length()")
+        .or_else(|| path.strip_suffix(".size()"))
+    {
+        return Some((runtime_ascii_path(prefix, false)?, Some(Selection::Length)));
+    }
+    if !query {
+        return None;
+    }
+    if let Some((prefix, names)) = runtime_member_union(path) {
+        return Some((
+            runtime_ascii_path(prefix, false)?,
+            Some(Selection::Members(names)),
+        ));
+    }
+    let (prefix, selection) = Selection::split(path);
+    let selection = selection?;
+    match selection {
+        Selection::Wildcard
+        | Selection::WildcardMembers(_)
+        | Selection::Descendants(_)
+        | Selection::Filter(_)
+        | Selection::Indexes(_)
+        | Selection::Slice(Some(_), _)
+        | Selection::Slice(_, Some(_)) => {
+            Some((runtime_ascii_path(prefix, false)?, Some(selection)))
+        }
+        _ => None,
+    }
+}
+
+fn runtime_member_union(path: &str) -> Option<(&str, Vec<String>)> {
+    let (prefix, suffix) = path.rsplit_once('[')?;
+    let names = suffix.strip_suffix(']')?.trim_matches(' ');
+    let quote = names.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
+    let (first, rest) = names.split_once(',')?;
+    let mut seen = ahash::HashSet::default();
+    let mut selected = Vec::new();
+    for name in std::iter::once(first).chain(rest.split(',')) {
+        let name = name
+            .trim_matches(' ')
+            .strip_prefix(quote)?
+            .strip_suffix(quote)?;
+        if !name.is_ascii() || !is_identifier(name) {
+            return None;
+        }
+        if seen.insert(name) {
+            selected.push(name.to_owned());
+        }
+    }
+    Some((prefix, selected))
+}
+
+fn runtime_ascii_path(path: &str, branching: bool) -> Option<Path<'_>> {
+    static GRAMMAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        const NAME: &str = r"[A-Za-z_][A-Za-z0-9_]*";
+        const INDEX: &str = r"-?(?:0|[1-9][0-9]{0,8})";
+        regex::Regex::new(&format!(
+            r#"\A(?:(?:strict|lax) )?\$(?:\.{NAME}|\['{NAME}'\]|\["{NAME}"\]|\[{INDEX}(?:,{INDEX})*\]|\[\*\])*\z"#
+        ))
+        .unwrap()
+    });
+    if !GRAMMAR.is_match(path) {
+        return None;
+    }
+    Path::parse(path, "13.0").filter(|path| branching || path.definite())
+}
+
+fn append_runtime_query(
+    reader: &mut Reader,
+    path: &Path<'_>,
+    document: &str,
+    out: &mut StringBuilder,
+) -> Option<()> {
+    if let Some(result) = reader.write_query_container(path, document, "WITHOUT_ARRAY", out) {
+        result.ok()?;
+    } else {
+        match reader.read_query(path, document, &[]) {
+            Ok(Value::CapturedContainer(raw)) => write_container(raw, false, out).ok()?,
+            _ => {
+                out.append_null();
+                return Some(());
+            }
+        }
+    }
+    super::check_string_capacity(out.values_slice().len(), 0).ok()?;
+    out.append_value("");
+    Some(())
+}
+
+fn append_runtime_selection(
+    reader: &mut Reader,
+    path: &Path<'_>,
+    selection: &Selection,
+    document: &str,
+    output: &mut StringBuilder,
+) -> Option<()> {
+    let array_selector = matches!(selection, Selection::Indexes(_) | Selection::Slice(..));
+    let filter = matches!(selection, Selection::Filter(_));
+    let members = matches!(selection, Selection::Members(_));
+    match reader.read_selection_parent(path, document, &[]) {
+        // The runtime query uses WITHOUT ARRAY WRAPPER and returns NULL for a scalar.
+        _ if matches!(selection, Selection::Length) => output.append_null(),
+        Ok(Some(Value::CapturedContainer(raw)))
+            if (!array_selector || raw.starts_with('[')) && (!members || raw.starts_with('{')) =>
+        {
+            match write_selection(raw, selection, false, false, output).ok()? {
+                SelectionWrite::Written => {
+                    super::check_string_capacity(output.values_slice().len(), 0).ok()?;
+                    output.append_value("");
+                }
+                SelectionWrite::FilterError => output.append_null(),
+            }
+        }
+        Ok(Some(_)) if members => output.append_null(),
+        Ok(Some(Value::Missing)) => output.append_value("[]"),
+        Ok(Some(_)) if !filter && (path.lax || !array_selector) => output.append_value("[]"),
+        _ => output.append_null(),
+    }
+    Some(())
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_query_numeric_filter_qualifies_only_verified_paths() {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":[{"n":2},{"n":1.00000000000000000001},{"n":1},{"n":"2"}]}"#,
+        "{}",
+        "{}",
+        r#"{"a":{"n":-1}}"#,
+        r#"{"a":3}"#,
+    ]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a[?(@.n > 1)]",
+        "lax $.a[?(@.n > 1)]",
+        "strict $.a[?(@.n > 1)]",
+        "$.a[?(@.n<=-1)]",
+        "$.a[?(@.n > 1)]",
+    ]));
+    let actual = runtime_json_path(&[documents, paths], &[], RuntimeJsonProjection::Query).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &StringArray::from(vec![
+            Some(r#"[{"n":2},{"n":1.00000000000000000001}]"#),
+            Some("[]"),
+            None,
+            Some(r#"[{"n":-1}]"#),
+            None,
+        ])
+    );
+
+    let documents: ArrayRef = Arc::new(StringArray::from(vec!["{}"]));
+    for path in ["$.a[?(@.n==01)]", "$.a[?(@.n>0)].n[*]", "$.a[?(@.n>1.5)]"] {
+        let paths: ArrayRef = Arc::new(StringArray::from(vec![path]));
+        assert!(runtime_json_path(
+            &[documents.clone(), paths],
+            &[],
+            RuntimeJsonProjection::Query
+        )
+        .is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_query_filter_equality_projects_members_without_a_java_evaluator() {
+    let document = r#"{"a":[{"n":1.0,"t":{"v":10}},{"n":"1","t":null},{"n":"1.0","t":12},
+        {"t":13},{"n":1.000000000000000001,"t":14},{"n":1}]}"#;
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![document; 5]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a[?(@.n==1)].t",
+        "$.a[?(@.n!=1)].t",
+        "$.a[?(@.n)].t",
+        "$.a[?(@.n>=1)].t.v",
+        "$.a[?(@.n==-1)].t",
+    ]));
+    let actual = runtime_json_path(&[documents, paths], &[], RuntimeJsonProjection::Query).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &StringArray::from(vec![
+            r#"[{"v":10},null]"#,
+            "[12,13,14]",
+            r#"[{"v":10},null,12,14]"#,
+            "[10]",
+            "[]",
+        ])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_query_terminal_selectors_apply_their_released_result_policies() {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":[{"n":2},{"n":null},{"m":3}]}"#,
+        r#"{"a":[{"n":2},{"n":null},{"m":3}]}"#,
+        r#"{"a":[1,2,3]}"#,
+        r#"{"a":[1,2,3]}"#,
+        r#"{"a":{"n":3}}"#,
+        r#"{"a":{"n":3}}"#,
+        r#"{"a":{"n":3}}"#,
+    ]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a[?(@.n)]",
+        "$.a[*].n",
+        "$.a[0,-1,0]",
+        "$.a[-2:]",
+        "strict $.a[0:1]",
+        "lax $.a[0:1]",
+        "$.a..n",
+    ]));
+    let actual = runtime_json_path(&[documents, paths], &[], RuntimeJsonProjection::Query).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &StringArray::from(vec![
+            Some(r#"[{"n":2},{"n":null}]"#),
+            Some("[2,null]"),
+            Some("[1,3,1]"),
+            Some("[2,3]"),
+            None,
+            Some("[]"),
+            Some("[3]"),
+        ])
+    );
+    let documents: ArrayRef = Arc::new(StringArray::from(vec!["{}"]));
+    for path in ["$.a[:]", "$.a.length(1)", r#"$.a["x","bad name"]"#] {
+        let paths: ArrayRef = Arc::new(StringArray::from(vec![path]));
+        assert!(runtime_json_path(
+            &[documents.clone(), paths],
+            &[],
+            RuntimeJsonProjection::Query
+        )
+        .is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_query_member_unions_and_size_use_the_default_result_policy() {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":{"n":2,"x":null,"y":3}}"#,
+        r#"{"a":{"n":2,"x":null,"y":3}}"#,
+        r#"{"a":{"n":2,"x":null,"y":3}}"#,
+        r#"{"a":[{"x":3}]}"#,
+        r#"{"a":{"x":3}}"#,
+        r#"{"t":4}"#,
+        r#"{"a":[{"x":3}]}"#,
+    ]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a['x','n','absent']",
+        r#"strict $.a["x", "x", "n"]"#,
+        "$.a['absent','missing']",
+        "lax $.a['x','y']",
+        "$.a.length()",
+        "lax $.a['x','y']",
+        "$.a.size()",
+    ]));
+    let actual = runtime_json_path(&[documents, paths], &[], RuntimeJsonProjection::Query).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &StringArray::from(vec![
+            Some(r#"{"n":2,"x":null}"#),
+            Some(r#"{"n":2,"x":null}"#),
+            Some("{}"),
+            None,
+            None,
+            None,
+            None,
+        ])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_value_size_counts_unique_members_and_preserves_null_result_policies() {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":{"n":2,"n":null,"y":3}}"#,
+        r#"{"a":[]}"#,
+        r#"{"a":[1,1,null]}"#,
+        r#"{"a":"text"}"#,
+        r#"{"a":null}"#,
+        r#"{}"#,
+        r#"{"a":[1],"malformed":[}"#,
+        r#"{"a":[{"n":5},{"n":6}]}"#,
+        r#"{"a":[{"n":5},{"n":6}]}"#,
+        r#"{"a":{"n":3}}"#,
+    ]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a.size()",
+        "lax $.a.length()",
+        "$.a.length()",
+        "$.a.size()",
+        "$.a.length()",
+        "$.a.length()",
+        "$.a.size()",
+        "$.a[*].n",
+        "lax $.a[0,1].n",
+        r#"$['a']["n"]"#,
+    ]));
+    for version in [
+        RuntimeJsonProjection::Value,
+        RuntimeJsonProjection::LegacyValue,
+    ] {
+        let actual = runtime_json_path(&[documents.clone(), paths.clone()], &[], version).unwrap();
+        assert_eq!(
+            actual.as_ref(),
+            &StringArray::from(vec![
+                Some("2"),
+                Some("0"),
+                Some("3"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("3"),
+            ])
+        );
+    }
+}
+
+/// Parse each selected path once per batch and retain its borrowed text. The
+/// parser either accepts a planned literal or validates the runtime path.
+pub(super) struct PathInputs<'a, P, F> {
+    literal: Option<P>,
+    values: Option<&'a StringArray>,
+    parsed: ahash::HashMap<&'a str, P>,
+    parse: F,
+}
+
+impl<'a, P, F: Fn(&'a str) -> Option<P>> PathInputs<'a, P, F> {
+    pub fn new(input: &'a ColumnarValue, parse: F) -> DataFusionResult<Self> {
+        let (literal, values) = match input {
+            ColumnarValue::Scalar(_) => {
+                let literal = super::json_value::literal(input)?
+                    .map(|text| {
+                        parse(text).ok_or_else(|| {
+                            DataFusionError::Execution("Unverified SQL/JSON path".into())
+                        })
+                    })
+                    .transpose()?;
+                (literal, None)
+            }
+            ColumnarValue::Array(input) => (None, Some(as_string_array(input)?)),
+        };
+        Ok(Self {
+            literal,
+            values,
+            parsed: ahash::HashMap::default(),
+            parse,
+        })
+    }
+
+    pub fn path(&mut self, row: usize) -> DataFusionResult<Option<&P>> {
+        let Some(values) = self.values else {
+            return Ok(self.literal.as_ref());
+        };
+        if values.is_null(row) {
+            return Ok(None);
+        }
+        let text = values.value(row);
+        use std::collections::hash_map::Entry;
+        let parsed = match self.parsed.entry(text) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry
+                .insert((self.parse)(text).ok_or_else(|| {
+                    DataFusionError::Execution("Unverified SQL/JSON path".into())
+                })?),
+        };
+        Ok(Some(parsed))
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Path<'a> {

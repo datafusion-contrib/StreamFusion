@@ -125,5 +125,6 @@ jobs:
           for line in 2.2 1.18; do
             python3 dev/flink-suite/runtime_shards.py aggregate \
               --plan "runtime-coverage/$line/runtime-coverage-$line-1/runtime-shards.json" \
-              --reports "runtime-coverage/$line"
+              --reports "runtime-coverage/$line" \
+              --runtime-route-scope "dev/flink-suite/runtime-route-scope-$line.json"
           done

@@ -254,6 +254,14 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
   }
 
   @Override
+  protected boolean writeAsyncMemorySnapshot(
+      org.apache.flink.runtime.state.CheckpointableKeyedStateBackend<?> backend, long timerDeadline, long checkpointId)
+      throws Exception {
+    return captureAsyncMemorySnapshot(backend, timerDeadline, checkpointId,
+        () -> Native.captureUpdatingJoinerSnapshot(handle, maxParallelism()));
+  }
+
+  @Override
   protected java.util.function.LongConsumer memoryStateCopier() {
     final long source = handle;
     return target -> Native.copyUpdatingJoinCanonicalMemoryState(source, target);

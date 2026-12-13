@@ -5,6 +5,9 @@ join shapes that accepts a retracting/updating stream on *both* sides rather tha
 insert-only input (see the [insert-only guard](../index.md#global-switches)). Each side is held as
 keyed state so a later update or delete on either input can retract and re-emit downstream.
 
+Memory-backed updating joins share barrier-time buckets with the checkpoint and copy a bucket
+when a later input mutates it. Flink [encodes the captured partitions asynchronously](../../optimizations/async-topn-memory-checkpoints.md).
+
 ## Admission
 
 The native matcher requires:

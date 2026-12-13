@@ -9,11 +9,14 @@ import java.util.zip.CRC32C;
 import org.apache.flink.api.common.state.ValueState;
 import org.apache.flink.api.common.state.ValueStateDescriptor;
 import org.apache.flink.api.common.typeutils.base.array.BytePrimitiveArraySerializer;
+import org.apache.flink.core.fs.CloseableRegistry;
 import org.apache.flink.runtime.state.AbstractKeyedStateBackend;
 import org.apache.flink.runtime.state.CheckpointableKeyedStateBackend;
 import org.apache.flink.runtime.state.KeyGroupRange;
 import org.apache.flink.runtime.state.VoidNamespace;
 import org.apache.flink.runtime.state.VoidNamespaceSerializer;
+import tech.streamfusion.NativeMemoryLimitException;
+import tech.streamfusion.operator.TaskOffHeapMemory;
 
 /** Backend-independent representation of native state inside a Flink canonical savepoint. */
 public final class CanonicalNativeState {
@@ -33,20 +36,71 @@ public final class CanonicalNativeState {
 
   private CanonicalNativeState() {}
 
-  public static boolean captureAndWriteAsyncTopN(
+  /** Outstanding heap captures are owned by their checkpoints across operator teardown. */
+  public static final class HeapSnapshots {
+    private final CloseableRegistry cancelables;
+    private final java.util.concurrent.ConcurrentMap<Long, AsyncNativeStateSnapshot.SnapshotToken>
+        pending = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public HeapSnapshots(CloseableRegistry cancelables) {
+      this.cancelables = cancelables;
+    }
+
+    private void track(long checkpointId, AsyncNativeStateSnapshot.SnapshotToken snapshot)
+        throws java.io.IOException {
+      if (pending.putIfAbsent(checkpointId, snapshot) != null)
+        throw new IllegalStateException("duplicate native heap capture for checkpoint " + checkpointId);
+      snapshot.onClose(() -> {
+        pending.remove(checkpointId, snapshot);
+        cancelables.unregisterCloseable(snapshot);
+      });
+      cancelables.registerCloseable(snapshot);
+    }
+
+    public void abort(long checkpointId) {
+      var snapshot = pending.remove(checkpointId);
+      if (snapshot != null) snapshot.close();
+    }
+
+    public void complete(long checkpointId) {
+      pending.keySet().forEach(id -> {
+        if (id <= checkpointId) abort(id);
+      });
+    }
+  }
+
+  public static boolean captureAndWriteAsyncHeap(
       CheckpointableKeyedStateBackend<?> backend,
-      long rankerHandle,
-      int maxParallelism,
       String operatorId,
-      long timerDeadline)
+      long timerDeadline,
+      long stateBytes,
+      HeapSnapshots snapshots,
+      long checkpointId,
+      java.util.function.LongSupplier view)
       throws Exception {
-    AsyncNativeStateSnapshot.TopNSnapshotToken snapshot =
-        AsyncNativeStateSnapshot.captureTopN(rankerHandle, maxParallelism);
+    TaskOffHeapMemory.Reservation reservation;
+    try {
+      // The capture shares immutable payload buffers but can outlive the live state owner.
+      reservation = TaskOffHeapMemory.reserve("checkpoint", operatorId, stateBytes);
+    } catch (NativeMemoryLimitException denied) {
+      clearAsync(backend);
+      return false;
+    }
+    AsyncNativeStateSnapshot.SnapshotToken snapshot;
+    try {
+      snapshot = AsyncNativeStateSnapshot.capture(view, reservation);
+    } catch (Throwable failure) {
+      reservation.close();
+      throw failure;
+    }
     if (snapshot == null) {
+      reservation.close();
+      clearAsync(backend);
       return false;
     }
     try {
-      writeAsyncTopN(backend, snapshot, operatorId, timerDeadline);
+      snapshots.track(checkpointId, snapshot);
+      writeAsyncHeap(backend, snapshot, operatorId, timerDeadline);
       return true;
     } catch (Throwable failure) {
       snapshot.close();
@@ -54,14 +108,26 @@ public final class CanonicalNativeState {
     }
   }
 
+  private static void clearAsync(CheckpointableKeyedStateBackend<?> backend) throws Exception {
+    SavedKeyContext previous = saveKeyContext(backend);
+    try {
+      for (int keyGroup : backend.getKeyGroupRange()) {
+        stateForKeyGroup(backend, keyGroup, ASYNC_HEADER_DESCRIPTOR).clear();
+        stateForKeyGroup(backend, keyGroup, ASYNC_PAYLOAD_DESCRIPTOR).clear();
+      }
+    } finally {
+      restoreKey(backend, previous);
+    }
+  }
+
   /**
-   * Installs immutable Top-N partitions in heap keyed state without encoding them. Heap backend
+   * Installs immutable native partitions in heap keyed state without encoding them. Heap backend
    * snapshot preparation captures these immutable values synchronously; their serializer performs
    * the native IPC work later on Flink's async checkpoint thread.
    */
-  public static void writeAsyncTopN(
+  public static void writeAsyncHeap(
       CheckpointableKeyedStateBackend<?> backend,
-      AsyncNativeStateSnapshot.TopNSnapshotToken snapshot,
+      AsyncNativeStateSnapshot.SnapshotToken snapshot,
       String operatorId,
       long timerDeadline)
       throws Exception {
@@ -71,6 +137,7 @@ public final class CanonicalNativeState {
       for (int keyGroup : backend.getKeyGroupRange()) {
         stateForKeyGroup(backend, keyGroup, ASYNC_HEADER_DESCRIPTOR).clear();
         stateForKeyGroup(backend, keyGroup, ASYNC_PAYLOAD_DESCRIPTOR).clear();
+        clearLegacyPartition(backend, keyGroup, operatorId);
       }
       for (int keyGroup : snapshot.keyGroups()) {
         requireOwned(backend.getKeyGroupRange(), keyGroup);
@@ -97,15 +164,7 @@ public final class CanonicalNativeState {
     SavedKeyContext previous = saveKeyContext(backend);
     try {
       for (int keyGroup : backend.getKeyGroupRange()) {
-        ValueState<byte[]> headerState = stateForKeyGroup(backend, keyGroup, HEADER_DESCRIPTOR);
-        byte[] previousHeader = headerState.value();
-        if (previousHeader != null) {
-          Header old = decodeHeader(previousHeader, operatorId);
-          for (int chunk = 0; chunk < old.chunks; chunk++) {
-            stateForKeyGroup(backend, keyGroup, chunkDescriptor(chunk)).clear();
-          }
-        }
-        headerState.clear();
+        clearLegacyPartition(backend, keyGroup, operatorId);
       }
       for (byte[] partition : partitions) {
         if (partition.length < Integer.BYTES) {
@@ -126,6 +185,20 @@ public final class CanonicalNativeState {
       }
     } finally {
       restoreKey(backend, previous);
+    }
+  }
+
+  private static void clearLegacyPartition(
+      CheckpointableKeyedStateBackend<?> backend, int keyGroup, String operatorId)
+      throws Exception {
+    ValueState<byte[]> headerState = stateForKeyGroup(backend, keyGroup, HEADER_DESCRIPTOR);
+    byte[] previousHeader = headerState.value();
+    if (previousHeader != null) {
+      Header old = decodeHeader(previousHeader, operatorId);
+      for (int chunk = 0; chunk < old.chunks; chunk++) {
+        stateForKeyGroup(backend, keyGroup, chunkDescriptor(chunk)).clear();
+      }
+      headerState.clear();
     }
   }
 

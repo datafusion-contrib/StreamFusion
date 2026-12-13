@@ -10,6 +10,8 @@ use streamfusion::bench::{flink_key_hashes, AppendTopN, GroupBy, KeyCodec, Windo
 use streamfusion_benchmark_support::{header, measure, report, CountingAllocator};
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
+#[path = "keys_and_checkpoints/heap_capture.rs"]
+mod heap_capture;
 #[path = "keys_and_checkpoints/map_payloads.rs"]
 mod map_payloads;
 #[path = "keys_and_checkpoints/scalar_keys.rs"]
@@ -353,6 +355,7 @@ fn nested_binary_keys(c: &mut Criterion) {
 criterion_group!(
     benches,
     keys_and_checkpoints,
+    heap_capture::bench,
     nested_row_keys,
     nested_binary_keys
 );

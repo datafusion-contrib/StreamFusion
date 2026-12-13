@@ -3,18 +3,18 @@
 **Status:** Native, default
 
 Every native stateful operator — aggregates, joins, dedup, Top-N, window operators, and the rest —
-holds its state as in-process, JVM-heap-resident structures unless `state.backend.type` selects
+holds its state in process memory unless `state.backend.type` selects
 something else. There is no separate configuration to opt into this backend; it is what StreamFusion
 runs on out of the box, and what every operator falls back to when a query condition or build
 configuration keeps it off the [RocksDB backend](rocksdb.md).
 
 ## Checkpointing model
 
-State is checkpointed as the backend-independent [canonical state format](canonical-state.md): on
-each barrier, an operator serializes its live state by key group into versioned, bounded managed-state
-chunks. There is no incremental upload and no manifest diffing — every checkpoint is a complete
-snapshot of the operator's current state, the same shape regardless of how much changed since the
-last barrier. Snapshots from the earlier nanosecond timestamp layout are rejected; see the
+Each barrier captures a complete snapshot of the operator's state by key group in the
+[canonical state format](canonical-state.md). Top-N, GROUP BY and updating JOIN can
+[encode immutable captures asynchronously](../optimizations/async-topn-memory-checkpoints.md).
+Other memory operators serialize their state into managed-state chunks during the barrier.
+Checkpoint size still scales with total state size. Snapshots from the earlier nanosecond timestamp layout are rejected; see the
 [timestamp layout upgrade](canonical-state.md#timestamp-layout-upgrade).
 
 This is the simplest possible durability story, and it is fast for the common case: no on-disk

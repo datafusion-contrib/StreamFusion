@@ -37,6 +37,8 @@ import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.functions.ScalarFunction;
+import tech.streamfusion.Native;
+import tech.streamfusion.planner.common.CertifiedOp;
 import tech.streamfusion.planner.FlinkExpressionFunction;
 
 /**
@@ -235,6 +237,8 @@ public final class NativeUdf {
     private final int[] argTypes;
     private final int returnType;
     private final boolean utf8Certified;
+    private final boolean armMathFallback;
+    private final boolean halfPowerFallback;
 
     private Descriptor(
         ScalarFunction function,
@@ -243,7 +247,22 @@ public final class NativeUdf {
         Class<?>[] paramTypes,
         int[] argTypes,
         int returnType,
-        boolean utf8Certified) {
+        boolean utf8Certified,
+        boolean armMathFallback) {
+      this(function, methodClass, methodName, paramTypes, argTypes, returnType, utf8Certified,
+          armMathFallback, false);
+    }
+
+    private Descriptor(
+        ScalarFunction function,
+        Class<?> methodClass,
+        String methodName,
+        Class<?>[] paramTypes,
+        int[] argTypes,
+        int returnType,
+        boolean utf8Certified,
+        boolean armMathFallback,
+        boolean halfPowerFallback) {
       this.function = function;
       this.methodClass = methodClass;
       this.methodName = methodName;
@@ -251,20 +270,36 @@ public final class NativeUdf {
       this.argTypes = argTypes;
       this.returnType = returnType;
       this.utf8Certified = utf8Certified;
+      this.armMathFallback = armMathFallback;
+      this.halfPowerFallback = halfPowerFallback;
     }
 
     /** A user {@link ScalarFunction}, invoked via the given {@code eval} overload. */
     public static Descriptor forFunction(
         ScalarFunction function, Method eval, int[] argTypes, int returnType) {
       return new Descriptor(
-          function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, false);
+          function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, false, false);
     }
 
     /** A certified evaluator whose native shortcut requires a UTF-8 worker default charset. */
     public static Descriptor forUtf8CertifiedFunction(
         ScalarFunction function, Method eval, int[] argTypes, int returnType) {
       return new Descriptor(
-          function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, true);
+          function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, true, false);
+    }
+
+    /** Generated Flink evaluation carried for workers outside the verified ARM math profile. */
+    public static Descriptor forArmMathFallback(
+        ScalarFunction function, Method eval, int[] argTypes, int returnType) {
+      return new Descriptor(
+          function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, false, true);
+    }
+
+    /** Generated Flink evaluation carried for workers outside the verified half-power profiles. */
+    public static Descriptor forHalfPowerFallback(
+        ScalarFunction function, Method eval, int[] argTypes, int returnType) {
+      return new Descriptor(function, null, eval.getName(), eval.getParameterTypes(),
+          argTypes, returnType, false, false, true);
     }
 
     /** A builtin backed by a {@code static} method (e.g. {@code UPPER}, {@code REGEXP_EXTRACT}). */
@@ -276,6 +311,7 @@ public final class NativeUdf {
           staticMethod.getParameterTypes(),
           argTypes,
           returnType,
+          false,
           false);
     }
 
@@ -392,6 +428,8 @@ public final class NativeUdf {
       IdentityHashMap<ScalarFunction, Boolean> opened = new IdentityHashMap<>();
       try {
         for (int i = 0; i < descriptors.length; i++) {
+          if (descriptors[i].armMathFallback && Native.hasVerifiedArmMath()) continue;
+          if (descriptors[i].halfPowerFallback && Native.hasVerifiedHalfPowerWorker()) continue;
           ScalarFunction function = descriptors[i].function;
           openFunction(function, context, processingTimeService, opened);
           runtimeIds[i] = descriptors[i].registerLocally();
@@ -404,6 +442,15 @@ public final class NativeUdf {
         for (int slot : idSlots) {
           int descriptor = (int) longs[slot];
           patched[slot] = runtimeIds[descriptor];
+          if (patched[slot] == -1 && descriptors[descriptor].armMathFallback
+              && Runtime.version().feature() == 17 && slot + 2 < patched.length) {
+            // Use the evaluation order of the task's verified JDK, including fused rounding.
+            if (patched[slot + 2] == CertifiedOp.ARM_SIN) {
+              patched[slot + 2] = CertifiedOp.ARM_SIN_FUSED;
+            } else if (patched[slot + 2] == CertifiedOp.ARM_COS) {
+              patched[slot + 2] = CertifiedOp.ARM_COS_FUSED;
+            }
+          }
           if (!utf8 && descriptors[descriptor].utf8Certified) {
             // A certified node stores [function id, result type, certificate]. Zero retains
             // its generated Flink evaluator and original string arguments.

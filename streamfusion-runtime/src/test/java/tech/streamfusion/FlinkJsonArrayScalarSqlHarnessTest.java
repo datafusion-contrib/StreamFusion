@@ -20,7 +20,7 @@ import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import tech.streamfusion.compat.JsonRuntimeCompat;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.planner.NativePlanner;
 
 class FlinkJsonArrayScalarSqlHarnessTest {
@@ -45,8 +45,8 @@ class FlinkJsonArrayScalarSqlHarnessTest {
       verify(precision, scale, nullable, true,
           "SELECT id,JSON_ARRAY(d,e),JSON_ARRAY(d,e NULL ON NULL),"
               + "JSON_ARRAY(d,e ABSENT ON NULL),"
-              + "JSON_ARRAY(d,CAST(NULL AS DECIMAL(38,9)) NULL ON NULL) FROM src",
-          JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE);
+              + "JSON_ARRAY(d,CAST(NULL AS DECIMAL(38,9)) NULL ON NULL),"
+              + "JSON_STRING(d),JSON_OBJECT('d' VALUE d) FROM src", true);
     }
   }
 
@@ -76,9 +76,88 @@ class FlinkJsonArrayScalarSqlHarnessTest {
   }
 
   @Test
-  void nestedRawJsonAndUnverifiedTypesKeepGeneratedSemantics() throws Exception {
-    for (String expression : List.of("JSON_ARRAY(JSON_ARRAY(n))",
-        "JSON_ARRAY(JSON_OBJECT('n' VALUE n),n)", "JSON_ARRAY(ARRAY[i,n])",
+  void nestedConstructorsMixRawValuesAndOrdinaryStrings() throws Exception {
+    verify(18, 3, true, true, "SELECT id,JSON_ARRAY(JSON_ARRAY(n),s,"
+        + "JSON_OBJECT('a' VALUE JSON_ARRAY(d,JSON_OBJECT('e' VALUE e)), "
+        + "'s' VALUE s ABSENT ON NULL),i NULL ON NULL) FROM src", true);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void directRawJsonConstructorsMatchReleasedValues(boolean represented) throws Exception {
+    tech.streamfusion.compat.FlinkTestCapabilities.requireSqlFunction("JSON");
+    String[] documents = represented
+        ? new String[] {"{\"k\":\"\\u0040\"}", "{\"k\":\"é\"}", "\"\\ud800\""}
+        : new String[] {null, "", " ", "null", "-0.00", "1e12", "true", "\"a b\"",
+            " { \"z\": 1, \"a\": [false,{},1.2000], \"z\": 2 } ", "[]", "\"\\t\""};
+    for (String policy : List.of("ABSENT ON NULL", "NULL ON NULL")) {
+      verifyRawJsonConstructor(documents, "JSON_ARRAY", "JSON_ARRAY(JSON(s) " + policy + ")");
+      verifyRawJsonConstructor(documents, "JSON_ARRAY",
+          "JSON_ARRAY(JSON(s), JSON(t), JSON(s) " + policy + ")");
+      verifyRawJsonConstructor(documents, "JSON_OBJECT",
+          "JSON_OBJECT('中\"' VALUE JSON(s) " + policy + ")");
+    }
+  }
+
+  private void verifyRawJsonConstructor(String[] documents, String function, String expression)
+      throws Exception {
+    String sql = "SELECT id," + expression + " FROM src";
+    TreeMap<Integer, String> expected = null;
+    for (boolean nativeRun : new boolean[] {false, true}) {
+      try (var metrics = new RecoveryExecutionMetrics()) {
+        var table = StreamTableEnvironment.create(metrics.environment(new Configuration(), 1, 0));
+        var type = ROW(FIELD("id", INT().notNull()), FIELD("s", STRING()), FIELD("t", STRING()));
+        var rowType = (RowType) type.getLogicalType();
+        VerifiedUtf8Fixture.register(table, "src", env -> env.fromSequence(0, documents.length - 1)
+            .map(index -> {
+              int id = index.intValue();
+              String document = documents[id];
+              String next = documents[(id + 1) % documents.length];
+              return (RowData) GenericRowData.of(id,
+                  document == null ? null : StringData.fromString(document),
+                  next == null ? null : StringData.fromString(next));
+            }).returns(InternalTypeInfo.of(rowType)), type);
+        var planner = nativeRun ? NativePlanner.install(table) : null;
+        var actual = new TreeMap<Integer, String>();
+        try (var result = table.executeSql(sql).collect()) {
+          result.forEachRemaining(row -> actual.put((Integer) row.getField(0), (String) row.getField(1)));
+        }
+        if (nativeRun) {
+          assertEquals(expected, actual, sql);
+          assertTrue(planner.functionExecutions().stream()
+              .anyMatch(route -> route.contains("native=[" + function)), planner.explainSummary());
+          RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
+        } else {
+          assertEquals(documents.length, actual.size());
+          expected = actual;
+        }
+      }
+    }
+  }
+
+  @Test
+  void malformedRawJsonKeepsTheReleasedParserError() {
+    tech.streamfusion.compat.FlinkTestCapabilities.requireSqlFunction("JSON");
+    for (String expression : List.of("JSON_ARRAY(JSON(s))", "JSON_ARRAY(JSON(s), JSON(s))",
+        "JSON_OBJECT('x' VALUE JSON(s))")) {
+      NativeFailureParity.run(
+            () -> TextTimeFunctionTestInputs.textRows("{}", "{"),
+            "SELECT " + expression + " FROM inputs")
+          .assertFailure(
+              org.apache.flink.shaded.jackson2.com.fasterxml.jackson.core.io.JsonEOFException.class,
+              "Unexpected end-of-input",
+              NativeFailureParity.Phase.ROW_EVALUATION,
+              NativeFailureParity.Route.NATIVE);
+      NativeFailureParity.run(
+            () -> TextTimeFunctionTestInputs.textRows("{"),
+            "SELECT " + expression + " FROM inputs WHERE id<0")
+          .assertSuccess(NativeFailureParity.Route.NATIVE);
+    }
+  }
+
+  @Test
+  void unverifiedTypesKeepGeneratedSemantics() throws Exception {
+    for (String expression : List.of("JSON_ARRAY(ARRAY[i,n])",
         "JSON_ARRAY(CAST(n AS DOUBLE))", "JSON_ARRAY(ROW(i,s))")) {
       verify(18, 3, true, true, "SELECT id," + expression + " FROM src", false);
     }
@@ -100,7 +179,7 @@ class FlinkJsonArrayScalarSqlHarnessTest {
     var rowType = (RowType) type.getLogicalType();
     BigInteger maximum = BigInteger.TEN.pow(precision).subtract(BigInteger.ONE);
     var coefficients = List.of(maximum.negate(), BigInteger.ONE.negate(), BigInteger.ZERO,
-        BigInteger.ONE, maximum);
+        BigInteger.ONE, maximum, maximum.divide(BigInteger.TEN).multiply(BigInteger.TEN));
     StringBuilder controls = new StringBuilder();
     for (char c = 0; c < 160; c++) controls.append(c);
     String[] strings = {"", "plain", "a/b\\c\"d", controls.toString(),

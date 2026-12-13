@@ -461,13 +461,11 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   @Override
   protected boolean writeAsyncMemorySnapshot(
-      CheckpointableKeyedStateBackend<?> backend, long timerDeadline) throws Exception {
-    if (!runtimeOptions()
-        .get(tech.streamfusion.configuration.NativeRuntimeOptions.ASYNC_MEMORY_SNAPSHOTS)) {
-      return false;
-    }
-    return CanonicalNativeState.captureAndWriteAsyncTopN(
-        backend, handle, maxParallelism(), "top-n", timerDeadline);
+      CheckpointableKeyedStateBackend<?> backend, long timerDeadline, long checkpointId) throws Exception {
+    return captureAsyncMemorySnapshot(backend, timerDeadline, checkpointId, () -> {
+      flushStockTtlCache();
+      return Native.captureTopNRankerSnapshot(handle, maxParallelism());
+    });
   }
 
   @Override

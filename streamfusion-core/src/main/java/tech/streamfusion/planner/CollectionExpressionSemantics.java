@@ -703,7 +703,6 @@ public final class CollectionExpressionSemantics {
                         && field.getName().chars().noneMatch(c -> c < 32 || c == '"' || c == '\\')
                         && nativeJsonContainerType(field.getType(), depth + 1));
       case DECIMAL:
-        return tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE;
       case CHAR:
       case VARCHAR:
       case BOOLEAN:

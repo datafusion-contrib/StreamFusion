@@ -28,6 +28,10 @@ The qualified arithmetic contract below can bind its original grouped state auto
 broader aggregate bindings remain open in
 [#569](https://github.com/datafusion-contrib/StreamFusion/issues/569).
 
+Heap GROUP BY captures key accumulators and DISTINCT membership at the barrier.
+Flink [encodes the immutable view asynchronously](../optimizations/async-topn-memory-checkpoints.md)
+when the checkpoint memory reservation fits.
+
 ## Shared planning declarations
 
 Ordinary SQL and stock compiled-plan GROUP BY share immutable call declarations for native kinds,
@@ -61,6 +65,13 @@ UIDs and maximum parallelism remain the responsibility of their existing route a
 call and layout derivation does not broaden the canonical whitelist or change persisted bytes.
 
 ## Single-phase
+
+Flink reduces `STDDEV`, `STDDEV_POP` and `STDDEV_SAMP` to aggregate accumulators
+and an outer Calc. With verified INT or DOUBLE inputs, the native aggregate
+produces those accumulators and the outer Calc can evaluate the released
+half-power expression in Rust on qualified Arm workers. Coverage includes
+empty inputs, NULL-only groups and singleton groups on both released Flink lines.
+[Worker and type requirements](calc-filter-numeric.md#power-and-sqrt).
 
 ### PERCENTILE {#percentile}
 

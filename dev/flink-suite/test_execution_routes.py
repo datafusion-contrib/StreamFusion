@@ -51,6 +51,7 @@ class RuntimeRoutesTest(unittest.TestCase):
                 ('NativeCalcOperator', 'NativeCalcOperator'),
                 ('NativeBoundedProjectionCalcOperator', 'NativeCalcOperator'),
                 ('NativeBatchSortOperator', 'NativeBatchSortOperator'),
+                ('NativeBatchLimitOperator', 'NativeBatchLimitOperator'),
                 ('NativeBatchAggregateOperator', 'NativeBatchAggregateOperator')):
             classes = [self.SOURCE, 'tech.streamfusion.operator.RowDataToArrowOperator',
                        'tech.streamfusion.operator.' + name,
@@ -98,6 +99,19 @@ class RuntimeRoutesTest(unittest.TestCase):
                    'tech.streamfusion.operator.ArrowToRowDataOperator', self.SINK]
         self.assertEqual('mixed', self.classify({'job': self.job(classes, {name: 14})}))
         self.assertEqual('unclassified', self.classify({'job': self.job(classes, {})}))
+
+    def test_instrumented_streaming_operators_require_their_own_positive_work(self):
+        for operator in (
+                'NativeIntervalJoinOperator', 'NativeTemporalJoinOperator', 'NativeWindowJoinOperator',
+                'NativeColumnarWindowRankOperator', 'NativeColumnarTemporalSortOperator',
+                'NativeColumnarFirstNOperator', 'NativeColumnarChangelogNormalizeOperator',
+                'NativeColumnarDeduplicateOperator', 'NativeColumnarKeepLastDeduplicateOperator'):
+            with self.subTest(operator=operator):
+                job = self.job([self.SOURCE, self.CALC, 'tech.streamfusion.operator.' + operator,
+                                self.SINK], {'NativeCalcOperator': 2, operator: 1})
+                self.assertEqual('native', self.classify({'job': job}))
+                del job['native_work'][operator]
+                self.assertEqual('unclassified', self.classify({'job': job}))
 
     def test_split_aggregate_requires_work_from_both_native_halves(self):
         local = 'tech.streamfusion.operator.NativeColumnarLocalGroupAggregateOperator'

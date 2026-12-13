@@ -43,7 +43,10 @@ mod tests {
     fn equal_snapshot(actual: &GroupAggregator, expected: &GroupAggregator) {
         let mut keys: Vec<_> = actual.store.keys().cloned().collect();
         keys.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(actual.snapshot_keys(&keys), expected.snapshot_keys(&keys));
+        assert_eq!(
+            actual.snapshot_keys(&actual.snapshot_layout(), &keys),
+            expected.snapshot_keys(&expected.snapshot_layout(), &keys),
+        );
     }
 
     #[test]

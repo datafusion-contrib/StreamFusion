@@ -102,7 +102,7 @@ class SuiteWorkflowTest(unittest.TestCase):
                     for suite in suites.split():
                         self.assertEqual(f"report-{suite}\n", (root / f"upstream-{suite}.log").read_text())
 
-    def test_runtime_audit_failure_survives_log_capture(self):
+    def test_runtime_shard_failure_survives_log_capture(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "bin").mkdir()
@@ -111,26 +111,35 @@ class SuiteWorkflowTest(unittest.TestCase):
             runner.chmod(0o755)
             for status in (0, 17):
                 result = subprocess.run(
-                    ["bash", "-e", "-c", command("Require declared runtime audit routes")],
-                    cwd=root, env={**os.environ, "AUDIT_STATUS": str(status)}, capture_output=True)
-                self.assertEqual(status, result.returncode, result.stderr)
-                self.assertEqual("audit-runtime\n", (root / "upstream-runtime-audit.log").read_text())
+                    ["bash", "-e", "-c", command("Run unchanged upstream suite with StreamFusion")],
+                    cwd=root, env={**os.environ, "SUITES": "runtime", "AUDIT_STATUS": str(status)},
+                    capture_output=True)
+                self.assertEqual(int(bool(status)), result.returncode, result.stderr)
+                self.assertEqual("audit-runtime\n", (root / "upstream-runtime.log").read_text())
 
     def test_combined_coverage_gate_requires_all_shards_on_each_line(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "dev").symlink_to(WORKFLOW.parents[2] / "dev", target_is_directory=True)
+            tools = root / "dev/flink-suite"
+            tools.mkdir(parents=True)
+            (tools / "runtime_shards.py").symlink_to(
+                WORKFLOW.parents[2] / "dev/flink-suite/runtime_shards.py")
             plan = {"shards": [[name] for name in "ABCD"],
                     "expected_cases": {name: 1 for name in "ABCD"}}
             reports = []
+            requirement = {"test": "B#testQuery", "display_name": "testQuery()", "count": 1,
+                           "route": "native"}
             for line in ("2.2", "1.18"):
+                (tools / f"runtime-route-scope-{line}.json").write_text(json.dumps(
+                    {"schema_version": 1, "flink_line": line, "cases": [requirement]}))
                 for shard, name in enumerate("ABCD", 1):
                     target = root / f"runtime-coverage/{line}/runtime-coverage-{line}-{shard}"
                     target.mkdir(parents=True)
                     (target / "runtime-shards.json").write_text(json.dumps(plan))
                     report = target / "shard-coverage.json"
                     report.write_text(json.dumps({"plan": plan_digest(plan), "shard": shard,
-                                                  "classes": [name], "cases": {name: 1}}))
+                                                  "classes": [name], "cases": {name: 1},
+                                                  "runtime_routes": [requirement] if name == "B" else []}))
                     reports.append(report)
             script = command("Require every runtime shard and parameterized invocation on both lines")
             self.assertEqual(0, subprocess.run(["bash", "-e", "-c", script], cwd=root,
@@ -142,6 +151,10 @@ class SuiteWorkflowTest(unittest.TestCase):
                     self.assertNotEqual(0, subprocess.run(["bash", "-e", "-c", script], cwd=root,
                                                          capture_output=True).returncode)
                     report.write_text(saved)
+            saved = json.loads(reports[1].read_text())
+            reports[1].write_text(json.dumps({**saved, "runtime_routes": []}))
+            self.assertNotEqual(0, subprocess.run(["bash", "-e", "-c", script], cwd=root,
+                                                 capture_output=True).returncode)
 
     def test_final_gate_rejects_failed_cancelled_and_unexpected_skipped_jobs(self):
         dependencies = ("plan", "upstream-flink-22", "upstream-flink-118", "legacy-delta-audit")

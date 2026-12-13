@@ -77,6 +77,9 @@ The optional connector boundary is independent of batch compute admission: a pla
 an unsupported host computation, and a direct table copy can still use native file reading or
 writing. Host operators receive ordinary row boundaries; admitted native computation and
 native sinks exchange Arrow batches. Reused native sources retain buffer views for each consumer.
+Batch plans with dynamic partition pruning use Flink's row execution graph. Flink's multiple-input
+operator holds fact-table reads until their dimension filters are available, which prevents a
+Paimon split from being assigned both before and after filtering.
 The source initializes the TaskManager off-heap authority before constructing its reader or
 starting asynchronous fetches, including when computation stays in Flink.
 

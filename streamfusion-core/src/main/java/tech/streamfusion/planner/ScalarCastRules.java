@@ -255,8 +255,18 @@ final class ScalarCastRules {
 
   static boolean mayFailOnRow(RexCall call, Boolean legacy) {
     Input input = input(call);
-    if (input != null)
+    if (input != null) {
+      if (floating(input.target) && SqlTypeFamily.CHARACTER.contains(input.operand.getType())) {
+        return !input.tryCast && !Boolean.TRUE.equals(legacy);
+      }
+      if (input.target == SqlTypeName.DECIMAL && floating(input.source)) return true;
+      if (input.target == SqlTypeName.DECIMAL
+          && SqlTypeFamily.CHARACTER.contains(input.operand.getType())) {
+        return !input.tryCast && !Boolean.TRUE.equals(legacy)
+            && NumericExpressionSemantics.nativeIntegerTextDecimal(call) == null;
+      }
       for (Rule rule : RULES) if (rule.matches(input)) return rule.canFail(input, legacy);
+    }
     return false;
   }
 
@@ -281,6 +291,10 @@ final class ScalarCastRules {
     out.integerLiteral(call.getType().getSqlTypeName() == SqlTypeName.CHAR
         ? -call.getType().getPrecision() : call.getType().getPrecision());
     return true;
+  }
+
+  static boolean floating(SqlTypeName type) {
+    return type == SqlTypeName.DOUBLE || type == SqlTypeName.FLOAT || type == SqlTypeName.REAL;
   }
 
   private static CastTarget integerTarget(SqlTypeName type) {

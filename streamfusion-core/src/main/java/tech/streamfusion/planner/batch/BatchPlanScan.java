@@ -9,6 +9,7 @@ import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Sort;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalCalc;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalDynamicFilteringTableSourceScan;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalExchange;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalExpand;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalGroupAggregateBase;
@@ -87,6 +88,14 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
     operators.clear();
     substitutions = 0;
     if (!NativeConfig.nativeEnabled()) return roots;
+    if (roots.stream().anyMatch(BatchPlanScan::usesDynamicFiltering)) {
+      // Stock multiple-input fusion lets the filter arrive before the fact source reads splits.
+      // An Arrow operator can disable that fusion for the whole graph, even on another branch.
+      String reason = "batch: dynamic filtering requires Flink's source scheduling";
+      recordFallback(reason);
+      LOG.info("StreamFusion batch fallback: {}", reason);
+      return roots;
+    }
     nativeSources = nativeSource;
     List<RelNode> result = new ArrayList<>();
     for (RelNode root : roots) {
@@ -131,6 +140,11 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
     }
     for (String reason : reasons) LOG.info("StreamFusion batch fallback: {}", reason);
     return connectorBoundaries.apply(result);
+  }
+
+  private static boolean usesDynamicFiltering(RelNode node) {
+    return node instanceof BatchPhysicalDynamicFilteringTableSourceScan
+        || node.getInputs().stream().anyMatch(BatchPlanScan::usesDynamicFiltering);
   }
 
   private boolean admit(

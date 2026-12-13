@@ -5,12 +5,15 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.List;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.flink.table.api.TableConfig;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory;
 import org.apache.flink.table.planner.calcite.FlinkTypeSystem;
 import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.planner.common.ExpressionKind;
+import tech.streamfusion.planner.common.ScalarOp;
 
 class BooleanStringCastEncodingTest {
   @Test
@@ -42,18 +45,28 @@ class BooleanStringCastEncodingTest {
   }
 
   @Test
-  void unverifiedOperandsRetainTheirGeneratedEvaluation() throws Exception {
+  void booleanCaseUsesNativeFormattingAndUnverifiedConditionsUseGeneratedEvaluation()
+      throws Exception {
     var types = new FlinkTypeFactory(getClass().getClassLoader(), FlinkTypeSystem.INSTANCE);
     var rex = new RexBuilder(types);
     var bool = types.createSqlType(SqlTypeName.BOOLEAN);
     var input = rex.makeInputRef(bool, 0);
     var target = types.createSqlType(SqlTypeName.VARCHAR, Integer.MAX_VALUE);
+    var booleanCase = rex.makeCall(FlinkSqlOperatorTable.CASE, input,
+        rex.makeLiteral(true), rex.makeLiteral(false));
+    var date = rex.makeInputRef(types.createSqlType(SqlTypeName.DATE), 1);
+    var dateCase = rex.makeCall(FlinkSqlOperatorTable.CASE,
+        rex.makeCall(SqlStdOperatorTable.IS_NULL, date), rex.makeLiteral(true),
+        rex.makeLiteral(false));
     for (boolean legacy : new boolean[] {false, true}) {
       for (var operator : List.of(FlinkSqlOperatorTable.CAST, FlinkSqlOperatorTable.TRY_CAST)) {
-        var call = rex.makeCall(target, operator,
-            List.of(rex.makeCall(FlinkSqlOperatorTable.CASE, input, rex.makeLiteral(true),
-                rex.makeLiteral(false))));
-        assertFalse(configured(call, legacy).jvmFunctionCalls().isEmpty());
+        var nativeCast = configured(rex.makeCall(target, operator, List.of(booleanCase)), legacy);
+        assertEquals(ExpressionKind.CALL.code(), nativeCast.kinds()[0]);
+        assertEquals(ScalarOp.BOOLEAN_TO_LOWERCASE_STRING, nativeCast.payload()[0]);
+        assertTrue(nativeCast.jvmFunctionCalls().isEmpty());
+        var generatedCast = configured(rex.makeCall(target, operator, List.of(dateCase)), legacy);
+        assertEquals(ExpressionKind.UDF.code(), generatedCast.kinds()[0]);
+        assertFalse(generatedCast.jvmFunctionCalls().isEmpty());
       }
     }
   }

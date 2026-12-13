@@ -232,6 +232,22 @@
     {
       "name": "DECIMAL_RUNTIME_ROUND_CAST",
       "code": 59
+    },
+    {
+      "name": "PARSED_DECIMAL",
+      "code": 60
+    },
+    {
+      "name": "TEXT_FLOAT",
+      "code": 61
+    },
+    {
+      "name": "FLOAT_TO_STRING",
+      "code": 62
+    },
+    {
+      "name": "FLOATING_ROUND",
+      "code": 63
     }
   ],
   "reservedNodeKinds": [
@@ -1160,6 +1176,42 @@
     {
       "name": "DECIMAL_CEIL_INTEGER",
       "code": 266
+    },
+    {
+      "name": "EXACT_ASIN",
+      "code": 267
+    },
+    {
+      "name": "EXACT_ACOS",
+      "code": 268
+    },
+    {
+      "name": "EXACT_ATAN",
+      "code": 269
+    },
+    {
+      "name": "EXACT_ATAN2",
+      "code": 270
+    },
+    {
+      "name": "JSON_SERIALIZE_LEGACY",
+      "code": 271
+    },
+    {
+      "name": "CHARACTER_CAST_WIDTH",
+      "code": 272
+    },
+    {
+      "name": "EXACT_SINH",
+      "code": 273
+    },
+    {
+      "name": "EXACT_COSH",
+      "code": 274
+    },
+    {
+      "name": "EXACT_TANH",
+      "code": 275
     }
   ],
   "groupAggregateKinds": [
@@ -1554,6 +1606,102 @@
     {
       "name": "HALF_POWER",
       "code": 31
+    },
+    {
+      "name": "ARM_EXP",
+      "code": 32
+    },
+    {
+      "name": "ARM_TAN",
+      "code": 33
+    },
+    {
+      "name": "ARM_POWER",
+      "code": 34
+    },
+    {
+      "name": "ARM_LN",
+      "code": 35
+    },
+    {
+      "name": "ARM_LOG10",
+      "code": 36
+    },
+    {
+      "name": "ARM_LOG2",
+      "code": 37
+    },
+    {
+      "name": "ARM_LOG",
+      "code": 38
+    },
+    {
+      "name": "ARM_COT",
+      "code": 39
+    },
+    {
+      "name": "JSON_RAW_ARRAY_ABSENT",
+      "code": 40
+    },
+    {
+      "name": "JSON_RAW_ARRAY_NULL",
+      "code": 41
+    },
+    {
+      "name": "JSON_VALUE_RUNTIME_PATH",
+      "code": 42
+    },
+    {
+      "name": "JSON_VALUE_RUNTIME_PATH_LEGACY",
+      "code": 43
+    },
+    {
+      "name": "HALF_POWER_INTEGER",
+      "code": 44
+    },
+    {
+      "name": "HALF_POWER_DECIMAL",
+      "code": 45
+    },
+    {
+      "name": "JSON_QUERY_RUNTIME_PATH",
+      "code": 46
+    },
+    {
+      "name": "ROUND_FLOATING",
+      "code": 47
+    },
+    {
+      "name": "TRUNCATE_FLOATING_JDK11",
+      "code": 48
+    },
+    {
+      "name": "TRUNCATE_FLOATING_JDK17",
+      "code": 49
+    },
+    {
+      "name": "JSON_RAW_OBJECT_ABSENT",
+      "code": 50
+    },
+    {
+      "name": "JSON_RAW_OBJECT_NULL",
+      "code": 51
+    },
+    {
+      "name": "ARM_SIN",
+      "code": 52
+    },
+    {
+      "name": "ARM_COS",
+      "code": 53
+    },
+    {
+      "name": "ARM_SIN_FUSED",
+      "code": 54
+    },
+    {
+      "name": "ARM_COS_FUSED",
+      "code": 55
     }
   ]
 }
