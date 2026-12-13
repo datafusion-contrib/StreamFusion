@@ -1,5 +1,6 @@
 package tech.streamfusion.runtime.stream.sql;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
 import java.time.Duration;
@@ -19,6 +20,7 @@ import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.planner.NativePlanner;
 import tech.streamfusion.runtime.common.NativeParity;
 
 /**
@@ -195,12 +197,12 @@ class FlinkTimestampWindowSqlHarnessTest {
   }
 
   @Test
-  void legacyWindowOverRetractingInputFallsBack() throws Exception {
-    NativeParity.assertFallbackReasonContains(
-        FlinkTimestampWindowSqlHarnessTest::retractingEnvironment,
-        "SELECT k, SUM(`value`) AS s, TUMBLE_START(ts, INTERVAL '10' SECOND) AS starttime "
-            + "FROM changes GROUP BY k, TUMBLE(ts, INTERVAL '10' SECOND)",
-        "retracting or updating input");
+  void legacyWindowOverRetractingInputMatchesHost() throws Exception {
+    String sql = "SELECT k, SUM(`value`) AS s, TUMBLE_START(ts, INTERVAL '10' SECOND) AS starttime "
+        + "FROM changes GROUP BY k, TUMBLE(ts, INTERVAL '10' SECOND)";
+    String plan = NativePlanner.explain(retractingEnvironment(), sql);
+    assertTrue(plan.contains("NativeColumnarWindowAgg"), plan);
+    NativeParity.assertKindedParity(FlinkTimestampWindowSqlHarnessTest::retractingEnvironment, sql);
   }
 
   private static TableEnvironment environment() {
