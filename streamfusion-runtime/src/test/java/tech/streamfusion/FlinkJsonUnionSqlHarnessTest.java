@@ -87,6 +87,50 @@ class FlinkJsonUnionSqlHarnessTest {
     check(sql, 3, true, true);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void literalTagsCanAccompanyMultipleJsonOutputs(boolean reverse) throws Exception {
+    String values = "JSON_VALUE(j, '$.v') AS v, JSON_VALUE(j, '$.v' DEFAULT 'empty' ON EMPTY)";
+    String a = "SELECT id, 'a' AS tag, " + values + " FROM src WHERE MOD(id, 3) = 0";
+    String b = "SELECT id, '😀' AS tag, " + values + " FROM src WHERE MOD(id, 3) = 1";
+    String missing =
+        "SELECT id, CAST(NULL AS STRING) AS tag, " + values + " FROM src WHERE MOD(id, 3) = 2";
+    String sql =
+        "(" + (reverse ? b + " UNION ALL " + a : a + " UNION ALL " + b) + ") UNION ALL " + missing;
+    check(sql, 4, true, true);
+    List<String> expected = null;
+    for (boolean enabled : new boolean[] {false, true}) {
+      try (var metrics = new RecoveryExecutionMetrics()) {
+        var table = environment(metrics, false);
+        var scan = enabled ? NativePlanner.install(table) : null;
+        table.executeSql(
+            "CREATE TABLE out_rows (id INT, tag STRING, v STRING, d STRING) WITH"
+                + " ('connector'='json-utf16-results')");
+        var job = table.executeSql("INSERT INTO out_rows " + sql).getJobClient().orElseThrow();
+        List<String> rows =
+            job.getJobExecutionResult().get().getAccumulatorResult(Utf16ResultTableFactory.RESULTS);
+        rows.sort(String::compareTo);
+        if (enabled) {
+          assertEquals(expected, rows);
+          assertTrue(scan.substitutions() >= 4, scan.explainSummary());
+          RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
+        } else {
+          expected = rows;
+        }
+      }
+    }
+  }
+
+  @Test
+  void forwardedTextAndJsonValuesMatchAtTheRowBoundary() throws Exception {
+    String projection = "SELECT id, JSON_VALUE(j, '$.v') AS v, j AS doc FROM src";
+    check(
+        projection + " WHERE MOD(id, 2) = 0 UNION ALL " + projection + " WHERE MOD(id, 2) = 1",
+        3,
+        true,
+        true);
+  }
+
   @Test
   void typedNullsCanAccompanyDirectJsonResults() throws Exception {
     String projection = "SELECT id, JSON_VALUE(j, '$.v') AS v, CAST(NULL AS STRING) AS d FROM src ";
@@ -141,8 +185,6 @@ class FlinkJsonUnionSqlHarnessTest {
     "SELECT id, CASE WHEN id > 0 THEN JSON_VALUE(j, '$.v') ELSE '?' END AS v FROM src "
         + "WHERE MOD(id, 2) = 0 UNION ALL SELECT id, JSON_VALUE(j, '$.v') FROM src "
         + "WHERE MOD(id, 2) = 1",
-    "SELECT id, JSON_VALUE(j, '$.v') AS v, j AS doc_text FROM src WHERE MOD(id, 2) = 0 UNION ALL "
-        + "SELECT id, JSON_VALUE(j, '$.v'), j FROM src WHERE MOD(id, 2) = 1",
     "SELECT id, JSON_VALUE(j, '$.v') AS v, CHAR_LENGTH(j) AS n FROM src WHERE MOD(id, 2) = 0 "
         + "UNION ALL SELECT id, JSON_VALUE(j, '$.v'), CHAR_LENGTH(j) FROM src WHERE MOD(id, 2) = 1",
     "SELECT id, JSON_VALUE(j, '$.v') AS v FROM src WHERE MOD(id, 2) = 0 AND JSON_EXISTS(j, '$.v') "
@@ -304,7 +346,11 @@ class FlinkJsonUnionSqlHarnessTest {
         List<String> types = new ArrayList<>();
         query.getResolvedSchema().getColumnDataTypes().forEach(t -> types.add(t.toString()));
         if (expectedNative) {
-          String columns = "id INT, v STRING" + (arity == 3 ? ", d STRING" : "");
+          String columns =
+              "id INT, v STRING"
+                  + java.util.stream.IntStream.range(2, arity)
+                      .mapToObj(i -> ", v" + i + " STRING")
+                      .collect(java.util.stream.Collectors.joining());
           table.executeSql("CREATE TABLE out_rows (" + columns + ") WITH ('connector'='blackhole')");
           String plan = table.explainSql("INSERT INTO out_rows " + sql);
           if (nativeEnabled) {
