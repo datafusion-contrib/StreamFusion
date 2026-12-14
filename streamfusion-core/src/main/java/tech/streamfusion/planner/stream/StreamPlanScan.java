@@ -315,9 +315,17 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
         ByteStringInputs.prepare(
             insertTransitions(substituted),
             finalOutput,
-            builtin == null ? null : blocked ->
-                recordIslandFallback(root, "correlate: " + builtin.functionName()
-                    + " has no verified StringData transport at " + blocked.getRelTypeName()));
+            builtin != null,
+            blocked ->
+                recordIslandFallback(
+                    root,
+                    builtin == null
+                        ? "row source STRING has no verified UTF-8 or byte representation at "
+                            + blocked.getRelTypeName()
+                        : "correlate: "
+                            + builtin.functionName()
+                            + " has no verified StringData transport at "
+                            + blocked.getRelTypeName()));
     if (transitioned == null) {
       substitutions = previousSubstitutions;
       rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);

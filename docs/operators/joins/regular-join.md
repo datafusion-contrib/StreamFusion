@@ -5,6 +5,12 @@ join shapes that accepts a retracting/updating stream on *both* sides rather tha
 insert-only input (see the [insert-only guard](../index.md#global-switches)). Each side is held as
 keyed state so a later update or delete on either input can retract and re-emit downstream.
 
+An equality-only regular join with native exchanges can retain flat logical STRING keys and
+payloads as bytes when a row source has no UTF-8 guarantee. The shared BinaryRow key encoder
+hashes the serialized string bytes, including malformed sequences, and the final row conversion
+reads byte payloads as STRING. Nested represented payloads and residual expressions over these
+inputs retain their existing admission checks.
+
 Memory-backed updating joins share barrier-time buckets with the checkpoint and copy a bucket
 when a later input mutates it. Flink [encodes the captured partitions asynchronously](../../optimizations/async-topn-memory-checkpoints.md).
 

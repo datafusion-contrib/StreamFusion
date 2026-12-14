@@ -16,7 +16,6 @@ import tech.streamfusion.arrow.MapListRepresentation;
 import tech.streamfusion.operator.stream.MiniBatchBoundary;
 import tech.streamfusion.operator.stream.MiniBatchMetrics;
 import tech.streamfusion.operator.stream.MiniBatchMetrics.FlushReason;
-import tech.streamfusion.state.CanonicalNativeState;
 import tech.streamfusion.state.RocksDBNativeStateSupport;
 
 /**
@@ -351,6 +350,12 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
                 restoredPartitions));
   }
 
+  private int[] bytePayload = new int[0];
+
+  public void setBytePayload(int[] columns) {
+    bytePayload = columns.clone();
+  }
+
   private long withInputSchema(java.util.function.LongUnaryOperator action) {
     return hasStockStateContract()
         ? withRowSchema(
@@ -358,7 +363,12 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
                 tech.streamfusion.arrow.ArrowConversion.toBinaryRowKeySchema(
                     rowType, partitionColumns)),
             action)
-        : withMapListSchema(rowType, action);
+        : withRowSchema(
+            tech.streamfusion.arrow.ByteStringTransport.inputSchema(
+                tech.streamfusion.arrow.MapListRepresentation.forIpc(
+                    runtimeOptions().arrowSchema(rowType)),
+                bytePayload),
+            action);
   }
 
   @Override

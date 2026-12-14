@@ -1,5 +1,6 @@
 package tech.streamfusion.planner.stream;
 
+import java.util.BitSet;
 import java.util.List;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelTraitSet;
@@ -24,6 +25,8 @@ import tech.streamfusion.planner.common.EncodedExpression;
  */
 public class StreamPhysicalNativeColumnarUpdatingJoin extends StreamPhysicalNativeBiRel {
 
+  private int[] leftBytePayload = new int[0];
+  private int[] rightBytePayload = new int[0];
   private final int[] leftKeys;
   private final int[] rightKeys;
   private final int[] filterNulls;
@@ -84,25 +87,44 @@ public class StreamPhysicalNativeColumnarUpdatingJoin extends StreamPhysicalNati
     return joinType == 0 && leftInsertOnly && rightInsertOnly;
   }
 
+  boolean supportsByteStrings() {
+    // The shared BinaryRow encoder hashes byte-backed and UTF-8 STRING identically.
+    return predicate == null
+        && getLeft() instanceof StreamPhysicalNativeColumnarExchange
+        && getRight() instanceof StreamPhysicalNativeColumnarExchange;
+  }
+
+  StreamPhysicalNativeColumnarUpdatingJoin withBytePayload(
+      List<RelNode> inputs, BitSet left, BitSet right) {
+    var updated = (StreamPhysicalNativeColumnarUpdatingJoin) copy(getTraitSet(), inputs);
+    updated.leftBytePayload = left.stream().toArray();
+    updated.rightBytePayload = right.stream().toArray();
+    return updated;
+  }
+
   @Override
   public RelNode copy(RelTraitSet traitSet, List<RelNode> inputs) {
-    return new StreamPhysicalNativeColumnarUpdatingJoin(
-        getCluster(),
-        traitSet,
-        inputs.get(0),
-        inputs.get(1),
-        outputRowType,
-        leftKeys,
-        rightKeys,
-        filterNulls,
-        joinType,
-        predicate,
-        leftJoinKeyUnique,
-        rightJoinKeyUnique,
-        leftInsertOnly,
-        rightInsertOnly,
-        leftStateTtlHintMillis,
-        rightStateTtlHintMillis);
+    var copy =
+        new StreamPhysicalNativeColumnarUpdatingJoin(
+            getCluster(),
+            traitSet,
+            inputs.get(0),
+            inputs.get(1),
+            outputRowType,
+            leftKeys,
+            rightKeys,
+            filterNulls,
+            joinType,
+            predicate,
+            leftJoinKeyUnique,
+            rightJoinKeyUnique,
+            leftInsertOnly,
+            rightInsertOnly,
+            leftStateTtlHintMillis,
+            rightStateTtlHintMillis);
+    copy.leftBytePayload = leftBytePayload;
+    copy.rightBytePayload = rightBytePayload;
+    return copy;
   }
 
   @Override
@@ -115,24 +137,25 @@ public class StreamPhysicalNativeColumnarUpdatingJoin extends StreamPhysicalNati
   @Override
   public ExecNode<?> translateToExecNode() {
     return new NativeColumnarUpdatingJoinExecNode(
-        ShortcutUtils.unwrapTableConfig(this),
-        InputProperty.DEFAULT,
-        InputProperty.DEFAULT,
-        FlinkTypeFactory$.MODULE$.toLogicalRowType(getRowType()),
-        getRelDetailedDescription(),
-        leftKeys,
-        rightKeys,
-        filterNulls,
-        joinType,
-        FlinkTypeFactory$.MODULE$.toLogicalRowType(getLeft().getRowType()),
-        FlinkTypeFactory$.MODULE$.toLogicalRowType(getRight().getRowType()),
-        predicate,
-        FlinkKeyGroupUtils.timestampPrecisions(getLeft().getRowType(), leftKeys),
-        leftJoinKeyUnique,
-        rightJoinKeyUnique,
-        leftInsertOnly,
-        rightInsertOnly,
-        leftStateTtlHintMillis,
-        rightStateTtlHintMillis);
+            ShortcutUtils.unwrapTableConfig(this),
+            InputProperty.DEFAULT,
+            InputProperty.DEFAULT,
+            FlinkTypeFactory$.MODULE$.toLogicalRowType(getRowType()),
+            getRelDetailedDescription(),
+            leftKeys,
+            rightKeys,
+            filterNulls,
+            joinType,
+            FlinkTypeFactory$.MODULE$.toLogicalRowType(getLeft().getRowType()),
+            FlinkTypeFactory$.MODULE$.toLogicalRowType(getRight().getRowType()),
+            predicate,
+            FlinkKeyGroupUtils.timestampPrecisions(getLeft().getRowType(), leftKeys),
+            leftJoinKeyUnique,
+            rightJoinKeyUnique,
+            leftInsertOnly,
+            rightInsertOnly,
+            leftStateTtlHintMillis,
+            rightStateTtlHintMillis)
+        .withBytePayload(leftBytePayload, rightBytePayload);
   }
 }

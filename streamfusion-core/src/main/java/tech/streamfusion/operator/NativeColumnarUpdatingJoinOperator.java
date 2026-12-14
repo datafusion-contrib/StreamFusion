@@ -68,6 +68,15 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
   private transient int leftBundleReducedSize;
   private transient int rightBundleReducedSize;
 
+  private int[] leftBytePayload = new int[0];
+  private int[] rightBytePayload = new int[0];
+
+  public NativeColumnarUpdatingJoinOperator withBytePayload(int[] left, int[] right) {
+    leftBytePayload = left.clone();
+    rightBytePayload = right.clone();
+    return this;
+  }
+
   public NativeColumnarUpdatingJoinOperator(
       int[] leftKeys,
       int[] rightKeys,
@@ -141,6 +150,8 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
     return withRetainedRowSchemas(
         leftType,
         rightType,
+        leftBytePayload,
+        rightBytePayload,
         (left, right) ->
             Native.createRocksDBUpdatingJoiner(
                 leftKeys,
@@ -187,6 +198,8 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
     return withRetainedRowSchemas(
         leftType,
         rightType,
+        leftBytePayload,
+        rightBytePayload,
         (left, right) ->
             Native.createUpdatingJoiner(
                 leftKeys,
@@ -215,6 +228,8 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
     return withRetainedRowSchemas(
         leftType,
         rightType,
+        leftBytePayload,
+        rightBytePayload,
         (left, right) ->
             Native.restoreUpdatingJoinerPartitions(
                 leftKeys,

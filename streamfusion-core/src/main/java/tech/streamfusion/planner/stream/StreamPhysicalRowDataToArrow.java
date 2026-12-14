@@ -139,7 +139,11 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
   }
 
   StreamPhysicalRowDataToArrow withCollectionRepresentation() {
-    return preserveCollections
+    return withCollectionRepresentation(true);
+  }
+
+  StreamPhysicalRowDataToArrow withCollectionRepresentation(boolean preserve) {
+    return preserveCollections == preserve
         ? this
         : new StreamPhysicalRowDataToArrow(
             getCluster(),
@@ -147,7 +151,7 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
             getInput(),
             carryRowKind,
             prunedType,
-            true,
+            preserve,
             preferredBatchRows,
             jsonDocuments,
             preserveStringCaches,

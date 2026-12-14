@@ -719,21 +719,29 @@ public abstract class AbstractNativeStatefulOperator<OUT>
   }
 
   protected static long withRetainedRowSchemas(
-      RowType leftType, RowType rightType, LongBinaryOperator call) {
+      RowType leftType,
+      RowType rightType,
+      int[] leftByteColumns,
+      int[] rightByteColumns,
+      LongBinaryOperator call) {
     try (ArrowSchema left = ArrowSchema.allocateNew(NativeAllocator.SHARED);
         ArrowSchema right = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
       Data.exportSchema(
           NativeAllocator.SHARED,
-          MapListRepresentation.forIpc(
-              tech.streamfusion.arrow.NestedRepresentation.withBinaryRows(
-                  ArrowConversion.toArrowSchema(leftType))),
+          tech.streamfusion.arrow.ByteStringTransport.inputSchema(
+              MapListRepresentation.forIpc(
+                  tech.streamfusion.arrow.NestedRepresentation.withBinaryRows(
+                      ArrowConversion.toArrowSchema(leftType))),
+              leftByteColumns),
           NativeAllocator.DICTIONARIES,
           left);
       Data.exportSchema(
           NativeAllocator.SHARED,
-          MapListRepresentation.forIpc(
-              tech.streamfusion.arrow.NestedRepresentation.withBinaryRows(
-                  ArrowConversion.toArrowSchema(rightType))),
+          tech.streamfusion.arrow.ByteStringTransport.inputSchema(
+              MapListRepresentation.forIpc(
+                  tech.streamfusion.arrow.NestedRepresentation.withBinaryRows(
+                      ArrowConversion.toArrowSchema(rightType))),
+              rightByteColumns),
           NativeAllocator.DICTIONARIES,
           right);
       return call.applyAsLong(left.memoryAddress(), right.memoryAddress());

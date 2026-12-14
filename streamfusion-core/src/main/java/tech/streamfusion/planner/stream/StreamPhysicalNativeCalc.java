@@ -273,6 +273,11 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
             generatedOnly, rowExit));
   }
 
+  boolean projectsInputFields() {
+    return conditionRoot < 0 && Arrays.stream(projectionRoots)
+        .allMatch(root -> kinds[root] == ExpressionKind.INPUT_REF.code());
+  }
+
   boolean hasStringPassthrough() {
     for (int i = 0; i < projectionRoots.length; i++) {
       if (kinds[projectionRoots[i]] == 0

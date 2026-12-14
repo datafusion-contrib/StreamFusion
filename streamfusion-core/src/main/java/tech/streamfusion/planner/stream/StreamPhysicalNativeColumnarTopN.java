@@ -1,5 +1,6 @@
 package tech.streamfusion.planner.stream;
 
+import java.util.BitSet;
 import java.util.List;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelTraitSet;
@@ -40,6 +41,7 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
   private final int[] rowKeyColumns;
   private final boolean generateUpdateBefore;
   private boolean tiedRowKeyOrder;
+  private int[] bytePayload = new int[0];
 
   StreamPhysicalNativeColumnarTopN withTiedRowKeyOrder(boolean enabled) {
     tiedRowKeyOrder = enabled;
@@ -157,26 +159,44 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
     return false;
   }
 
+  boolean supportsByteStrings() {
+    // The exchange serializes the sort keys before the append-only buffer compares them.
+    return !retracting
+        && rowKeyColumns == null
+        && !firstBound
+        && getInput() instanceof StreamPhysicalNativeColumnarExchange;
+  }
+
+  StreamPhysicalNativeColumnarTopN withBytePayload(RelNode input, BitSet columns) {
+    var updated = (StreamPhysicalNativeColumnarTopN) copy(getTraitSet(), List.of(input));
+    updated.bytePayload = columns.stream().toArray();
+    return updated;
+  }
+
   @Override
   public RelNode copy(RelTraitSet traitSet, List<RelNode> inputs) {
-    return new StreamPhysicalNativeColumnarTopN(
-        getCluster(),
-        traitSet,
-        inputs.get(0),
-        outputRowType,
-        partitionColumns,
-        sortIndices,
-        sortAscending,
-        sortNullsFirst,
-        offset,
-        limit,
-        rankEndColumn,
-        outputRankNumber,
-        retracting,
-        rowKeyColumns,
-        generateUpdateBefore,
-        firstBound,
-        nonTimeRowNumber).withTiedRowKeyOrder(tiedRowKeyOrder);
+    var copy =
+        new StreamPhysicalNativeColumnarTopN(
+                getCluster(),
+                traitSet,
+                inputs.get(0),
+                outputRowType,
+                partitionColumns,
+                sortIndices,
+                sortAscending,
+                sortNullsFirst,
+                offset,
+                limit,
+                rankEndColumn,
+                outputRankNumber,
+                retracting,
+                rowKeyColumns,
+                generateUpdateBefore,
+                firstBound,
+                nonTimeRowNumber)
+            .withTiedRowKeyOrder(tiedRowKeyOrder);
+    copy.bytePayload = bytePayload;
+    return copy;
   }
 
   private static boolean followsStockMiniBatchGroup(RelNode node) {
@@ -192,27 +212,29 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
         && java.util.Arrays.stream(sortIndices).noneMatch(index -> SqlTypeFamily.APPROXIMATE_NUMERIC
             .contains(getInput().getRowType().getFieldList().get(index).getType()));
     return new NativeColumnarTopNExecNode(
-        ShortcutUtils.unwrapTableConfig(this),
-        InputProperty.DEFAULT,
-        FlinkTypeFactory$.MODULE$.toLogicalRowType(getRowType()),
-        getRelDetailedDescription(),
-        partitionColumns,
-        sortIndices,
-        sortAscending,
-        sortNullsFirst,
-        offset,
-        limit,
-        rankEndColumn,
-        outputRankNumber,
-        retracting,
-        rowKeyColumns,
-        generateUpdateBefore,
-        rowKeyColumns == null
-            ? null
-            : FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), rowKeyColumns),
-        FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), partitionColumns),
-        firstBound,
-        nonTimeRowNumber).withStockRetractingState(stockRetractingState)
-            .withTiedRowKeyOrder(tiedRowKeyOrder);
+            ShortcutUtils.unwrapTableConfig(this),
+            InputProperty.DEFAULT,
+            FlinkTypeFactory$.MODULE$.toLogicalRowType(getRowType()),
+            getRelDetailedDescription(),
+            partitionColumns,
+            sortIndices,
+            sortAscending,
+            sortNullsFirst,
+            offset,
+            limit,
+            rankEndColumn,
+            outputRankNumber,
+            retracting,
+            rowKeyColumns,
+            generateUpdateBefore,
+            rowKeyColumns == null
+                ? null
+                : FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), rowKeyColumns),
+            FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), partitionColumns),
+            firstBound,
+            nonTimeRowNumber)
+        .withStockRetractingState(stockRetractingState)
+        .withTiedRowKeyOrder(tiedRowKeyOrder)
+        .withBytePayload(bytePayload);
   }
 }
