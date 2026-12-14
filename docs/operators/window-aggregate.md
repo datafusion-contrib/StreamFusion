@@ -19,6 +19,9 @@ state use the serialized bytes, including malformed sequences, and the row exit 
 STRING. Nested or representation-sensitive aggregate arguments still require their own
 admission.
 
+See the [filesystem JSON string comparison](joins/regular-join.md#filesystem-json-string-measurements)
+for the local release-build measurements.
+
 Single-phase event-time fixed-window `COUNT(*)` can group logical STRING keys returned by
 [a verified built-in Correlate](unnest-correlate.md#synchronous-built-in-string-table-functions).
 The exchange and window store retain the raw key bytes, including NULLs and malformed encodings.

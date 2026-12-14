@@ -177,6 +177,36 @@ TTL](../index.md#idle-state-ttl) and [Configuration](../../configuration.md) for
   `FORCE` guard; ordinary admission and island checks still apply, and `DeltaJoin` remains
   unsupported. See [Global switches](../index.md#global-switches).
 
+## Filesystem JSON string measurements
+
+A local release-build comparison used Flink 2.2.1, JDK 17, mimalloc, an Apple M4
+running macOS 15.3.1, parallelism 2, and Arrow IPC for the exchange. The input was
+one local JSON file with 524,288 rows. Each row had a unique integer id, a group
+from `id % 4096`, a BIGINT score equal to the id, a string containing Unicode
+and the group number, and an event timestamp increasing by one second each
+2,000 rows. The sink was Flink's blackhole. The jobs were an equality self-join
+on id retaining both strings, top two scores per group retaining the string,
+and a one-minute event-time TUMBLE with COUNT(*) grouped by string.
+
+Each engine warmed up twice, then the three modes ran five measured trials in
+rotated order. Forced fallback used the same planner configuration with the
+operator disabled, matching the previous route for this input. Times start at
+SQL submission and end at job completion. They include planning, startup,
+JSON decoding, exchanges and native boundary conversions. Native counters
+confirmed consumption of every source row for each query.
+
+| Query | Stock Flink median (range), s | Forced fallback median (range), s | Native median (range), s |
+|---|---:|---:|---:|
+| Join | 0.955 (0.620–2.265) | 0.883 (0.687–1.291) | 0.693 (0.514–1.090) |
+| Top-N | 0.366 (0.359–0.401) | 0.335 (0.331–0.380) | 0.333 (0.327–0.374) |
+| TUMBLE COUNT(*) | 0.340 (0.335–0.344) | 0.337 (0.333–0.339) | 0.330 (0.327–0.334) |
+
+The Top-N and window comparisons against forced fallback were close to trial
+variation. In a smaller 131,072-row smoke run using the system allocator and
+DML await timing, the join medians were 0.186 s stock, 0.252 s forced fallback
+and 0.245 s native. The smaller run used a different allocator and completion
+boundary from the production comparison.
+
 ## Null-safe join benchmark
 
 A release/mimalloc run on September 16, 2026 (Apple M1 Max, JDK 17, Flink 2.2.1) joined
