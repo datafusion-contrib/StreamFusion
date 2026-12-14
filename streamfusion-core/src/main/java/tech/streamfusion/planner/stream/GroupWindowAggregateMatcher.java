@@ -59,8 +59,10 @@ final class GroupWindowAggregateMatcher {
     if (agg.emitStrategy().produceUpdates() || agg.emitStrategy().getAllowLateness() > 0) {
       return "legacy group-window: early/late firing and allowed lateness are not native";
     }
-    if (!ChangelogPlanUtils.inputInsertOnly(agg)) {
-      return "legacy group-window: retracting or updating input is not native";
+    boolean retracting = !ChangelogPlanUtils.inputInsertOnly(agg);
+    if (retracting && !WindowAggregateMatcher.supportedRetractingAggregates(
+        agg, agg.aggCalls(), agg.getInput().getRowType())) {
+      return "legacy group-window: updating input requires a supported signed aggregate";
     }
     if (!supportedProperties(agg.namedWindowProperties(), proctime)) {
       return "legacy group-window: unsupported window-property order";
@@ -71,7 +73,7 @@ final class GroupWindowAggregateMatcher {
             FlinkTypeFactory$.MODULE$.toLogicalRowType(agg.getRowType()))) {
       return "legacy group-window: an input or output column type the boundary cannot carry";
     }
-    if (WindowAggregateMatcher.hasFilters(agg.aggCalls())) {
+    if (!retracting && WindowAggregateMatcher.hasFilters(agg.aggCalls())) {
       return "legacy group-window: filtered aggregates are unsupported";
     }
     if (!WindowAggregateMatcher.supportedAggregates(
@@ -183,6 +185,18 @@ final class GroupWindowAggregateMatcher {
 
   static RelNode substitute(StreamPhysicalGroupWindowAggregate agg, PlanContext ctx) {
     int[] keyColumns = WindowAggregateMatcher.keyColumns(agg.grouping());
+    boolean retracting = !ChangelogPlanUtils.inputInsertOnly(agg);
+    int[] kinds = retracting
+        ? WindowAggregateMatcher.retractingKinds(agg.aggCalls())
+        : WindowAggregateMatcher.kinds(agg.aggCalls());
+    int[] values = WindowAggregateMatcher.valueColumns(agg.aggCalls());
+    if (values.length < kinds.length) {
+      values = java.util.Arrays.copyOf(values, kinds.length);
+      values[values.length - 1] = -1;
+    }
+    int[] types = java.util.Arrays.copyOf(
+        WindowAggregateMatcher.valueTypeCodes(agg.aggCalls(), agg.getInput().getRowType()),
+        kinds.length);
     if (agg.window() instanceof SessionGroupWindow) {
       return new StreamPhysicalNativeColumnarSessionWindowAggregate(
           agg.getCluster(),
@@ -191,12 +205,12 @@ final class GroupWindowAggregateMatcher {
           agg.getRowType(),
           gap(agg).toMillis(),
           timeColumn(agg),
-          WindowAggregateMatcher.valueColumns(agg.aggCalls()),
+          values,
           keyColumns,
-          WindowAggregateMatcher.valueTypeCodes(agg.aggCalls(), agg.getInput().getRowType()),
-          WindowAggregateMatcher.kinds(agg.aggCalls()),
+          types,
+          kinds,
           false,
-          isLtz(agg));
+          isLtz(agg)).withFilters(WindowAggregateMatcher.filterColumns(agg.aggCalls(), kinds.length));
     }
     long windowMillis = size(agg).toMillis();
     return new StreamPhysicalNativeColumnarWindowAggregate(
@@ -208,11 +222,11 @@ final class GroupWindowAggregateMatcher {
         windowMillis,
         slide(agg).toMillis(),
         timeColumn(agg),
-        WindowAggregateMatcher.valueColumns(agg.aggCalls()),
-        null,
+        values,
+        WindowAggregateMatcher.filterColumns(agg.aggCalls(), kinds.length),
         keyColumns,
-        WindowAggregateMatcher.valueTypeCodes(agg.aggCalls(), agg.getInput().getRowType()),
-        WindowAggregateMatcher.kinds(agg.aggCalls()),
+        types,
+        kinds,
         isProctime(agg),
         isLtz(agg));
   }

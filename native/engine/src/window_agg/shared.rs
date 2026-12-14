@@ -532,7 +532,7 @@ impl TumblingAggregator {
                 let merged = self.merged_slices(end, &key, key_group)?;
                 let mut live = false;
                 if let Some(mut merged) = merged {
-                    live = Self::group_is_live(self.live_count, &mut merged)?;
+                    live = crate::aggregates::window_group_is_live(self.live_count, &mut merged)?;
                     if live {
                         let start = if self.cumulative {
                             self.shared_base(end)

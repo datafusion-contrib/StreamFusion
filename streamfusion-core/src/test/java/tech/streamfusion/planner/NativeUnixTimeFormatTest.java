@@ -14,6 +14,7 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.flink.table.api.TableConfig;
 import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.planner.common.CertifiedOp;
 
 class NativeUnixTimeFormatTest {
   @Test
@@ -58,10 +59,10 @@ class NativeUnixTimeFormatTest {
   void finiteOffsetTablesMatchTheRunningJdkAtTransitionsAndAcrossTheLongRange() {
     int admitted = 0;
     for (String zoneId : ZoneId.getAvailableZoneIds()) {
-      String encoded = NativeUnixTimeFormat.encode("yyyyMMddHHmm", zoneId);
+      String encoded = NativeUnixTimeFormat.encodeOffsets(zoneId);
       if (encoded == null) continue;
       admitted++;
-      String[] entries = encoded.substring(0, encoded.indexOf('|')).split(",");
+      String[] entries = encoded.split(",");
       var zone =
           java.util.TimeZone.getTimeZone(java.util.TimeZone.getTimeZone(ZoneId.of(zoneId)).getID());
       var instants = new java.util.ArrayList<Long>();
@@ -103,7 +104,7 @@ class NativeUnixTimeFormatTest {
   }
 
   @Test
-  void dynamicPatternsAndTransitionZonesKeepTheBridge() throws Exception {
+  void verifiedRuntimePatternsAndRegionalOffsetsHaveSpecificRoutes() throws Exception {
     var types = new JavaTypeFactoryImpl();
     var rex = new RexBuilder(types);
     var string = types.createSqlType(SqlTypeName.VARCHAR, Integer.MAX_VALUE);
@@ -113,8 +114,17 @@ class NativeUnixTimeFormatTest {
             string,
             FlinkSqlOperatorTable.FROM_UNIXTIME,
             List.of(input, rex.makeInputRef(string, 1)));
-    assertEquals(17, encode(dynamic, "UTC").kinds()[0]);
-    for (String pattern : List.of("yyyyMMddHHmm", "EEEE MMMM yyyy", "yyyy-'")) {
+    var fixed = encode(dynamic, "UTC");
+    assertEquals(44, fixed.kinds()[0]);
+    assertEquals(CertifiedOp.FROM_UNIXTIME_RUNTIME_NUMERIC, fixed.longs()[2]);
+    assertEquals(17, encode(dynamic, "America/New_York").kinds()[0]);
+    var regional =
+        rex.makeCall(
+            string,
+            FlinkSqlOperatorTable.FROM_UNIXTIME,
+            List.of(input, rex.makeLiteral("yyyyMMddHHmm")));
+    assertEquals(36, encode(regional, "America/New_York").kinds()[0]);
+    for (String pattern : List.of("EEEE MMMM yyyy", "yyyy-'")) {
       var call =
           rex.makeCall(
               string,

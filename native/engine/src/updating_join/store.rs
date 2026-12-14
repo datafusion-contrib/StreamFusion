@@ -38,7 +38,14 @@ impl<'a> Iterator for JoinProbe<'a> {
     }
 }
 
-/// INNER input writes need one record's count, while probes need the opposite multiset.
+#[derive(Clone, Copy)]
+pub(crate) enum JoinRecordUpdate {
+    Accumulate { associations: i32, unique: bool },
+    Retract { unique: bool },
+    Associations { count: i32 },
+}
+
+/// Input writes need one record's count, while probes need the opposite multiset.
 /// Keep this distinction explicit: an empty partial view is not an empty logical key.
 pub(crate) trait JoinStateStore: KeyedStateStore<JoinBucket> {
     fn visit_canonical_rows(
@@ -55,7 +62,7 @@ pub(crate) trait JoinStateStore: KeyedStateStore<JoinBucket> {
 
     fn attach_read_memory(&mut self, _reservation: Option<MemoryReservation>) {}
 
-    fn prepare_inner_input(
+    fn prepare_input_records(
         &mut self,
         batch: &RecordBatch,
         keys: &[usize],
@@ -65,7 +72,7 @@ pub(crate) trait JoinStateStore: KeyedStateStore<JoinBucket> {
         self.begin_batch(batch, keys, precisions)
     }
 
-    fn prepare_inner_probe(
+    fn prepare_probe_records(
         &mut self,
         batch: &RecordBatch,
         keys: &[usize],
@@ -74,19 +81,18 @@ pub(crate) trait JoinStateStore: KeyedStateStore<JoinBucket> {
         self.begin_batch(batch, keys, precisions)
     }
 
-    fn inner_probe(&self, key: &[u8]) -> Result<JoinProbe<'_>, DataFusionError> {
+    fn probe_records(&self, key: &[u8]) -> Result<JoinProbe<'_>, DataFusionError> {
         Ok(self.get(key).map_or(JoinProbe::Empty, |bucket| {
             JoinProbe::Resident(bucket.iter())
         }))
     }
 
     /// Returns true when the store applied the input without materializing a complete bucket.
-    fn apply_inner_input(
+    fn apply_record_update(
         &mut self,
         _key: &[u8],
         _payload: &[u8],
-        _kind: i8,
-        _unique: bool,
+        _update: JoinRecordUpdate,
         _ttl: StateTtl,
     ) -> Result<bool, DataFusionError> {
         Ok(false)

@@ -26,6 +26,7 @@ public class StreamPhysicalNativeColumnarSessionWindowAggregate extends StreamPh
   private final long gapMillis;
   private final int timeColumn;
   private final int[] valueColumns;
+  private int[] filterColumns;
   private final int[] keyColumns;
   private final int[] valueTypes;
   private final int[] aggregateKinds;
@@ -56,6 +57,11 @@ public class StreamPhysicalNativeColumnarSessionWindowAggregate extends StreamPh
     this.timestampLtz = timestampLtz;
   }
 
+  StreamPhysicalNativeColumnarSessionWindowAggregate withFilters(int[] filters) {
+    this.filterColumns = filters;
+    return this;
+  }
+
   @Override
   public boolean acceptsCollectionRepresentation() {
     return CollectionValueIdentity.scalarAggregateInputs(
@@ -81,7 +87,7 @@ public class StreamPhysicalNativeColumnarSessionWindowAggregate extends StreamPh
         valueTypes,
         aggregateKinds,
         proctime,
-        timestampLtz);
+        timestampLtz).withFilters(filterColumns);
   }
 
   @Override
@@ -99,6 +105,7 @@ public class StreamPhysicalNativeColumnarSessionWindowAggregate extends StreamPh
         aggregateKinds,
         proctime,
         timestampLtz,
-        FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), keyColumns));
+        FlinkKeyGroupUtils.timestampPrecisions(getInput().getRowType(), keyColumns))
+        .withFilters(filterColumns);
   }
 }

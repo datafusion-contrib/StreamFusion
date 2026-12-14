@@ -1,5 +1,6 @@
 package tech.streamfusion.operator;
 
+import java.util.Arrays;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.api.common.operators.ProcessingTimeService.ProcessingTimeCallback;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
@@ -30,6 +31,9 @@ public class NativeColumnarSessionWindowAggregateOperator extends NativeRowWindo
   private final int[] valueColumns;
   private final int[] keyColumns;
   private final int[] keyTypes;
+
+  private transient int[] inputValueColumns;
+  private transient int[] inputFilterColumns;
 
   /** The earliest open-session timer currently scheduled. */
   private transient long registeredTimer;
@@ -109,6 +113,17 @@ public class NativeColumnarSessionWindowAggregateOperator extends NativeRowWindo
     this.proctime = proctime;
   }
 
+  public static int[] valueColumnsWithFilters(int[] values, int[] filters) {
+    if (filters == null || Arrays.stream(filters).allMatch(index -> index < 0)) return values;
+    if (filters.length != values.length) {
+      throw new IllegalArgumentException("Session filter columns must match value columns");
+    }
+    // Preserve the deployed Java field layout. Older plans carry just the value columns.
+    int[] columns = Arrays.copyOf(values, values.length * 2);
+    System.arraycopy(filters, 0, columns, values.length, filters.length);
+    return columns;
+  }
+
   @Override
   protected void configureCapturedHandle(long captured, boolean persistent) {
     super.configureCapturedHandle(captured, persistent);
@@ -152,6 +167,11 @@ public class NativeColumnarSessionWindowAggregateOperator extends NativeRowWindo
 
   @Override
   public void open() throws Exception {
+    int width = valueTypes.length;
+    boolean hasFilters = width > 0 && valueColumns.length == 2 * width;
+    inputValueColumns = hasFilters ? Arrays.copyOf(valueColumns, width) : valueColumns;
+    inputFilterColumns =
+        hasFilters ? Arrays.copyOfRange(valueColumns, width, valueColumns.length) : null;
     super.open();
     registeredTimer = Long.MIN_VALUE;
     if (proctime) {
@@ -325,11 +345,11 @@ public class NativeColumnarSessionWindowAggregateOperator extends NativeRowWindo
     try (VectorSchemaRoot in = element.getValue().root()) {
       if (proctime) {
         long now = getProcessingTimeService().getCurrentProcessingTime();
-        updateColumnarProctime(in, now, valueColumns, keyColumns, keyTypes);
+        updateColumnarProctime(in, now, inputValueColumns, inputFilterColumns, keyColumns, keyTypes);
         emitClosedWindows(now); // emit any session the clock has already left behind by a full gap
         registerNextTimer();
       } else {
-        updateColumnar(in, timeColumn, valueColumns, keyColumns, keyTypes);
+        updateColumnar(in, timeColumn, inputValueColumns, inputFilterColumns, keyColumns, keyTypes);
         reportLateRecords(Native.sessionAggregatorLateDrops(handle));
       }
     }

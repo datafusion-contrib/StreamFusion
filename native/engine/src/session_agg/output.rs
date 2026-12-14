@@ -29,10 +29,14 @@ impl SessionOutput {
         accumulators: &mut [Box<dyn Accumulator>],
         consume: &mut dyn FnMut(RecordBatch) -> Result<(), DataFusionError>,
     ) -> Result<(), DataFusionError> {
+        if !crate::aggregates::window_group_is_live(operator.live_count, accumulators)? {
+            return Ok(());
+        }
         let values = operator
             .aggregates
             .iter()
             .zip(accumulators.iter())
+            .take(operator.visible_aggregates)
             .map(|(aggregate, accumulator)| {
                 aggregate
                     .result_type()
@@ -67,6 +71,7 @@ impl SessionOutput {
         }
         let results = accumulators
             .iter_mut()
+            .take(operator.visible_aggregates)
             .map(|accumulator| accumulator.evaluate())
             .collect::<Result<Vec<_>, _>>()?;
         self.rows.push((key.clone(), start, end, results));

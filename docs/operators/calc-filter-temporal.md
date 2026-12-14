@@ -5,8 +5,8 @@
 ## FROM_UNIXTIME literal formats {#from_unixtime-literal-formats}
 
 Integer epoch seconds and constant numeric patterns (`yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`,
-quoted literals) execute in Rust for fixed-offset zones and regional zones with finite
-historical offset tables, including `Asia/Shanghai`. Planning serializes the running JDK's
+quoted literals) execute in Rust for fixed offsets and regional zones with verified
+offset histories. Planning serializes the running JDK's
 `java.util.TimeZone` offsets, so execution needs neither per-row JVM callbacks nor a second
 native time-zone database. This preserves JDK-specific historical behavior, including the
 pre-1900 raw offset, former daylight-saving transitions, the Gregorian calendar cutover,
@@ -16,9 +16,10 @@ Its date is discovered using `TimeZone.getOffset`, covering both the older 2037 
 newer 2100 boundaries (including `Africa/Windhoek`) without reflective module access.
 JobManagers and TaskManagers must use matching formatter locales and JDK time-zone rules.
 
-Zones with recurring future rules, unverified regional TimeZone implementations, dynamic or
-unsupported patterns, non-Gregorian/default numbering locales and other unverified signatures
-retain the Flink evaluator. Existing
+Regional zones with recurring rules use a verified 400-year cycle and a separate offset
+history near the signed-long limit. Runtime numeric patterns in a fixed-offset session
+use a per-batch pattern cache. Dynamic patterns in regional zones, other unverified signatures,
+and stateful JDK zones whose offset can depend on previous evaluations use the Flink evaluator. Existing
 fixed-zone plans retain their encoded format. In an admitted regional zone, composing the
 formatter with SUBSTR, integer/string CAST, constant nonzero integer division and LPAD
 keeps the date/hour/quarter-hour partition projection entirely native. Output formatting
@@ -87,12 +88,14 @@ Plain-TIMESTAMP numeric `DATE_FORMAT` also handles Java quoted literals, doubled
 escaped literal percents natively. Optional sections and unsupported or invalid Java pattern
 syntax keep generated Flink evaluation, preserving output, failures and empty-batch laziness.
 Direct TIMESTAMP_LTZ columns and verified total integer/DECIMAL epoch producers in ordinary Calc reuse
-this exact renderer in fixed zero-offset sessions. Integer producers compose the existing
+this exact renderer in fixed and verified regional session zones. Integer producers compose the existing
 width, arithmetic/rounding and original-unit bounds proof at literal precision 0/3, verified
 runtime INT CASE precision 0/3/NULL, and Flink 2.2's default precision. Verified DECIMAL fields,
 literals, total ABS/negation chains and same-scale widening compose at literal precision 0/3
 or the 2.2 default, preserving DECIMAL truncation, signed-long/seconds wrapping and final
-millisecond bounds. Runtime DECIMAL precision, other zones and unverified
+millisecond bounds. Regional formatting uses the planning JDK's `java.time` offset history
+and recurring rules, with the historical seconds resolved at each timestamp. Runtime DECIMAL
+precision and unverified
 derived producers keep their existing generated routes, including arithmetic DECIMAL epochs and general
 timestamp CASE/casts. Flink 1.18 retains its validation rejection of single-argument numeric
 epochs. See the [composition qualification](../benchmarks/scalar-functions.md#utc-date_format-over-verified-integer-epochs-2026-11-05).

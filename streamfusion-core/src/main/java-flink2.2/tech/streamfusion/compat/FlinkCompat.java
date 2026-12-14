@@ -42,6 +42,8 @@ public final class FlinkCompat {
 
   public static final boolean ORDERED_MAP_CONSTRUCTORS = true;
 
+  public static final boolean TIMESTAMP_CAST_PRESERVES_SIGNIFICANT_FRACTIONS = false;
+
   public static final boolean DECIMAL_ARITHMETIC_CASTS_INTEGERS_TO_RESULT = false;
 
   public static final boolean TABLE_RUNTIME_ELEMENT_EXCEPTION = true;
@@ -61,6 +63,13 @@ public final class FlinkCompat {
 
   public static boolean supportsSubHourLtzRounding() {
     return true;
+  }
+
+  public static boolean isBuiltinRegexpExtractAll(org.apache.calcite.sql.SqlOperator operator) {
+    return operator instanceof org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction
+        && ((org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction) operator)
+                .getDefinition()
+            == org.apache.flink.table.functions.BuiltInFunctionDefinitions.REGEXP_EXTRACT_ALL;
   }
 
   public static boolean isBuiltinEpochTimestamp(org.apache.calcite.sql.SqlOperator operator) {

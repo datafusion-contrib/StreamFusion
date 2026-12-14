@@ -10,6 +10,8 @@ use streamfusion_bridge::string_cache::JavaStringCacheColumn;
 mod charsets;
 mod patterns;
 mod printf;
+mod regex_collection;
+mod temporal_parse;
 pub(crate) mod trim;
 mod url;
 
@@ -74,6 +76,85 @@ pub(crate) fn evaluate(
             _ => charsets::decode(arrays, operation == certified_op::DECODE_CHARSET_LEGACY_BOM),
         };
     }
+    if matches!(
+        operation,
+        certified_op::REGEXP_ARRAY_RESULT | certified_op::REGEXP_MAP_RESULT
+    ) {
+        return regex_collection::evaluate(operation, arrays, caches, target);
+    }
+    if matches!(
+        operation,
+        certified_op::TO_TIMESTAMP_TEXT | certified_op::TO_TIMESTAMP_LTZ_TEXT
+    ) {
+        return utf16_cache_matches(arrays, caches)
+            .then(|| temporal_parse::timestamps(operation, arrays, target))
+            .flatten();
+    }
+    if operation & 0xffff == certified_op::FROM_UNIXTIME_RUNTIME_NUMERIC
+        && target == &DataType::Utf8
+    {
+        let [seconds, pattern] = arrays else {
+            return None;
+        };
+        return utf16_cache_matches(arrays, caches)
+            .then(|| {
+                super::from_unixtime::format_runtime_numeric(
+                    seconds,
+                    pattern,
+                    (operation >> 16) * 60,
+                )
+            })
+            .flatten();
+    }
+    if operation & 0xffff == certified_op::PARSE_TEMPORAL_CAST {
+        return utf16_cache_matches(arrays, caches)
+            .then(|| temporal_parse::parse_cast(arrays.first()?, target, (operation >> 16) as u32))
+            .flatten();
+    }
+    if operation & 0xffff == certified_op::FORMAT_TIMESTAMP_CAST {
+        return temporal_parse::format_cast(
+            arrays.first()?,
+            ((operation >> 16) & 15) as usize,
+            operation & (1 << 20) != 0,
+        );
+    }
+    if operation == certified_op::DATE_FORMAT_RUNTIME_NUMERIC {
+        return utf16_cache_matches(arrays, caches)
+            .then(|| temporal_parse::format_numeric(arrays, target))
+            .flatten();
+    }
+    if matches!(
+        operation,
+        certified_op::TO_DATE_FORMATTED
+            | certified_op::UNIX_TIMESTAMP_TEXT_UTC
+            | certified_op::CONVERT_TZ_FIXED
+    ) {
+        return utf16_cache_matches(arrays, caches)
+            .then(|| temporal_parse::legacy_numeric(operation, arrays, target))
+            .flatten();
+    }
+    if (certified_op::REGEXP..=certified_op::REGEXP_SUBSTR).contains(&operation) {
+        // Java can restart after a zero-width match between a UTF-16 surrogate pair.
+        // Restrict this path to inputs where each Unicode scalar occupies one code unit.
+        let bmp = arrays.iter().all(|array| {
+            array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .is_none_or(|strings| {
+                    strings.iter().flatten().all(|value| {
+                        value.is_ascii() || value.chars().all(|ch| ch.len_utf16() == 1)
+                    })
+                })
+        });
+        return (bmp && utf16_cache_matches(arrays, caches))
+            .then(|| patterns::evaluate(operation, arrays, target))
+            .flatten();
+    }
+    if operation == certified_op::LIKE_WITH_ESCAPE {
+        return utf16_cache_matches(arrays, caches)
+            .then(|| patterns::evaluate(operation, arrays, target))
+            .flatten();
+    }
     for (index, input) in arrays.iter().enumerate() {
         if let Some(strings) = input.as_any().downcast_ref::<StringArray>() {
             let cache = caches
@@ -96,6 +177,9 @@ pub(crate) fn evaluate(
     match operation {
         certified_op::REGEXP..=certified_op::SIMILAR => {
             patterns::evaluate(operation, arrays, target)
+        }
+        certified_op::REGEXP_ARRAY_CARDINALITY | certified_op::REGEXP_MAP_CARDINALITY => {
+            patterns::collection_cardinality(operation, arrays, target)
         }
         _ => None,
     }
@@ -157,7 +241,7 @@ fn text(array: &ArrayRef, row: usize) -> Option<&str> {
     (!values.is_null(row)).then(|| values.value(row))
 }
 
-fn integer(array: &ArrayRef, row: usize) -> Option<i64> {
+pub(super) fn integer(array: &ArrayRef, row: usize) -> Option<i64> {
     if array.is_null(row) {
         return None;
     }

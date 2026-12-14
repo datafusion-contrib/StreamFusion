@@ -5,8 +5,9 @@
 ## LIKE ESCAPE and SIMILAR TO {#like-escape-and-similar-to}
 
 Direct input/literal LIKE ESCAPE and SIMILAR TO calls have a certified Rust batch path.
-The certificate requires ASCII inputs whose original Java UTF-16 cache agrees with the
-Arrow bytes. LIKE admits valid one-character ESCAPE values; SIMILAR admits ordinary literals,
+LIKE admits valid UTF-8 inputs, walks wildcard matches by Unicode code point, and
+requires a single UTF-16 unit for ESCAPE. SIMILAR still requires ASCII input. Both require
+any original Java UTF-16 cache to agree with the Arrow bytes. SIMILAR admits ordinary literals,
 `%`, `_`, `.`, anchors, grouping, alternation and simple quantifiers. Character classes,
 POSIX names, counted/adjacent quantifiers, special Java groups and special SIMILAR escape characters
 (`[]()|^-+*_%?{}:.$` and backslash) retain Flink evaluation. `%` includes
@@ -355,7 +356,17 @@ a STRING unchanged. A projection can drop a byte-backed column or consume it in 
 that produces a different representation, such as ASCII. The planner can then admit other
 native operators that only see the resulting ordinary Arrow columns. Surviving byte-backed
 STRING columns can leave through the final row exit. Passthrough projections
-preserve the original bytes and their optional Java UTF-16 caches. A filter that projects the
+preserve the original bytes and their optional Java UTF-16 caches. Ordinary and reloaded
+plans can forward nested collections with byte-backed string leaves through a numeric filter
+into a row consumer. Expressions that read these unverified nested fields keep Flink evaluation.
+The compiled-plan lowering can also enter a native Calc after a stock
+operator with unverified row output. Its runtime graph copy retains the lookup source that Flink
+configured during planning, including its asynchronous provider options. Compatible byte operations
+run directly. Text expressions
+validate their input ranges and retain Flink evaluation for malformed bytes and cache-sensitive
+rows. The serialized plan uses stock Flink node definitions.
+See the [compiled re-entry measurements](../benchmarks/native-sql-updates-2026-12-13.md#complete-streaming-jobs).
+A filter that projects the
 same column under multiple names stores those names separately from the deployed filter's
 existing serialized configuration.
 `FROM_BASE64` can also read this representation in final projections. Its decoded result and
@@ -2151,15 +2162,24 @@ expressions through the batch JVM bridge for literal and per-row patterns. Java 
 backreferences, UTF-16 positions, empty matches, literal replacement strings, invalid-pattern
 behavior and resolved INT/BOOLEAN/STRING types are retained. AND/OR consumers fuse with these
 calls to preserve Flink evaluation order. Direct input/literal calls also have a certified Rust batch path, including REGEXP_EXTRACT.
-It accepts ASCII text/patterns, ordinary literals, dot, simple classes, grouping/alternation,
-`*`/`+`, a leading start-of-input `^`, and verified ASCII escapes. Other anchors,
-lookaround, backreferences, Unicode properties,
-counted/lazy/possessive quantifiers, repeated capture groups and uncertain class syntax retain
-Java. Empty matches advance like Matcher.find, including the empty match following a nonempty
+It accepts ASCII and Basic Multilingual Plane text and patterns with ordinary literals, dot,
+simple classes, grouping and alternation, and bounded or reluctant single-atom repetitions.
+It accepts noncapturing groups, a leading `^`, absolute `\A` and `\z`, and Java's
+default ASCII digit, word and whitespace escapes.
+Other anchors, lookaround, backreferences, Unicode properties, possessive quantifiers, repeated
+groups and uncertain class syntax retain Java. Empty matches advance like Matcher.find, including the empty match following a nonempty
 one; replacement text is literal, not a capture expansion. Compilation is shared by equal
-patterns within a batch. Non-ASCII batches and mismatching original UTF-16 caches retain Java.
-REGEXP_EXTRACT_ALL and STR_TO_MAP remain generated collection expressions; see
-[issue #495](https://github.com/datafusion-contrib/StreamFusion/issues/495).
+patterns within a batch. Supplementary characters and mismatching original UTF-16 caches
+retain Java evaluation, including matches that advance between two surrogate code units.
+Direct `CARDINALITY(REGEXP_EXTRACT_ALL(...))` and `CARDINALITY(STR_TO_MAP(...))` avoid
+materializing a collection for certified ASCII inputs and patterns. The array count includes
+matches with unmatched optional groups. The map count follows Java's split limits and counts
+duplicate keys once. A single direct collection projection uses the same certificate and
+retains original string caches on captured array elements and map entries. Map production
+preserves Java HashMap iteration order and keeps the last value for a duplicate key. Other
+projections, non-ASCII inputs and unverified patterns retain the Flink evaluator. See
+[issue #495](https://github.com/datafusion-contrib/StreamFusion/issues/495) and the
+[release comparisons](../benchmarks/native-sql-updates-2026-12-13.md#complete-streaming-jobs).
 
 **Verified primitive UPPER/LOWER.** Both released lines execute `UPPER`/`LOWER` directly in
 Rust for unbounded `CAST`/`TRY_CAST` to STRING of proven total integer or BOOLEAN expressions. On

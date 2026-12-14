@@ -43,9 +43,9 @@ comparing the incoming payload. A retraction with a changed non-key value must n
 row available for a later match. The rule applies to INNER, LEFT/RIGHT/FULL, SEMI and ANTI joins
 on both sides. Non-unique sides retain full-row equality and duplicate occurrence counts.
 
-Heap state releases the complete unique-key entry and its memory reservation. Direct RocksDB
-INNER state deletes that key's record prefix, including earlier points in the current batch;
-whole-bucket outer/SEMI/ANTI state uses the same unique-key clearing rule. The existing key and
+Heap state releases the complete unique-key entry and its memory reservation.
+Record-oriented RocksDB state clears that key's record prefix, including earlier points in
+the current batch. The existing key and
 checkpoint encodings are unchanged. This fixes retained state behavior within existing admission;
 updating MAP payloads retain the independent restriction above until their complete contracts
 are qualified in [#437](https://github.com/datafusion-contrib/StreamFusion/issues/437).
@@ -78,7 +78,7 @@ memory budget; it has no separate state-cardinality cap or spillable candidate-p
 product can emit `left_count * right_count` rows. Candidate generation and residual filtering use
 the bounded INNER output chunks described below. The RocksDB backend does not remove the total
 per-bucket matching work.
-Its persistent state also retains whole-bucket values, coalesced at bundle boundaries. A
+Persistent state coalesces changed records at bundle boundaries. A
 per-record layout with complete-bucket hydration reduced write volume but regressed release
 state-microbenchmark throughput, so it was not adopted. See the [backend tradeoff](../../backends/rocksdb.md)
 for the measurements and remaining access-pattern constraint.
@@ -194,9 +194,9 @@ standalone throughput optimization.
 
 Run `SF_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench -Dtest=CrossJoinBenchmark`.
 
-### Immediate inner-join disk state
+### Regular-join disk state
 
-When mini-batching is disabled, RocksDB inner joins store individual rows and their
+RocksDB regular joins store individual rows and their
 counts. Input updates use point reads; opposite-side probes use a memory-accounted,
 per-bundle cache or a lazy iterator with bounded output chunks. This preserves
 retractions, unique-key replacement, null-key policies, and independent per-side
@@ -206,7 +206,12 @@ Old bucket checkpoints migrate lazily. Canonical savepoints retain their existin
 logical representation for memory/disk transitions and key-group rescaling. Native
 checkpoints require a reader supporting the record format and the same join kind
 and mini-batching configuration on restore.
-Other join families and mini-batched inner joins continue to use bucket state.
+For mini-batched INNER joins, first-touch staging reads the durable row through the record
+store and leaves it unchanged until flush. Outer, SEMI and ANTI joins update only records whose
+multiplicity or association count changed. Probes see association changes made earlier in the
+same batch, including when the cache budget requires streaming reads.
+The [release comparison](../../benchmarks/native-sql-updates-2026-12-13.md)
+records update costs and complete LEFT JOIN jobs across three key distributions.
 
 
 The controlled [record-layout and probe-reuse measurements](../../optimizations/rocksdb-write-through.md#separating-record-layout-from-probe-reuse-2026-09-30)

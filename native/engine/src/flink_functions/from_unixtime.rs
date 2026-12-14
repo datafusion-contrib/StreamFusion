@@ -1,54 +1,27 @@
-//! Constant numeric SimpleDateFormat patterns with JDK-provided finite offset histories.
+//! Constant numeric SimpleDateFormat patterns with JDK-provided time-zone histories.
 
+use super::calendar::CalendarOffsets;
 use super::date_format::push2;
-use arrow::array::{ArrayRef, Int64Array, StringBuilder};
+use arrow::array::{ArrayRef, Int64Array, StringArray, StringBuilder};
 use arrow::datatypes::DataType;
 use datafusion::common::{exec_err, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) fn function(offset_millis: i64, pattern: &str) -> Result<ScalarUDF> {
-    with_offsets(offset_millis, vec![], pattern)
+    with_offsets(CalendarOffsets::fixed(offset_millis), pattern)
 }
 
 pub(crate) fn from_encoded(encoded: &str, pattern: &str) -> Result<ScalarUDF> {
-    let (initial, transitions) = decode_offsets(encoded)?;
-    with_offsets(initial, transitions, pattern)
+    with_offsets(CalendarOffsets::decode(encoded)?, pattern)
 }
 
-pub(super) fn decode_offsets(encoded: &str) -> Result<(i64, Vec<(i64, i64)>)> {
-    let mut parts = encoded.split(',');
-    let invalid = || datafusion::common::DataFusionError::Plan("invalid time-zone offsets".into());
-    let initial = parts
-        .next()
-        .ok_or_else(invalid)?
-        .parse()
-        .map_err(|_| invalid())?;
-    let transitions = parts
-        .map(|part| {
-            let (millis, offset) = part.split_once(':').ok_or_else(invalid)?;
-            Ok((
-                millis.parse().map_err(|_| invalid())?,
-                offset.parse().map_err(|_| invalid())?,
-            ))
-        })
-        .collect::<Result<Vec<(i64, i64)>>>()?;
-    if transitions.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-        return Err(invalid());
-    }
-    Ok((initial, transitions))
-}
-
-fn with_offsets(
-    offset_millis: i64,
-    transitions: Vec<(i64, i64)>,
-    pattern: &str,
-) -> Result<ScalarUDF> {
+fn with_offsets(offsets: CalendarOffsets, pattern: &str) -> Result<ScalarUDF> {
     Ok(ScalarUDF::new_from_impl(FromUnixTime {
-        offset_millis,
-        transitions,
+        offsets,
         tokens: compile(pattern)?,
         signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
     }))
@@ -102,8 +75,7 @@ fn compile(pattern: &str) -> Result<Vec<Token>> {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct FromUnixTime {
-    offset_millis: i64,
-    transitions: Vec<(i64, i64)>,
+    offsets: CalendarOffsets,
     tokens: Vec<Token>,
     signature: Signature,
 }
@@ -117,59 +89,85 @@ impl FromUnixTime {
     }
 
     fn format_into(&self, seconds: i64, output: &mut String) {
-        // Flink multiplies seconds with Java long overflow. GregorianCalendar then adds the
-        // zone offset without overflowing the millisecond range at either endpoint.
-        let millis = seconds.wrapping_mul(1000);
-        let index = self
-            .transitions
-            .partition_point(|(start, _)| *start <= millis);
-        let offset = if index == 0 {
-            self.offset_millis
-        } else {
-            self.transitions[index - 1].1
-        };
-        let (days, time) = match millis.checked_add(offset) {
-            Some(local) => (local.div_euclid(86_400_000), local.rem_euclid(86_400_000)),
-            None => {
-                let local = i128::from(millis) + i128::from(offset);
-                (
-                    local.div_euclid(86_400_000) as i64,
-                    local.rem_euclid(86_400_000) as i64,
-                )
-            }
-        };
-        let (year, month, day) = calendar_date(days);
-        for token in &self.tokens {
-            match token {
-                Token::Literal(text) => output.push_str(text),
-                Token::Field(field, width) => {
-                    let value = match field {
-                        'y' => {
-                            if year <= 0 {
-                                1 - year
-                            } else {
-                                year
-                            }
+        format_seconds(&self.offsets, &self.tokens, seconds, output);
+    }
+}
+
+fn format_seconds(offsets: &CalendarOffsets, tokens: &[Token], seconds: i64, output: &mut String) {
+    // Flink multiplies seconds with Java long overflow. GregorianCalendar then adds the
+    // zone offset without overflowing the millisecond range at either endpoint.
+    let millis = seconds.wrapping_mul(1000);
+    let offset = offsets.offset(millis);
+    let (days, time) = match millis.checked_add(offset) {
+        Some(local) => (local.div_euclid(86_400_000), local.rem_euclid(86_400_000)),
+        None => {
+            let local = i128::from(millis) + i128::from(offset);
+            (
+                local.div_euclid(86_400_000) as i64,
+                local.rem_euclid(86_400_000) as i64,
+            )
+        }
+    };
+    let (year, month, day) = calendar_date(days);
+    for token in tokens {
+        match token {
+            Token::Literal(text) => output.push_str(text),
+            Token::Field(field, width) => {
+                let value = match field {
+                    'y' => {
+                        if year <= 0 {
+                            1 - year
+                        } else {
+                            year
                         }
-                        'M' => month,
-                        'd' => day,
-                        'H' => time / 3_600_000,
-                        'm' => time / 60_000 % 60,
-                        's' => time / 1000 % 60,
-                        _ => unreachable!("compiled numeric field"),
-                    };
-                    if *width == 2 {
-                        push2(output, value as u32);
-                    } else if value <= 9999 {
-                        push2(output, value as u32 / 100);
-                        push2(output, value as u32 % 100);
-                    } else {
-                        output.push_str(itoa::Buffer::new().format(value));
                     }
+                    'M' => month,
+                    'd' => day,
+                    'H' => time / 3_600_000,
+                    'm' => time / 60_000 % 60,
+                    's' => time / 1000 % 60,
+                    _ => unreachable!("compiled numeric field"),
+                };
+                if *width == 2 {
+                    push2(output, value as u32);
+                } else if value <= 9999 {
+                    push2(output, value as u32 / 100);
+                    push2(output, value as u32 % 100);
+                } else {
+                    output.push_str(itoa::Buffer::new().format(value));
                 }
             }
         }
     }
+}
+pub(super) fn format_runtime_numeric(
+    seconds: &ArrayRef,
+    patterns: &ArrayRef,
+    offset_seconds: i64,
+) -> Option<ArrayRef> {
+    use arrow::array::Array;
+    let patterns = patterns.as_any().downcast_ref::<StringArray>()?;
+    let offsets = CalendarOffsets::fixed(offset_seconds * 1000);
+    let mut compiled = HashMap::new();
+    let mut output = StringBuilder::with_capacity(seconds.len(), seconds.len() * 20);
+    let mut formatted = String::new();
+    for (row, pattern) in patterns.iter().enumerate() {
+        if let Some(pattern) = pattern.filter(|_| !seconds.is_null(row)) {
+            let value = super::certified::integer(seconds, row)?;
+            let tokens = match compiled.entry(pattern) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(compile(pattern).ok()?)
+                }
+            };
+            formatted.clear();
+            format_seconds(&offsets, tokens, value, &mut formatted);
+            output.append_value(&formatted);
+        } else {
+            output.append_null();
+        }
+    }
+    Some(Arc::new(output.finish()))
 }
 
 fn calendar_date(days: i64) -> (i64, i64, i64) {
@@ -287,8 +285,7 @@ mod tests {
     #[test]
     fn calendar_cutover_bce_and_wrapping_match_java() {
         let formatter = FromUnixTime {
-            offset_millis: 0,
-            transitions: vec![],
+            offsets: CalendarOffsets::fixed(0),
             tokens: compile("yyyy-MM-dd HH:mm:ss").unwrap(),
             signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
         };
@@ -314,8 +311,7 @@ mod tests {
             assert!(compile(invalid).is_err());
         }
         let formatter = FromUnixTime {
-            offset_millis: 19_800_000,
-            transitions: vec![],
+            offsets: CalendarOffsets::fixed(19_800_000),
             tokens: compile("yyyyMMddHHmm 'o''clock' 😀").unwrap(),
             signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
         };
@@ -325,8 +321,7 @@ mod tests {
     #[test]
     fn encoded_offsets_are_selected_after_wrapping_seconds_to_milliseconds() {
         let formatter = FromUnixTime {
-            offset_millis: 28_800_000,
-            transitions: vec![(0, 32_400_000), (3_600_000, 28_800_000)],
+            offsets: CalendarOffsets::decode("28800000,0:32400000,3600000:28800000").unwrap(),
             tokens: compile("yyyy-MM-dd HH:mm:ss").unwrap(),
             signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
         };

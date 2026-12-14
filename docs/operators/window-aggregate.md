@@ -928,7 +928,6 @@ enables columnar composition with downstream consumers; it is not a standalone t
 - `HOP` slide / `CUMULATE` step that doesn't divide the window size.
 - Legacy row-count `TUMBLE`/`HOP` windows from the Table API.
 - Legacy early/late firing or allowed lateness.
-- A legacy group window over retracting or updating input.
 - Legacy proctime `HOP` when the slide does not divide the size. Event-time legacy `HOP` supports
   non-dividing and gapped windows.
 - Legacy processing-time `SESSION`.
@@ -941,21 +940,22 @@ enables columnar composition with downstream consumers; it is not a standalone t
 - Single-phase string MIN/MAX when explicitly disabled with
   `streamfusion.window.string-extrema.single-phase.enabled=false`. All otherwise supported
   shapes default native; local/global admission is unchanged.
-- Attached bounds outside append-only event-time TUMBLE/HOP/CUMULATE, or with FILTER.
-  Otherwise supported single-phase attached bounds are admitted by default;
+- Attached bounds outside event-time TUMBLE/HOP/CUMULATE, or append-only attached bounds
+  with FILTER. Otherwise supported single-phase attached bounds are admitted by default;
   `streamfusion.window.attached.single-phase.enabled=false` forces stock execution.
 - Windowed DISTINCT other than single-argument COUNT over the types listed above:
   SUM/AVG DISTINCT and complex values.
   Non-windowed DISTINCT has separate coverage; see [GROUP BY](group-by.md).
-- Filtered MIN/MAX on updating input, and filtered aggregates in processing-time, attached,
-  session or legacy windows.
-- Retracting input outside aligned event-time TUMBLE/HOP/CUMULATE with grouping-only,
-  numeric SUM/AVG (including shared exact SUM0), admitted COUNT(value), and COUNT(*) with optional FILTER.
-  DISTINCT, MIN/MAX, processing-time, attached, session
-  and legacy windows still fall back on updating input. Admission checks the **input**
-  changelog even when final output is append-only.
-  The diagnostic names the supported retracting forms. Remaining coverage is tracked in
-  [#99](https://github.com/datafusion-contrib/StreamFusion/issues/99).
+- Unverified signed aggregates or window assignments. Ordinary SQL keeps signed live-row
+  counts for numeric SUM/AVG and admitted COUNT, including filtered calls. COUNT(DISTINCT)
+  keeps typed membership counts. MIN/MAX reuse the signed multiset for verified exact-numeric,
+  boolean and temporal values, plus character values from proven ASCII producers. Aligned
+  local/global windows exchange signed memberships and retain the chosen extrema across
+  checkpoints. Session windows apply signed updates in arrival order and omit empty sessions.
+  The compiled-plan route binds only verified stock accumulator and timer layouts.
+  Admission checks the input changelog even when final output is append-only.
+  See [#99](https://github.com/datafusion-contrib/StreamFusion/issues/99) and the
+  [signed HOP measurements](../benchmarks/native-sql-updates-2026-12-13.md#complete-streaming-jobs).
 - Unverified physical layouts from Flink's optional
   `table.optimizer.distinct-agg.split.enabled=true` rewrite. With two-phase aggregation,
   the verified TUMBLE/HOP/CUMULATE layouts now run natively: `HASH_CODE` assigns distinct

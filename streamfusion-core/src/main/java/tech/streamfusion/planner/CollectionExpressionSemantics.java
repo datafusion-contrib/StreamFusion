@@ -107,7 +107,8 @@ public final class CollectionExpressionSemantics {
         new RexVisitorImpl<Void>(true) {
           @Override
           public Void visitCall(RexCall call) {
-            if (jsonStringMaterializesInput(call)) found[0] = true;
+            if (jsonStringMaterializesInput(call) || NativeStringFusion.regexCardinality(call) != null)
+              found[0] = true;
             if (CollectionExpressionSemantics.nativeRepresentedSplit(call)
                 && characterInput(call.getOperands().get(0), false)) {
               RexNode separator = call.getOperands().get(1);
@@ -154,7 +155,9 @@ public final class CollectionExpressionSemantics {
   }
 
   private static boolean nativeStringMaterializer(RexCall call) {
-    return CollectionExpressionSemantics.nativeArrayJoin(call) || jsonStringMaterializesInput(call);
+    return CollectionExpressionSemantics.nativeArrayJoin(call)
+        || jsonStringMaterializesInput(call)
+        || NativeStringFusion.regexCardinality(call) != null;
   }
 
   private static boolean containsStringMaterializer(RexNode node) {
@@ -211,6 +214,7 @@ public final class CollectionExpressionSemantics {
   private static boolean consumerNeedsGeneration(RexNode node) {
     if (!(node instanceof RexCall)) return false;
     var call = (RexCall) node;
+    if (NativeStringFusion.regexCardinality(call) != null) return false;
     return !verifiedConsumer(call)
             && call.getOperands().stream().anyMatch(arg -> sensitive(arg.getType()))
         || call.getOperands().stream()

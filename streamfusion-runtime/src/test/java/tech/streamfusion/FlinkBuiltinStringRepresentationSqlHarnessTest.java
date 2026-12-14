@@ -120,6 +120,161 @@ class FlinkBuiltinStringRepresentationSqlHarnessTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"bytes", "array", "map", "text", "reentry", "row-field"})
+  void calcPreservesUnverifiedStringBytesAtRowIngress(
+      String form, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+    boolean map = form.equals("map");
+    boolean nested = map || form.equals("array");
+    boolean text = form.equals("text");
+    boolean rowField = form.equals("row-field");
+    boolean reentry = form.equals("reentry");
+    var arrayType = DataTypes.ARRAY(DataTypes.STRING());
+    var stringType = rowField ? DataTypes.ROW(DataTypes.FIELD("val", DataTypes.STRING()))
+        : map ? DataTypes.MAP(DataTypes.STRING(), arrayType)
+        : nested ? arrayType : DataTypes.STRING();
+    String sqlType = rowField ? "ROW<val STRING>"
+        : map ? "MAP<STRING, ARRAY<STRING>>" : nested ? "ARRAY<STRING>" : "STRING";
+    var input = directory.resolve("input.csv");
+    var type = (org.apache.flink.table.types.logical.RowType) DataTypes.ROW(
+        DataTypes.FIELD("s", stringType), DataTypes.FIELD("n", DataTypes.INT()))
+        .getLogicalType();
+    var serializer = new org.apache.flink.table.runtime.typeutils.RowDataSerializer(type);
+    var inputRows = new ArrayList<String>();
+    for (byte[] bytes : new byte[][] {
+        {(byte) 0xff}, {0x41, (byte) 0xe4}, {0}, {}, null,
+        "厦门".getBytes(java.nio.charset.StandardCharsets.UTF_8), {'x'}
+    }) {
+      Object value = null;
+      if (bytes != null) {
+        var string = BinaryStringData.fromBytes(bytes);
+        if (rowField) {
+          value = org.apache.flink.table.data.GenericRowData.of(string);
+        } else if (nested) {
+          var array = new org.apache.flink.table.data.GenericArrayData(new Object[] {string, null});
+          value = map ? new org.apache.flink.table.data.GenericMapData(Map.of(string, array)) : array;
+        } else {
+          value = string;
+        }
+      }
+      var row = org.apache.flink.table.data.GenericRowData.of(value, inputRows.size());
+      var encoded = new org.apache.flink.core.memory.DataOutputSerializer(32);
+      serializer.serialize(row, encoded);
+      inputRows.add("BINARY," + java.util.Base64.getEncoder().encodeToString(encoded.getCopyOfBuffer()));
+    }
+    java.nio.file.Files.write(input, inputRows);
+    var outputType = (org.apache.flink.table.types.logical.RowType) DataTypes.ROW(
+        DataTypes.FIELD("s", rowField ? DataTypes.STRING() : stringType), DataTypes.FIELD("encoded", DataTypes.STRING()))
+        .getLogicalType();
+    var outputSerializer =
+        new org.apache.flink.table.runtime.typeutils.RowDataSerializer(outputType);
+    var results = new ArrayList<List<String>>();
+    for (String route : List.of("stock", "compiled", "ordinary")) {
+      boolean nativeRun = !route.equals("stock");
+      try (var metrics = RecoveryExecutionMetrics.countersOnly()) {
+        var table = NativePlannerTestEnvironment.create(metrics.environment(configuration(), 1, 0));
+        table.registerCatalog(
+            "fixture",
+            new org.apache.flink.table.catalog.GenericInMemoryCatalog("fixture", "db") {
+              @Override
+              public Optional<org.apache.flink.table.factories.Factory> getFactory() {
+                return Optional.of(new org.example.canonical.CanonicalFixtureFactory());
+              }
+            });
+        table.useCatalog("fixture");
+        var output = directory.resolve(route);
+        table.executeSql("CREATE TABLE source_table (s " + sqlType + ", n INT) WITH ("
+            + "'connector'='canonical-fixture', 'insert-only'='true', 'utf8'='false',"
+            + "'input'='" + input + "', 'ready'='" + directory.resolve("ready") + "')");
+        table.executeSql("CREATE TABLE output_table (s " + (rowField ? "STRING" : sqlType)
+            + ", encoded STRING) WITH ("
+            + "'connector'='canonical-fixture', 'output'='" + output
+            + "', 'witness'='" + directory.resolve(route + "-witness")
+            + "')");
+        String sql = "INSERT INTO output_table SELECT s, "
+            + (nested ? "'array'"
+                : text ? "CASE WHEN s LIKE '厦_%' ESCAPE '!' THEN 'match' ELSE 'miss' END"
+                : "TO_BASE64(CONCAT(s, '!'))")
+            + " FROM source_table WHERE n <> 6";
+        if (rowField) {
+          sql = "INSERT INTO output_table SELECT source_table.s.val, 'field' "
+              + "FROM source_table WHERE n <> 6";
+        }
+        if (reentry) {
+          table.getConfig().set("streamfusion.operator.groupAggregate.enabled", "false");
+          sql = "INSERT INTO output_table SELECT s, TO_BASE64(CONCAT(s, '!')) "
+              + "FROM (SELECT s, SUM(n) AS total FROM source_table GROUP BY s) WHERE total <> 6";
+        }
+        if (nativeRun) NativePlanner.install(table);
+        org.apache.flink.table.api.TableResult submitted;
+        if (route.equals("ordinary")) {
+          submitted = table.executeSql(sql);
+        } else {
+          String portable = table.compilePlanSql(sql).asJsonString();
+          var plan = table.loadPlan(PlanReference.fromJsonString(portable));
+          if (nativeRun && !rowField) {
+            String explain = plan.explain();
+            assertTrue(explain.contains("NativeCalc"), explain);
+            if (reentry) assertCalcAboveGroupAggregate(explain);
+          }
+          submitted = plan.execute();
+        }
+        submitted.await();
+        if (nativeRun && !rowField && !(reentry && route.equals("ordinary"))) {
+          var jobId = submitted.getJobClient().orElseThrow().getJobID().toString();
+          assertTrue(metrics.recordsIn(jobId, "NativeCalc") > 0
+                  || route.equals("ordinary") && metrics.recordsIn(jobId, "NativeFilter") > 0,
+              metrics.nativeOperators()::toString);
+        }
+        var rows = new ArrayList<String>();
+        for (byte[] record : org.example.canonical.CanonicalFixtureFactory.committedRecords(output)) {
+          var row = outputSerializer.deserialize(new org.apache.flink.core.memory.DataInputDeserializer(record));
+          if (row.isNullAt(0)) {
+            rows.add("NULL");
+          } else {
+            byte[] bytes;
+            if (nested) {
+              org.apache.flink.table.data.ArrayData array;
+              if (map) {
+                var collection = row.getMap(0);
+                assertEquals(1, collection.size());
+                array = collection.valueArray().getArray(0);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(
+                    collection.keyArray().getString(0).toBytes(), array.getString(0).toBytes());
+              } else {
+                array = row.getArray(0);
+              }
+              assertEquals(2, array.size());
+              assertTrue(array.isNullAt(1));
+              bytes = array.getString(0).toBytes();
+            } else {
+              bytes = row.getString(0).toBytes();
+            }
+            rows.add(java.util.Base64.getEncoder().encodeToString(bytes) + ":" + row.getString(1));
+          }
+        }
+        java.util.Collections.sort(rows);
+        results.add(rows);
+      }
+    }
+    assertEquals(results.get(0), results.get(1));
+    assertEquals(results.get(0), results.get(2));
+    if (!text) {
+      var expected = rowField
+          ? List.of("/w==:field", "QeQ=:field", "AA==:field", ":field", "NULL", "5Y6m6Zeo:field")
+          : nested
+          ? List.of("/w==:array", "QeQ=:array", "AA==:array", ":array", "NULL", "5Y6m6Zeo:array")
+          : List.of("/w==:/yE=", "QeQ=:QeQh", "AA==:ACE=", ":IQ==", "NULL", "5Y6m6Zeo:5Y6m6ZeoIQ==");
+      assertEquals(expected.stream().sorted().collect(java.util.stream.Collectors.toList()), results.get(1));
+    }
+  }
+
+
+  private static void assertCalcAboveGroupAggregate(String explain) {
+    int calc = explain.indexOf("NativeCalc");
+    assertTrue(calc >= 0 && explain.indexOf("GroupAggregate", calc) > calc, explain);
+  }
+
   @Test
   void reloadedCumulativeWindowConsumesTheBuiltinResult() throws Exception {
     try (var metrics = RecoveryExecutionMetrics.countersOnly()) {

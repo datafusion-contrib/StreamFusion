@@ -132,6 +132,16 @@ public class StreamPhysicalNativeFilter extends StreamPhysicalNativeSingleRel
     return output;
   }
 
+  BitSet representedPassthrough(BitSet input) {
+    if (udfBinding != null && !udfBinding.isEmpty()
+        || ByteStringInputs.readsRepresentedInput(0, kinds, payload, childCounts, input)) return null;
+    var output = new BitSet();
+    for (int i = 0; i < projection.length; i++) {
+      if (input.get(projection[i])) output.set(i);
+    }
+    return output;
+  }
+
   StreamPhysicalNativeCalc withAdaptiveText(
       RelNode input, BitSet byteStrings, boolean representedStrings, BitSet outputs,
       boolean exitsToRows) {

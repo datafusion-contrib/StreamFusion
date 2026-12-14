@@ -16,6 +16,7 @@ import org.apache.flink.table.runtime.typeutils.ExternalTypeInfo;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.types.Row;
 import tech.streamfusion.planner.NativePlanner;
+import tech.streamfusion.planner.PhysicalPlanScan;
 import tech.streamfusion.runtime.common.NativeParity;
 
 final class BuiltinFunctionParity {
@@ -37,7 +38,8 @@ final class BuiltinFunctionParity {
     return table;
   }
 
-  static void assertParity(Supplier<TableEnvironment> environment, String sql) throws Exception {
+  static PhysicalPlanScan assertParity(Supplier<TableEnvironment> environment, String sql)
+      throws Exception {
     var host = environment.get();
     var accelerated = environment.get();
     var scan = NativePlanner.install(accelerated);
@@ -50,6 +52,7 @@ final class BuiltinFunctionParity {
         scan.operatorTypes().stream().anyMatch(name -> name.contains("Calc")),
         "No native Calc: " + scan.operatorTypes());
     assertEquals(NativeParity.multiset(expected), NativeParity.multiset(actual), sql);
+    return scan;
   }
 
   private static List<List<Object>> collect(TableEnvironment table, String sql) throws Exception {

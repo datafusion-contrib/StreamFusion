@@ -19,7 +19,9 @@ public final class ByteStringTransport {
   public static Schema inputSchema(Schema schema, int[] columns) {
     var fields = new ArrayList<>(schema.getFields());
     for (int column : columns) {
-      fields.set(column, retag(fields.get(column), true));
+      Field field = fields.get(column);
+      fields.set(column, field.getChildren().isEmpty() || NestedRepresentation.isString(field)
+          ? retag(field, true) : binaryStrings(field));
     }
     return new Schema(fields, schema.getCustomMetadata());
   }

@@ -176,7 +176,7 @@ impl<'a> InnerJoinCandidates<'a> {
     }
 }
 
-pub(crate) use store::MemoryJoinStore;
+pub(crate) use store::{JoinRecordUpdate, MemoryJoinStore};
 
 /// The join persistent backend: one store per side over one shared DB (see
 /// `RocksStore::create_pair`), each under the raw bucket codec.
@@ -614,25 +614,25 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
     /// An expired other-side entry is skipped, not deleted: Flink's operator only iterates the
     /// other side's view, whose TTL filter hides expired entries without removing them — the sweep
     /// reclaims them. Skip-only also keeps the probe a shared borrow.
-    fn associated(other_state: &S, key: &[u8], other_ttl: StateTtl) -> Vec<OuterRecord> {
-        // A null in the equi-key matches nothing (Flink's null-rejecting equality); the caller skips
-        // association for null-key rows (a null can't be read back from the encoded key), so this just
-        // gathers the matches for a non-null key.
+    fn associated(
+        other_state: &S,
+        key: &[u8],
+        other_ttl: StateTtl,
+    ) -> Result<Vec<OuterRecord>, DataFusionError> {
         let mut out = Vec::new();
-        if let Some(bucket) = other_state.get(key) {
-            for (row, meta) in bucket.iter() {
-                if other_ttl.expired(meta.last_write_ms) {
-                    continue;
-                }
-                for _ in 0..meta.count.max(0) {
-                    out.push(OuterRecord {
-                        record: row.clone(),
-                        num_assoc: meta.num_assoc,
-                    });
-                }
+        for record in other_state.probe_records(key)? {
+            let (row, meta) = record?;
+            if other_ttl.expired(meta.last_write_ms) {
+                continue;
+            }
+            for _ in 0..meta.count.max(0) {
+                out.push(OuterRecord {
+                    record: ByteKey::from(row.bytes()),
+                    num_assoc: meta.num_assoc,
+                });
             }
         }
-        out
+        Ok(out)
     }
 
     /// The bucket for `key`, creating it on first touch — the probe hashes the borrowed bytes and
@@ -697,10 +697,23 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
         key: &[u8],
         row: &[u8],
         num_assoc: i32,
+        unique: bool,
         ttl: StateTtl,
         track: bool,
         delta: &mut isize,
-    ) {
+    ) -> Result<(), DataFusionError> {
+        if state.apply_record_update(
+            key,
+            row,
+            JoinRecordUpdate::Accumulate {
+                associations: num_assoc,
+                unique,
+            },
+            ttl,
+        )? {
+            return Ok(());
+        }
+        Self::prepare_unique_accumulate(state, key, unique, track, delta);
         let bucket = Self::bucket_mut(state, key, track, delta);
         Self::bump_row(
             bucket,
@@ -718,6 +731,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
             track,
             delta,
         );
+        Ok(())
     }
 
     /// `state.updateNumOfAssociations(record, num_assoc)` — sets the degree of an existing row.
@@ -729,7 +743,15 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
         ttl: StateTtl,
         track: bool,
         delta: &mut isize,
-    ) {
+    ) -> Result<(), DataFusionError> {
+        if state.apply_record_update(
+            key,
+            row,
+            JoinRecordUpdate::Associations { count: num_assoc },
+            ttl,
+        )? {
+            return Ok(());
+        }
         let bucket = Self::bucket_mut(state, key, track, delta);
         Self::bump_row(
             bucket,
@@ -744,6 +766,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
             track,
             delta,
         );
+        Ok(())
     }
 
     /// A join key containing a unique key identifies a ValueState row: retraction clears that key
@@ -760,7 +783,10 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
         ttl: StateTtl,
         track: bool,
         delta: &mut isize,
-    ) {
+    ) -> Result<(), DataFusionError> {
+        if state.apply_record_update(key, row, JoinRecordUpdate::Retract { unique }, ttl)? {
+            return Ok(());
+        }
         if unique {
             if let Some(bucket) = state.get(key) {
                 if track {
@@ -772,7 +798,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                 }
                 state.remove(key);
             }
-            return;
+            return Ok(());
         }
         let mut emptied = false;
         if let Some(bucket) = state.get_mut(key) {
@@ -802,6 +828,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                 *delta -= join_key_entry_bytes(key) as isize;
             }
         }
+        Ok(())
     }
 
     /// Folds an input batch into its side and emits the join changelog it produces. `now_ms` is
@@ -870,25 +897,18 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
         }
         .convert_columns(&data_arrays)
         .expect("encode join payload");
-        if self.kind == JoinKind::Inner {
-            let (input, other) = if is_left {
-                (&mut self.left_state, &mut self.right_state)
-            } else {
-                (&mut self.right_state, &mut self.left_state)
-            };
-            input.prepare_inner_input(
-                batch,
-                key_indices,
-                &self.key_timestamp_precisions,
-                &payloads,
-            )?;
-            other.prepare_inner_probe(batch, key_indices, &self.key_timestamp_precisions)?;
+        let (input, other) = if is_left {
+            (&mut self.left_state, &mut self.right_state)
         } else {
-            self.left_state
-                .begin_batch(batch, key_indices, &self.key_timestamp_precisions)?;
-            self.right_state
-                .begin_batch(batch, key_indices, &self.key_timestamp_precisions)?;
-        }
+            (&mut self.right_state, &mut self.left_state)
+        };
+        input.prepare_input_records(
+            batch,
+            key_indices,
+            &self.key_timestamp_precisions,
+            &payloads,
+        )?;
+        other.prepare_probe_records(batch, key_indices, &self.key_timestamp_precisions)?;
         // Only ordinary equality rejects nulls. Null-safe fields remain part of the encoded key
         // and therefore share both a state bucket and Flink key group with an equal null key.
         let key_null: Vec<bool> = (0..batch.num_rows())
@@ -934,7 +954,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                     &mut out_kinds,
                     track,
                     &mut delta,
-                );
+                )?;
             } else {
                 self.process_inner_outer(
                     key,
@@ -948,7 +968,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                     &mut out_kinds,
                     track,
                     &mut delta,
-                );
+                )?;
             }
         }
         self.left_state.end_bundle()?;
@@ -1054,14 +1074,12 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
             reservation.try_resize(payload_transport_bytes(batch, schema))?;
         }
         let data_arrays = payload_columns(batch, schema);
-        // The first-durable-row capture reads the input side's buckets, so they must be resident.
-        if is_left {
-            self.left_state
-                .begin_batch(batch, key_indices, &self.key_timestamp_precisions)?;
+        let state = if is_left {
+            &mut self.left_state
         } else {
-            self.right_state
-                .begin_batch(batch, key_indices, &self.key_timestamp_precisions)?;
-        }
+            &mut self.right_state
+        };
+        state.prepare_probe_records(batch, key_indices, &self.key_timestamp_precisions)?;
         let payloads = if is_left {
             &self.left_payload
         } else {
@@ -1089,12 +1107,14 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                 // An expired durable row reads as absent (skip-only under the shared borrow; the
                 // flush's own state writes and the sweep reclaim it), so the bundle replays
                 // against what the immediate path would have seen at this clock.
-                let durable = state.get(key).and_then(|bucket| {
-                    bucket
-                        .iter()
-                        .find(|(_, meta)| meta.count > 0 && !input_ttl.expired(meta.last_write_ms))
-                        .map(|(payload, _)| payload.clone())
-                });
+                let mut durable = None;
+                for record in state.probe_records(key)? {
+                    let (payload, meta) = record?;
+                    if meta.count > 0 && !input_ttl.expired(meta.last_write_ms) {
+                        durable = Some(ByteKey::from(payload.bytes()));
+                        break;
+                    }
+                }
                 staged.touch(ByteKey::from(key), durable);
             }
             let kind = row_kinds.map_or(0, |kinds| kinds.value(row));
@@ -1324,7 +1344,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
             if !key_null[row] {
                 {
                     let mut probe = loop {
-                        match other_state.inner_probe(key) {
+                        match other_state.probe_records(key) {
                             Ok(probe) => break probe,
                             Err(DataFusionError::ResourcesExhausted(_))
                                 if !candidates.input.is_empty() =>
@@ -1409,59 +1429,32 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                     }
                 }
             }
-            if input_state.apply_inner_input(
-                key,
-                full.as_ref(),
-                kind,
-                if is_left {
-                    self.left_join_key_unique
-                } else {
-                    self.right_join_key_unique
-                },
-                input_ttl,
-            )? {
-                continue;
-            }
-            if kind == 0 || kind == 2 {
-                Self::prepare_unique_accumulate(
+            let unique = if is_left {
+                self.left_join_key_unique
+            } else {
+                self.right_join_key_unique
+            };
+            if matches!(kind, 0 | 2) {
+                Self::add_record(
                     input_state,
                     key,
-                    if is_left {
-                        self.left_join_key_unique
-                    } else {
-                        self.right_join_key_unique
-                    },
-                    track,
-                    &mut delta,
-                );
-                let bucket = Self::bucket_mut(input_state, key, track, &mut delta);
-                Self::bump_row(
-                    bucket,
                     full.as_ref(),
-                    RowMeta {
-                        count: 1,
-                        num_assoc: -1,
-                        last_write_ms: 0,
-                    },
-                    |m| m.count += 1,
+                    -1,
+                    unique,
                     input_ttl,
                     track,
                     &mut delta,
-                );
+                )?;
             } else {
                 Self::retract_record(
                     input_state,
                     key,
                     full.as_ref(),
-                    if is_left {
-                        self.left_join_key_unique
-                    } else {
-                        self.right_join_key_unique
-                    },
+                    unique,
                     input_ttl,
                     track,
                     &mut delta,
-                );
+                )?;
             }
         }
         self.memory.record(delta);
@@ -1500,7 +1493,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
         out_kinds: &mut Vec<i8>,
         track: bool,
         delta: &mut isize,
-    ) {
+    ) -> Result<(), DataFusionError> {
         let accumulate = kind == 0 || kind == 2;
         let input_ttl = self.side_ttl(is_left, now_ms);
         let other_ttl = self.side_ttl(!is_left, now_ms);
@@ -1552,13 +1545,12 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                 },
                 key,
                 other_ttl,
-            )
+            )?
         };
         self.filter_associated(full, is_left, &mut associated);
 
         if accumulate {
             let unique = self.side_join_key_unique(is_left);
-            Self::prepare_unique_accumulate(self.input_state(is_left), key, unique, track, delta);
             if input_is_outer {
                 if associated.is_empty() {
                     let (l, r) = input_padded;
@@ -1570,10 +1562,11 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                         key,
                         full,
                         0,
+                        unique,
                         input_ttl,
                         track,
                         delta,
-                    );
+                    )?;
                 } else {
                     let num = associated.len() as i32;
                     for other in &associated {
@@ -1592,7 +1585,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                                 other_ttl,
                                 track,
                                 delta,
-                            );
+                            )?;
                         }
                         let (l, r) = paired(&other.record);
                         out_left.push(l);
@@ -1604,10 +1597,11 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                         key,
                         full,
                         num,
+                        unique,
                         input_ttl,
                         track,
                         delta,
-                    );
+                    )?;
                 }
             } else {
                 Self::add_record(
@@ -1615,10 +1609,11 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                     key,
                     full,
                     -1,
+                    unique,
                     input_ttl,
                     track,
                     delta,
-                );
+                )?;
                 for other in &associated {
                     if other_is_outer {
                         if other.num_assoc == 0 {
@@ -1635,7 +1630,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                             other_ttl,
                             track,
                             delta,
-                        );
+                        )?;
                         let (l, r) = paired(&other.record);
                         out_left.push(l);
                         out_right.push(r);
@@ -1658,7 +1653,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                 input_ttl,
                 track,
                 delta,
-            );
+            )?;
             if associated.is_empty() {
                 if input_is_outer {
                     let (l, r) = input_padded;
@@ -1687,11 +1682,12 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                             other_ttl,
                             track,
                             delta,
-                        );
+                        )?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// The state store for the arriving (input) side.
@@ -1727,7 +1723,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
         out_kinds: &mut Vec<i8>,
         track: bool,
         delta: &mut isize,
-    ) {
+    ) -> Result<(), DataFusionError> {
         let accumulate = kind == 0 || kind == 2;
         let is_anti = self.kind == JoinKind::Anti;
         let left_ttl = self.side_ttl(true, now_ms);
@@ -1738,7 +1734,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
             let mut associated = if key_has_null {
                 Vec::new()
             } else {
-                Self::associated(&self.right_state, key, right_ttl)
+                Self::associated(&self.right_state, key, right_ttl)?
             };
             self.filter_associated(full, true, &mut associated);
             let matched = !associated.is_empty();
@@ -1752,10 +1748,11 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                     key,
                     full,
                     associated.len() as i32,
+                    false,
                     left_ttl,
                     track,
                     delta,
-                );
+                )?;
             } else {
                 Self::retract_record(
                     &mut self.left_state,
@@ -1765,7 +1762,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                     left_ttl,
                     track,
                     delta,
-                );
+                )?;
             }
         } else {
             // processElement2: a right row flips associated left rows' degree across 0↔1, emitting or
@@ -1773,7 +1770,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
             let mut associated = if key_has_null {
                 Vec::new()
             } else {
-                Self::associated(&self.left_state, key, left_ttl)
+                Self::associated(&self.left_state, key, left_ttl)?
             };
             self.filter_associated(full, false, &mut associated);
             if accumulate {
@@ -1782,10 +1779,11 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                     key,
                     full,
                     -1,
+                    false,
                     right_ttl,
                     track,
                     delta,
-                );
+                )?;
                 for other in &associated {
                     if other.num_assoc == 0 {
                         // anti: -D[left]; semi: +I/+U[left] (input RowKind)
@@ -1800,7 +1798,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                         left_ttl,
                         track,
                         delta,
-                    );
+                    )?;
                 }
             } else {
                 Self::retract_record(
@@ -1811,7 +1809,7 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                     right_ttl,
                     track,
                     delta,
-                );
+                )?;
                 for other in &associated {
                     if other.num_assoc == 1 {
                         // semi: -D/-U[left] (input RowKind); anti: +I[left]
@@ -1826,10 +1824,11 @@ impl<S: JoinStateStore> UpdatingJoiner<S> {
                         left_ttl,
                         track,
                         delta,
-                    );
+                    )?;
                 }
             }
         }
+        Ok(())
     }
 }
 

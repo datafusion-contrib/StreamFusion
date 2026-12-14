@@ -29,15 +29,15 @@ alone makes every query faster.
 | `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, `LOCALTIMESTAMP`, `NOW()`, `CURRENT_ROW_TIMESTAMP()` | Rust clock functions; sampled during each batch evaluation, using the session zone for local fields. These nondeterministic functions are admitted by default. |
 | `PROCTIME()`, internal `PROCTIME_MATERIALIZE` | Direct native calls and verified simple COALESCE selections use the Rust execution-time clock. Inside Flink-generated scalar or complete-Calc expressions, materialization reads the owning task's live processing-time service, bound at open and cleared at close. CASE/COALESCE input branches preserve their timestamp precision; materialized values follow Flink's millisecond clock and declared casts. See [generated processing time](calc-filter.md#generated-processing-time). |
 | `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAYOFYEAR`, `DAYOFMONTH`, `DAYOFWEEK`, `HOUR`, `MINUTE`, `SECOND` | All forms Flink accepts for DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ and intervals. DATE/plain-TIMESTAMP calendar fields and HOUR/MINUTE/SECOND over DATE, plain TIMESTAMP and TIME execute in Rust, preserving Java signed arithmetic. LTZ extraction uses the planning JDK's offset history for fixed, historical and verified recurring zones. Interval fields and unverified wrappers remain generated. |
-| `TO_DATE(text)`, `TO_DATE(text, format)` | The one-argument parser stays in Rust; formatted parsing uses Flink. Dynamic formats, NULL behavior and invalid-input failures follow Flink. |
-| `TO_TIMESTAMP(text[, format])` | Flink parsing, including dynamic formats and full-range timestamp results. |
-| `TO_TIMESTAMP_LTZ` | Direct/literal integer epoch seconds or milliseconds with literal precision 0 or 3 execute in Rust. Ordinary Calc also admits verified CASE precision trees whose results are 0, 3 or NULL. TINYINT/SMALLINT/INT widen losslessly to BIGINT first. Verified integer arithmetic, widening and rounding trees also execute in Rust; widening happens after the computed integer result. Direct/literal DECIMAL epochs and verified alternating ABS/negation and same-scale-widening producers with literal precision 0/3 also execute in Rust in ordinary Calc, with the distinct released DECIMAL truncation/wrap contract below. Unverified precision/epoch producers, other numeric signatures and string/format/explicit-zone overloads retain Flink evaluation. On Flink 2.2, omitted numeric precision uses the same verified integer/DECIMAL producer proofs with default precision 3. Flink 1.18 rejects this single-argument signature. Existing UNNEST coverage is unchanged. Released Flink validates explicit numeric precision (0 or 3). |
-| `DATE_FORMAT`, `UNIX_TIMESTAMP(text[, format])`, `CONVERT_TZ` | Flink evaluation supports dynamic patterns and zones. Literal numeric-pattern DATE_FORMAT for plain timestamps runs in Rust with Java year-of-era and proleptic Gregorian semantics across the full signed-millisecond range, including BCE and extended years. Its translator honors Java quoted literals and doubled quotes, including literal percent escaping. Optional sections, reserved/invalid syntax, patterns containing UTF-16 surrogate units and other unsupported patterns retain generated Flink evaluation. |
-| `FROM_UNIXTIME` | Constant numeric formats in fixed-offset zones execute in Rust; other forms retain Flink's evaluator. See the exact subset below. |
+| `TO_DATE(text)`, `TO_DATE(text, format)` | One-argument parsing and verified numeric formatted dates after the Gregorian cutover run in Rust. Other rows use Flink with its original NULL, leniency and failure behavior. |
+| `TO_TIMESTAMP(text[, format])` | The Rust path accepts complete numeric dates and times for the verified default and explicit layouts, including dynamic format columns selecting those layouts. It preserves SMART calendar resolution and truncates to milliseconds. Remaining inputs and layouts use Flink parsing. |
+| `TO_TIMESTAMP_LTZ` | Direct/literal integer epoch seconds or milliseconds with literal precision 0 or 3 execute in Rust. Ordinary Calc also admits verified CASE precision trees whose results are 0, 3 or NULL. TINYINT/SMALLINT/INT widen losslessly to BIGINT first. Verified integer arithmetic, widening and rounding trees also execute in Rust; widening happens after the computed integer result. Direct/literal DECIMAL epochs and verified alternating ABS/negation and same-scale-widening producers with literal precision 0/3 also execute in Rust in ordinary Calc, with the distinct released DECIMAL truncation/wrap contract below. On Flink 2.2 the string overloads also parse verified numeric layouts and fixed explicit offsets in Rust. Format-derived precision preserves up to nine fractional digits. Unverified precision, epoch producers, string layouts and regional parsing zones retain Flink evaluation. On Flink 2.2, omitted numeric precision uses the same verified integer/DECIMAL producer proofs with default precision 3. Flink 1.18 rejects this single-argument signature. Existing UNNEST coverage is unchanged. Released Flink validates explicit numeric precision (0 or 3). |
+| `DATE_FORMAT`, `UNIX_TIMESTAMP(text[, format])`, `CONVERT_TZ` | Plain TIMESTAMP DATE_FORMAT uses Rust for verified literal and runtime numeric patterns. UTC UNIX_TIMESTAMP and fixed-zone CONVERT_TZ use Rust for verified numeric inputs after the Gregorian cutover. Other inputs use the released evaluator. Numeric DATE_FORMAT runs with Java year-of-era and proleptic Gregorian semantics across the full signed-millisecond range, including BCE and extended years. Its translator honors Java quoted literals and doubled quotes, including literal percent escaping, and prints 1–9 fraction digits without rounding. Optional sections, reserved/invalid syntax, patterns containing UTF-16 surrogate units and other unsupported patterns retain generated Flink evaluation. |
+| `FROM_UNIXTIME` | Constant numeric formats with verified session-zone rules and runtime numeric formats in fixed-offset sessions execute in Rust. See the exact subset below. |
 | `UNIX_TIMESTAMP()` | Rust current Unix-seconds clock. |
 | `TIMESTAMPADD`, `TIMESTAMPDIFF` | Planner rewrites can use native interval arithmetic and comparisons. Verified runtime MONTH/DAY addition, MONTH difference and LTZ SECOND difference have no generated children; other rewrites retain their existing expression admission. Month-end and precision rules follow Flink. |
 | `FLOOR(timepoint TO unit)`, `CEIL`, `CEILING` | DATE/plain-TIMESTAMP MONTH/YEAR and plain TIMESTAMP DAY/HOUR/MINUTE/SECOND/MILLISECOND use Rust kernels. LTZ rounding admits DAY through MILLENNIUM for the released units listed below, along with MINUTE/SECOND/MILLISECOND on 2.2. Fixed and verified regional zones use the planning JDK's offset at the input instant. The faster zero-offset paths remain specialized. Released 1.18 retains its code-generation failure for the three sub-hour LTZ units. |
-| Temporal `CAST`, date/time/timestamp/interval literals, interval arithmetic, temporal comparisons, `OVERLAPS` | Timestamp +/- day-time/year-month intervals, DATE +/- month intervals and verified day literals, and TIME +/- day-time intervals execute in Rust. Timestamp results preserve nanoseconds. Matching temporal GREATEST/LEAST operands use native null-propagating comparisons. OVERLAPS can rewrite to native comparisons, including the verified runtime plain-timestamp/day-time-interval form. Other casts, comparisons and interval computations retain their existing expression admission. |
+| Temporal `CAST`, date/time/timestamp/interval literals, interval arithmetic, temporal comparisons, `OVERLAPS` | Timestamp +/- day-time/year-month intervals, DATE +/- month intervals and verified day literals, and TIME +/- day-time intervals execute in Rust. Timestamp results preserve nanoseconds. Matching temporal GREATEST/LEAST operands use native null-propagating comparisons. OVERLAPS can rewrite to native comparisons, including the verified runtime plain-timestamp/day-time-interval form. Complete numeric text casts to DATE, TIME, TIMESTAMP and UTC TIMESTAMP_LTZ use verified Rust paths. Plain timestamps and UTC TIMESTAMP_LTZ can render an unbounded STRING using the released Flink precision rules. Noncanonical inputs and unverified casts use Flink evaluation. Other comparisons and interval computations retain their existing expression admission. |
 | `CURRENT_WATERMARK(time_attribute)` | Calc projections and predicates read the last watermark received by that operator; NULL before its first watermark. Join/UNNEST residuals without a Calc watermark context fall back. |
 | `SOURCE_WATERMARK()` | Source declaration, not a scalar calculation. Existing DataStream/source watermarks are forwarded into the native pipeline. Native connector scan admission is unchanged. |
 | `TUMBLE`, `HOP`, `CUMULATE`, `SESSION` | Native window implementations with released-Flink calendar conversion for regional LTZ zones and nonaligned fixed offsets; existing shape/changelog restrictions remain. See [window aggregate](window-aggregate.md) and [windowing TVF](window-aggregate.md#windowing-tvf-window-assignment). |
@@ -60,8 +60,12 @@ also compose the renderer at literal precision 0/3 or the released 2.2 default. 
 DECIMAL truncation, signed-long wrapping, wrapped seconds multiplication and final-millisecond
 bounds rather than the integer original-unit check. No runtime kernel or JNI contract changes.
 See the [DECIMAL composition qualification](../benchmarks/scalar-functions.md#utc-date_format-over-verified-decimal-epochs-2026-11-05).
-Flink 1.18 still rejects that single-argument epoch signature. Nonzero/regional zones,
-other derived timestamp producers, runtime DECIMAL precision, dynamic/unsupported patterns
+Flink 1.18 still rejects that single-argument epoch signature. The same numeric patterns and
+timestamp producers also run in Rust for fixed nonzero offsets and regional zones whose
+`java.time.ZoneRules` history can be encoded. Historical offsets include local mean time before
+1900. Recurring rules repeat on the Gregorian 400-year cycle. Offsets shift calendar days and
+time of day independently so signed millisecond endpoints format without timestamp overflow.
+Other derived timestamp producers, runtime DECIMAL precision, dynamic or unsupported patterns
 and existing UNNEST contexts retain their generated routes. The explicit incompatible LTZ
 formatter remains unchanged.
 
@@ -390,8 +394,8 @@ retains actual previous controls, both aliases and all slower tiny/complete-job 
 ## Native FROM_UNIXTIME
 
 The default format and literal formats composed of `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`,
-punctuation and quoted literals execute in Rust for integer epoch seconds in a fixed-offset
-session zone. This includes `yyyyMMddHHmm`, Unicode literals and doubled apostrophes.
+punctuation and quoted literals execute in Rust for integer epoch seconds with verified
+fixed or regional TimeZone rules. This includes `yyyyMMddHHmm`, Unicode literals and doubled apostrophes.
 The format is compiled once when constructing the expression; evaluation registers no JVM
 callback and performs no Arrow/JVM handoff for formatting.
 
@@ -400,11 +404,14 @@ formatting before year 1, and the full BIGINT input range. Seconds-to-millisecon
 wraps like Java long arithmetic; adding the zone offset retains the calendar's wider range.
 NULL seconds produce NULL, including when the format is empty.
 
-Dynamic or unsupported patterns, NULL patterns, invalid patterns and zones with historical
-or recurring transitions retain the existing Flink evaluator. The native subset also requires
-the planning JVM's default format locale to use a Gregorian calendar and ASCII digits;
-other locale calendars/digit systems stay on Flink. Supported native formatting can feed
+Runtime format columns use the same numeric formatting in fixed-offset sessions and compile
+each distinct pattern once per batch. The worker must use a Gregorian calendar and ASCII
+digits. Unsupported or invalid patterns and runtime patterns in regional sessions use Flink
+evaluation. Constant patterns in verified regions use the planning JDK's zone rules and
+formatter locale. Supported native formatting can feed
 an outer host temporal evaluator without moving formatting itself back across the bridge.
+The [release comparison](../benchmarks/native-sql-updates-2026-12-13.md#complete-streaming-jobs)
+measures the runtime-format path with a row source and row sink.
 
 ## Exact evaluation and expression fusion
 

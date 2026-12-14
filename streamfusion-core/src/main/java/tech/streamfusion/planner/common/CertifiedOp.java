@@ -59,4 +59,17 @@ public final class CertifiedOp {
   public static final int ARM_COS = 53;
   public static final int ARM_SIN_FUSED = 54;
   public static final int ARM_COS_FUSED = 55;
+  public static final int REGEXP_ARRAY_CARDINALITY = 56;
+  public static final int REGEXP_MAP_CARDINALITY = 57;
+  public static final int REGEXP_ARRAY_RESULT = 58;
+  public static final int REGEXP_MAP_RESULT = 59;
+  public static final int TO_TIMESTAMP_TEXT = 60;
+  public static final int TO_TIMESTAMP_LTZ_TEXT = 61;
+  public static final int DATE_FORMAT_RUNTIME_NUMERIC = 62;
+  public static final int TO_DATE_FORMATTED = 63;
+  public static final int UNIX_TIMESTAMP_TEXT_UTC = 64;
+  public static final int CONVERT_TZ_FIXED = 65;
+  public static final int PARSE_TEMPORAL_CAST = 66;
+  public static final int FORMAT_TIMESTAMP_CAST = 67;
+  public static final int FROM_UNIXTIME_RUNTIME_NUMERIC = 68;
 }

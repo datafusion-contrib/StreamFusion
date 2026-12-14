@@ -192,8 +192,10 @@ Opposite-side reuse uses a per-bundle cache charged to the shared host memory
 pool, without a separate fixed byte ceiling. Groups that cannot obtain a memory
 reservation use a lazy iterator and bounded output chunks;
 allocation pressure drains pending output before retrying the same record. Expired
-records are skipped before payload allocation. Outer, semi, anti, and mini-batched
-joins retain their existing bucket implementation.
+records are skipped before payload allocation. Outer, semi and anti joins also use
+record-level updates for association counts. Their probes retain the associations needed
+to produce the changelog. Mini-batched joins capture the first durable row through the
+record index and apply writes when the staging bundle flushes.
 
 Existing bucket checkpoints migrate when a key is first accessed. Canonical
 savepoints retain the existing logical encoding, including counts and per-row TTL,

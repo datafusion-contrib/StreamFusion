@@ -17,4 +17,6 @@ public final class WindowAggregateKind {
   public static final int HIDDEN_LIVE_COUNT = 12;
   public static final int SUM_ZERO = 22;
   public static final int COUNT_DISTINCT_WITH_COUNTS = 43;
+  public static final int RETRACT_MIN = 44;
+  public static final int RETRACT_MAX = 45;
 }

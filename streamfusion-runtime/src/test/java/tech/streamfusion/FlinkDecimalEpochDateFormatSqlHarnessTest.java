@@ -74,11 +74,11 @@ class FlinkDecimalEpochDateFormatSqlHarnessTest {
   }
 
   @Test
-  void regionalAndNonzeroZonesKeepGeneratedFormatting() throws Exception {
+  void regionalAndNonzeroZonesKeepNativeDecimalFormatting() throws Exception {
     for (String zone : List.of("America/New_York", "Europe/London", "+01:00")) {
       String sql = "SELECT id,DATE_FORMAT(TO_TIMESTAMP_LTZ(d,3),'yyyy-MM-dd HH:mm:ss') FROM src";
-      verify(38, 0, true, false, zone, sql, false);
-      verify(38, 0, true, false, zone, sql + " WHERE id<0", false);
+      verify(38, 0, true, false, zone, sql, true);
+      verify(38, 0, true, false, zone, sql + " WHERE id<0", true);
     }
   }
 
@@ -90,10 +90,8 @@ class FlinkDecimalEpochDateFormatSqlHarnessTest {
       verify(18, 3, true, false, "UTC",
           "SELECT id,DATE_FORMAT(" + epoch + ",'yyyy-MM-dd') FROM src", false);
     }
-    for (String pattern : List.of("yyyy-MM-dd[]", "yyyy-MM-dd HH:mm:ss.SSSSSSSSS")) {
-      verify(18, 3, true, false, "UTC",
-          "SELECT id,DATE_FORMAT(TO_TIMESTAMP_LTZ(d,3),'" + pattern + "') FROM src", false);
-    }
+    verify(18, 3, true, false, "UTC",
+        "SELECT id,DATE_FORMAT(TO_TIMESTAMP_LTZ(d,3),'yyyy-MM-dd[]') FROM src", false);
     verify(18, 3, true, false, "UTC",
         "SELECT id,DATE_FORMAT(TO_TIMESTAMP_LTZ(d,3),"
             + "CASE WHEN MOD(id,3)=0 THEN 'yyyy-MM-dd' ELSE 'yy-MM-dd' END) FROM src", false);
@@ -103,6 +101,13 @@ class FlinkDecimalEpochDateFormatSqlHarnessTest {
     verify(18, 3, true, false, "UTC",
         "SELECT id,CASE WHEN id>=0 THEN DATE_FORMAT(TO_TIMESTAMP_LTZ(d,0),'yyyy-MM-dd') "
             + "ELSE DATE_FORMAT(TO_TIMESTAMP_LTZ(d/(id-id),3),'yyyy-MM-dd') END FROM src", false);
+  }
+
+  @Test
+  void nineFractionalDigitsKeepNativeDecimalFormatting() throws Exception {
+    verify(18, 3, true, false, "UTC",
+        "SELECT id,DATE_FORMAT(TO_TIMESTAMP_LTZ(d,3),'yyyy-MM-dd HH:mm:ss.SSSSSSSSS') FROM src",
+        true);
   }
 
   private static void verify(int precision, int scale, boolean nullable, boolean legacy,

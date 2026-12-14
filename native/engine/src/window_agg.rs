@@ -1446,7 +1446,7 @@ impl TumblingAggregator {
             for (key, mut accumulators) in groups {
                 self.forget_group_bytes(&key, &accumulators);
                 self.memory.account_shrink();
-                if Self::group_is_live(self.live_count, &mut accumulators)? {
+                if crate::aggregates::window_group_is_live(self.live_count, &mut accumulators)? {
                     output.push(self, key, window.start, end, &mut accumulators, consume)?;
                 }
             }
@@ -1479,7 +1479,8 @@ impl TumblingAggregator {
                 }
                 for group in groups {
                     let mut accumulators = self.accumulators_from_scalars(&group.state);
-                    if !Self::group_is_live(self.live_count, &mut accumulators)? {
+                    if !crate::aggregates::window_group_is_live(self.live_count, &mut accumulators)?
+                    {
                         continue;
                     }
                     let key = self
@@ -1510,16 +1511,6 @@ impl TumblingAggregator {
         self.store = Some(store);
         result?;
         output.emit(self, consume)
-    }
-
-    fn group_is_live(
-        live_count: Option<usize>,
-        accumulators: &mut [Box<dyn Accumulator>],
-    ) -> Result<bool, DataFusionError> {
-        match live_count {
-            Some(index) => Ok(accumulators[index].evaluate()? != ScalarValue::Int64(Some(0))),
-            None => Ok(true),
-        }
     }
 
     /// The fired-window output batch `[key.., window_start, window_end, result0..]`.

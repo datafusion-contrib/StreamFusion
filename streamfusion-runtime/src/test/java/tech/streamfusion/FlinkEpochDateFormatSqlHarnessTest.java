@@ -66,11 +66,11 @@ class FlinkEpochDateFormatSqlHarnessTest {
   }
 
   @Test
-  void regionalAndNonzeroZonesKeepGeneratedFormatting() throws Exception {
+  void regionalAndNonzeroZonesUseNativeFormatting() throws Exception {
     for (String zone : List.of("America/New_York", "Europe/London", "+01:00")) {
       String sql = "SELECT id,DATE_FORMAT(TO_TIMESTAMP_LTZ(n,3),'yyyy-MM-dd HH:mm:ss') FROM src";
-      FlinkIntegralEpochSqlHarnessTest.verify("BIGINT", true, zone, sql, false);
-      FlinkIntegralEpochSqlHarnessTest.verify("BIGINT", true, zone, sql + " WHERE id<0", false);
+      FlinkIntegralEpochSqlHarnessTest.verify("BIGINT", true, zone, sql, true);
+      FlinkIntegralEpochSqlHarnessTest.verify("BIGINT", true, zone, sql + " WHERE id<0", true);
     }
   }
 
@@ -89,7 +89,7 @@ class FlinkEpochDateFormatSqlHarnessTest {
         "DATE_FORMAT(CASE WHEN MOD(id,3)=0 THEN TO_TIMESTAMP_LTZ(n,3) "
             + "ELSE CAST(NULL AS TIMESTAMP_LTZ(3)) END,'yyyy-MM-dd')",
         "DATE_FORMAT(TO_TIMESTAMP_LTZ(n,3),'yyyy-MM-dd[]')",
-        "DATE_FORMAT(TO_TIMESTAMP_LTZ(n,3),'yyyy-MM-dd HH:mm:ss.SSSSSSSSS')",
+        "DATE_FORMAT(TO_TIMESTAMP_LTZ(n,3),'yyyy-MMM-dd HH:mm:ss')",
         "DATE_FORMAT(TO_TIMESTAMP_LTZ(n,CASE WHEN id<0 THEN 1 ELSE 3 END),'yyyy-MM-dd')")) {
       FlinkIntegralEpochSqlHarnessTest.verify("BIGINT", true, "UTC",
           "SELECT id," + expression + " FROM src", false);

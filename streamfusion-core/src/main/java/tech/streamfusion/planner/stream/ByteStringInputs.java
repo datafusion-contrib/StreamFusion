@@ -81,8 +81,11 @@ final class ByteStringInputs {
       var transpose = (StreamPhysicalRowDataToArrow) node;
       if (!transpose.needsUtf8Input() || HostStringInputs.guaranteesUtf8(transpose.getInput()))
         return new Prepared(node, new BitSet());
-      BitSet columns = scalarStrings(transpose);
+      BitSet columns = stringColumns(transpose);
       if (columns.isEmpty()) return decline(node, builtinRejection);
+      if (!columns.equals(scalarStrings(transpose))) {
+        transpose = transpose.withCollectionRepresentation();
+      }
       transpose = transpose.withByteStringColumns(columns.stream().toArray());
       if (preserveOutputCaches && !transpose.preservesCollections()) {
         transpose = transpose.withStringCaches();
@@ -143,8 +146,10 @@ final class ByteStringInputs {
       if (prepared.byteStrings.isEmpty() || node instanceof StreamPhysicalArrowToRowData) continue;
       if (node instanceof StreamPhysicalNativeCalc) {
         var calc = (StreamPhysicalNativeCalc) node;
-        output = prepared.representedStrings ? null
+        output = prepared.representedStrings
+            ? calc.representedPassthrough(prepared.byteStrings)
             : calc.byteStringOutputs(prepared.byteStrings, new BitSet());
+        represented = prepared.representedStrings;
         if (output == null) {
           // The generated evaluator must see the original bytes and any original Java cache.
           Prepared originalText = preserveInputCaches ? prepared
@@ -157,7 +162,10 @@ final class ByteStringInputs {
         }
       } else if (node instanceof StreamPhysicalNativeFilter) {
         var filter = (StreamPhysicalNativeFilter) node;
-        output = prepared.representedStrings ? null : filter.byteStringOutputs(prepared.byteStrings);
+        output = prepared.representedStrings
+            ? filter.representedPassthrough(prepared.byteStrings)
+            : filter.byteStringOutputs(prepared.byteStrings);
+        represented = prepared.representedStrings;
         if (output == null) {
           Prepared originalText = preserveInputCaches ? prepared
               : prepareTree(input, true, inputExitsToRows, false, builtinRejection);
@@ -205,6 +213,29 @@ final class ByteStringInputs {
           && !HostStringInputs.guaranteesUtf8(root.getInput(0));
     }
     return root.getInputs().stream().anyMatch(ByteStringInputs::hasUnverifiedIngress);
+  }
+
+  private static BitSet stringColumns(RelNode input) {
+    var columns = new BitSet();
+    var fields = input.getRowType().getFieldList();
+    for (int i = 0; i < fields.size(); i++) {
+      if (tech.streamfusion.planner.JsonStringIdentity.containsCharacter(fields.get(i).getType())) {
+        columns.set(i);
+      }
+    }
+    return columns;
+  }
+
+  static boolean readsRepresentedInput(
+      int root, int[] kinds, int[] payload, int[] children, BitSet represented) {
+    int pending = 1;
+    for (int node = root; pending > 0; node++) {
+      if (kinds[node] == ExpressionKind.INPUT_REF.code() && represented.get(payload[node])) {
+        return true;
+      }
+      pending += children[node] - 1;
+    }
+    return false;
   }
 
   private static BitSet scalarStrings(RelNode input) {

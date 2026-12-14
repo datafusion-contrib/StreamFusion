@@ -30,6 +30,8 @@ public final class FlinkCompat {
 
   public static final boolean ORDERED_MAP_CONSTRUCTORS = false;
 
+  public static final boolean TIMESTAMP_CAST_PRESERVES_SIGNIFICANT_FRACTIONS = true;
+
   public static final boolean DECIMAL_ARITHMETIC_CASTS_INTEGERS_TO_RESULT = true;
 
   public static final boolean TABLE_RUNTIME_ELEMENT_EXCEPTION = false;
@@ -52,6 +54,10 @@ public final class FlinkCompat {
   }
 
   public static boolean supportsSubHourLtzRounding() {
+    return false;
+  }
+
+  public static boolean isBuiltinRegexpExtractAll(org.apache.calcite.sql.SqlOperator operator) {
     return false;
   }
 

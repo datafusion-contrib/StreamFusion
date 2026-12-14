@@ -248,6 +248,14 @@
     {
       "name": "FLOATING_ROUND",
       "code": 63
+    },
+    {
+      "name": "ZONED_DATE_FORMAT",
+      "code": 64
+    },
+    {
+      "name": "CERTIFIED_ROW_BUILTIN",
+      "code": 65
     }
   ],
   "reservedNodeKinds": [
@@ -1480,6 +1488,14 @@
     {
       "name": "COUNT_DISTINCT_WITH_COUNTS",
       "code": 43
+    },
+    {
+      "name": "RETRACT_MIN",
+      "code": 44
+    },
+    {
+      "name": "RETRACT_MAX",
+      "code": 45
     }
   ],
   "certifiedOps": [
@@ -1702,6 +1718,58 @@
     {
       "name": "ARM_COS_FUSED",
       "code": 55
+    },
+    {
+      "name": "REGEXP_ARRAY_CARDINALITY",
+      "code": 56
+    },
+    {
+      "name": "REGEXP_MAP_CARDINALITY",
+      "code": 57
+    },
+    {
+      "name": "REGEXP_ARRAY_RESULT",
+      "code": 58
+    },
+    {
+      "name": "REGEXP_MAP_RESULT",
+      "code": 59
+    },
+    {
+      "name": "TO_TIMESTAMP_TEXT",
+      "code": 60
+    },
+    {
+      "name": "TO_TIMESTAMP_LTZ_TEXT",
+      "code": 61
+    },
+    {
+      "name": "DATE_FORMAT_RUNTIME_NUMERIC",
+      "code": 62
+    },
+    {
+      "name": "TO_DATE_FORMATTED",
+      "code": 63
+    },
+    {
+      "name": "UNIX_TIMESTAMP_TEXT_UTC",
+      "code": 64
+    },
+    {
+      "name": "CONVERT_TZ_FIXED",
+      "code": 65
+    },
+    {
+      "name": "PARSE_TEMPORAL_CAST",
+      "code": 66
+    },
+    {
+      "name": "FORMAT_TIMESTAMP_CAST",
+      "code": 67
+    },
+    {
+      "name": "FROM_UNIXTIME_RUNTIME_NUMERIC",
+      "code": 68
     }
   ]
 }

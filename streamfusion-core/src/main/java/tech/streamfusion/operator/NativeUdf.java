@@ -239,6 +239,7 @@ public final class NativeUdf {
     private final boolean utf8Certified;
     private final boolean armMathFallback;
     private final boolean halfPowerFallback;
+    private final boolean legacyCalendarCertified;
 
     private Descriptor(
         ScalarFunction function,
@@ -263,6 +264,14 @@ public final class NativeUdf {
         boolean utf8Certified,
         boolean armMathFallback,
         boolean halfPowerFallback) {
+      this(function, methodClass, methodName, paramTypes, argTypes, returnType, utf8Certified,
+          armMathFallback, halfPowerFallback, false);
+    }
+
+    private Descriptor(
+        ScalarFunction function, Class<?> methodClass, String methodName, Class<?>[] paramTypes,
+        int[] argTypes, int returnType, boolean utf8Certified, boolean armMathFallback,
+        boolean halfPowerFallback, boolean legacyCalendarCertified) {
       this.function = function;
       this.methodClass = methodClass;
       this.methodName = methodName;
@@ -272,6 +281,7 @@ public final class NativeUdf {
       this.utf8Certified = utf8Certified;
       this.armMathFallback = armMathFallback;
       this.halfPowerFallback = halfPowerFallback;
+      this.legacyCalendarCertified = legacyCalendarCertified;
     }
 
     /** A user {@link ScalarFunction}, invoked via the given {@code eval} overload. */
@@ -286,6 +296,13 @@ public final class NativeUdf {
         ScalarFunction function, Method eval, int[] argTypes, int returnType) {
       return new Descriptor(
           function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, true, false);
+    }
+
+    /** An evaluator whose shortcut reproduces the worker's default Gregorian calendar. */
+    public static Descriptor forLegacyCalendarCertifiedFunction(
+        ScalarFunction function, Method eval, int[] argTypes, int returnType) {
+      return new Descriptor(function, null, eval.getName(), eval.getParameterTypes(),
+          argTypes, returnType, false, false, false, true);
     }
 
     /** Generated Flink evaluation carried for workers outside the verified ARM math profile. */
@@ -439,6 +456,7 @@ public final class NativeUdf {
         }
         long[] patched = longs.clone();
         boolean utf8 = StandardCharsets.UTF_8.equals(Charset.defaultCharset());
+        Boolean gregorian = null;
         for (int slot : idSlots) {
           int descriptor = (int) longs[slot];
           patched[slot] = runtimeIds[descriptor];
@@ -451,7 +469,15 @@ public final class NativeUdf {
               patched[slot + 2] = CertifiedOp.ARM_COS_FUSED;
             }
           }
-          if (!utf8 && descriptors[descriptor].utf8Certified) {
+          if (descriptors[descriptor].legacyCalendarCertified && gregorian == null) {
+            var formatter = new java.text.SimpleDateFormat("yyyy-MM-dd");
+            gregorian = "gregory".equals(formatter.getCalendar().getCalendarType())
+                && formatter.getNumberFormat() instanceof java.text.DecimalFormat
+                && ((java.text.DecimalFormat) formatter.getNumberFormat())
+                    .getDecimalFormatSymbols().getZeroDigit() == '0';
+          }
+          if (!utf8 && descriptors[descriptor].utf8Certified
+              || descriptors[descriptor].legacyCalendarCertified && !gregorian) {
             // A certified node stores [function id, result type, certificate]. Zero retains
             // its generated Flink evaluator and original string arguments.
             patched[slot + 2] = 0;

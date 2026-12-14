@@ -36,7 +36,26 @@ struct OffsetHistory {
 
 impl OffsetHistory {
     fn decode(encoded: &str) -> Result<Self> {
-        let (initial, transitions) = super::from_unixtime::decode_offsets(encoded)?;
+        let mut parts = encoded.split(',');
+        let invalid =
+            || datafusion::common::DataFusionError::Plan("invalid time-zone offsets".into());
+        let initial = parts
+            .next()
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        let transitions = parts
+            .map(|part| {
+                let (millis, offset) = part.split_once(':').ok_or_else(invalid)?;
+                Ok((
+                    millis.parse().map_err(|_| invalid())?,
+                    offset.parse().map_err(|_| invalid())?,
+                ))
+            })
+            .collect::<Result<Vec<(i64, i64)>>>()?;
+        if transitions.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(invalid());
+        }
         Ok(Self {
             initial,
             transitions,
@@ -52,7 +71,7 @@ impl OffsetHistory {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct CalendarOffsets {
+pub(crate) struct CalendarOffsets {
     history: OffsetHistory,
     recurring: Option<RecurringOffsets>,
 }
@@ -61,12 +80,21 @@ pub(super) struct CalendarOffsets {
 struct RecurringOffsets {
     start: i64,
     length: i64,
-    tail_start: i64,
-    tail: OffsetHistory,
+    tail: Option<(i64, OffsetHistory)>,
 }
 
 impl CalendarOffsets {
-    pub(super) fn decode(encoded: &str) -> Result<Self> {
+    pub(super) fn fixed(initial: i64) -> Self {
+        Self {
+            history: OffsetHistory {
+                initial,
+                transitions: vec![],
+            },
+            recurring: None,
+        }
+    }
+
+    pub(crate) fn decode(encoded: &str) -> Result<Self> {
         let invalid = || {
             datafusion::common::DataFusionError::Plan("invalid recurring time-zone offsets".into())
         };
@@ -77,47 +105,62 @@ impl CalendarOffsets {
             });
         };
         let history = OffsetHistory::decode(history)?;
-        let (cycle, tail) = suffix.split_once('~').ok_or_else(invalid)?;
+        let (cycle, tail) = suffix
+            .split_once('~')
+            .map_or((suffix, None), |(cycle, tail)| (cycle, Some(tail)));
         let (start, length) = cycle.split_once(':').ok_or_else(invalid)?;
-        let (tail_start, tail) = tail.split_once(':').ok_or_else(invalid)?;
         let start = start.parse::<i64>().map_err(|_| invalid())?;
         let length = length.parse::<i64>().map_err(|_| invalid())?;
-        let tail_start = tail_start.parse::<i64>().map_err(|_| invalid())?;
-        let tail = OffsetHistory::decode(tail)?;
         let end = start.checked_add(length).ok_or_else(invalid)?;
         if start <= 0
             || length <= 0
-            || tail_start < end
             || history
                 .transitions
                 .last()
                 .is_some_and(|(millis, _)| *millis >= end)
-            || tail
-                .transitions
-                .first()
-                .is_some_and(|(millis, _)| *millis <= tail_start)
         {
             return Err(invalid());
         }
+        let tail = if let Some(tail) = tail {
+            let (tail_start, history) = tail.split_once(':').ok_or_else(invalid)?;
+            let tail_start = tail_start.parse::<i64>().map_err(|_| invalid())?;
+            let history = OffsetHistory::decode(history)?;
+            if tail_start < end
+                || history
+                    .transitions
+                    .first()
+                    .is_some_and(|(millis, _)| *millis <= tail_start)
+            {
+                return Err(invalid());
+            }
+            Some((tail_start, history))
+        } else {
+            None
+        };
         Ok(Self {
             history,
             recurring: Some(RecurringOffsets {
                 start,
                 length,
-                tail_start,
                 tail,
             }),
         })
     }
 
-    pub(super) fn offset(&self, millis: i64) -> i64 {
-        match &self.recurring {
-            Some(cycle) if millis >= cycle.tail_start => cycle.tail.offset(millis),
-            Some(cycle) if millis >= cycle.start => self
-                .history
-                .offset(cycle.start + (millis - cycle.start) % cycle.length),
-            _ => self.history.offset(millis),
+    pub(crate) fn offset(&self, millis: i64) -> i64 {
+        if let Some(cycle) = &self.recurring {
+            if let Some((start, history)) = &cycle.tail {
+                if millis >= *start {
+                    return history.offset(millis);
+                }
+            }
+            if millis >= cycle.start {
+                return self
+                    .history
+                    .offset(cycle.start + (millis - cycle.start) % cycle.length);
+            }
         }
+        self.history.offset(millis)
     }
 }
 

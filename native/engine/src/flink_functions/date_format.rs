@@ -2,6 +2,7 @@
 
 use datafusion::common::{exec_err, Result};
 use std::fmt::Write;
+use streamfusion_bridge::timestamp::TimestampValue;
 
 #[derive(Default)]
 pub(crate) struct TimestampFormat {
@@ -12,22 +13,85 @@ pub(crate) struct TimestampFormat {
 enum Segment {
     Literal(String),
     Field(char),
+    Fraction(u8),
 }
 
 impl TimestampFormat {
     pub(crate) fn format_into(
         &mut self,
         output: &mut String,
-        millis: i64,
+        timestamp: TimestampValue,
+        offset_millis: i64,
         pattern: &str,
     ) -> Result<()> {
         if self.pattern.as_deref() != Some(pattern) {
             self.segments = compile(pattern)?;
             self.pattern = Some(pattern.to_owned());
         }
-        let (year, month, day) = calendar_date(millis.div_euclid(86_400_000));
+        self.write(output, timestamp, offset_millis);
+        Ok(())
+    }
+
+    pub(super) fn from_java_pattern(pattern: &str) -> Option<Self> {
+        let mut chars = pattern.chars().peekable();
+        let mut segments = Vec::new();
+        let mut literal = String::new();
+        let mut quoted = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.next_if_eq(&'\'').is_some() {
+                    literal.push(ch);
+                } else {
+                    quoted = !quoted;
+                }
+            } else if quoted {
+                literal.push(ch);
+            } else if ch.is_ascii_alphabetic() {
+                if !literal.is_empty() {
+                    segments.push(Segment::Literal(std::mem::take(&mut literal)));
+                }
+                let mut width = 1;
+                while chars.next_if_eq(&ch).is_some() {
+                    width += 1;
+                }
+                segments.push(match (ch, width) {
+                    ('y', 4) => Segment::Field('Y'),
+                    ('y', 2) => Segment::Field('y'),
+                    ('M', 2) => Segment::Field('m'),
+                    ('d', 2) => Segment::Field('d'),
+                    ('H', 2) => Segment::Field('H'),
+                    ('m', 2) => Segment::Field('M'),
+                    ('s', 2) => Segment::Field('S'),
+                    ('S', 1..=9) => Segment::Fraction(width),
+                    _ => return None,
+                });
+            } else if matches!(ch, '[' | ']' | '{' | '}' | '#') || !ch.is_ascii() {
+                return None;
+            } else {
+                literal.push(ch);
+            }
+        }
+        if quoted {
+            return None;
+        }
+        if !literal.is_empty() {
+            segments.push(Segment::Literal(literal));
+        }
+        Some(Self {
+            pattern: None,
+            segments,
+        })
+    }
+
+    pub(super) fn write(&self, output: &mut String, timestamp: TimestampValue, offset_millis: i64) {
+        let millis = timestamp.millis();
+        const DAY_MILLIS: i64 = 86_400_000;
+        // Shift time within the day first so zoned endpoints cannot overflow epoch millis.
+        let time = millis.rem_euclid(DAY_MILLIS) + offset_millis;
+        let days = millis.div_euclid(DAY_MILLIS) + time.div_euclid(DAY_MILLIS);
+        let (year, month, day) = calendar_date(days);
         let year_of_era = if year <= 0 { 1 - year } else { year } as u32;
-        let time = millis.rem_euclid(86_400_000) as u32;
+        let time = time.rem_euclid(DAY_MILLIS) as u32;
         output.clear();
         for segment in &self.segments {
             match segment {
@@ -40,6 +104,17 @@ impl TimestampFormat {
                         push2(output, year_of_era / 100);
                         push2(output, year_of_era % 100);
                     }
+                }
+                Segment::Fraction(digits) => {
+                    let fraction =
+                        millis.rem_euclid(1000) as u32 * 1_000_000 + timestamp.nano_of_milli();
+                    let leading_digits = fraction / 10_u32.pow(u32::from(9 - digits));
+                    write!(
+                        output,
+                        "{leading_digits:0width$}",
+                        width = usize::from(*digits)
+                    )
+                    .unwrap();
                 }
                 Segment::Field(field) => push2(
                     output,
@@ -55,7 +130,6 @@ impl TimestampFormat {
                 ),
             }
         }
-        Ok(())
     }
 }
 
@@ -75,6 +149,12 @@ fn compile(pattern: &str) -> Result<Vec<Segment>> {
                     segments.push(Segment::Literal(std::mem::take(&mut literal)));
                 }
                 segments.push(Segment::Field(field));
+            }
+            Some(width @ '1'..='9') if chars.next() == Some('f') => {
+                if !literal.is_empty() {
+                    segments.push(Segment::Literal(std::mem::take(&mut literal)));
+                }
+                segments.push(Segment::Fraction(width as u8 - b'0'));
             }
             _ => return exec_err!("Unsupported numeric DATE_FORMAT pattern {pattern}"),
         }
@@ -132,6 +212,21 @@ mod tests {
     }
 
     #[test]
+    fn fractional_fields_truncate_and_keep_the_epoch_floor() {
+        let mut formatter = TimestampFormat::default();
+        let mut output = String::new();
+        formatter
+            .format_into(
+                &mut output,
+                TimestampValue::new(-999, 234567).unwrap(),
+                3600000,
+                "%H:%M:%S.%1f %3f %6f %9f",
+            )
+            .unwrap();
+        assert_eq!(output, "00:59:59.0 001 001234 001234567");
+    }
+
+    #[test]
     fn java_year_of_era_and_signed_millisecond_endpoints() {
         let mut formatter = TimestampFormat::default();
         let mut output = String::new();
@@ -144,11 +239,18 @@ mod tests {
             (i64::MAX, "+292278994-08-17 07:12:55 94"),
         ] {
             formatter
-                .format_into(&mut output, millis, "%Y-%m-%d %H:%M:%S %y")
+                .format_into(
+                    &mut output,
+                    TimestampValue::from_millis(millis),
+                    0,
+                    "%Y-%m-%d %H:%M:%S %y",
+                )
                 .unwrap();
             assert_eq!(output, expected, "millis={millis}");
         }
-        formatter.format_into(&mut output, 0, "%% %y").unwrap();
+        formatter
+            .format_into(&mut output, TimestampValue::from_millis(0), 0, "%% %y")
+            .unwrap();
         assert_eq!(output, "% 70");
     }
 }

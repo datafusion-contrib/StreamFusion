@@ -3,6 +3,7 @@ package tech.streamfusion.planner.stream;
 import tech.streamfusion.planner.common.WindowAggregateKind;
 import static tech.streamfusion.operator.NativeWindowOperatorCore.KIND_HIDDEN_LIVE_COUNT;
 import static tech.streamfusion.operator.NativeWindowOperatorCore.KIND_LIVE_COUNT;
+import static tech.streamfusion.operator.NativeWindowOperatorCore.KIND_COUNT_DISTINCT_WITH_COUNTS;
 import static tech.streamfusion.operator.NativeWindowOperatorCore.KIND_RETRACT_COUNT;
 import static tech.streamfusion.operator.NativeWindowOperatorCore.KIND_RETRACT_SUM;
 
@@ -10,6 +11,12 @@ import java.time.Duration;
 import java.util.Arrays;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.AggregateCall;
+import org.apache.calcite.rel.core.Calc;
+import org.apache.calcite.rel.core.Exchange;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexInputRef;
+import org.apache.calcite.rex.RexLiteral;
+import org.apache.calcite.rex.RexProgram;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeFamily;
@@ -203,8 +210,8 @@ final class WindowAggregateMatcher {
       int[] grouping,
       scala.collection.Seq<AggregateCall> aggCalls,
       RelDataType inputType) {
-    if (!insertOnlyInput(node)
-        || hasFilters(aggCalls)
+    if (!supportedInput(node, windowing, aggCalls, inputType)
+        || (insertOnlyInput(node) && hasFilters(aggCalls))
         || !(windowing instanceof WindowAttachedWindowingStrategy)
         || !windowing.isRowtime()) {
       return false;
@@ -270,8 +277,8 @@ final class WindowAggregateMatcher {
       RelDataType inputType) {
     if (!(windowing instanceof TimeAttributeWindowingStrategy)
         || singlePhaseStringExtremaReason(node, windowing, aggCalls, inputType) != null
-        || hasFilters(aggCalls)
-        || !insertOnlyInput(node)
+        || (insertOnlyInput(node) ? hasFilters(aggCalls)
+            : !supportedRetractingAggregates(node, aggCalls, inputType))
         || !(FlinkCompat.isSessionWindow(windowing.getWindow()))) {
       return false;
     }
@@ -524,6 +531,10 @@ final class WindowAggregateMatcher {
     return partialWidth(call, false);
   }
 
+  static boolean isExtreme(AggregateCall call) {
+    return call.getAggregation().getKind() == SqlKind.MIN || call.getAggregation().getKind() == SqlKind.MAX;
+  }
+
   static int partialWidth(AggregateCall call, boolean retracting) {
     int kind = aggregateKind(call.getAggregation().getKind());
     return kind == KIND_AVG || (retracting && kind == KIND_SUM) ? 2 : 1;
@@ -716,6 +727,14 @@ final class WindowAggregateMatcher {
 
   static RelNode substituteSession(StreamPhysicalWindowAggregate agg, PlanContext ctx) {
     int[] keyColumns = WindowAggregateMatcher.keyColumns(agg.grouping());
+    int[] kinds = insertOnlyInput(agg) ? kinds(agg.aggCalls()) : retractingKinds(agg.aggCalls());
+    int[] values = valueColumns(agg.aggCalls());
+    if (values.length < kinds.length) {
+      values = Arrays.copyOf(values, kinds.length);
+      values[values.length - 1] = -1;
+    }
+    int[] types = Arrays.copyOf(valueTypeCodes(agg.aggCalls(), agg.getInput().getRowType()),
+        kinds.length);
     // Always columnar: the keyed shuffle stays Arrow where it sits on a columnar
     // producer, otherwise the transition pass transposes at the boundary.
     return new StreamPhysicalNativeColumnarSessionWindowAggregate(
@@ -725,12 +744,13 @@ final class WindowAggregateMatcher {
         agg.getRowType(),
         WindowAggregateMatcher.gapMillis(agg.windowing()),
         WindowAggregateMatcher.timeColumn(agg.windowing()),
-        WindowAggregateMatcher.valueColumns(agg.aggCalls()),
+        values,
         keyColumns,
-        WindowAggregateMatcher.valueTypeCodes(agg.aggCalls(), agg.getInput().getRowType()),
-        WindowAggregateMatcher.kinds(agg.aggCalls()),
+        types,
+        kinds,
         WindowAggregateMatcher.isProctime(agg.windowing()),
-        WindowAggregateMatcher.isLtz(agg.windowing()));
+        WindowAggregateMatcher.isLtz(agg.windowing()))
+        .withFilters(filterColumns(agg.aggCalls(), kinds.length));
   }
 
   static LocalWindowVariant localWindowVariant(StreamPhysicalLocalWindowAggregate agg) {
@@ -796,7 +816,7 @@ final class WindowAggregateMatcher {
         agg.getCluster(),
         agg.getTraitSet(),
         agg.getInputs().get(0),
-        nativeLocalRowType(agg, syntheticCount),
+        nativeLocalRowType(agg, syntheticCount, retracting, kinds),
         WindowAggregateMatcher.sliceSize(agg.windowing()),
         timeColumn,
         windowStartColumn,
@@ -818,8 +838,13 @@ final class WindowAggregateMatcher {
   }
 
   private static RelDataType nativeLocalRowType(
-      StreamPhysicalLocalWindowAggregate agg, boolean syntheticCount) {
-    if (distinctViewCount(agg.aggCalls()) == 0) return agg.getRowType();
+      StreamPhysicalLocalWindowAggregate agg, boolean syntheticCount, boolean retracting,
+      int[] kinds) {
+    if (distinctViewCount(agg.aggCalls()) == 0
+        && Arrays.stream(kinds).noneMatch(
+            kind -> kind == WindowAggregateKind.RETRACT_MIN || kind == WindowAggregateKind.RETRACT_MAX)) {
+      return agg.getRowType();
+    }
     var factory = agg.getCluster().getTypeFactory();
     var fields = factory.builder();
     var original = agg.getRowType().getFieldList();
@@ -830,14 +855,30 @@ final class WindowAggregateMatcher {
       if (call.isDistinct()) {
         var value =
             agg.getInput().getRowType().getFieldList().get(call.getArgList().get(0)).getType();
-        fields.add(original.get(offset++).getName(), factory.createArrayType(value, -1));
+        var cardinality = original.get(offset++);
+        fields.add(cardinality.getName(), factory.createArrayType(value, -1));
+        if (retracting) {
+          var bigint = factory.createSqlType(SqlTypeName.BIGINT);
+          fields.add(cardinality.getName() + "$counts", factory.createArrayType(bigint, -1));
+          fields.add(cardinality.getName() + "$cardinality", bigint);
+        }
+      } else if (retracting && isExtreme(call)) {
+        var operand = agg.getInput().getRowType().getFieldList().get(call.getArgList().get(0)).getType();
+        String name = original.get(offset++).getName();
+        var bigint = factory.createSqlType(SqlTypeName.BIGINT);
+        fields.add(name, factory.createTypeWithNullability(operand, true));
+        fields.add(name + "$size", bigint);
+        fields.add(name + "$values", factory.createArrayType(operand, -1));
+        fields.add(name + "$counts", factory.createArrayType(bigint, -1));
       } else {
-        for (int j = 0; j < partialWidth(call); j++) fields.add(original.get(offset++));
+        for (int j = 0; j < partialWidth(call, retracting); j++) fields.add(original.get(offset++));
       }
     }
-    if (syntheticCount) fields.add(original.get(offset));
+    if (retracting ? kinds.length > agg.aggCalls().size() : syntheticCount) {
+      fields.add(original.get(offset));
+    }
     fields.add(original.get(original.size() - 1));
-    return fields.build();
+    return fields.uniquify().build();
   }
 
   /**
@@ -848,9 +889,8 @@ final class WindowAggregateMatcher {
    */
   static String unsupportedReason(RelNode node, WindowingStrategy windowing) {
     if (!insertOnlyInput(node)) {
-      return "window aggregate: retracting input supports only aligned event-time"
-          + " TUMBLE/HOP/CUMULATE with grouping-only, numeric SUM/AVG,"
-          + " supported scalar COUNT(value), or COUNT(*) (optional FILTER)";
+      return "window aggregate: retracting input requires a verified window assignment"
+          + " and signed accumulator types";
     }
     if (windowing instanceof WindowAttachedWindowingStrategy) {
       if (node instanceof StreamPhysicalWindowAggregate && !admitsAttachedSinglePhase(node)) {
@@ -889,24 +929,80 @@ final class WindowAggregateMatcher {
       WindowingStrategy windowing,
       scala.collection.Seq<AggregateCall> calls,
       RelDataType inputType) {
-    if (hasFilters(calls) && !windowing.isRowtime()) return false;
-    return insertOnlyInput(node)
-        || (windowing.isRowtime() && supportedRetractingAggregates(calls, inputType));
+    if (insertOnlyInput(node)) return !hasFilters(calls) || windowing.isRowtime();
+    return (windowing.isRowtime()
+            || windowing.isProctime() && node instanceof StreamPhysicalWindowAggregate)
+        && supportedRetractingAggregates(node, calls, inputType);
+  }
+
+  static boolean supportedRetractingAggregates(
+      RelNode window, scala.collection.Seq<AggregateCall> calls, RelDataType inputType) {
+    for (int i = 0; i < calls.size(); i++) {
+      AggregateCall call = calls.apply(i);
+      if (!(call.isDistinct() || isExtreme(call)) || call.getArgList().size() != 1) continue;
+      int column = call.getArgList().get(0);
+      if (SqlTypeFamily.CHARACTER.contains(inputType.getFieldList().get(column).getType())
+          && !asciiStringColumn(window.getInput(0), column)) return false;
+    }
+    return supportedRetractingAggregates(calls, inputType, true, true, true);
+  }
+
+  private static boolean asciiStringColumn(RelNode input, int column) {
+    if (input instanceof Exchange || input instanceof StreamPhysicalNativeColumnarExchange) {
+      return asciiStringColumn(input.getInput(0), column);
+    }
+    RexProgram program = input instanceof Calc ? ((Calc) input).getProgram()
+        : input instanceof StreamPhysicalNativeCalc ? ((StreamPhysicalNativeCalc) input).sourceProgram()
+        : null;
+    if (program == null || column >= program.getProjectList().size()) return false;
+    var expression = program.expandLocalRef(program.getProjectList().get(column));
+    if (expression instanceof RexInputRef && input instanceof Calc) {
+      return asciiStringColumn(input.getInput(0), ((RexInputRef) expression).getIndex());
+    }
+    if (expression instanceof RexLiteral) {
+      var literal = (RexLiteral) expression;
+      return literal.isNull() || literal.getValueAs(String.class).chars().allMatch(ch -> ch <= 127);
+    }
+    if (!(expression instanceof RexCall) || expression.getKind() != SqlKind.CAST) return false;
+    var operand = ((RexCall) expression).getOperands().get(0).getType();
+    // Every stock integral/decimal-to-STRING cast emits ASCII. Its cached UTF-16 order
+    // and materialized byte order therefore give the same exact membership and extrema.
+    return SqlTypeFamily.EXACT_NUMERIC.contains(operand);
   }
 
   static boolean supportedRetractingAggregates(
       scala.collection.Seq<AggregateCall> calls, RelDataType inputType) {
+    return supportedRetractingAggregates(calls, inputType, false, false);
+  }
+
+  static boolean supportedRetractingAggregates(
+      scala.collection.Seq<AggregateCall> calls, RelDataType inputType,
+      boolean countedDistinct, boolean signedExtrema) {
+    return supportedRetractingAggregates(calls, inputType, countedDistinct, signedExtrema, false);
+  }
+
+  static boolean supportedRetractingAggregates(
+      scala.collection.Seq<AggregateCall> calls, RelDataType inputType,
+      boolean countedDistinct, boolean signedExtrema, boolean asciiStrings) {
     for (int i = 0; i < calls.size(); i++) {
       AggregateCall call = calls.apply(i);
       int kind = aggregateKind(call.getAggregation().getKind());
-      if (call.isDistinct()
-          || !supportedFilter(call, inputType)
-          || (kind != KIND_SUM && kind != KIND_SUM_ZERO
-              && kind != KIND_AVG && kind != KIND_COUNT)) return false;
-      if (kind == KIND_COUNT && call.getArgList().isEmpty()) continue;
+      if (!supportedFilter(call, inputType)
+          || (kind != KIND_SUM && kind != KIND_SUM_ZERO && kind != KIND_AVG && kind != KIND_COUNT
+              && !(signedExtrema && (kind == KIND_MIN || kind == KIND_MAX)))) return false;
+      if (kind == KIND_COUNT && !call.isDistinct() && call.getArgList().isEmpty()) continue;
       if (call.getArgList().size() != 1) return false;
       SqlTypeName type =
           inputType.getFieldList().get(call.getArgList().get(0)).getType().getSqlTypeName();
+      boolean extremeType = supportedRetractingExtremeType(type)
+          || asciiStrings && (type == SqlTypeName.CHAR || type == SqlTypeName.VARCHAR);
+      if (call.isDistinct()) {
+        if (!countedDistinct || kind != KIND_COUNT || !extremeType) return false;
+        continue;
+      }
+      if ((kind == KIND_MIN || kind == KIND_MAX) && !extremeType) {
+        return false;
+      }
       if (kind == KIND_COUNT && supportedAggregateValueType(kind, type)) continue;
       if (kind == KIND_SUM_ZERO
           && !supportedZeroSumValue(inputType.getFieldList().get(call.getArgList().get(0)).getType())) {
@@ -922,9 +1018,27 @@ final class WindowAggregateMatcher {
           && type != SqlTypeName.INTEGER
           && type != SqlTypeName.SMALLINT
           && type != SqlTypeName.TINYINT) return false;
-      if (!supportedValueType(type)) return false;
+      if (kind != KIND_MIN && kind != KIND_MAX && !supportedValueType(type)) return false;
     }
     return true;
+  }
+
+  private static boolean supportedRetractingExtremeType(SqlTypeName type) {
+    switch (type) {
+      case TINYINT:
+      case SMALLINT:
+      case INTEGER:
+      case BIGINT:
+      case DECIMAL:
+      case DATE:
+      case TIME:
+      case BOOLEAN:
+      case TIMESTAMP:
+      case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+        return true;
+      default:
+        return false;
+    }
   }
 
   static boolean hasFilters(scala.collection.Seq<AggregateCall> calls) {
@@ -949,7 +1063,7 @@ final class WindowAggregateMatcher {
             == SqlTypeName.BOOLEAN;
   }
 
-  private static int[] filterColumns(scala.collection.Seq<AggregateCall> calls, int length) {
+  static int[] filterColumns(scala.collection.Seq<AggregateCall> calls, int length) {
     int[] columns = new int[length];
     Arrays.fill(columns, -1);
     for (int i = 0; i < calls.size(); i++) columns[i] = calls.apply(i).filterArg;
@@ -967,6 +1081,12 @@ final class WindowAggregateMatcher {
         kinds[i] = KIND_SUM_ZERO;
       } else if (call.getAggregation().getKind() == SqlKind.AVG) {
         kinds[i] = KIND_AVG;
+      } else if (call.getAggregation().getKind() == SqlKind.MIN) {
+        kinds[i] = WindowAggregateKind.RETRACT_MIN;
+      } else if (call.getAggregation().getKind() == SqlKind.MAX) {
+        kinds[i] = WindowAggregateKind.RETRACT_MAX;
+      } else if (call.isDistinct()) {
+        kinds[i] = KIND_COUNT_DISTINCT_WITH_COUNTS;
       } else if (call.getArgList().isEmpty() && call.filterArg < 0 && !hasLiveCount) {
         kinds[i] = KIND_LIVE_COUNT;
         hasLiveCount = true;

@@ -11,6 +11,146 @@ pub(crate) struct MappedExtreme {
     stale: bool,
 }
 
+/// Aligned windows reuse the same Flink-compatible signed multiset as GROUP BY.
+#[derive(Clone)]
+pub(crate) struct WindowExtremeAccumulator {
+    value_type: DataType,
+    data: MappedExtreme,
+}
+
+impl std::fmt::Debug for WindowExtremeAccumulator {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WindowExtremeAccumulator")
+            .field("value_type", &self.value_type)
+            .field("minimum", &self.data.is_min)
+            .finish()
+    }
+}
+
+impl WindowExtremeAccumulator {
+    pub(crate) fn new(value_type: &DataType, minimum: bool) -> Self {
+        Self {
+            value_type: value_type.clone(),
+            data: MappedExtreme::new(minimum),
+        }
+    }
+
+    pub(crate) fn fields(value_type: &DataType) -> Vec<Field> {
+        vec![
+            Field::new("extreme", value_type.clone(), true),
+            Field::new("size", DataType::Int64, false),
+            Field::new(
+                "values",
+                DataType::new_list(value_type.clone(), true),
+                false,
+            ),
+            Field::new("counts", DataType::new_list(DataType::Int64, true), false),
+        ]
+    }
+
+    fn read_partial(
+        &self,
+        fields: &[ArrayRef],
+        row: usize,
+    ) -> Result<MappedExtreme, DataFusionError> {
+        use datafusion::common::cast::{as_int64_array, as_list_array};
+        let [winner, size, values, counts] = fields else {
+            return Err(DataFusionError::Execution(
+                "invalid signed window extrema state".into(),
+            ));
+        };
+        let values = as_list_array(values)?.value(row);
+        let counts = as_list_array(counts)?.value(row);
+        let counts = as_int64_array(&counts)?;
+        let size = as_int64_array(size)?.value(row);
+        if values.data_type() != &self.value_type
+            || values.len() != counts.len()
+            || values.null_count() != 0
+            || counts.null_count() != 0
+        {
+            return Err(DataFusionError::Execution(
+                "invalid signed window extrema entries".into(),
+            ));
+        }
+        let selected = ScalarValue::try_from_array(winner, row)?;
+        let mut partial = MappedExtreme::new(self.data.is_min);
+        partial.restore_header(
+            (!selected.is_null()).then(|| MinMaxKey::from_scalar(&selected)),
+            size,
+        );
+        for row in 0..values.len() {
+            let key = MinMaxKey::from_scalar(&ScalarValue::try_from_array(&values, row)?);
+            let count = counts.value(row);
+            if count == 0 || partial.counts.insert(key, count).is_some() {
+                return Err(DataFusionError::Execution(
+                    "invalid signed window extrema count".into(),
+                ));
+            }
+        }
+        Ok(partial)
+    }
+
+    pub(crate) fn restore_exact(&mut self, fields: &[ArrayRef]) -> Result<(), DataFusionError> {
+        self.data = self.read_partial(fields, 0)?;
+        Ok(())
+    }
+}
+
+impl Accumulator for WindowExtremeAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), DataFusionError> {
+        let changes = values
+            .get(1)
+            .map(|change| datafusion::common::cast::as_int8_array(change))
+            .transpose()?;
+        for row in 0..values[0].len() {
+            if values[0].is_null(row) {
+                continue;
+            }
+            let value = ScalarValue::try_from_array(&values[0], row)?;
+            let retract = changes.is_some_and(|changes| matches!(changes.value(row), 1 | 3));
+            self.data.update(value, retract);
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue, DataFusionError> {
+        Ok(self.data.emit(&self.value_type))
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>, DataFusionError> {
+        let (values, counts): (Vec<_>, Vec<_>) = self
+            .data
+            .counts
+            .iter()
+            .map(|(key, count)| {
+                (
+                    key.scalar(&self.value_type),
+                    ScalarValue::Int64(Some(*count)),
+                )
+            })
+            .unzip();
+        Ok(vec![
+            self.data.selected(&self.value_type),
+            ScalarValue::Int64(Some(self.data.map_size)),
+            ScalarValue::List(ScalarValue::new_list_nullable(&values, &self.value_type)),
+            ScalarValue::List(ScalarValue::new_list_nullable(&counts, &DataType::Int64)),
+        ])
+    }
+
+    fn merge_batch(&mut self, fields: &[ArrayRef]) -> Result<(), DataFusionError> {
+        for row in 0..fields[0].len() {
+            let incoming = self.read_partial(fields, row)?;
+            self.data.merge(&incoming, StateTtl::new(0, 0), 0);
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        self.data.bytes() + std::mem::size_of::<DataType>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
