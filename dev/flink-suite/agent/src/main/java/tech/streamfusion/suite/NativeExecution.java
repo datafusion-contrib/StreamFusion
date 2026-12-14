@@ -245,6 +245,10 @@ public final class NativeExecution {
                 "tech.streamfusion.operator.NativeColumnarStockMiniBatchLocalGroupAggregateOperator")
             || type.getName().equals(
                 "tech.streamfusion.operator.NativeColumnarStockRetractingTopNOperator")
+            || type.getName().equals(
+                "tech.streamfusion.operator.NativeColumnarTopNOperator$ByteBacked")
+            || type.getName().equals(
+                "tech.streamfusion.operator.NativeColumnarUpdatingJoinOperator$ByteBacked")
         ? type.getSuperclass().getSimpleName()
         : type.getSimpleName();
   }
