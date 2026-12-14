@@ -239,10 +239,10 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                 maxParallelism,
                 rankEndColumn,
                 firstBound,
-                nonTimeRowNumber);
+                nonTimeRowNumber)
+                .withBytePayload(bytePayload);
     operator.setRankCacheSize(config.get(ExecutionConfigOptions.TABLE_EXEC_RANK_TOPN_CACHE_SIZE));
     operator.setTiedRowKeyOrder(tiedRowKeyOrder);
-    operator.setBytePayload(bytePayload);
     OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,

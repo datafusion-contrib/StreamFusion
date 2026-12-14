@@ -33,6 +33,7 @@ import tech.streamfusion.state.RocksDBNativeStateSupport;
 public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOperator<ArrowBatch>
     implements TwoInputStreamOperator<ArrowBatch, ArrowBatch, ArrowBatch> {
   private static final long serialVersionUID = -8215475999572835331L;
+  private static final int[] NO_BYTE_PAYLOAD = {};
 
   private final int[] leftKeys;
   private final int[] rightKeys;
@@ -68,13 +69,51 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
   private transient int leftBundleReducedSize;
   private transient int rightBundleReducedSize;
 
-  private int[] leftBytePayload = new int[0];
-  private int[] rightBytePayload = new int[0];
-
   public NativeColumnarUpdatingJoinOperator withBytePayload(int[] left, int[] right) {
-    leftBytePayload = left.clone();
-    rightBytePayload = right.clone();
-    return this;
+    return left.length == 0 && right.length == 0 ? this : new ByteBacked(this, left, right);
+  }
+
+  protected int[] bytePayloadColumns(boolean left) {
+    return NO_BYTE_PAYLOAD;
+  }
+
+  private static final class ByteBacked extends NativeColumnarUpdatingJoinOperator {
+    private static final long serialVersionUID = 1L;
+
+    private final int[] leftColumns;
+    private final int[] rightColumns;
+
+    private ByteBacked(NativeColumnarUpdatingJoinOperator source, int[] left, int[] right) {
+      super(
+          source.leftKeys,
+          source.rightKeys,
+          source.filterNulls,
+          source.joinType,
+          source.leftType,
+          source.rightType,
+          source.predKinds,
+          source.predPayload,
+          source.predChildCounts,
+          source.predLongs,
+          source.predDoubles,
+          source.predStrings,
+          source.predBinding,
+          source.keyTimestampPrecisions(),
+          source.leftJoinKeyUnique,
+          source.rightJoinKeyUnique,
+          source.miniBatch,
+          source.miniBatchSize,
+          source.leftStateTtlMillis,
+          source.rightStateTtlMillis,
+          source.maxParallelism());
+      leftColumns = left.clone();
+      rightColumns = right.clone();
+    }
+
+    @Override
+    protected int[] bytePayloadColumns(boolean left) {
+      return left ? leftColumns : rightColumns;
+    }
   }
 
   public NativeColumnarUpdatingJoinOperator(
@@ -150,8 +189,8 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
     return withRetainedRowSchemas(
         leftType,
         rightType,
-        leftBytePayload,
-        rightBytePayload,
+        bytePayloadColumns(true),
+        bytePayloadColumns(false),
         (left, right) ->
             Native.createRocksDBUpdatingJoiner(
                 leftKeys,
@@ -198,8 +237,8 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
     return withRetainedRowSchemas(
         leftType,
         rightType,
-        leftBytePayload,
-        rightBytePayload,
+        bytePayloadColumns(true),
+        bytePayloadColumns(false),
         (left, right) ->
             Native.createUpdatingJoiner(
                 leftKeys,
@@ -228,8 +267,8 @@ public class NativeColumnarUpdatingJoinOperator extends AbstractNativeStatefulOp
     return withRetainedRowSchemas(
         leftType,
         rightType,
-        leftBytePayload,
-        rightBytePayload,
+        bytePayloadColumns(true),
+        bytePayloadColumns(false),
         (left, right) ->
             Native.restoreUpdatingJoinerPartitions(
                 leftKeys,

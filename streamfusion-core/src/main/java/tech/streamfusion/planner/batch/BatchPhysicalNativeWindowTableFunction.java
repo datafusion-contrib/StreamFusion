@@ -16,8 +16,8 @@ import org.apache.flink.table.planner.utils.ShortcutUtils;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
+import tech.streamfusion.planner.common.CommonWindowTableFunctionExecNode;
 import tech.streamfusion.planner.common.NativePlanDetails;
-import tech.streamfusion.planner.stream.NativeWindowTableFunctionExecNode;
 
 /** Assigns bounded windows with the same Arrow kernel as the streaming TVF. */
 final class BatchPhysicalNativeWindowTableFunction extends BatchPhysicalNativeSingleRel
@@ -137,7 +137,8 @@ final class BatchPhysicalNativeWindowTableFunction extends BatchPhysicalNativeSi
             ? 1000L * zone.getRules().getOffset(Instant.EPOCH).getTotalSeconds()
             : 0;
     var exec =
-        new NativeWindowTableFunctionExecNode(
+        new CommonWindowTableFunctionExecNode(
+                "batch-exec-native-window-table-function_1",
                 tableConfig,
                 inputProperty(InputProperty.DamBehavior.PIPELINED),
                 FlinkTypeFactory.toLogicalRowType(getRowType()),
