@@ -101,6 +101,15 @@ public class NativeColumnarUpdatingJoinExecNode extends ExecNodeBase<ArrowBatch>
     this.rightStateTtlHintMillis = rightStateTtlHintMillis;
   }
 
+  private int[] leftBytePayload = new int[0];
+  private int[] rightBytePayload = new int[0];
+
+  NativeColumnarUpdatingJoinExecNode withBytePayload(int[] left, int[] right) {
+    leftBytePayload = left.clone();
+    rightBytePayload = right.clone();
+    return this;
+  }
+
   @Override
   @SuppressWarnings("unchecked")
   protected Transformation<ArrowBatch> translateToPlanInternal(
@@ -134,27 +143,28 @@ public class NativeColumnarUpdatingJoinExecNode extends ExecNodeBase<ArrowBatch>
             right,
             createTransformationMeta(TRANSFORMATION, config),
             new NativeColumnarUpdatingJoinOperator(
-                leftKeys,
-                rightKeys,
-                filterNulls,
-                joinType,
-                leftType,
-                rightType,
-                predicate == null ? EMPTY_INT : predicate.kinds(),
-                predicate == null ? EMPTY_INT : predicate.payload(),
-                predicate == null ? EMPTY_INT : predicate.childCounts(),
-                predicate == null ? EMPTY_LONG : predicate.longs(),
-                predicate == null ? EMPTY_DOUBLE : predicate.doubles(),
-                predicate == null ? EMPTY_STRING : predicate.strings(),
-                predicate == null ? NativeUdf.Binding.EMPTY : predicate.udfBinding(),
-                keyTimestampPrecisions,
-                leftJoinKeyUnique,
-                rightJoinKeyUnique,
-                miniBatch,
-                miniBatchSize,
-                leftStateTtlMillis,
-                rightStateTtlMillis,
-                maxParallelism),
+                    leftKeys,
+                    rightKeys,
+                    filterNulls,
+                    joinType,
+                    leftType,
+                    rightType,
+                    predicate == null ? EMPTY_INT : predicate.kinds(),
+                    predicate == null ? EMPTY_INT : predicate.payload(),
+                    predicate == null ? EMPTY_INT : predicate.childCounts(),
+                    predicate == null ? EMPTY_LONG : predicate.longs(),
+                    predicate == null ? EMPTY_DOUBLE : predicate.doubles(),
+                    predicate == null ? EMPTY_STRING : predicate.strings(),
+                    predicate == null ? NativeUdf.Binding.EMPTY : predicate.udfBinding(),
+                    keyTimestampPrecisions,
+                    leftJoinKeyUnique,
+                    rightJoinKeyUnique,
+                    miniBatch,
+                    miniBatchSize,
+                    leftStateTtlMillis,
+                    rightStateTtlMillis,
+                    maxParallelism)
+                .withBytePayload(leftBytePayload, rightBytePayload),
             ArrowBatchTypeInformation.INSTANCE,
             left.getParallelism(),
             false);

@@ -167,7 +167,9 @@ public final class JsonStringIdentity {
         for (int index = 0; index < projections.size(); index++) {
           var projection = projections.get(index);
           RexNode expression = program.expandLocalRef(projection);
-          if (forwarding && serializedUnionString(expression)
+          if (forwarding
+                  && (serializedUnionString(expression)
+                      || safeUnionValue(expression, calc.getInput()))
               || serializedBoundaryString(expression, index, serializedBoundary, terminalBoundary)
               || expression instanceof RexLiteral && ((RexLiteral) expression).isNull()) continue;
           if (containsCharacter(expression.getType()) || hasCharacterInput(expression)) return false;
@@ -225,6 +227,14 @@ public final class JsonStringIdentity {
       return hasCharacterInput(((RexFieldAccess) expression).getReferenceExpr());
     return expression instanceof RexCall
         && ((RexCall) expression).getOperands().stream().anyMatch(JsonStringIdentity::hasCharacterInput);
+  }
+
+  private static boolean safeUnionValue(RexNode expression, RelNode input) {
+    RexNode value = unwrapWideningVarchar(expression);
+    return isNonNullCharacterLiteral(value) && !containsSensitiveString(value)
+        || value instanceof RexInputRef
+            && SqlTypeFamily.CHARACTER.contains(value.getType())
+            && HostStringInputs.guaranteesUtf8(input);
   }
 
   private static boolean serializedUnionString(RexNode expression) {

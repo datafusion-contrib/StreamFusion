@@ -40,6 +40,10 @@ class RuntimeRoutesTest(unittest.TestCase):
                 ([self.SOURCE, routes.ALIASED_FILTER_OPERATOR, self.SINK],
                  {'NativeFilterOperator': 3}, 'native'),
                 ([self.SOURCE, routes.ALIASED_FILTER_OPERATOR, self.SINK], {}, 'unclassified'),
+                ([self.SOURCE, 'tech.streamfusion.operator.NativeColumnarTopNOperator$ByteBacked',
+                  self.SINK], {'NativeColumnarTopNOperator': 3}, 'native'),
+                ([self.SOURCE, 'tech.streamfusion.operator.NativeColumnarUpdatingJoinOperator$ByteBacked',
+                  self.SINK], {'NativeColumnarUpdatingJoinOperator': 3}, 'native'),
                 ([self.SOURCE, 'tech.streamfusion.operator.RowDataToArrowOperator', self.CALC,
                   'tech.streamfusion.operator.ArrowToRowDataOperator', self.SINK],
                  {'NativeCalcOperator': 3}, 'native')):

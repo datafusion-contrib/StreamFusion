@@ -213,8 +213,16 @@ impl WindowPlan {
                             super::aggregate::decimal_sum(ty)
                         }
                     }
-                    2 if super::aggregate::grouping_key(&ty) && ty != DataType::Utf8 => min_udaf(),
-                    3 if super::aggregate::grouping_key(&ty) && ty != DataType::Utf8 => max_udaf(),
+                    2 | 3
+                        if super::aggregate::fixed_extremum(&ty)
+                            && !matches!(ty, DataType::Time32(_) | DataType::Time64(_)) =>
+                    {
+                        if kind == 2 {
+                            min_udaf()
+                        } else {
+                            max_udaf()
+                        }
+                    }
                     _ => {
                         return datafusion::common::exec_err!(
                             "Unverified bounded window aggregate type"

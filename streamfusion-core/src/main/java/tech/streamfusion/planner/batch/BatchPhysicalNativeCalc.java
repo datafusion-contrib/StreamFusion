@@ -9,8 +9,8 @@ import org.apache.flink.table.planner.plan.nodes.exec.InputProperty;
 import org.apache.flink.table.planner.utils.ShortcutUtils;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
-import tech.streamfusion.planner.common.CommonCalcExecNode;
 import tech.streamfusion.planner.common.CalcSpec;
+import tech.streamfusion.planner.common.CommonCalcExecNode;
 import tech.streamfusion.planner.common.NativePlanDetails;
 
 final class BatchPhysicalNativeCalc extends BatchPhysicalNativeSingleRel
@@ -29,6 +29,10 @@ final class BatchPhysicalNativeCalc extends BatchPhysicalNativeSingleRel
     super(original, input, details);
     this.specification = specification;
     this.dropRowKind = dropRowKind;
+  }
+
+  boolean requiresRowSink() {
+    return specification.preservesStringCaches();
   }
 
   @Override

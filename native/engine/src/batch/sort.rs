@@ -82,18 +82,7 @@ fn sort_ordering(
         let field = schema.fields().get(index).ok_or_else(|| {
             DataFusionError::Execution("bounded sort key is outside its input schema".into())
         })?;
-        if !matches!(
-            field.data_type(),
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::Utf8
-                | DataType::Boolean
-                | DataType::Decimal128(1..=38, _)
-                | DataType::Date32
-        ) || flags & !3 != 0
-        {
+        if !super::aggregate::grouping_key(field.data_type()) || flags & !3 != 0 {
             return Err(DataFusionError::Execution(
                 "unverified bounded sort key type or options".into(),
             ));

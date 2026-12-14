@@ -73,6 +73,10 @@ OPERATOR_WORK_KINDS = {
         'NativeColumnarLocalGroupAggregateOperator',
     'tech.streamfusion.operator.NativeColumnarStockRetractingTopNOperator':
         'NativeColumnarTopNOperator',
+    'tech.streamfusion.operator.NativeColumnarTopNOperator$ByteBacked':
+        'NativeColumnarTopNOperator',
+    'tech.streamfusion.operator.NativeColumnarUpdatingJoinOperator$ByteBacked':
+        'NativeColumnarUpdatingJoinOperator',
 }
 NATIVE_OPERATORS = {
     'tech.streamfusion.operator.' + name for name in (

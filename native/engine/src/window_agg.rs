@@ -149,6 +149,7 @@ pub(crate) fn assign_windows(
         proctime_now_millis,
         window_type,
         boundary_offset_millis,
+        0,
         None,
     )
 }
@@ -162,6 +163,7 @@ pub(crate) fn assign_windows_with_calendar(
     proctime_now_millis: Option<i64>,
     window_type: &DataType,
     boundary_offset_millis: i64,
+    grid_offset_millis: i64,
     calendar: Option<&WindowCalendar>,
 ) -> Result<RecordBatch, DataFusionError> {
     let schema = input.schema();
@@ -220,6 +222,7 @@ pub(crate) fn assign_windows_with_calendar(
         windows_for(
             time_millis
                 .checked_add(boundary_offset_millis)
+                .and_then(|local| local.checked_sub(grid_offset_millis))
                 .ok_or_else(|| {
                     DataFusionError::Execution("Window local timestamp overflow".into())
                 })?,
@@ -230,8 +233,15 @@ pub(crate) fn assign_windows_with_calendar(
         );
         for &(start, end) in &windows {
             take_indices.push(row as u32);
-            starts.push(start);
-            ends.push(end);
+            starts.push(
+                start
+                    .checked_add(grid_offset_millis)
+                    .ok_or_else(|| DataFusionError::Execution("Window start overflow".into()))?,
+            );
+            ends.push(
+                end.checked_add(grid_offset_millis)
+                    .ok_or_else(|| DataFusionError::Execution("Window end overflow".into()))?,
+            );
         }
     }
     let indices = UInt32Array::from(take_indices);
@@ -2488,12 +2498,13 @@ pub extern "system" fn Java_tech_streamfusion_Native_assignWindows<'local>(
     proctime: jboolean,
     proctime_now_millis: jlong,
     boundary_offset_millis: jlong,
+    grid_offset_millis: jlong,
 ) {
     crate::bridge::jni_guard(env, move |env| {
         // Release the imported JVM buffers before installing a pending Java exception.
         let result = {
             let batch = import_record_batch(in_array_address, in_schema_address);
-            assign_windows(
+            assign_windows_with_calendar(
                 &batch,
                 time_col as usize,
                 window_millis,
@@ -2502,6 +2513,8 @@ pub extern "system" fn Java_tech_streamfusion_Native_assignWindows<'local>(
                 (proctime != 0).then_some(proctime_now_millis),
                 &streamfusion_bridge::timestamp::timestamp_type(),
                 boundary_offset_millis,
+                grid_offset_millis,
+                None,
             )
         };
         match result {
@@ -2528,6 +2541,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_assignCalendarWindows<'loca
     cumulative: jboolean,
     proctime: jboolean,
     proctime_now_millis: jlong,
+    grid_offset_millis: jlong,
     callback: jni::objects::JObject<'local>,
 ) {
     crate::bridge::jni_guard(env, move |env| {
@@ -2546,6 +2560,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_assignCalendarWindows<'loca
                 (proctime != 0).then_some(proctime_now_millis),
                 &streamfusion_bridge::timestamp::timestamp_type(),
                 0,
+                grid_offset_millis,
                 Some(&calendar),
             )
         };

@@ -43,6 +43,7 @@ import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecCorrelate
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecDropUpdateBefore;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecExchange;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecGroupAggregate;
+import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecGroupWindowAggregate;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecLookupJoin;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecMiniBatchAssigner;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecSink;
@@ -950,10 +951,14 @@ final class StockCompiledPlanLowering {
     ExecNode<?> result = node;
     if (!byteStrings.isEmpty()
         && !(node instanceof StreamExecCalc)
-        && edges.stream().anyMatch(edge ->
-            !(node instanceof StreamExecGroupAggregate || node instanceof StreamExecWindowAggregate)
-                ? !byteStringsAt(edge.getSource()).isEmpty()
-                : hasNestedByteStrings(edge.getSource()))) {
+        && edges.stream()
+            .anyMatch(
+                edge ->
+                    !(node instanceof StreamExecGroupAggregate
+                            || node instanceof StreamExecWindowAggregate
+                            || node instanceof StreamExecGroupWindowAggregate)
+                        ? !byteStringsAt(edge.getSource()).isEmpty()
+                        : hasNestedByteStrings(edge.getSource()))) {
       // The existing Arrow-to-row edge is lossless. An unverified native consumer must
       // neither bypass that edge nor repartition the byte-backed fields as Utf8.
       lowered.put(node, node);
@@ -1277,19 +1282,33 @@ final class StockCompiledPlanLowering {
       return windowFallback(
           stock, "aggregate requires an unbound approximate or data-view contract");
     var input = (local == null ? stock : local).getInputEdges().get(0).getSource();
+    ExecNode<?> rows =
+        input instanceof StreamExecExchange ? input.getInputEdges().get(0).getSource() : input;
+    RowType inputType = (RowType) input.getOutputType();
     var inputBytes = byteStringsAt(input);
+    boolean byteIngress =
+        inputBytes.isEmpty() && isBuiltinRowIngress(rows) && !guaranteesUtf8(rows);
+    if (byteIngress) {
+      inputBytes = characterColumns(inputType);
+      if (inputType.getChildren().stream()
+          .anyMatch(
+              type -> !type.is(LogicalTypeFamily.CHARACTER_STRING) && containsCharacter(type)))
+        return windowFallback(stock, "nested text at the row source requires stock window state");
+    }
     int[] byteStringKeys = new int[0];
     if (!inputBytes.isEmpty()) {
       var byteKeys = ByteStringInputs.groupingKeyOutputs(inputBytes, keys);
-      if (byteKeys == null || local != null || session || legacy || processingTime
+      if (byteKeys == null
+          || local != null
+          || session
+          || processingTime
+          || finalWindows
           || !Arrays.stream(calls).allMatch(StockCompiledPlanLowering::countStar)) {
-        recordBuiltinConsumerFallback(
+        return windowFallback(
             stock, "byte-backed values require single-phase event-time COUNT(*) grouping keys");
-        return stock;
       }
       byteStringKeys = byteKeys.stream().toArray();
     }
-    RowType inputType = (RowType) input.getOutputType();
     RowType outputType = (RowType) stock.getOutputType();
     int timeColumn =
         legacy
@@ -1492,9 +1511,13 @@ final class StockCompiledPlanLowering {
     if (byteStringKeys.length > 0) {
       ((StockSlicingWindowStateContract) contract).setByteStringKeys(byteStringKeys);
     }
-    ExecNode<?> rows =
-        input instanceof StreamExecExchange ? input.getInputEdges().get(0).getSource() : input;
     ExecNode<?> entry = arrowInput(rows, config, inputType, retracting);
+    if (byteIngress) {
+      if (!(entry instanceof RowDataToArrowExecNode))
+        return windowFallback(stock, "unverified byte-backed window input boundary");
+      ((RowDataToArrowExecNode) entry).withByteStringColumns(inputBytes.stream().toArray());
+      byteStringIngress.add(entry);
+    }
     RowType exchangeType = inputType;
     int[] exchangeKeys = keys;
     if (local != null) {

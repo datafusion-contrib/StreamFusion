@@ -32,12 +32,14 @@ struct InputState {
 #[derive(Clone, Debug)]
 pub(crate) struct BoundedInput {
     schema: SchemaRef,
+    execution_schema: SchemaRef,
     state: Arc<Mutex<InputState>>,
 }
 
 impl BoundedInput {
     pub(crate) fn new(schema: SchemaRef) -> Self {
         Self {
+            execution_schema: schema.clone(),
             schema,
             state: Arc::new(Mutex::new(InputState::default())),
         }
@@ -47,9 +49,24 @@ impl BoundedInput {
         &self.schema
     }
 
+    pub(crate) fn with_row_ordinals(mut self) -> Self {
+        let mut fields = self.schema.fields().to_vec();
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            "__streamfusion_input_ordinal",
+            arrow::datatypes::DataType::UInt64,
+            false,
+        )));
+        self.execution_schema = Arc::new(arrow::datatypes::Schema::new(fields));
+        self
+    }
+
+    pub(crate) fn execution_schema(&self) -> &SchemaRef {
+        &self.execution_schema
+    }
+
     pub(crate) fn execution_plan(&self) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(StreamingTableExec::try_new(
-            Arc::clone(&self.schema),
+            Arc::clone(&self.execution_schema),
             vec![Arc::new(self.clone())],
             None,
             [],
@@ -151,14 +168,14 @@ fn wake(reader: Option<Waker>, writer: Option<Waker>) {
 
 impl PartitionStream for BoundedInput {
     fn schema(&self) -> &SchemaRef {
-        &self.schema
+        &self.execution_schema
     }
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let mut state = self.state.lock().unwrap();
         if state.started {
             return Box::pin(RecordBatchStreamAdapter::new(
-                Arc::clone(&self.schema),
+                Arc::clone(&self.execution_schema),
                 futures::stream::once(async {
                     Err(DataFusionError::Execution(
                         "bounded input cannot be replayed; rebuild the task on retry".into(),
@@ -168,10 +185,30 @@ impl PartitionStream for BoundedInput {
         }
         state.started = true;
         drop(state);
-        Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&self.schema),
+        let schema = self.execution_schema.clone();
+        let mut stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
             InputStream(self.clone()),
-        ))
+        ));
+        if schema.fields().len() != self.schema.fields().len() {
+            // Retain input selection across spill/replay without imposing an ordering on Flink.
+            let output_schema = schema.clone();
+            let mut next = 0u64;
+            let ordered = stream.map(move |batch| {
+                let batch = batch?;
+                let end = next.checked_add(batch.num_rows() as u64).ok_or_else(|| {
+                    DataFusionError::Execution("bounded aggregate input ordinal overflow".into())
+                })?;
+                let mut columns = batch.columns().to_vec();
+                columns.push(Arc::new(arrow::array::UInt64Array::from_iter_values(
+                    next..end,
+                )));
+                next = end;
+                Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
+            });
+            stream = Box::pin(RecordBatchStreamAdapter::new(schema, ordered));
+        }
+        stream
     }
 }
 

@@ -18,6 +18,14 @@ including equivalent maps with reordered entries. No performance flag bypasses t
 **Status:** Native — all three rank strategies, idle-state TTL included; a small set of matcher
 gaps below.
 
+Append-only Top-N with a native exchange can retain flat logical STRING partition keys, sort
+keys and payloads as bytes. The exchange and retained state preserve serialized bytes, including
+malformed sequences. Nested represented payloads and retracting or update-fast variants retain
+their existing admission checks.
+
+See the [filesystem JSON string comparison](joins/regular-join.md#filesystem-json-string-measurements)
+for the local release-build measurements.
+
 Flink lowers a rank filter (`ROW_NUMBER()`/`RANK()`/`DENSE_RANK() OVER (PARTITION BY ... ORDER BY
 ...)` restricted by `WHERE rn <= n` or `rn BETWEEN offset+1 AND offset+n`) to one of three ranker
 implementations, chosen from the input's changelog kind and key structure. StreamFusion runs all

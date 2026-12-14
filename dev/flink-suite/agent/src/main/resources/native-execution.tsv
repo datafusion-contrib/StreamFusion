@@ -154,7 +154,7 @@ org.apache.flink.table.planner.runtime.batch.sql.agg.SortAggITCase#testCountStar
 
 # Released Table API aggregate types distinguish native fixed-width work from unsupported floating work.
 org.apache.flink.table.planner.runtime.batch.table.AggregationITCase#testAggregationTypes	*	NativeBatchAggregateOperator
-org.apache.flink.table.planner.runtime.batch.table.AggregationITCase#testWorkingAggregationDataTypes	*	!batch aggregate: SUM/SUM0/AVG require signed integers or DECIMAL; MIN/MAX require signed integers, BOOLEAN, DECIMAL, DATE or TIME
+org.apache.flink.table.planner.runtime.batch.table.AggregationITCase#testWorkingAggregationDataTypes	*	!batch aggregate: unverified input/result type for AVG
 
 # Bounded grouped hash reduction and DISTINCT; SortAgg preserves ordered group output.
 org.apache.flink.table.planner.runtime.batch.sql.agg.HashAggITCase#testTwoPhasesAggregation	*	NativeBatchAggregateOperator

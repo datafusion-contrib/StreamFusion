@@ -93,7 +93,7 @@ controls without fabricated positive-input credit.
 The unchanged batch Table API `AggregationITCase.testAggregationTypes` requires
 positive native aggregate work on both lines. `testWorkingAggregationDataTypes`
 includes unsupported floating-point AVG and still requires
-`batch aggregate: SUM/SUM0/AVG require signed integers or DECIMAL; MIN/MAX require signed integers, BOOLEAN, DECIMAL, DATE or TIME`
+`batch aggregate: unverified input/result type for AVG`
 and a `batch_host_only` route. Local SQL/operator controls also cover fixed-width
 extrema and typed blocking-shuffle replay against the stock result.
 

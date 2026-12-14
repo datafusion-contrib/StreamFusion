@@ -12,11 +12,11 @@ import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.Native;
+import tech.streamfusion.arrow.ByteStringTransport;
 import tech.streamfusion.arrow.MapListRepresentation;
 import tech.streamfusion.operator.stream.MiniBatchBoundary;
 import tech.streamfusion.operator.stream.MiniBatchMetrics;
 import tech.streamfusion.operator.stream.MiniBatchMetrics.FlushReason;
-import tech.streamfusion.state.CanonicalNativeState;
 import tech.streamfusion.state.RocksDBNativeStateSupport;
 
 /**
@@ -29,6 +29,7 @@ import tech.streamfusion.state.RocksDBNativeStateSupport;
 public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch> {
   private static final long serialVersionUID = 2333881483346346987L;
+  private static final int[] NO_BYTE_PAYLOAD = {};
 
   private final int[] partitionColumns;
   private final RowType rowType;
@@ -351,6 +352,50 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
                 restoredPartitions));
   }
 
+  public NativeColumnarTopNOperator withBytePayload(int[] columns) {
+    return columns.length == 0 ? this : new ByteBacked(this, columns);
+  }
+
+  protected int[] bytePayloadColumns() {
+    return NO_BYTE_PAYLOAD;
+  }
+
+  private static final class ByteBacked extends NativeColumnarTopNOperator {
+    private static final long serialVersionUID = 1L;
+
+    private final int[] columns;
+
+    private ByteBacked(NativeColumnarTopNOperator source, int[] columns) {
+      super(
+          source.partitionColumns,
+          source.keyTimestampPrecisions(),
+          source.rowType,
+          source.sortIndices,
+          source.sortAscending,
+          source.sortNullsFirst,
+          source.offset,
+          source.limit,
+          source.outputRankNumber,
+          source.retracting,
+          source.rowKeyColumns,
+          source.rowKeyTimestampPrecisions,
+          source.generateUpdateBefore,
+          source.netDiff,
+          source.miniBatchSize,
+          source.stateTtlMillis,
+          source.maxParallelism(),
+          source.rankEndColumn,
+          source.firstBound,
+          source.nonTimeRowNumber);
+      this.columns = columns.clone();
+    }
+
+    @Override
+    protected int[] bytePayloadColumns() {
+      return columns;
+    }
+  }
+
   private long withInputSchema(java.util.function.LongUnaryOperator action) {
     return hasStockStateContract()
         ? withRowSchema(
@@ -358,7 +403,11 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
                 tech.streamfusion.arrow.ArrowConversion.toBinaryRowKeySchema(
                     rowType, partitionColumns)),
             action)
-        : withMapListSchema(rowType, action);
+        : withRowSchema(
+            ByteStringTransport.inputSchema(
+                MapListRepresentation.forIpc(runtimeOptions().arrowSchema(rowType)),
+                bytePayloadColumns()),
+            action);
   }
 
   @Override

@@ -3,9 +3,10 @@ use crate::batch::task::{copyable, BoundedTask, ExpressionWorkspace};
 use crate::*;
 use arrow::datatypes::TimeUnit;
 use datafusion::common::config::ConfigOptions;
+use datafusion::functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
 use datafusion::logical_expr::ScalarUDF;
 use datafusion::physical_expr::expressions::{cast, BinaryExpr, CaseExpr, IsNullExpr};
-use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::{PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -13,6 +14,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use streamfusion_bridge::prelude::*;
 
 type Plan = Arc<dyn ExecutionPlan>;
+const FIRST_VALUE: i32 = 7;
+const LAST_VALUE: i32 = 8;
+const AUXILIARY_VALUE: i32 = 9;
 
 pub(crate) struct AggregatePlan {
     input: BoundedInput,
@@ -72,7 +76,24 @@ impl AggregatePlan {
                 .collect::<Vec<_>>(),
             schema.metadata().clone(),
         ));
-        let input = BoundedInput::new(schema.clone());
+        let mut input = BoundedInput::new(schema.clone());
+        let has_edge_values = kinds
+            .iter()
+            .any(|kind| matches!(*kind, FIRST_VALUE | LAST_VALUE));
+        let ordinal = if has_edge_values {
+            if merge || !final_output {
+                return datafusion::common::exec_err!("FIRST/LAST require one-phase aggregation");
+            }
+            let index = schema.fields().len();
+            input = input.with_row_ordinals();
+            Some(PhysicalSortExpr::new_default(input_column(
+                input.execution_schema(),
+                index,
+            )?))
+        } else {
+            None
+        };
+        let schema = input.execution_schema().clone();
         let mut aggregates = Vec::new();
         let mut predicates = Vec::new();
         let mut outputs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::new();
@@ -112,8 +133,12 @@ impl AggregatePlan {
             let value_type = value.data_type(&schema)?;
             if kind != 1
                 && kind != 6
-                && !(if kind == 2 || kind == 3 {
+                && !(if kind == AUXILIARY_VALUE {
+                    grouping_key(&value_type)
+                } else if kind == 2 || kind == 3 {
                     fixed_extremum(&value_type)
+                        || value_type == DataType::Utf8
+                        || streamfusion_bridge::timestamp::is_component_timestamp(&value_type)
                 } else {
                     signed_integer(&value_type)
                         || matches!(kind, 0 | 4 | 5)
@@ -197,7 +222,13 @@ impl AggregatePlan {
                 2 | 3 => append(
                     &mut aggregates,
                     &mut predicates,
-                    if kind == 2 { min_udaf() } else { max_udaf() },
+                    if streamfusion_bridge::timestamp::is_component_timestamp(&value_type) {
+                        timestamp_extreme(value_type.clone(), kind == 2)
+                    } else if kind == 2 {
+                        min_udaf()
+                    } else {
+                        max_udaf()
+                    },
                     value,
                     &schema,
                     predicate,
@@ -273,6 +304,23 @@ impl AggregatePlan {
                         predicate,
                     )?;
                 }
+                FIRST_VALUE | LAST_VALUE | AUXILIARY_VALUE => {
+                    let function = if kind == LAST_VALUE {
+                        last_value_udaf()
+                    } else {
+                        first_value_udaf()
+                    };
+                    let mut builder = AggregateExprBuilder::new(function, vec![value])
+                        .schema(schema.clone())
+                        .alias(format!("aggregate{}", aggregates.len()));
+                    if kind != AUXILIARY_VALUE {
+                        builder = builder
+                            .ignore_nulls()
+                            .order_by(vec![ordinal.clone().unwrap()]);
+                    }
+                    aggregates.push(Arc::new(builder.build()?));
+                    predicates.push(predicate);
+                }
                 _ => return datafusion::common::exec_err!("unverified bounded aggregate kind"),
             }
             results.push((
@@ -323,7 +371,13 @@ impl AggregatePlan {
             .ok_or_else(|| {
                 DataFusionError::ResourcesExhausted("aggregate workspace size overflow".into())
             })?;
-        let filtered = predicates.iter().any(Option::is_some)
+        let filtered = kinds.contains(&AUXILIARY_VALUE)
+            || kinds.iter().zip(columns).any(|(&kind, &column)| {
+                matches!(kind, 2 | 3)
+                    && column >= 0
+                    && schema.field(column as usize).data_type() == &DataType::Utf8
+            })
+            || predicates.iter().any(Option::is_some)
             || keys
                 .iter()
                 .any(|&key| matches!(schema.field(key).data_type(), DataType::Utf8));
@@ -348,7 +402,9 @@ impl AggregatePlan {
                     String::new(),
                 )),
                 1 => outputs.push((zero_if_null(value)?, String::new())),
-                2 | 3 => outputs.push((value, String::new())),
+                2 | 3 | FIRST_VALUE | LAST_VALUE | AUXILIARY_VALUE => {
+                    outputs.push((value, String::new()))
+                }
                 6 => {
                     if final_output {
                         outputs.push((value, String::new()));
@@ -455,6 +511,26 @@ impl AggregatePlan {
             }),
         )
     }
+}
+
+fn timestamp_extreme(data_type: DataType, minimum: bool) -> Arc<AggregateUDF> {
+    Arc::new(datafusion::logical_expr::create_udaf(
+        if minimum {
+            "flink_timestamp_min"
+        } else {
+            "flink_timestamp_max"
+        },
+        vec![data_type.clone()],
+        Arc::new(data_type.clone()),
+        datafusion::logical_expr::Volatility::Immutable,
+        Arc::new(move |_| {
+            Ok(
+                crate::aggregates::WindowAggregate::TimestampExtreme { minimum }
+                    .create_accumulator(),
+            )
+        }),
+        Arc::new(vec![data_type]),
+    ))
 }
 
 fn single_value(input_type: DataType, merge_inputs: bool, partial: bool) -> Arc<AggregateUDF> {
@@ -587,8 +663,13 @@ pub(super) fn grouping_key(data_type: &DataType) -> bool {
     signed_integer(data_type)
         || matches!(
             data_type,
-            DataType::Utf8 | DataType::Boolean | DataType::Decimal128(1..=38, _) | DataType::Date32
+            DataType::Utf8
+                | DataType::Boolean
+                | DataType::Decimal128(1..=38, _)
+                | DataType::Date32
+                | DataType::Time32(TimeUnit::Millisecond)
         )
+        || streamfusion_bridge::timestamp::is_component_timestamp(data_type)
 }
 
 fn decimal_average(input_type: DataType, merge_inputs: bool, partial: bool) -> Arc<AggregateUDF> {
@@ -748,7 +829,7 @@ fn signed_integer(data_type: &DataType) -> bool {
     )
 }
 
-fn fixed_extremum(data_type: &DataType) -> bool {
+pub(super) fn fixed_extremum(data_type: &DataType) -> bool {
     signed_integer(data_type)
         || matches!(
             data_type,
@@ -1452,6 +1533,74 @@ mod tests {
             let metrics = observed.metrics().unwrap();
             assert!(metrics.spill_count().unwrap() > 0);
             assert!(metrics.spilled_bytes().unwrap() > 0);
+        });
+    }
+
+    #[test]
+    fn bounded_edge_values_restore_selection_after_spill() {
+        runtime().block_on(async {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("value", DataType::Int64, true),
+                Field::new("take_last", DataType::Boolean, false),
+            ]));
+            let output = Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Int64, true),
+                Field::new("first", DataType::Int64, true),
+                Field::new("last", DataType::Int64, true),
+            ]));
+            let groups = 8192;
+            let rows = (0..4)
+                .flat_map(|pass| (0..groups).map(move |key| (key, pass)))
+                .collect::<Vec<_>>();
+            let batches = rows
+                .chunks(128)
+                .map(|batch| {
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![
+                            Arc::new(Int64Array::from_iter_values(
+                                batch.iter().map(|&(key, _)| key),
+                            )),
+                            Arc::new(Int64Array::from_iter(batch.iter().map(|&(key, pass)| {
+                                (pass != 0 && key != 0).then_some(pass * groups + key)
+                            }))),
+                            Arc::new(BooleanArray::from_iter(
+                                batch.iter().map(|&(_, pass)| Some(pass < 3)),
+                            )),
+                        ],
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let plan = AggregatePlan::try_new_grouped(
+                schema,
+                output,
+                &[0],
+                &[FIRST_VALUE, LAST_VALUE],
+                &[1, 1],
+                &[-1, 2],
+                false,
+                true,
+            )
+            .unwrap();
+            let observed = plan.aggregate.clone();
+            let result = run_plan_with_limit(plan, batches, 512 * 1024, 128).await;
+            assert_eq!(result.len(), groups as usize);
+            for row in result {
+                let ScalarValue::Int64(Some(key)) = row[0] else {
+                    panic!("missing key")
+                };
+                assert_eq!(
+                    row[1],
+                    ScalarValue::Int64((key != 0).then_some(groups + key))
+                );
+                assert_eq!(
+                    row[2],
+                    ScalarValue::Int64((key != 0).then_some(2 * groups + key))
+                );
+            }
+            assert!(observed.metrics().unwrap().spill_count().unwrap() > 0);
         });
     }
 

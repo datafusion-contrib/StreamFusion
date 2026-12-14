@@ -31,6 +31,7 @@ public final class BatchUnionSchemaOperator extends AbstractStreamOperator<Arrow
   @Override
   public void processElement(StreamRecord<ArrowBatch> element) {
     ArrowBatch batch = element.getValue();
+    ColumnarRecordMetrics.countIngested(getMetricGroup(), batch.rowCount());
     VectorSchemaRoot root = batch.root();
     boolean handedOff = false;
     try {

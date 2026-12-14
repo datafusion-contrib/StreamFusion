@@ -25,6 +25,9 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
+import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.Row;
 import tech.streamfusion.compat.ListCollectors;
 import tech.streamfusion.compat.SourceFunction;
@@ -40,6 +43,8 @@ final class PortableSqlRecovery implements Supplier<TableEnvironment>, AutoClose
   private final boolean changelog;
   private Map<Integer, Long> watermarks = Map.of();
   private MapFunction<Row, Row> inputMapping;
+  private MapFunction<Row, RowData> internalMapping;
+  private RowType internalType;
   private long taskOffHeapBytes;
   private boolean holdAfterInput;
   private int parallelism = 1;
@@ -90,6 +95,14 @@ final class PortableSqlRecovery implements Supplier<TableEnvironment>, AutoClose
   PortableSqlRecovery withInputMapping(MapFunction<Row, Row> mapping) {
     if (!runIds.isEmpty()) throw new IllegalStateException("configure input before execution");
     inputMapping = java.util.Objects.requireNonNull(mapping);
+    return this;
+  }
+
+  PortableSqlRecovery withInternalRows(RowType type, MapFunction<Row, RowData> mapping) {
+    if (!runIds.isEmpty() || changelog)
+      throw new IllegalStateException("configure a bounded insert-only input before execution");
+    internalType = java.util.Objects.requireNonNull(type);
+    internalMapping = java.util.Objects.requireNonNull(mapping);
     return this;
   }
 
@@ -223,11 +236,20 @@ final class PortableSqlRecovery implements Supplier<TableEnvironment>, AutoClose
             .setMaxParallelism(128);
     if (inputMapping != null)
       stream = stream.map(inputMapping).returns(inputType).uid("portable-recovery-input-mapping");
-    table.createTemporaryView(
-        "recovery_input",
-        changelog
-            ? table.fromChangelogStream(stream, schema)
-            : table.fromDataStream(stream, schema));
+    if (internalMapping != null) {
+      var internal =
+          stream
+              .map(internalMapping)
+              .returns(InternalTypeInfo.of(internalType))
+              .uid("portable-recovery-internal-rows");
+      table.createTemporaryView("recovery_input", table.fromDataStream(internal, schema));
+    } else {
+      table.createTemporaryView(
+          "recovery_input",
+          changelog
+              ? table.fromChangelogStream(stream, schema)
+              : table.fromDataStream(stream, schema));
+    }
     return table;
   }
 

@@ -1,8 +1,5 @@
 package tech.streamfusion.runtime.batch.sql;
 
-import tech.streamfusion.NativePlannerTestEnvironment;
-import tech.streamfusion.RecoveryExecutionMetrics;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,8 +10,67 @@ import java.util.List;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.api.TableEnvironment;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.NativePlannerTestEnvironment;
+import tech.streamfusion.RecoveryExecutionMetrics;
 
 class BatchSqlTest {
+  @Test
+  void bareJoinAndUnionSubstituteWithoutAProjection() throws Exception {
+    var config = new Configuration();
+    config.setString("execution.batch.adaptive.auto-parallelism.enabled", "false");
+    config.setString("table.exec.resource.default-parallelism", "2");
+    try (var metrics = RecoveryExecutionMetrics.countersOnly()) {
+      metrics.setAsContext(config, 2, 128L << 20);
+      var stock = BatchSqlTestSupport.environment(false, 19, config);
+      var nativeEnv = BatchSqlTestSupport.environment(true, 19, config);
+      for (var env : List.of(stock, nativeEnv)) {
+        env.executeSql(
+            "CREATE TABLE a(k INT, v BIGINT) WITH "
+                + "('connector'='datagen','number-of-rows'='16','fields.k.kind'='sequence',"
+                + "'fields.k.start'='1','fields.k.end'='16','fields.v.kind'='sequence','fields.v.start'='1','fields.v.end'='16')");
+        env.executeSql(
+            "CREATE TABLE b(j INT, w BIGINT) WITH "
+                + "('connector'='datagen','number-of-rows'='16','fields.j.kind'='sequence',"
+                + "'fields.j.start'='1','fields.j.end'='16','fields.w.kind'='sequence','fields.w.start'='17','fields.w.end'='32')");
+      }
+      for (String operator : List.of("NativeJoin", "NativeUnion")) {
+        String sql =
+            operator.equals("NativeJoin")
+                ? "SELECT * FROM a JOIN b ON a.k=b.j"
+                : "SELECT * FROM a UNION ALL SELECT * FROM b";
+        String plan = nativeEnv.explainSql(sql);
+        assertTrue(plan.contains(operator), plan);
+        var result = nativeEnv.executeSql(sql);
+        var job = result.getJobClient().orElseThrow().getJobID().toString();
+        var actual = BatchSqlTestSupport.collect(result);
+        var expected = BatchSqlTestSupport.collect(stock.executeSql(sql));
+        actual.sort(String::compareTo);
+        expected.sort(String::compareTo);
+        assertEquals(expected, actual, sql);
+        String metricsOperator =
+            operator.equals("NativeUnion") ? "NativeBatchUnionSchema" : operator;
+        assertTrue(metrics.recordsIn(job, metricsOperator) > 0, metricsOperator);
+      }
+      nativeEnv.executeSql(
+          "CREATE TABLE union_sink(k INT,v BIGINT) WITH ('connector'='blackhole')");
+      nativeEnv.executeSql(
+          "CREATE TABLE join_sink(k INT,v BIGINT,j INT,w BIGINT) WITH"
+              + " ('connector'='blackhole')");
+      var statements = nativeEnv.createStatementSet();
+      statements.addInsertSql("INSERT INTO union_sink SELECT * FROM a UNION ALL SELECT * FROM b");
+      statements.addInsertSql("INSERT INTO join_sink SELECT * FROM a JOIN b ON a.k=b.j");
+      String plan = statements.explain();
+      assertTrue(plan.contains("NativeUnion") && plan.contains("NativeJoin"), plan);
+      var shared = statements.execute();
+      var job = shared.getJobClient().orElseThrow().getJobID().toString();
+      shared.await();
+      assertTrue(metrics.recordsIn(job, "NativeBatchUnionSchema") > 0, plan);
+      assertTrue(metrics.recordsIn(job, "NativeJoin") > 0, plan);
+    } finally {
+      tech.streamfusion.compat.FlinkTestContexts.clearForRemoteSubmission();
+    }
+  }
+
   @Test
   void sharedTransformationsKeepSimplifiedNamesAndOnlyPerimeterTransposes() throws Exception {
     Configuration config = new Configuration();

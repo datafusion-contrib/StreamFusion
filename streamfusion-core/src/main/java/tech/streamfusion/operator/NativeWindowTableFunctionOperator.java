@@ -29,6 +29,7 @@ import tech.streamfusion.compat.FlinkStreamOperator;
  */
 public class NativeWindowTableFunctionOperator extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch> {
+  private static final long serialVersionUID = 6335425657954655220L;
 
   private final int timeColumn;
   private final long windowMillis;
@@ -90,6 +91,37 @@ public class NativeWindowTableFunctionOperator extends FlinkStreamOperator<Arrow
     return this;
   }
 
+  public NativeWindowTableFunctionOperator withGridOffset(long offsetMillis) {
+    return offsetMillis == 0 ? this : new OffsetWindow(this, offsetMillis);
+  }
+
+  protected long gridOffsetMillis() {
+    return 0;
+  }
+
+  private static final class OffsetWindow extends NativeWindowTableFunctionOperator {
+    private static final long serialVersionUID = 1L;
+
+    private final long offsetMillis;
+
+    private OffsetWindow(NativeWindowTableFunctionOperator source, long offsetMillis) {
+      super(
+          source.timeColumn,
+          source.windowMillis,
+          source.slideMillis,
+          source.cumulative,
+          source.proctime,
+          source.boundaryOffsetMillis,
+          source.calendarZoneId);
+      this.offsetMillis = offsetMillis;
+    }
+
+    @Override
+    protected long gridOffsetMillis() {
+      return offsetMillis;
+    }
+  }
+
   @Override
   public void open() throws Exception {
     super.open();
@@ -130,6 +162,7 @@ public class NativeWindowTableFunctionOperator extends FlinkStreamOperator<Arrow
             cumulative,
             proctime,
             now,
+            gridOffsetMillis(),
             calendar);
       } else {
         Native.assignWindows(
@@ -143,7 +176,8 @@ public class NativeWindowTableFunctionOperator extends FlinkStreamOperator<Arrow
             cumulative,
             proctime,
             now,
-            boundaryOffsetMillis);
+            boundaryOffsetMillis,
+            gridOffsetMillis());
       }
       assigned = Data.importVectorSchemaRoot(allocator, outArray, outSchema, dictionaries);
     } finally {

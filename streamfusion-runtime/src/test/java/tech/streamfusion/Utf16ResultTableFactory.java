@@ -63,13 +63,27 @@ public final class Utf16ResultTableFactory implements DynamicTableSinkFactory {
 
     @Override
     public void invoke(RowData value, Context context) {
-      String encoded = "NULL";
-      if (!value.isNullAt(1)) {
-        var string = value.getString(1);
-        encoded = rawBytes ? Base64.getEncoder().encodeToString(string.toBytes())
-            : string.toString().chars().mapToObj(Integer::toString).collect(Collectors.joining(","));
+      var encoded =
+          new StringBuilder(value.getRowKind().shortString())
+              .append(':')
+              .append(value.isNullAt(0) ? "NULL" : value.getInt(0));
+      for (int column = 1; column < value.getArity(); column++) {
+        encoded.append(':');
+        if (value.isNullAt(column)) {
+          encoded.append("NULL");
+        } else {
+          var string = value.getString(column);
+          encoded.append(
+              rawBytes
+                  ? Base64.getEncoder().encodeToString(string.toBytes())
+                  : string
+                      .toString()
+                      .chars()
+                      .mapToObj(Integer::toString)
+                      .collect(Collectors.joining(",")));
+        }
       }
-      rows.add(value.getRowKind().shortString() + ":" + value.getInt(0) + ":" + encoded);
+      rows.add(encoded.toString());
     }
 
     @Override

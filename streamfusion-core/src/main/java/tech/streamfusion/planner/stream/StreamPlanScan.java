@@ -122,6 +122,9 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
 
   private static final NativePlannerExtensions EXTENSIONS =
       NativePlannerExtensions.load(StreamPlanScan.class.getClassLoader());
+  private static final String UNVERIFIED_STRING_INGRESS =
+      "row source STRING has no verified UTF-8 or byte representation";
+
   private static final List<Substitution<?>> REGISTRY = buildRegistry();
 
   private final List<Substitution<?>> registry;
@@ -315,9 +318,16 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
         ByteStringInputs.prepare(
             insertTransitions(substituted),
             finalOutput,
-            builtin == null ? null : blocked ->
-                recordIslandFallback(root, "correlate: " + builtin.functionName()
-                    + " has no verified StringData transport at " + blocked.getRelTypeName()));
+            builtin != null,
+            blocked ->
+                recordIslandFallback(
+                    root,
+                    builtin == null
+                        ? UNVERIFIED_STRING_INGRESS
+                        : "correlate: "
+                            + builtin.functionName()
+                            + " has no verified StringData transport at "
+                            + blocked.getRelTypeName()));
     if (transitioned == null) {
       substitutions = previousSubstitutions;
       rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
@@ -326,7 +336,7 @@ public class StreamPlanScan implements FlinkOptimizeProgram<StreamOptimizeContex
     if (ByteStringInputs.hasUnverifiedIngress(transitioned)) {
       substitutions = previousSubstitutions;
       rollbackFunctionExecutions(previousFunctionExecutions, previousJvmFunctionOperators);
-      recordIslandFallback(root, "row source STRING has no verified UTF-8 or byte representation");
+      recordIslandFallback(root, UNVERIFIED_STRING_INGRESS);
       return root;
     }
     return transitioned;
