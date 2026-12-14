@@ -1,7 +1,11 @@
 package tech.streamfusion.runtime.stream.sql;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.function.Supplier;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.streaming.api.datastream.DataStream;
@@ -12,6 +16,8 @@ import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import tech.streamfusion.planner.NativePlanner;
 import tech.streamfusion.runtime.common.NativeParity;
 
 /**
@@ -94,6 +100,25 @@ class FlinkLookupJoinSqlHarnessTest {
         environment(),
         "SELECT B.auction, D.val FROM bid AS B"
             + " JOIN dim FOR SYSTEM_TIME AS OF B.p AS D ON D.k = 3 AND B.price > 150");
+  }
+
+  @Test
+  void unverifiedStringProbeKeepsTheConnectorFallbackReason(@TempDir Path directory)
+      throws Exception {
+    Path input = directory.resolve("probe.json");
+    Files.writeString(input, "{\"auction\":1,\"payload\":\"text\"}\n");
+    TableEnvironment table = environment().get();
+    table.executeSql(
+        "CREATE TABLE probe(auction BIGINT, payload STRING, p AS PROCTIME())"
+            + " WITH ('connector'='filesystem','format'='json','path'='" + input.toUri() + "')");
+    var scan = NativePlanner.install(table);
+    table.explainSql(
+        "SELECT B.payload, D.val FROM probe AS B"
+            + " JOIN dim FOR SYSTEM_TIME AS OF B.p AS D ON B.auction = D.k");
+    assertEquals(
+        List.of("row source STRING has no verified UTF-8 or byte representation"),
+        scan.fallbackReasons());
+    assertEquals(0, scan.substitutions());
   }
 
   private static Supplier<TableEnvironment> environment() {
