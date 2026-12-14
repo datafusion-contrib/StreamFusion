@@ -8,12 +8,17 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.flink.table.functions.DeclarativeAggregateFunction;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalExchange;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalGroupAggregateBase;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalHashAggregate;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalLocalHashAggregate;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalLocalSortAggregate;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSort;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSortAggregate;
+import org.apache.flink.table.runtime.functions.aggregate.FirstValueAggFunction;
+import org.apache.flink.table.runtime.functions.aggregate.LastValueAggFunction;
 import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.VarCharType;
 import tech.streamfusion.Native;
 import tech.streamfusion.arrow.ArrowConversion;
 
@@ -21,6 +26,9 @@ import tech.streamfusion.arrow.ArrowConversion;
  * Verified host state columns; DataFusion never puts its private accumulator schema on the wire.
  */
 final class BatchAggregateSpec {
+  private static final int FIRST_VALUE = 7;
+  private static final int LAST_VALUE = 8;
+  private static final int AUXILIARY_VALUE = 9;
   final int[] keys;
   final int[] kinds;
   final int[] columns;
@@ -38,16 +46,23 @@ final class BatchAggregateSpec {
     merge = aggregate.isMerge();
     finalOutput = aggregate.isFinal();
     var calls = aggregate.getAggCallList();
-    kinds = new int[calls.size()];
-    columns = new int[calls.size()];
-    filters = new int[calls.size()];
-    int state = keys.length;
+    int[] auxiliary = aggregate.auxGrouping();
+    kinds = new int[auxiliary.length + calls.size()];
+    columns = new int[kinds.length];
+    filters = new int[kinds.length];
+    int state = keys.length + auxiliary.length;
+    for (int i = 0; i < auxiliary.length; i++) {
+      kinds[i] = AUXILIARY_VALUE;
+      columns[i] = auxiliary[i];
+      filters[i] = -1;
+    }
     for (int index = 0; index < calls.size(); index++) {
       var call = calls.apply(index);
-      kinds[index] = kind(call.getAggregation().getKind());
-      columns[index] = merge ? state : call.getArgList().isEmpty() ? -1 : call.getArgList().get(0);
-      filters[index] = merge ? -1 : call.filterArg;
-      state += kinds[index] == 4 || kinds[index] == 6 ? 2 : 1;
+      int output = index + auxiliary.length;
+      kinds[output] = kind(call.getAggregation().getKind());
+      columns[output] = merge ? state : call.getArgList().isEmpty() ? -1 : call.getArgList().get(0);
+      filters[output] = merge ? -1 : call.filterArg;
+      state += kinds[output] == 4 || kinds[output] == 6 ? 2 : 1;
     }
   }
 
@@ -57,7 +72,6 @@ final class BatchAggregateSpec {
         || aggregate instanceof BatchPhysicalSortAggregate
         || aggregate instanceof BatchPhysicalLocalSortAggregate))
       return "unverified physical aggregate";
-    if (aggregate.auxGrouping().length != 0) return "auxiliary grouping is unverified";
     if (aggregate.grouping().length != 0) {
       for (int key : aggregate.grouping()) {
         if (!groupingKey(
@@ -70,23 +84,46 @@ final class BatchAggregateSpec {
       return "zero-function global aggregation is unverified";
     if (aggregate.isMerge() && !aggregate.isFinal())
       return "intermediate merge-only aggregation is unverified";
+    var inputs = aggregate.getInput().getRowType().getFieldList();
+    var outputs = aggregate.getRowType().getFieldList();
     int states = aggregate.grouping().length;
+    for (int column : aggregate.auxGrouping()) {
+      if (column < 0
+          || column >= inputs.size()
+          || states >= outputs.size()
+          || aggregate.isMerge() && column != states
+          || !groupingKey(inputs.get(column).getType().getSqlTypeName())
+          || !SqlTypeUtil.equalSansNullability(
+              inputs.get(column).getType(), outputs.get(states).getType()))
+        return "unverified auxiliary payload layout or type";
+      states++;
+    }
+    int groupingWidth = states;
     for (int index = 0; index < calls.size(); index++) {
       var pair = calls.apply(index);
       var call = pair._1();
       var function = pair._2();
       int kind = kind(call.getAggregation().getKind());
-      if (kind < 0) return "only SUM/SUM0/COUNT/MIN/MAX/AVG and SINGLE_VALUE are verified";
+      if (kind < 0) return "unverified batch aggregate " + call.getAggregation().getName();
       if (call.isDistinct()
           || call.isApproximate()
           || !call.getCollation().getFieldCollations().isEmpty())
         return "DISTINCT, approximate and ordered aggregates are unverified";
-      if (!(function instanceof DeclarativeAggregateFunction)
+      boolean edgeValue = kind == FIRST_VALUE || kind == LAST_VALUE;
+      if (edgeValue) {
+        if (aggregate.isMerge()
+            || !aggregate.isFinal()
+            || (kind == FIRST_VALUE
+                ? !(function instanceof FirstValueAggFunction)
+                : !(function instanceof LastValueAggFunction)))
+          return "FIRST_VALUE/LAST_VALUE require an unordered built-in one-phase aggregate";
+      } else if (!(function instanceof DeclarativeAggregateFunction)
           || !function
               .getClass()
               .getName()
-              .startsWith("org.apache.flink.table.planner.functions.aggfunctions."))
+              .startsWith("org.apache.flink.table.planner.functions.aggfunctions.")) {
         return "unverified aggregate function implementation";
+      }
       if (call.getArgList().size() > 1 || kind != 1 && call.getArgList().size() != 1)
         return "unverified aggregate arity";
       var result = call.getType().getSqlTypeName();
@@ -98,8 +135,11 @@ final class BatchAggregateSpec {
                   ? !extremum(result)
                   : !(signed(result)
                       || (kind == 0 || kind == 4 || kind == 5) && result == SqlTypeName.DECIMAL))
-        return "SUM/SUM0/AVG require signed integers or DECIMAL; MIN/MAX"
-            + " require signed integers, BOOLEAN, DECIMAL, DATE or TIME";
+        return "unverified input/result type for " + call.getAggregation().getName();
+      if ((kind == 2 || kind == 3)
+          && text(result)
+          && !serializedStringExtremum(aggregate, call.getArgList().get(0)))
+        return "STRING extrema require serialized comparison or a verified ASCII argument";
       if (!aggregate.isMerge()) {
         if (!call.getArgList().isEmpty()) {
           int column = call.getArgList().get(0);
@@ -130,6 +170,7 @@ final class BatchAggregateSpec {
                         .getSqlTypeName()
                     != SqlTypeName.BOOLEAN)) return "aggregate FILTER is not a boolean input";
       }
+      if (edgeValue) continue;
       var buffers = ((DeclarativeAggregateFunction) function).getAggBufferTypes();
       if (buffers.length != (kind == 4 || kind == 6 ? 2 : 1))
         return "unverified aggregate buffer width";
@@ -139,6 +180,9 @@ final class BatchAggregateSpec {
         org.apache.flink.table.types.logical.LogicalType expected;
         if (kind == 6 && bufferIndex == 1) {
           expected = new org.apache.flink.table.types.logical.IntType();
+        } else if ((kind == 2 || kind == 3) && text(result)) {
+          // Flink's string extrema declare an unbounded STRING accumulator even for VARCHAR(n).
+          expected = new VarCharType(VarCharType.MAX_LENGTH);
         } else if (kind == 1 || kind == 4 && (result != SqlTypeName.DECIMAL || bufferIndex == 1)) {
           expected = new BigIntType();
         } else if (kind == 4) {
@@ -168,7 +212,7 @@ final class BatchAggregateSpec {
     if (aggregate.isMerge() && aggregate.getInput().getRowType().getFieldCount() != states)
       return "unverified merge input layout";
     if (aggregate.getRowType().getFieldCount()
-        != (aggregate.isFinal() ? aggregate.grouping().length + calls.size() : states))
+        != (aggregate.isFinal() ? groupingWidth + calls.size() : states))
       return "unverified aggregate output layout";
     return null;
   }
@@ -177,8 +221,17 @@ final class BatchAggregateSpec {
     return new BatchAggregateSpec(aggregate);
   }
 
-  boolean nativeSupported(BatchPhysicalGroupAggregateBase aggregate) {
-    var inputType = FlinkTypeFactory$.MODULE$.toLogicalRowType(aggregate.getInput().getRowType());
+  boolean readsNoInputFields() {
+    return keys.length == 0
+        && java.util.Arrays.stream(columns).allMatch(column -> column < 0)
+        && java.util.Arrays.stream(filters).allMatch(filter -> filter < 0);
+  }
+
+  boolean nativeSupported(BatchPhysicalGroupAggregateBase aggregate, boolean projectNoFields) {
+    var inputType =
+        projectNoFields
+            ? new org.apache.flink.table.types.logical.RowType(java.util.List.of())
+            : FlinkTypeFactory$.MODULE$.toLogicalRowType(aggregate.getInput().getRowType());
     var outputType = FlinkTypeFactory$.MODULE$.toLogicalRowType(aggregate.getRowType());
     try (var allocator = new RootAllocator();
         var input = ArrowSchema.allocateNew(allocator);
@@ -216,6 +269,10 @@ final class BatchAggregateSpec {
 
   private static int kind(SqlKind kind) {
     switch (kind) {
+      case FIRST_VALUE:
+        return FIRST_VALUE;
+      case LAST_VALUE:
+        return LAST_VALUE;
       case SINGLE_VALUE:
         return 6;
       case SUM0:
@@ -235,21 +292,52 @@ final class BatchAggregateSpec {
     }
   }
 
-  private static boolean groupingKey(SqlTypeName type) {
+  static boolean groupingKey(SqlTypeName type) {
     return signed(type)
         || type == SqlTypeName.VARCHAR
         || type == SqlTypeName.CHAR
         || type == SqlTypeName.BOOLEAN
         || type == SqlTypeName.DECIMAL
-        || type == SqlTypeName.DATE;
+        || type == SqlTypeName.DATE
+        || type == SqlTypeName.TIME
+        || type == SqlTypeName.TIMESTAMP
+        || type == SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+  }
+
+  private static boolean serializedStringExtremum(
+      BatchPhysicalGroupAggregateBase aggregate, int column) {
+    var input = aggregate.getInput();
+    if (input instanceof BatchPhysicalSort
+        || input instanceof BatchPhysicalExchange
+        || (aggregate instanceof BatchPhysicalHashAggregate
+                || aggregate instanceof BatchPhysicalLocalHashAggregate)
+            && aggregate.grouping().length != 0) return true;
+    if (!(input instanceof org.apache.calcite.rel.core.TableScan)
+        || column < 0
+        || column >= input.getRowType().getFieldCount()) return false;
+    var table =
+        ((org.apache.calcite.rel.core.TableScan) input)
+            .getTable()
+            .unwrap(org.apache.flink.table.planner.plan.schema.TableSourceTable.class);
+    // The released datagen character generator emits hexadecimal digits.
+    return table != null
+        && table.tableSource().getClass()
+            == org.apache.flink.connector.datagen.table.DataGenTableSource.class;
+  }
+
+  private static boolean text(SqlTypeName type) {
+    return type == SqlTypeName.VARCHAR || type == SqlTypeName.CHAR;
   }
 
   private static boolean extremum(SqlTypeName type) {
     return signed(type)
+        || text(type)
         || type == SqlTypeName.BOOLEAN
         || type == SqlTypeName.DECIMAL
         || type == SqlTypeName.DATE
-        || type == SqlTypeName.TIME;
+        || type == SqlTypeName.TIME
+        || type == SqlTypeName.TIMESTAMP
+        || type == SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
   }
 
   private static boolean signed(SqlTypeName type) {

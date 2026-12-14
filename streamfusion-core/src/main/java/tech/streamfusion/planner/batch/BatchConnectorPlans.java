@@ -68,6 +68,11 @@ final class BatchConnectorPlans {
         }
       }
     }
+    if (node instanceof BatchPhysicalRowDataToArrow
+        && ((BatchPhysicalRowDataToArrow) node).needsRowSource()) {
+      rewritten.put(node, node);
+      return node;
+    }
     RelNode target = node;
     if (node instanceof BatchPhysicalLookupJoin) {
       var join = (BatchPhysicalLookupJoin) node;
@@ -79,7 +84,7 @@ final class BatchConnectorPlans {
       }
     }
 
-    if (node instanceof BatchPhysicalSink) {
+    if (node instanceof BatchPhysicalSink && !requiresRowSink(node.getInput(0))) {
       for (var provider : providers) {
         target = provider.prepareBatchSink((BatchPhysicalSink) target, config);
         var sink = provider.planBatchSink((BatchPhysicalSink) target, config);
@@ -119,6 +124,12 @@ final class BatchConnectorPlans {
     var result = changed ? target.copy(target.getTraitSet(), inputs) : target;
     rewritten.put(node, result);
     return result;
+  }
+
+  private static boolean requiresRowSink(RelNode node) {
+    RelNode candidate = node instanceof BatchPhysicalArrowToRowData ? node.getInput(0) : node;
+    return candidate instanceof BatchPhysicalNativeCalc
+        && ((BatchPhysicalNativeCalc) candidate).requiresRowSink();
   }
 
   private static RelNode withoutPartitionSort(BatchPhysicalSink sink, RelNode input) {

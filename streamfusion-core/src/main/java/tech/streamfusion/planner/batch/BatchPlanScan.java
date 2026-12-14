@@ -8,6 +8,11 @@ import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Sort;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexInputRef;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.apache.flink.table.planner.calcite.FlinkTypeFactory;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalCalc;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalDynamicFilteringTableSourceScan;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalExchange;
@@ -24,6 +29,7 @@ import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSor
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSortLimit;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSortMergeJoin;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalUnion;
+import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalWindowTableFunction;
 import org.apache.flink.table.planner.plan.optimize.program.BatchOptimizeContext;
 import org.apache.flink.table.planner.plan.optimize.program.FlinkOptimizeProgram;
 import org.apache.flink.table.planner.plan.utils.SortUtil;
@@ -34,6 +40,7 @@ import tech.streamfusion.Native;
 import tech.streamfusion.planner.ColumnarOutput;
 import tech.streamfusion.planner.ExpressionPlanning;
 import tech.streamfusion.planner.HostStringInputs;
+import tech.streamfusion.planner.JsonStringIdentity;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.planner.common.BoundedArrowTypeCheck;
 import tech.streamfusion.planner.common.CalcOutputTypeCheck;
@@ -117,7 +124,7 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
                       ShortcutUtils.unwrapTypeFactory(candidate))
                   .head();
         }
-        admitted = admit(candidate, true, expressions, sorts, aggregates, false);
+        admitted = admit(candidate, true, completePlan, expressions, sorts, aggregates, false);
       } catch (NoClassDefFoundError
           | NoSuchMethodError
           | NoSuchFieldError
@@ -130,11 +137,7 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
       if (admitted && tech.streamfusion.planner.common.SourceReusePolicy.enabled(candidate))
         countSharedInputs(candidate, new IdentityHashMap<>());
       result.add(
-          admitted
-                  && (!expressions.isEmpty()
-                      || !sorts.isEmpty()
-                      || !aggregates.isEmpty()
-                      || supplementalComputation(candidate))
+          admitted && hasComputation(candidate)
               ? rewrite(candidate, expressions, sorts, aggregates)
               : root);
     }
@@ -150,6 +153,7 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
   private boolean admit(
       RelNode node,
       boolean root,
+      boolean rowExit,
       Map<RelNode, CalcSpec> expressions,
       Map<RelNode, int[][]> sorts,
       Map<RelNode, BatchAggregateSpec> aggregates,
@@ -159,7 +163,8 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
       return decline("batch: unsupported Arrow boundary");
     if ((node instanceof BatchPhysicalRank
             || node instanceof BatchPhysicalOverAggregate
-            || node instanceof BatchPhysicalExpand)
+            || node instanceof BatchPhysicalExpand
+            || node instanceof BatchPhysicalWindowTableFunction)
         && node.getRowType().getFieldList().stream()
             .anyMatch(
                 field -> {
@@ -198,18 +203,28 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
           return decline("batch Calc: " + ExpressionPlanning.reasonForCalc(calc));
         if (encoded.requiresCollectionRepresentation())
           return decline("batch Calc: collection representation is unsupported");
-        if (encoded.requiresOriginalStringInputs() && allNativeSources(calc.getInput()))
+        int[] byteInputs = textInputs(calc, encoded, rowExit);
+        if (byteInputs.length == 0
+            && encoded.requiresOriginalStringInputs()
+            && allNativeSources(calc.getInput()))
           encoded =
               ExpressionPlanning.encodeHostCalc(
                   calc, "flat native UTF-8 inputs require generated Flink string evaluation");
-        if (encoded == null || encoded.requiresOriginalStringInputs())
+        if (encoded == null || byteInputs.length == 0 && encoded.requiresOriginalStringInputs())
           return decline("batch Calc: original Java string-cache inputs are unverified");
         for (int projection = 0; projection < encoded.projectionRoots().length; projection++) {
           if (encoded.isBinaryStringProjection(projection)
               || encoded.isVariableBinaryProjection(projection))
             return decline("batch Calc: legacy binary result boundaries are unverified");
         }
-        var specification = CalcSpec.check(calc, encoded, retained);
+        var specification =
+            CalcSpec.check(
+                calc.getInput().getRowType(),
+                FlinkTypeFactory.toLogicalRowType(calc.getRowType()),
+                encoded,
+                retained,
+                byteInputs,
+                byteInputs.length != 0);
         if (!specification.isAccepted()) return decline("batch Calc: " + specification.reason());
         expressions.put(node, specification.value());
       } else if (node instanceof BatchPhysicalRank) {
@@ -225,6 +240,13 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         if (!spec.nativeSupported((BatchPhysicalOverAggregate) node))
           return decline("batch OVER: native schema or function mapping is unsupported");
         retained = true;
+      } else if (node instanceof BatchPhysicalWindowTableFunction) {
+        if (!NativeConfig.operatorEnabled("windowTableFunction"))
+          return decline("batch window table function: disabled");
+        if (BatchPhysicalNativeWindowTableFunction.Assignment.create(
+                (BatchPhysicalWindowTableFunction) node)
+            == null)
+          return decline("batch window table function: unverified interval, clock or layout");
       } else if (node instanceof BatchPhysicalExpand) {
         if (!NativeConfig.operatorEnabled("expand")) return decline("batch Expand: disabled");
         if (expandProjections((BatchPhysicalExpand) node) == null)
@@ -239,7 +261,8 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         String unsupported = BatchAggregateSpec.unsupportedReason(aggregate);
         if (unsupported != null) return decline("batch aggregate: " + unsupported);
         var specification = BatchAggregateSpec.create(aggregate);
-        if (!specification.nativeSupported(aggregate))
+        if (!specification.nativeSupported(
+            aggregate, projectsUnusedRowSource(aggregate.getInput(), specification)))
           return decline("batch aggregate: native state/schema mapping is unsupported");
         aggregates.put(node, specification);
         retained = true;
@@ -281,25 +304,13 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         int[] flags = new int[collations.size()];
         for (int index = 0; index < collations.size(); index++) {
           var field = collations.get(index);
-          switch (sort.getInput()
-              .getRowType()
-              .getFieldList()
-              .get(field.getFieldIndex())
-              .getType()
-              .getSqlTypeName()) {
-            case TINYINT:
-            case SMALLINT:
-            case INTEGER:
-            case BIGINT:
-            case VARCHAR:
-            case CHAR:
-            case BOOLEAN:
-            case DECIMAL:
-            case DATE:
-              break;
-            default:
-              return decline("batch sort: unverified ordering key type");
-          }
+          if (!BatchAggregateSpec.groupingKey(
+              sort.getInput()
+                  .getRowType()
+                  .getFieldList()
+                  .get(field.getFieldIndex())
+                  .getType()
+                  .getSqlTypeName())) return decline("batch sort: unverified ordering key type");
           if (field.nullDirection == RelFieldCollation.NullDirection.UNSPECIFIED)
             return decline("batch sort: unspecified NULL order");
           if (field.getDirection() != RelFieldCollation.Direction.ASCENDING
@@ -319,32 +330,31 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         var distribution = ((BatchPhysicalExchange) node).getDistribution();
         if (distribution.getType() == RelDistribution.Type.HASH_DISTRIBUTED) {
           for (int key : distribution.getKeys()) {
-            switch (node.getRowType().getFieldList().get(key).getType().getSqlTypeName()) {
-              case TINYINT:
-              case SMALLINT:
-              case INTEGER:
-              case BIGINT:
-              case VARCHAR:
-              case CHAR:
-              case BOOLEAN:
-              case DECIMAL:
-              case DATE:
-                break;
-              default:
-                return decline("batch exchange: unverified hash key type");
-            }
+            if (!BatchAggregateSpec.groupingKey(
+                node.getRowType().getFieldList().get(key).getType().getSqlTypeName()))
+              return decline("batch exchange: unverified hash key type");
           }
         } else if (distribution.getType() != RelDistribution.Type.SINGLETON
             && distribution.getType() != RelDistribution.Type.BROADCAST_DISTRIBUTED)
           return decline(
-              "batch exchange: only blocking SINGLETON and signed integer HASH distributions are"
-                  + " verified");
+              "batch exchange: only blocking SINGLETON, HASH and BROADCAST are verified");
       } else {
         return decline("batch: unsupported interior operator " + node.getRelTypeName());
       }
     }
     for (RelNode input : node.getInputs()) {
-      if (!admit(input, false, expressions, sorts, aggregates, retained)) return false;
+      var calc = expressions.get(node);
+      var aggregate = aggregates.get(node);
+      if (calc != null && calc.byteInputs().length != 0
+          || aggregate != null && projectsUnusedRowSource(input, aggregate)) continue;
+      if (!admit(
+          input,
+          false,
+          root && node instanceof BatchPhysicalSink,
+          expressions,
+          sorts,
+          aggregates,
+          retained)) return false;
     }
     return true;
   }
@@ -396,24 +406,19 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
       Map<RelNode, BatchAggregateSpec> aggregates) {
     if (node.getInputs().isEmpty()) return node;
     List<RelNode> inputs = new ArrayList<>();
-    boolean columnar =
-        node instanceof BatchPhysicalCalc
-            || node instanceof BatchPhysicalUnion
-            || node instanceof BatchPhysicalExpand
-            || node instanceof BatchPhysicalOverAggregate
-            || node instanceof BatchPhysicalRank
-            || node instanceof BatchPhysicalLimit
-            || node instanceof BatchPhysicalGroupAggregateBase
-            || isSort(node)
-            || node instanceof BatchPhysicalExchange
-            || (node instanceof BatchPhysicalHashJoin
-                || node instanceof BatchPhysicalNestedLoopJoin
-                || node instanceof BatchPhysicalSortMergeJoin);
+    boolean columnar = isComputation(node) || node instanceof BatchPhysicalExchange;
     for (RelNode input : node.getInputs()) {
       RelNode rewritten = rewrite(input, expressions, sorts, aggregates);
-      if (columnar && !(rewritten instanceof ColumnarOutput))
-        rewritten = new BatchPhysicalRowDataToArrow(rewritten);
-      else if (!columnar && rewritten instanceof ColumnarOutput)
+      if (columnar && !(rewritten instanceof ColumnarOutput)) {
+        var calc = expressions.get(node);
+        var aggregate = aggregates.get(node);
+        rewritten =
+            new BatchPhysicalRowDataToArrow(
+                rewritten,
+                calc == null ? new int[0] : calc.byteInputs(),
+                calc != null && calc.preservesStringCaches(),
+                aggregate != null && projectsUnusedRowSource(input, aggregate));
+      } else if (!columnar && rewritten instanceof ColumnarOutput)
         rewritten = new BatchPhysicalArrowToRowData(rewritten);
       inputs.add(rewritten);
     }
@@ -434,6 +439,14 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
               || !((BatchPhysicalNativeExchange) input).partitions(spec.partition)))
         input = new BatchPhysicalNativeExchange(input, input, spec.partition);
       return new BatchPhysicalNativeWindow(node, input, spec);
+    }
+    if (node instanceof BatchPhysicalWindowTableFunction) {
+      substitutions++;
+      return new BatchPhysicalNativeWindowTableFunction(
+          node,
+          inputs.get(0),
+          BatchPhysicalNativeWindowTableFunction.Assignment.create(
+              (BatchPhysicalWindowTableFunction) node));
     }
     if (node instanceof BatchPhysicalExpand) {
       substitutions++;
@@ -493,12 +506,57 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
     return node.getInputs().stream().allMatch(this::allNativeSources);
   }
 
-  private static boolean supplementalComputation(RelNode node) {
-    return node instanceof BatchPhysicalOverAggregate
-        || node instanceof BatchPhysicalRank
+  private boolean projectsUnusedRowSource(RelNode input, BatchAggregateSpec aggregate) {
+    return aggregate.readsNoInputFields()
+        && input.getInputs().isEmpty()
+        && !HostStringInputs.guaranteesUtf8(input)
+        && !nativeSources.test(input);
+  }
+
+  private int[] textInputs(BatchPhysicalCalc calc, EncodedExpression encoded, boolean rowExit) {
+    var input = calc.getInput();
+    if (!rowExit
+        || !encoded.requiresOriginalStringInputs()
+        || !input.getInputs().isEmpty()
+        || nativeSources.test(input)
+        || !encoded.udfBinding().isEmpty()) return new int[0];
+    var fields = input.getRowType().getFieldList();
+    if (fields.stream()
+        .anyMatch(
+            field ->
+                JsonStringIdentity.containsCharacter(field.getType())
+                    && !SqlTypeFamily.CHARACTER.contains(field.getType()))) return new int[0];
+    var program = calc.getProgram();
+    if (program.getCondition() != null
+        || program.getProjectList().stream()
+            .map(program::expandLocalRef)
+            .anyMatch(
+                projection ->
+                    !(projection instanceof RexCall)
+                        || (((RexCall) projection).getOperator() != SqlStdOperatorTable.UPPER
+                            && ((RexCall) projection).getOperator() != SqlStdOperatorTable.LOWER)
+                        || !(((RexCall) projection).getOperands().get(0) instanceof RexInputRef)))
+      return new int[0];
+    return java.util.stream.IntStream.range(0, fields.size())
+        .filter(i -> SqlTypeFamily.CHARACTER.contains(fields.get(i).getType()))
+        .toArray();
+  }
+
+  private static boolean isComputation(RelNode node) {
+    return node instanceof BatchPhysicalCalc
+        || node instanceof BatchPhysicalUnion
         || node instanceof BatchPhysicalExpand
+        || node instanceof BatchPhysicalWindowTableFunction
+        || node instanceof BatchPhysicalOverAggregate
+        || node instanceof BatchPhysicalRank
         || node instanceof BatchPhysicalLimit
-        || node.getInputs().stream().anyMatch(BatchPlanScan::supplementalComputation);
+        || node instanceof BatchPhysicalGroupAggregateBase
+        || node instanceof BatchPhysicalJoinBase
+        || isSort(node);
+  }
+
+  private static boolean hasComputation(RelNode node) {
+    return isComputation(node) || node.getInputs().stream().anyMatch(BatchPlanScan::hasComputation);
   }
 
   private static List<EncodedExpression> expandProjections(BatchPhysicalExpand expand) {

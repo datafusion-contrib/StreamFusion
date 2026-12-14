@@ -828,6 +828,7 @@ public final class Native {
    * @param cumulative whether windows accumulate within a max-size grid
    * @param proctime whether the operator clock supplies assignment time
    * @param nowMillis current processing time
+   * @param gridOffsetMillis SQL window offset
    * @param calendar batched released-Flink local/epoch conversion
    */
   public static native void assignCalendarWindows(
@@ -841,6 +842,7 @@ public final class Native {
       boolean cumulative,
       boolean proctime,
       long nowMillis,
+      long gridOffsetMillis,
       Object calendar);
 
   /**
@@ -861,6 +863,7 @@ public final class Native {
    * @param proctimeNowMillis the processing-time clock (epoch millis) to assign every row by when
    *     {@code proctime} is set; ignored otherwise
    * @param boundaryOffsetMillis fixed session-zone offset for LTZ, zero for plain timestamps
+   * @param gridOffsetMillis SQL window offset
    */
   public static native void assignWindows(
       long inArrayAddress,
@@ -873,7 +876,8 @@ public final class Native {
       boolean cumulative,
       boolean proctime,
       long proctimeNowMillis,
-      long boundaryOffsetMillis);
+      long boundaryOffsetMillis,
+      long gridOffsetMillis);
 
   /** Discards UPDATE_BEFORE rows while preserving the full Arrow schema and retained row order. */
   public static native void dropUpdateBefore(

@@ -37,6 +37,7 @@ public class NativeWindowTableFunctionOperator extends FlinkStreamOperator<Arrow
   private final boolean proctime;
   private final long boundaryOffsetMillis;
   private String calendarZoneId;
+  private long gridOffsetMillis;
   private transient WindowCalendar calendar;
 
   private transient BufferAllocator allocator;
@@ -90,6 +91,11 @@ public class NativeWindowTableFunctionOperator extends FlinkStreamOperator<Arrow
     return this;
   }
 
+  public NativeWindowTableFunctionOperator withGridOffset(long offsetMillis) {
+    gridOffsetMillis = offsetMillis;
+    return this;
+  }
+
   @Override
   public void open() throws Exception {
     super.open();
@@ -130,6 +136,7 @@ public class NativeWindowTableFunctionOperator extends FlinkStreamOperator<Arrow
             cumulative,
             proctime,
             now,
+            gridOffsetMillis,
             calendar);
       } else {
         Native.assignWindows(
@@ -143,7 +150,8 @@ public class NativeWindowTableFunctionOperator extends FlinkStreamOperator<Arrow
             cumulative,
             proctime,
             now,
-            boundaryOffsetMillis);
+            boundaryOffsetMillis,
+            gridOffsetMillis);
       }
       assigned = Data.importVectorSchemaRoot(allocator, outArray, outSchema, dictionaries);
     } finally {

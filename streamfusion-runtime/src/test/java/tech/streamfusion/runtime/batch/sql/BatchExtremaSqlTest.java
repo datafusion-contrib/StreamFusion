@@ -1,10 +1,7 @@
 package tech.streamfusion.runtime.batch.sql;
 
-import static tech.streamfusion.runtime.batch.sql.BatchSqlTestSupport.environment;
-
-import tech.streamfusion.RecoveryExecutionMetrics;
-
 import static org.junit.jupiter.api.Assertions.*;
+import static tech.streamfusion.runtime.batch.sql.BatchSqlTestSupport.environment;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -15,6 +12,7 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.RecoveryExecutionMetrics;
 
 class BatchExtremaSqlTest {
   static void values(TableEnvironment table) {
@@ -59,8 +57,7 @@ class BatchExtremaSqlTest {
       assertEquals(
           BatchSqlTestSupport.collect(stock.executeSql(supported)),
           BatchSqlTestSupport.collect(nativeEnv.executeSql(supported)));
-      for (String expression :
-          List.of("CAST(id AS DOUBLE)", "CAST(id AS STRING)", "TO_TIMESTAMP_LTZ(id,3)")) {
+      for (String expression : List.of("CAST(id AS DOUBLE)", "CAST(id AS STRING)")) {
         String plan = nativeEnv.explainSql("SELECT MIN(" + expression + ") FROM input" + predicate);
         assertFalse(plan.contains("NativeAggregate") || plan.contains("NativeCalc"), plan);
       }

@@ -26,6 +26,7 @@ public class NativeWindowTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
   private static final String TRANSFORMATION = "native-window-table-function";
 
   private String calendarZoneId;
+  private long gridOffsetMillis;
   private final int timeColumn;
   private final long windowMillis;
   private final long slideMillis;
@@ -64,6 +65,11 @@ public class NativeWindowTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
     return this;
   }
 
+  public NativeWindowTableFunctionExecNode withGridOffset(long offsetMillis) {
+    gridOffsetMillis = offsetMillis;
+    return this;
+  }
+
   @Override
   @SuppressWarnings("unchecked")
   protected Transformation<ArrowBatch> translateToPlanInternal(
@@ -75,7 +81,8 @@ public class NativeWindowTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
         createTransformationMeta(TRANSFORMATION, config),
         new NativeWindowTableFunctionOperator(
                 timeColumn, windowMillis, slideMillis, cumulative, proctime, boundaryOffsetMillis)
-            .withCalendarZone(calendarZoneId),
+            .withCalendarZone(calendarZoneId)
+            .withGridOffset(gridOffsetMillis),
         ArrowBatchTypeInformation.INSTANCE,
         input.getParallelism(),
         false);

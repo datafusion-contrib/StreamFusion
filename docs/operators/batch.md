@@ -2,7 +2,7 @@
 
 **Status: partial.** Flink 2.2.1 and 1.18.1 batch Table environments can use native
 Calc/filter pipelines, `UNION ALL`, scalar `ORDER BY`, global and typed-key
-reductions, DISTINCT, fixed-width MIN/MAX and verified bounded joins, with the
+reductions, DISTINCT, typed extrema, window table functions and verified bounded joins, with the
 admission restrictions below. Admitted filesystem Parquet inputs can enter as native
 Arrow batches; other reader and sink contracts retain the host boundary.
 Flink retains SQL optimization, catalogs, source/sink providers, distributed
@@ -11,7 +11,7 @@ scheduling and batch recovery. This does not accelerate arbitrary DataStream cod
 ## Admission
 
 Every interior operator must be an admitted Calc/filter, `UNION ALL`, sort, aggregate,
-Expand, bounded limit, analytic window/rank, verified bounded join or blocking
+Expand, bounded limit, analytic window/rank, a fixed-window table function, verified bounded join or blocking
 singleton/hash/broadcast exchange. Fields must use types carried by the existing
 Arrow boundary, including nested ARRAY, MAP, and ROW payloads. Operator and
 [Calc encoder and declared-result-type checks](calc-filter.md) still apply.
@@ -22,21 +22,21 @@ Native batch Calc follows Flink's row-kind behavior. A filter with identity
 projection forwards the input row kinds. A Calc that builds projected rows
 drops the Arrow row-kind vector and uses the default insert kind.
 
-A row source with character fields requires a producer that guarantees valid UTF-8. Sources without
-that guarantee retain stock batch computation. Connectors with native Arrow output declare their
-reader's string contract explicitly before native batch computation can use it.
-
-Row-source expressions requiring original Java UTF-16 string-cache sidecars,
-binary-backed STRING results, and legacy variable-width BINARY projections remain
-outside batch admission. Positively admitted native UTF-8 sources can use the
-generated scalar bridge described below. Other streaming producer/consumer rules
-are not inferred for new batch boundaries.
+A row source with character fields normally requires a producer that guarantees valid UTF-8.
+A final projection of `UPPER` or `LOWER` over scalar row-source STRING columns can use the
+byte-preserving transpose and native case kernel. The transpose retains any original Java
+UTF-16 cache and the row exit can consume the kernel's represented result. A direct global
+`COUNT(*)` over an unverified row source can omit all columns at the transpose when its local
+aggregate and filters read none of them. Connectors with native Arrow output declare their
+reader's string contract before native batch computation can use it. Writers and other
+interior consumers require their own string representation checks.
 
 Batch compute admission uses compatibility and the all-or-nothing columnar rule.
 Every supported pipeline is eligible, including standalone scalar/filter jobs,
 global reductions and sorted limits. There is no performance whitelist based on
 operator names, expression names, source representation or work above/below an
-aggregate. Each UNION ALL branch must meet the same compatibility checks.
+aggregate. A join or UNION ALL is itself computation and can be rewritten without a Calc.
+Each UNION ALL branch must meet the same compatibility checks.
 Optional connector substitution remains independent when computation retains stock Flink.
 Plans with dynamic partition pruning keep Flink's compute and connector graph together so
 its multiple-input operator schedules fact scans after the filter is ready.
@@ -54,7 +54,7 @@ performance evidence rather than planner admission rules. See the
 and [sort](../benchmarks/batch-sort-groundwork.md) comparisons.
 
 Sort keys may be TINYINT, SMALLINT, INTEGER, BIGINT, STRING/CHAR, BOOLEAN,
-DECIMAL (precision 1–38) or DATE, with any verified combination
+DECIMAL (precision 1–38), DATE, TIME, TIMESTAMP or TIMESTAMP_LTZ, with any verified combination
 of ascending/descending direction and NULLS FIRST/LAST. Scalar payload columns use
 the existing Arrow boundary types. Admission probes the actual native Calc output
 schema below a sort: view/dictionary or other representations that cannot be
@@ -69,8 +69,11 @@ of Flink's materialized batch-sort rows; supplementary-plane characters and NULL
 are covered by stock/native SQL comparisons.
 
 Admitted aggregates support signed integer and decimal SUM/AVG,
-MIN/MAX over signed integers, BOOLEAN, DECIMAL (precision 1–38), DATE and TIME,
-scalar COUNT/COUNT(*) and boolean FILTER inputs. The optimizer's integer and decimal SUM0 rewrites are supported too. ONE_PHASE and TWO_PHASE HashAgg/SortAgg plans use
+MIN/MAX over signed integers, BOOLEAN, DECIMAL (precision 1–38), DATE, TIME,
+TIMESTAMP and TIMESTAMP_LTZ, scalar COUNT/COUNT(*) and boolean FILTER inputs. String extrema
+are admitted when the stock aggregate compares serialized strings or when the released datagen
+source provides ASCII. The retained timestamp state preserves epoch milliseconds and the
+nanoseconds within each millisecond through comparison and merge. The optimizer's integer and decimal SUM0 rewrites are supported too. ONE_PHASE and TWO_PHASE HashAgg/SortAgg plans use
 DataFusion aggregates, with projections preserving Flink's declared widths and
 accumulator columns. Narrow integer SUM wraps at its declared width; integer AVG
 uses BIGINT sum/count states and truncates its final division. Empty local input
@@ -94,15 +97,22 @@ required. The [aggregate comparisons](../benchmarks/batch-aggregates.md) retain
 measured standalone costs separately from pipeline gains.
 
 HashAgg GROUP BY admits one or more signed integer, STRING/CHAR, BOOLEAN,
-DECIMAL (precision 1–38) or DATE keys,
-including NULL keys, with the same verified functions and exact local/final state
-layouts. Key columns precede accumulator columns in Arrow partial states. Grouped
+DECIMAL (precision 1–38), DATE, TIME, TIMESTAMP or TIMESTAMP_LTZ keys, including NULL keys,
+with the same verified functions and local/final state layouts. Arrow partial states list
+group keys, auxiliary payloads, and accumulator columns in that order. Auxiliary values
+from declared functional dependencies are retained once per group and do not affect hashing
+or partitioning. Grouped
 empty input emits no rows. Grouped SortAgg uses the same DataFusion aggregate and
 then the existing Arrow sorter to restore ascending, NULLS FIRST group ordering,
 following Comet's SortAggregate adaptation. Flink's input sorting remains in place.
-Auxiliary grouping and intermediate merge-only stages retain stock. DataFusion's existing grouped hash aggregate owns
-state, sorted spills and replay through the existing memory pool; no streaming
-retraction state is reused.
+Intermediate merge-only stages retain stock. DataFusion's grouped hash aggregate owns
+state, sorted spills and replay through the existing memory pool.
+
+Unordered built-in `FIRST_VALUE` and `LAST_VALUE` over signed integers skip NULLs and select
+from the native task's input order. The ordering ordinal is internal to the task and survives
+its spill/replay. Flink's released built-ins plan this signature as one phase, including when
+two-phase aggregation is preferred, and SQL makes no promise about arrival order across
+parallel partitions.
 
 Key-only HashAgg stages implement DISTINCT over the same verified keys. Flink's
 single-argument COUNT/SUM/AVG DISTINCT rewrites may compose with these deduplication
@@ -120,18 +130,26 @@ Batch analytic windows use DataFusion's sorted partition/window plans, following
 Comet. Each physical node contains one window group; Flink can split distinct groups into separate nodes. The verified frames begin at UNBOUNDED PRECEDING and end at CURRENT ROW or
 UNBOUNDED FOLLOWING, with ROWS or RANGE semantics. COUNT, decimal SUM/SUM0, signed-integer/BOOLEAN/DECIMAL/DATE
 MIN/MAX, RANK, DENSE_RANK and ROW_NUMBER use the same signed-integer, STRING,
-BOOLEAN, DECIMAL and DATE partition/order keys as the bounded sorter. Decimal accumulation
+BOOLEAN, DECIMAL, DATE, TIME, TIMESTAMP and TIMESTAMP_LTZ partition/order keys as the bounded sorter. Decimal accumulation
 reuses Flink-compatible arithmetic. Bounded rank ranges filter the computed rank and preserve
 peer rows, including plans that omit the rank column from their output.
 When an OVER partition key also appears in ORDER BY, its direction and NULL placement
 follow Flink's combined collation. Physical rank retains Flink's ascending, NULLS FIRST
 partition prefix.
 
+Bounded TUMBLE, HOP and CUMULATE use the shared Arrow window assignment kernel. They support
+aligned millisecond intervals and SQL offsets over TIMESTAMP and TIMESTAMP_LTZ, including
+session-zone conversion for LTZ. NULL timestamps produce no rows. HOP and CUMULATE emit one
+row per assigned window. The output preserves Flink's window start, end, and end-minus-one-
+millisecond window time, and can feed bounded grouping on the temporal boundaries. Unaligned
+session and unqualified interval forms retain Flink execution.
+
 Inner joins with a residual requiring generated scalar evaluation retain their native equality
 match and evaluate the residual in an Arrow Calc afterward. Outer/semi/anti residuals keep their
 existing admission rules. Fallible AND/OR expressions use Flink's generated whole-Calc evaluator
 to retain row short-circuiting. Native UTF-8 source pipelines can use that evaluator for builtins
-requiring Java string evaluation; row-source pipelines retain the original string-cache guard.
+requiring Java string evaluation. Other row-source character expressions retain their original
+string-cache admission checks.
 These callbacks are reported in the plan's JVM function list.
 
 `IS DISTINCT FROM` and `IS NOT DISTINCT FROM` between scalar input references lower
@@ -237,12 +255,10 @@ arbitrary batch SQL or larger-data performance guarantee. See the
 
 ## Remaining gaps
 
-- Other grouping key types and auxiliary grouping,
-  remaining DISTINCT aggregate flags, floating SUM/AVG, FLOAT/DOUBLE, STRING/BINARY
-  and TIMESTAMP extrema, aggregate user functions, zero-function global/intermediate
-  merge-only stages and unverified accumulator layouts. Timestamp input remains
-  a two-field Arrow struct to preserve the full Flink range and fractions; scalar
-  timestamp aggregation is not inferred from DataFusion's timestamp kernels.
+- Other grouping key and auxiliary payload types, remaining DISTINCT aggregate flags,
+  floating SUM/AVG, FLOAT/DOUBLE and BINARY extrema, STRING extrema with unverified Java caches,
+  ordered or unsupported FIRST_VALUE/LAST_VALUE signatures, aggregate user functions,
+  zero-function global/intermediate merge-only stages and unverified accumulator layouts.
 - ORDER BY with other key types, sorted OFFSET without finite FETCH, range sorting,
   analytic functions/frames outside the whitelist above, and other batch sort operators.
 - Join predicates requiring unverified JVM/string/collection representations, mixed

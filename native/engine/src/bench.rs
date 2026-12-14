@@ -94,6 +94,7 @@ pub fn assign_calendar_windows(
         now,
         &streamfusion_bridge::timestamp::timestamp_type(),
         0,
+        0,
         Some(&calendar),
     )
     .expect("calendar TVF assignment")
