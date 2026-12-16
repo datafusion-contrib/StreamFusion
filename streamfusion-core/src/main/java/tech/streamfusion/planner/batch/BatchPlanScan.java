@@ -562,8 +562,12 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
                 == RelDistribution.Type.SINGLETON) {
       node = node.getInput(0);
     }
-    return node.getInputs().isEmpty() && !hasNestedText(node)
-        && !HostStringInputs.guaranteesUtf8(node) && !nativeSources.test(node) ? node : null;
+    return HostStringInputs.isFilesystemJson(node)
+            && JsonStringIdentity.containsCharacter(node.getRowType())
+            && !hasNestedText(node)
+            && !nativeSources.test(node)
+        ? node
+        : null;
   }
 
   private static boolean onlyLimits(RelNode node) {

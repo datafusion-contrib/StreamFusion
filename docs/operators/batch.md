@@ -27,8 +27,8 @@ Final case conversion and its verified CONCAT compositions can use byte-preservi
 The transpose retains any original Java UTF-16 cache for the expression and the row exit can
 consume the represented result. Datagen's hexadecimal and decimal strings also qualify for case conversion and
 STRING extrema through direct projections. Terminal LIMIT and finite sorted LIMIT can carry raw
-STRING bytes through an owned Arrow path. The bounded sorter compares the materialized bytes in
-Flink's binary order. Terminal nested ROW field projection preserves parent and child validity
+STRING bytes from the released filesystem JSON decoder through an owned Arrow path. The bounded
+sorter compares the materialized bytes in Flink's binary order. Terminal nested ROW field projection preserves parent and child validity
 and can carry a STRING field's bytes and Java cache to the row exit.
 
 Terminal scalar JSON_VALUE programs can carry represented results to the row sink when the
