@@ -42,7 +42,6 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
   private final int[] keyTimestampPrecisions;
   private final long miniBatchSize;
   private boolean stockAppendDistinct;
-  private boolean serializedStringPartials;
 
   private transient BufferAllocator allocator;
   private transient CDataDictionaryProvider dictionaries;
@@ -137,8 +136,41 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
     return this;
   }
 
-  public void serializeStringPartials() {
-    serializedStringPartials = true;
+  protected boolean serializesStringPartials() {
+    return false;
+  }
+
+  /** The qualified local/global boundary materializes STRING partials before shuffling. */
+  public static final class SerializedStringPartials
+      extends NativeColumnarLocalGroupAggregateOperator {
+    private static final long serialVersionUID = 1L;
+    private final boolean stockMiniBatchOrder;
+
+    public SerializedStringPartials(
+        int[] aggregateKinds,
+        int[] valueTypes,
+        int[] valueColumns,
+        int[] filterColumns,
+        int[] keyColumns,
+        int[] distinctViewSources,
+        int[] keyTimestampPrecisions,
+        long miniBatchSize,
+        int[] auxiliaryColumns,
+        boolean stockMiniBatchOrder) {
+      super(aggregateKinds, valueTypes, valueColumns, filterColumns, keyColumns,
+          distinctViewSources, keyTimestampPrecisions, miniBatchSize, auxiliaryColumns);
+      this.stockMiniBatchOrder = stockMiniBatchOrder;
+    }
+
+    @Override
+    protected boolean serializesStringPartials() {
+      return true;
+    }
+
+    @Override
+    protected void configureMiniBatchOrder(long target) {
+      if (stockMiniBatchOrder) Native.configureLocalGroupMiniBatchOrder(target);
+    }
   }
 
   @Override
@@ -233,7 +265,7 @@ public class NativeColumnarLocalGroupAggregateOperator extends FlinkStreamOperat
       miniBatchMetrics.onFlush(reason, outputRows, outputRows, transientBytes);
       if (outputRows == 0) {
         partial.close();
-      } else if (serializedStringPartials) {
+      } else if (serializesStringPartials()) {
         // Flink's local/global exchange serializes the partial STRING before merging.
         try (partial; var serialized = tech.streamfusion.arrow.ArrowFileBatch.of(partial)) {
           ColumnarRecordMetrics.emit(output, getMetricGroup(),

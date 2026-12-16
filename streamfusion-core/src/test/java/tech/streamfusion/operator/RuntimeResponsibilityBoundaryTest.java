@@ -137,6 +137,27 @@ class RuntimeResponsibilityBoundaryTest {
   }
 
   @Test
+  void localAggregateStringPartialModesSurviveDeploymentSerialization() throws Exception {
+    int[] noColumns = new int[0];
+    int[] value = {0};
+    int[] filters = {-1};
+    int[] kinds = {tech.streamfusion.planner.common.GroupAggregateKind.MIN_APPEND};
+    int[] types = {3};
+    var ordinary = new NativeColumnarLocalGroupAggregateOperator(
+        kinds, types, value, filters, noColumns, noColumns, noColumns, 4);
+    var serialized = new NativeColumnarLocalGroupAggregateOperator.SerializedStringPartials(
+        kinds, types, value, filters, noColumns, noColumns, noColumns, 4,
+        noColumns, false);
+    assertFalse(ordinary.serializesStringPartials());
+    assertTrue(serialized.serializesStringPartials());
+    for (var operator : List.of(ordinary, serialized)) {
+      var copy = InstantiationUtil.clone(operator, getClass().getClassLoader());
+      assertEquals(operator.getClass(), copy.getClass());
+      assertEquals(operator.serializesStringPartials(), copy.serializesStringPartials());
+    }
+  }
+
+  @Test
   void notNullPoliciesSurviveDeploymentSerialization() throws Exception {
     String[] fields = {"value"};
     var enforcing = new NativeConstraintEnforcer(fields);

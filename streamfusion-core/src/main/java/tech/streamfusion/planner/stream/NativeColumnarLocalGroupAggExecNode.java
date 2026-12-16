@@ -101,30 +101,21 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
         (Transformation<ArrowBatch>) getInputEdges().get(0).translateToPlan(planner);
     // The size trigger that caps the bundle, like Flink's CountBundleTrigger (mini-batch.size).
     long miniBatchSize = tech.streamfusion.compat.FlinkCompat.miniBatchSize(config);
-    NativeColumnarLocalGroupAggregateOperator operator =
-        stockMiniBatchOrder
-            ? new NativeColumnarStockMiniBatchLocalGroupAggregateOperator(
-                aggregateKinds,
-                valueTypes,
-                valueColumns,
-                filterColumns,
-                keyColumns,
-                distinctViewSources,
-                keyTimestampPrecisions,
-                miniBatchSize,
-                auxiliaryColumns)
-            : new NativeColumnarLocalGroupAggregateOperator(
-                aggregateKinds,
-                valueTypes,
-                valueColumns,
-                filterColumns,
-                keyColumns,
-                distinctViewSources,
-                keyTimestampPrecisions,
-                miniBatchSize,
-                auxiliaryColumns);
+    NativeColumnarLocalGroupAggregateOperator operator;
+    if (serializedStringPartials) {
+      operator = new NativeColumnarLocalGroupAggregateOperator.SerializedStringPartials(
+          aggregateKinds, valueTypes, valueColumns, filterColumns, keyColumns, distinctViewSources,
+          keyTimestampPrecisions, miniBatchSize, auxiliaryColumns, stockMiniBatchOrder);
+    } else if (stockMiniBatchOrder) {
+      operator = new NativeColumnarStockMiniBatchLocalGroupAggregateOperator(
+          aggregateKinds, valueTypes, valueColumns, filterColumns, keyColumns, distinctViewSources,
+          keyTimestampPrecisions, miniBatchSize, auxiliaryColumns);
+    } else {
+      operator = new NativeColumnarLocalGroupAggregateOperator(
+          aggregateKinds, valueTypes, valueColumns, filterColumns, keyColumns, distinctViewSources,
+          keyTimestampPrecisions, miniBatchSize, auxiliaryColumns);
+    }
     if (stockAppendDistinct) operator.withStockAppendDistinct();
-    if (serializedStringPartials) operator.serializeStringPartials();
     Transformation<ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,

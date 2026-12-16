@@ -2752,7 +2752,8 @@ stops after two profiling/optimization passes; slower results use the accepted c
 Grouped and global append-only STRING MIN/MAX can read Flink's released filesystem JSON row
 decoder. The qualified decoder materializes bytes from Java text. The captured native aggregate
 retains the source's original UTF-16 cache where the Flink plan observes it. The two-phase
-path materializes local STRING partials before the global merge, matching Flink's exchange. Arbitrary byte-backed aggregate values and unsupported
+path uses a separate serialized operator type to materialize local STRING partials before the
+global merge, matching Flink's exchange. Arbitrary byte-backed aggregate values and unsupported
 retracting shapes retain their existing admission checks.
 
 ## Character grouping keys

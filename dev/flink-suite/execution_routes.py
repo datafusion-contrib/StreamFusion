@@ -71,6 +71,8 @@ OPERATOR_WORK_KINDS = {
         'NativeColumnarGroupAggregateOperator',
     'tech.streamfusion.operator.NativeColumnarStockMiniBatchLocalGroupAggregateOperator':
         'NativeColumnarLocalGroupAggregateOperator',
+    'tech.streamfusion.operator.NativeColumnarLocalGroupAggregateOperator$SerializedStringPartials':
+        'NativeColumnarLocalGroupAggregateOperator',
     'tech.streamfusion.operator.NativeColumnarStockRetractingTopNOperator':
         'NativeColumnarTopNOperator',
     'tech.streamfusion.operator.NativeColumnarTopNOperator$ByteBacked':
