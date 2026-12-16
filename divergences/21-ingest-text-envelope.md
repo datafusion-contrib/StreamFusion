@@ -58,7 +58,9 @@ bare trailing decimal point in a timestamp, `java.sql.Date.valueOf` leniently no
 the month's end (`2020-02-31` → `2020-03-02`), java.time's SMART resolver reads hour 24 as
 midnight (rolling a timestamp to the next day, leaving a bare TIME at 00:00), TIME silently
 discards a parsed fraction (`toSecondOfDay() * 1000`), and JSON's skip mode keeps a row whose
-field failed — all reproduced.
+field failed — all reproduced. SQL timestamps and ISO-8601 timestamps with a trailing `Z`
+use SMART day clamping and midnight rollover. Plain ISO-8601 timestamps resolve strictly.
+Both timestamp modes use the signed expanded year syntax of `ISO_LOCAL_DATE`.
 
 ## Deliberate residual divergences
 
@@ -69,12 +71,10 @@ differ even then, or that skip a different amount than Flink under `ignore-parse
 - **A trailing `Z` is tolerated on any timestamp column.** Flink's `*_WITH_LOCAL_TIMEZONE` formats
   *require* the literal `Z` and the plain-timestamp formats *forbid* it, but the Arrow boundary
   schema maps `TIMESTAMP` and `TIMESTAMP_LTZ` to the same millisecond/fraction type, so the decoder cannot
-  tell the columns apart. The parsed value is identical with or without the `Z`, so the union of
-  both shapes is accepted rather than plumbing an LTZ marker through the boundary for a pure
-  strictness gain.
-- **Java-only numeric exotica are rejected**: hex float literals (`0x1.8p1`) and expanded ISO years
-  inside a timestamp (`+10000-01-01 00:00:00`) fail natively where Java parses them. A DATE reads
-  `ISO_LOCAL_DATE`'s signed expanded years exactly.
+  tell the columns apart. The decoder accepts the union of both shapes and uses the suffix to
+  select the ISO-8601 formatter, so a plain column with `Z` can also receive the LTZ formatter's
+  SMART clamping and midnight rollover.
+- **Java hex float literals are rejected**: `0x1.8p1` fails natively where Java parses it.
 - **An unterminated quote parses as field content** (csv-core prefers *a* parse over *no* parse)
   where Jackson throws on EOF inside a quote.
 - **A message holding several CSV records emits only the first** — same as Flink (Jackson's
