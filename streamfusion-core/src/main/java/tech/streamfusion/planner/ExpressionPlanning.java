@@ -254,6 +254,14 @@ public final class ExpressionPlanning {
         expression.udfBinding());
   }
 
+  /** Returns the input of a direct field projection, or -1 for a computed expression. */
+  public static int projectedInput(org.apache.calcite.rex.RexNode expression) {
+    while (expression instanceof org.apache.calcite.rex.RexFieldAccess)
+      expression = ((org.apache.calcite.rex.RexFieldAccess) expression).getReferenceExpr();
+    return expression instanceof org.apache.calcite.rex.RexInputRef
+        ? ((org.apache.calcite.rex.RexInputRef) expression).getIndex() : -1;
+  }
+
   public static boolean unverifiedInput(Calc calc) {
     return CollectionExpressionSemantics.unverifiedInput(calc);
   }

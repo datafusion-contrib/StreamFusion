@@ -88,6 +88,27 @@ public final class HostStringInputs {
         || filesystemCsv(source);
   }
 
+  /** Released filesystem JSON decoders materialize STRING bytes from Java text. */
+  public static boolean isFilesystemJson(RelNode node) {
+    if (!(node instanceof TableScan)) return false;
+    var table = ((TableScan) node).getTable().unwrap(TableSourceTable.class);
+    return table != null && isFilesystemJson(table.tableSource());
+  }
+
+  public static boolean isFilesystemJson(DynamicTableSource source) {
+    var type = source.getClass();
+    if (!type.getName().equals("org.apache.flink.connector.file.table.FileSystemTableSource"))
+      return false;
+    try {
+      if (readField(source, "bulkReaderFormat") != null) return false;
+      var decoder = readField(source, "deserializationFormat");
+      return decoder != null && decoder.getClass().getName().equals(
+          "org.apache.flink.formats.json.JsonFormatFactory$1");
+    } catch (ReflectiveOperationException | RuntimeException unavailable) {
+      return false;
+    }
+  }
+
   private static boolean filesystemCsv(DynamicTableSource source) {
     var type = source.getClass();
     if (!type.getName().equals("org.apache.flink.connector.file.table.FileSystemTableSource"))

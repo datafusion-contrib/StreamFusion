@@ -216,6 +216,7 @@ final class RexExpression implements EncodedExpression {
   private int binaryUdfCalls;
   private boolean rowFusion;
   private boolean byteBackedRowResult;
+  private boolean serializedJsonRowResult;
   private boolean calcProjection;
   private boolean runtimeJsonReader;
   private boolean unnestOperand;
@@ -389,6 +390,12 @@ final class RexExpression implements EncodedExpression {
     if (!encoded.supported()) return Admission.declined(encoded.encoder().reasonOrDefault());
     RexExpression encoder = encoded.encoder();
     if (javaJsonInput) {
+      if (encoder.rowFusion && JsonStringIdentity.scalarJsonProjection(calc)) {
+        var generated = forCalc(calc);
+        generated.serializedJsonRowResult = true;
+        return generated.emitRowCalc(calc) ? Admission.accepted(generated)
+            : Admission.declined(generated.reasonOrDefault());
+      }
       if (encoder.rowFusion || !encoder.jvmFunctionCalls.isEmpty())
         return Admission.declined("JSON string identity requires native scalar evaluation");
       RexProgram program = calc.getProgram();
@@ -1425,7 +1432,7 @@ final class RexExpression implements EncodedExpression {
               resultType,
               temporalConfig,
               expressionClassLoader,
-              preserveCollections);
+              preserveCollections && !serializedJsonRowResult);
       Method eval = FlinkExpressionFunction.class.getMethod("eval", Object[].class);
       int index =
           addUdf(

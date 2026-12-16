@@ -208,6 +208,35 @@ class FlinkJsonUnionSqlHarnessTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"$.zip code", "$..v", "@.v"})
+  void generatedPathPoliciesAndValuesSurviveTaggedUnion(String path) throws Exception {
+    List<String> expected = null;
+    for (boolean enabled : List.of(false, true)) {
+      try (var metrics = new RecoveryExecutionMetrics()) {
+        var table = environment(metrics, false);
+        var scan = enabled ? NativePlanner.install(table) : null;
+        table.executeSql("CREATE TABLE out_rows (id INT,tag STRING,v STRING) WITH"
+            + " ('connector'='json-utf16-results')");
+        var result = table.executeSql(
+            "INSERT INTO out_rows SELECT id,'json',JSON_VALUE(j,'" + path
+                + "' DEFAULT 'empty' ON EMPTY DEFAULT 'error' ON ERROR) FROM src"
+                + " UNION ALL SELECT id,'plain',CAST(NULL AS STRING) FROM src");
+        var job = result.getJobClient().orElseThrow();
+        List<String> rows = job.getJobExecutionResult().get()
+            .getAccumulatorResult(Utf16ResultTableFactory.RESULTS);
+        assertEquals(2 * ROWS, rows.size());
+        rows.sort(String::compareTo);
+        if (enabled) {
+          assertEquals(expected, rows);
+          assertTrue(scan.substitutions() >= 3 && scan.fallbackReasons().isEmpty(),
+              scan.explainSummary());
+          assertTrue(metrics.recordsIn(job.getJobID().toString(), "NativeCalc") > 0);
+        } else expected = rows;
+      }
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({"false,false", "false,true", "true,false", "true,true"})
   void finalSinkMatchesCodeUnitsBeforeResultCollection(boolean duplicated, boolean chaining)
       throws Exception {

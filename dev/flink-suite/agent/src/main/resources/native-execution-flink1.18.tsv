@@ -172,9 +172,9 @@ org.apache.flink.table.planner.runtime.batch.sql.agg.SortAggITCase#testAggWithou
 org.apache.flink.table.planner.runtime.batch.sql.agg.SortAggITCase#testAggregationWithoutGroupby	*	NativeBatchAggregateOperator
 org.apache.flink.table.planner.runtime.batch.sql.agg.SortAggITCase#testCountStar	*	NativeBatchAggregateOperator
 
-# Released Table API aggregate types distinguish native fixed-width work from unsupported floating work.
+# Released Table API aggregate types cover fixed-width inputs including floating AVG.
 org.apache.flink.table.planner.runtime.batch.table.AggregationITCase#testAggregationTypes	*	NativeBatchAggregateOperator
-org.apache.flink.table.planner.runtime.batch.table.AggregationITCase#testWorkingAggregationDataTypes	*	!batch aggregate: unverified input/result type for AVG
+org.apache.flink.table.planner.runtime.batch.table.AggregationITCase#testWorkingAggregationDataTypes	*	NativeBatchAggregateOperator
 
 # Bounded grouped hash reduction and DISTINCT; SortAgg preserves ordered group output.
 org.apache.flink.table.planner.runtime.batch.sql.agg.HashAggITCase#testTwoPhasesAggregation	*	NativeBatchAggregateOperator

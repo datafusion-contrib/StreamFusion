@@ -237,6 +237,20 @@ public final class JsonStringIdentity {
             && HostStringInputs.guaranteesUtf8(input);
   }
 
+  /** Generated JSON_VALUE can forward its owned scalar result through a row-sink UNION. */
+  public static boolean scalarJsonProjection(org.apache.calcite.rel.core.Calc calc) {
+    var program = calc.getProgram();
+    if (program.getCondition() != null) return false;
+    boolean json = false;
+    for (var projection : program.getProjectList()) {
+      RexNode value = unwrapWideningVarchar(program.expandLocalRef(projection));
+      if (value instanceof RexInputRef || value instanceof RexLiteral) continue;
+      if (!(value instanceof RexCall) || !characterJsonValue((RexCall) value)) return false;
+      json = true;
+    }
+    return json;
+  }
+
   private static boolean serializedUnionString(RexNode expression) {
     expression = unwrapWideningVarchar(expression);
     if (!(expression instanceof RexCall)

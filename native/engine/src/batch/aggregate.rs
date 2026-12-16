@@ -1,3 +1,4 @@
+use crate::aggregates::WindowAggregate;
 use crate::batch::exec::BoundedInput;
 use crate::batch::task::{copyable, BoundedTask, ExpressionWorkspace};
 use crate::*;
@@ -6,10 +7,11 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
 use datafusion::logical_expr::ScalarUDF;
 use datafusion::physical_expr::expressions::{cast, BinaryExpr, CaseExpr, IsNullExpr};
-use datafusion::physical_expr::{PhysicalSortExpr, ScalarFunctionExpr};
+use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::ExecutionPlan;
 use streamfusion_bridge::prelude::*;
 
@@ -25,6 +27,7 @@ pub(crate) struct AggregatePlan {
     scratch_per_row: usize,
     filtered: bool,
     grouped: bool,
+    retains_input: bool,
 }
 
 impl AggregatePlan {
@@ -80,10 +83,19 @@ impl AggregatePlan {
         let has_edge_values = kinds
             .iter()
             .any(|kind| matches!(*kind, FIRST_VALUE | LAST_VALUE));
-        let ordinal = if has_edge_values {
-            if merge || !final_output {
-                return datafusion::common::exec_err!("FIRST/LAST require one-phase aggregation");
-            }
+        if has_edge_values && (merge || !final_output) {
+            return datafusion::common::exec_err!("FIRST/LAST require one-phase aggregation");
+        }
+        let ordered_floating = !keys.is_empty()
+            && kinds.iter().zip(columns).any(|(&kind, &column)| {
+                matches!(kind, 0 | 2..=5)
+                    && column >= 0
+                    && schema
+                        .fields()
+                        .get(column as usize)
+                        .is_some_and(|field| floating(field.data_type()))
+            });
+        let ordinal = if has_edge_values || ordered_floating {
             let index = schema.fields().len();
             input = input.with_row_ordinals();
             Some(PhysicalSortExpr::new_default(input_column(
@@ -102,7 +114,7 @@ impl AggregatePlan {
         for (index, &column) in keys.iter().enumerate() {
             let key = input_column(&schema, column)?;
             let data_type = key.data_type(&schema)?;
-            if !grouping_key(&data_type)
+            if !(grouping_key(&data_type) || floating(&data_type))
                 || declared
                     .fields()
                     .get(index)
@@ -137,12 +149,16 @@ impl AggregatePlan {
                     grouping_key(&value_type)
                 } else if kind == 2 || kind == 3 {
                     fixed_extremum(&value_type)
+                        || floating(&value_type)
                         || value_type == DataType::Utf8
                         || streamfusion_bridge::timestamp::is_component_timestamp(&value_type)
+                } else if matches!(kind, FIRST_VALUE | LAST_VALUE) {
+                    grouping_key(&value_type)
                 } else {
                     signed_integer(&value_type)
                         || matches!(kind, 0 | 4 | 5)
-                            && matches!(value_type, DataType::Decimal128(1..=38, _))
+                            && (floating(&value_type)
+                                || matches!(value_type, DataType::Decimal128(1..=38, _)))
                 })
             {
                 return datafusion::common::exec_err!("unverified bounded aggregate value type");
@@ -183,6 +199,14 @@ impl AggregatePlan {
                     &mut aggregates,
                     &mut predicates,
                     decimal_sum_zero(value_type.clone(), merge),
+                    value,
+                    &schema,
+                    predicate,
+                )?,
+                0 | 2 | 3 | 5 if floating(&value_type) => append(
+                    &mut aggregates,
+                    &mut predicates,
+                    floating_reduction(kind, value_type.clone()),
                     value,
                     &schema,
                     predicate,
@@ -233,21 +257,19 @@ impl AggregatePlan {
                     &schema,
                     predicate,
                 )?,
-                4 if matches!(value_type, DataType::Decimal128(_, _)) => {
+                4 if floating(&value_type) || matches!(value_type, DataType::Decimal128(_, _)) => {
                     let mut values = vec![value];
                     if merge {
                         let count = input_column(&schema, column as usize + 1)?;
                         if count.data_type(&schema)? != DataType::Int64 {
-                            return datafusion::common::exec_err!(
-                                "decimal AVG count state is not BIGINT"
-                            );
+                            return datafusion::common::exec_err!("AVG count state is not BIGINT");
                         }
                         values.push(count);
                     }
                     append_values(
                         &mut aggregates,
                         &mut predicates,
-                        decimal_average(value_type.clone(), merge, !final_output),
+                        typed_average(value_type.clone(), field.data_type(), merge, !final_output)?,
                         values,
                         &schema,
                         predicate,
@@ -327,7 +349,8 @@ impl AggregatePlan {
                 kind,
                 first + keys.len(),
                 field.data_type().clone(),
-                kind == 4 && matches!(value_type, DataType::Decimal128(_, _)),
+                kind == 4
+                    && (floating(&value_type) || matches!(value_type, DataType::Decimal128(_, _))),
             ));
             cursor += if matches!(kind, 4 | 6) && !final_output {
                 2
@@ -373,7 +396,7 @@ impl AggregatePlan {
             })?;
         let filtered = kinds.contains(&AUXILIARY_VALUE)
             || kinds.iter().zip(columns).any(|(&kind, &column)| {
-                matches!(kind, 2 | 3)
+                matches!(kind, 2 | 3 | FIRST_VALUE | LAST_VALUE)
                     && column >= 0
                     && schema.field(column as usize).data_type() == &DataType::Utf8
             })
@@ -381,20 +404,31 @@ impl AggregatePlan {
             || keys
                 .iter()
                 .any(|&key| matches!(schema.field(key).data_type(), DataType::Utf8));
+        let mut source = input.execution_plan()?;
+        if ordered_floating {
+            // Spilling partial floating sums changes arithmetic, and merging extrema can change
+            // which NaN or sign of zero survives. Spill input rows in per-group arrival order.
+            let ordering = groups
+                .iter()
+                .map(|(key, _)| PhysicalSortExpr::new_default(key.clone()))
+                .chain(ordinal)
+                .collect::<Vec<_>>();
+            source = Arc::new(SortExec::new(LexOrdering::new(ordering).unwrap(), source));
+        }
         let aggregate: Plan = Arc::new(AggregateExec::try_new(
             AggregateMode::Single,
             PhysicalGroupBy::new_single(groups),
             aggregates,
             predicates,
-            input.execution_plan()?,
+            source,
             schema,
         )?);
         let aggregate_schema = aggregate.schema();
-        for (kind, index, target, decimal_avg) in results {
+        for (kind, index, target, typed_avg) in results {
             let value = input_column(&aggregate_schema, index)?;
             match kind {
                 0 => outputs.push((narrow(value, &aggregate_schema, target)?, String::new())),
-                5 if matches!(target, DataType::Decimal128(_, _)) => {
+                5 if floating(&target) || matches!(target, DataType::Decimal128(_, _)) => {
                     outputs.push((value, String::new()))
                 }
                 5 => outputs.push((
@@ -422,7 +456,7 @@ impl AggregatePlan {
                         }
                     }
                 }
-                4 if decimal_avg => {
+                4 if typed_avg => {
                     if final_output {
                         outputs.push((value, String::new()));
                     } else {
@@ -488,6 +522,7 @@ impl AggregatePlan {
             scratch_per_row,
             filtered,
             grouped: !keys.is_empty(),
+            retains_input: ordered_floating,
         })
     }
 
@@ -504,7 +539,7 @@ impl AggregatePlan {
             self.output,
             self.aggregate,
             context,
-            Some(ExpressionWorkspace {
+            (!self.retains_input).then_some(ExpressionWorkspace {
                 bytes_per_row: self.scratch_per_row,
                 variable_input: self.filtered,
                 output_rows,
@@ -672,11 +707,82 @@ pub(super) fn grouping_key(data_type: &DataType) -> bool {
         || streamfusion_bridge::timestamp::is_component_timestamp(data_type)
 }
 
-fn decimal_average(input_type: DataType, merge_inputs: bool, partial: bool) -> Arc<AggregateUDF> {
-    let DataType::Decimal128(_, scale) = input_type else {
-        unreachable!()
+fn floating(ty: &DataType) -> bool {
+    matches!(ty, DataType::Float32 | DataType::Float64)
+}
+
+fn floating_reduction(kind: i32, ty: DataType) -> Arc<AggregateUDF> {
+    use crate::expression_protocol::window_aggregate_kind;
+    let (name, accumulator) = match kind {
+        0 => (
+            "flink_floating_sum",
+            WindowAggregate::FloatingSum(ty.clone()),
+        ),
+        2 | 3 => (
+            if kind == 2 {
+                "flink_floating_min"
+            } else {
+                "flink_floating_max"
+            },
+            WindowAggregate::FloatingExtreme {
+                kind: if kind == 2 {
+                    window_aggregate_kind::MIN
+                } else {
+                    window_aggregate_kind::MAX
+                },
+                value_type: ty.clone(),
+            },
+        ),
+        5 => (
+            "flink_floating_sum_zero",
+            WindowAggregate::ZeroSum(ty.clone()),
+        ),
+        _ => unreachable!(),
     };
-    let states = vec![DataType::Decimal128(38, scale), DataType::Int64];
+    Arc::new(datafusion::logical_expr::create_udaf(
+        name,
+        vec![ty.clone()],
+        Arc::new(ty.clone()),
+        datafusion::logical_expr::Volatility::Immutable,
+        Arc::new(move |_| Ok(accumulator.create_accumulator())),
+        Arc::new(vec![ty]),
+    ))
+}
+
+fn typed_average(
+    input_type: DataType,
+    declared: &DataType,
+    merge_inputs: bool,
+    partial: bool,
+) -> Result<Arc<AggregateUDF>, DataFusionError> {
+    let (sum_type, result_type, accumulator) = match input_type {
+        DataType::Decimal128(_, scale) => (
+            DataType::Decimal128(38, scale),
+            DataType::Decimal128(38, scale.max(6)),
+            WindowAggregate::DecimalAvg {
+                scale,
+                retracting: false,
+            },
+        ),
+        DataType::Float32 | DataType::Float64 => {
+            let result = if merge_inputs {
+                declared.clone()
+            } else {
+                input_type.clone()
+            };
+            let accumulator = match result {
+                DataType::Float32 => WindowAggregate::FloatAvg,
+                DataType::Float64 => WindowAggregate::DoubleAvg,
+                _ => return datafusion::common::exec_err!("invalid floating AVG result type"),
+            };
+            (DataType::Float64, result, accumulator)
+        }
+        _ => unreachable!(),
+    };
+    if merge_inputs && input_type != sum_type {
+        return datafusion::common::exec_err!("invalid AVG partial sum type");
+    }
+    let states = vec![sum_type, DataType::Int64];
     let fields: arrow::datatypes::Fields = vec![
         Field::new("sum", states[0].clone(), true),
         Field::new("count", states[1].clone(), true),
@@ -685,44 +791,40 @@ fn decimal_average(input_type: DataType, merge_inputs: bool, partial: bool) -> A
     let result = if partial {
         DataType::Struct(fields.clone())
     } else {
-        DataType::Decimal128(38, scale.max(6))
+        result_type
     };
     let inputs = if merge_inputs {
         states.clone()
     } else {
         vec![input_type]
     };
-    Arc::new(datafusion::logical_expr::create_udaf(
-        "flink_decimal_average",
+    Ok(Arc::new(datafusion::logical_expr::create_udaf(
+        "flink_typed_average",
         inputs,
         Arc::new(result),
         datafusion::logical_expr::Volatility::Immutable,
         Arc::new(move |_| {
-            Ok(Box::new(DecimalAverage {
-                inner: crate::aggregates::WindowAggregate::DecimalAvg {
-                    scale,
-                    retracting: false,
-                }
-                .create_accumulator(),
+            Ok(Box::new(TypedAverage {
+                inner: accumulator.create_accumulator(),
                 merge_inputs,
                 partial,
                 fields: fields.clone(),
             }))
         }),
         Arc::new(states),
-    ))
+    )))
 }
 
 /// Only the evaluation shape changes: the existing host-compatible accumulator owns all arithmetic.
 #[derive(Debug)]
-struct DecimalAverage {
+struct TypedAverage {
     inner: Box<dyn datafusion::logical_expr::Accumulator>,
     merge_inputs: bool,
     partial: bool,
     fields: arrow::datatypes::Fields,
 }
 
-impl datafusion::logical_expr::Accumulator for DecimalAverage {
+impl datafusion::logical_expr::Accumulator for TypedAverage {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), DataFusionError> {
         if self.merge_inputs {
             self.inner.merge_batch(values)
@@ -822,7 +924,7 @@ impl datafusion::logical_expr::Accumulator for DecimalSumZero {
     }
 }
 
-fn signed_integer(data_type: &DataType) -> bool {
+pub(super) fn signed_integer(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
@@ -1273,6 +1375,8 @@ mod tests {
         use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
         let directory = tempfile::tempdir().unwrap();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let mut config = SessionConfig::new().with_batch_size(batch_rows);
+        config.options_mut().execution.sort_spill_reservation_bytes = 64 << 10;
         let context = Arc::new(
             TaskContext::default()
                 .with_runtime(
@@ -1284,7 +1388,7 @@ mod tests {
                         .build_arc()
                         .unwrap(),
                 )
-                .with_session_config(SessionConfig::new().with_batch_size(batch_rows)),
+                .with_session_config(config),
         );
         let mut task = plan.execute(context).unwrap();
         for batch in batches {
@@ -1671,6 +1775,112 @@ mod tests {
             )
             .unwrap();
             assert_eq!(run_plan(distinct, vec![batch]).await.len(), 3);
+        });
+    }
+
+    #[test]
+    fn bounded_floating_reductions_keep_the_fold_order_when_input_sort_spills() {
+        runtime().block_on(async {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Int32, false),
+                Field::new("value", DataType::Float64, true),
+            ]));
+            let output = Arc::new(Schema::new(vec![
+                schema.field(0).clone(),
+                Field::new("sum", DataType::Float64, true),
+                Field::new("avg", DataType::Float64, true),
+            ]));
+            let plan = AggregatePlan::try_new_grouped(
+                schema.clone(),
+                output,
+                &[0],
+                &[0, 4],
+                &[1, 1],
+                &[-1, -1],
+                false,
+                true,
+            )
+            .unwrap();
+            let sort = plan.aggregate.children()[0].clone();
+            let keys = Arc::new(Int32Array::from_iter_values(0..256));
+            let batches = (0..384)
+                .map(|position| {
+                    let input = [1e16, 1.0, -1e16][position % 3];
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![
+                            keys.clone(),
+                            Arc::new(arrow::array::Float64Array::from_value(input, 256)),
+                        ],
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let result = run_plan_with_limit(plan, batches, 512 << 10, 256).await;
+            assert_eq!(result.len(), 256);
+            assert!(result.iter().all(|row| row[1..]
+                == [
+                    ScalarValue::Float64(Some(0.0)),
+                    ScalarValue::Float64(Some(0.0))
+                ]));
+            assert!(sort.metrics().unwrap().spill_count().unwrap() > 0);
+        });
+    }
+
+    #[test]
+    fn bounded_floating_groups_keep_raw_nan_payloads_and_sign_of_zero() {
+        runtime().block_on(async {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "key",
+                DataType::Float64,
+                true,
+            )]));
+            let output = Arc::new(Schema::new(vec![
+                schema.field(0).clone(),
+                Field::new("count", DataType::Int64, false),
+            ]));
+            let plan = AggregatePlan::try_new_grouped(
+                schema.clone(),
+                output,
+                &[0],
+                &[1],
+                &[-1],
+                &[-1],
+                false,
+                true,
+            )
+            .unwrap();
+            let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+            let other_nan = f64::from_bits(0xfff8_0000_0000_0042);
+            let values = Arc::new(arrow::array::Float64Array::from(vec![
+                Some(nan),
+                Some(other_nan),
+                Some(nan),
+                Some(0.0),
+                Some(-0.0),
+                None,
+            ]));
+            let batch = RecordBatch::try_new(schema, vec![values]).unwrap();
+            let rows = run_plan(plan, vec![batch]).await;
+            let counts = rows
+                .iter()
+                .map(|row| match (&row[0], &row[1]) {
+                    (ScalarValue::Float64(key), ScalarValue::Int64(Some(count))) => {
+                        (key.map(f64::to_bits), *count)
+                    }
+                    _ => panic!("unexpected group {row:?}"),
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(
+                counts,
+                std::collections::BTreeMap::from([
+                    (Some(nan.to_bits()), 2),
+                    (Some(other_nan.to_bits()), 1),
+                    (Some(0.0f64.to_bits()), 1),
+                    (Some((-0.0f64).to_bits()), 1),
+                    (None, 1),
+                ])
+            );
         });
     }
 

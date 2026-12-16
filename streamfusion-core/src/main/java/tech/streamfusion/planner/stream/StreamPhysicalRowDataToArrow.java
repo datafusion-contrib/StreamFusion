@@ -36,6 +36,7 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
   private final boolean jsonDocuments;
   private final boolean preserveStringCaches;
   private final int[] byteStringColumns;
+  private final boolean verifiedJsonText;
 
   public StreamPhysicalRowDataToArrow(
       RelOptCluster cluster, RelTraitSet traitSet, RelNode input, boolean carryRowKind) {
@@ -77,13 +78,13 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
       boolean carryRowKind, RelDataType prunedType, boolean preserveCollections,
       int preferredBatchRows, boolean jsonDocuments, boolean preserveStringCaches) {
     this(cluster, traitSet, input, carryRowKind, prunedType, preserveCollections,
-        preferredBatchRows, jsonDocuments, preserveStringCaches, new int[0]);
+        preferredBatchRows, jsonDocuments, preserveStringCaches, new int[0], false);
   }
 
   private StreamPhysicalRowDataToArrow(RelOptCluster cluster, RelTraitSet traitSet, RelNode input,
       boolean carryRowKind, RelDataType prunedType, boolean preserveCollections,
       int preferredBatchRows, boolean jsonDocuments, boolean preserveStringCaches,
-      int[] byteStringColumns) {
+      int[] byteStringColumns, boolean verifiedJsonText) {
     super(cluster, traitSet, input);
     this.preferredBatchRows = preferredBatchRows;
     this.carryRowKind = carryRowKind;
@@ -92,9 +93,17 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
     this.jsonDocuments = jsonDocuments;
     this.preserveStringCaches = preserveStringCaches;
     this.byteStringColumns = byteStringColumns.clone();
+    this.verifiedJsonText = verifiedJsonText;
+  }
+
+  StreamPhysicalRowDataToArrow withVerifiedJsonText() {
+    return new StreamPhysicalRowDataToArrow(getCluster(), getTraitSet(), getInput(), carryRowKind,
+        prunedType, preserveCollections, preferredBatchRows, jsonDocuments, preserveStringCaches,
+        byteStringColumns, true);
   }
 
   boolean needsUtf8Input() {
+    if (verifiedJsonText) return false;
     var fields = getRowType().getFieldList();
     for (int i = 0; i < fields.size(); i++) {
       if (java.util.Arrays.binarySearch(byteStringColumns, i) < 0
@@ -107,19 +116,19 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
   StreamPhysicalRowDataToArrow withByteStringColumns(int[] columns) {
     return new StreamPhysicalRowDataToArrow(getCluster(), getTraitSet(), getInput(), carryRowKind,
         prunedType, preserveCollections, preferredBatchRows, jsonDocuments, preserveStringCaches,
-        columns);
+        columns, verifiedJsonText);
   }
 
   StreamPhysicalRowDataToArrow withJsonDocuments() {
     return jsonDocuments ? this : new StreamPhysicalRowDataToArrow(getCluster(), getTraitSet(),
         getInput(), carryRowKind, prunedType, preserveCollections, preferredBatchRows, true,
-        preserveStringCaches, byteStringColumns);
+        preserveStringCaches, byteStringColumns, verifiedJsonText);
   }
 
   StreamPhysicalRowDataToArrow withStringCaches() {
     return preserveStringCaches ? this : new StreamPhysicalRowDataToArrow(getCluster(), getTraitSet(),
         getInput(), carryRowKind, prunedType, preserveCollections, preferredBatchRows, jsonDocuments,
-        true, byteStringColumns);
+        true, byteStringColumns, verifiedJsonText);
   }
 
   StreamPhysicalRowDataToArrow withPreferredBatchRows(int rows) {
@@ -135,7 +144,7 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
             rows,
             jsonDocuments,
             preserveStringCaches,
-            byteStringColumns);
+            byteStringColumns, verifiedJsonText);
   }
 
   StreamPhysicalRowDataToArrow withCollectionRepresentation() {
@@ -155,7 +164,7 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
             preferredBatchRows,
             jsonDocuments,
             preserveStringCaches,
-            byteStringColumns);
+            byteStringColumns, verifiedJsonText);
   }
 
   boolean preservesCollections() {
@@ -184,7 +193,7 @@ public class StreamPhysicalRowDataToArrow extends StreamPhysicalNativeSingleRel
         preferredBatchRows,
         jsonDocuments,
         preserveStringCaches,
-        byteStringColumns);
+        byteStringColumns, verifiedJsonText);
   }
 
   @Override

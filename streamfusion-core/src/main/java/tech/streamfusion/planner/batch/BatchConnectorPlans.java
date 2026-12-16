@@ -128,8 +128,14 @@ final class BatchConnectorPlans {
 
   private static boolean requiresRowSink(RelNode node) {
     RelNode candidate = node instanceof BatchPhysicalArrowToRowData ? node.getInput(0) : node;
+    while (candidate instanceof BatchPhysicalNativeLimit
+        || candidate instanceof BatchPhysicalNativeSort
+        || candidate instanceof BatchPhysicalNativeExchange)
+      candidate = candidate.getInput(0);
     return candidate instanceof BatchPhysicalNativeCalc
-        && ((BatchPhysicalNativeCalc) candidate).requiresRowSink();
+            && ((BatchPhysicalNativeCalc) candidate).requiresRowSink()
+        || candidate instanceof BatchPhysicalRowDataToArrow
+            && ((BatchPhysicalRowDataToArrow) candidate).hasByteStrings();
   }
 
   private static RelNode withoutPartitionSort(BatchPhysicalSink sink, RelNode input) {

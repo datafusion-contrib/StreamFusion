@@ -2,6 +2,11 @@
 
 **Status:** native, with gaps — the largest admission surface in the project.
 
+A direct ROW field projection from an ordinary row source can carry nested STRING bytes and
+Java string caches through Arrow to the row exit. The projection combines the enclosing ROW's
+validity with the child's validity. Additional operations on the projected value require a consumer
+that supports its represented STRING schema.
+
 This page describes streaming expression coverage. [Batch SQL](batch.md) reuses
 the encoder with batch-specific type and plan-shape compatibility checks.
 

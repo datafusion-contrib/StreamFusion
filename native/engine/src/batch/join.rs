@@ -147,7 +147,7 @@ impl JoinPlan {
                         | DataType::Date32
                         | DataType::Utf8
                         | DataType::Decimal128(1..=38, _)
-                )
+                ) && !streamfusion_bridge::timestamp::is_component_timestamp(lf.data_type())
             {
                 return datafusion::common::exec_err!("unverified bounded join key type");
             }

@@ -1368,7 +1368,7 @@
       "test": "org.apache.flink.table.planner.runtime.batch.table.AggregationITCase#testWorkingAggregationDataTypes",
       "display_name": "testWorkingAggregationDataTypes()",
       "count": 1,
-      "route": "batch_host_only"
+      "route": "native"
     },
     {
       "test": "org.apache.flink.table.planner.runtime.batch.sql.agg.HashAggITCase#testTwoPhasesAggregation",

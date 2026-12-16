@@ -123,6 +123,8 @@ final class BatchWindowSpec {
         return 2;
       case MAX:
         return 3;
+      case AVG:
+        return 4;
       case SUM0:
         return 5;
       case RANK:

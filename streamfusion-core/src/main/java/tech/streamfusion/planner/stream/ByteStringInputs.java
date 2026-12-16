@@ -74,6 +74,8 @@ final class ByteStringInputs {
   private enum Ingress {
     ORDINARY,
     KEY_EXCHANGE,
+    JSON_EXTREMA_EXCHANGE,
+    JSON_EXTREMA_ROWS,
     SERIALIZED_EXCHANGE,
     SERIALIZED_ROWS
   }
@@ -88,6 +90,13 @@ final class ByteStringInputs {
       var transpose = (StreamPhysicalRowDataToArrow) node;
       if (!transpose.needsUtf8Input() || HostStringInputs.guaranteesUtf8(transpose.getInput()))
         return new Prepared(node, new BitSet());
+      if ((ingress == Ingress.JSON_EXTREMA_EXCHANGE || ingress == Ingress.JSON_EXTREMA_ROWS)
+          && HostStringInputs.isFilesystemJson(transpose.getInput())
+          && stringColumns(transpose).equals(scalarStrings(transpose))) {
+        var verified = transpose.withVerifiedJsonText();
+        if (ingress == Ingress.JSON_EXTREMA_EXCHANGE) verified = verified.withStringCaches();
+        return new Prepared(verified, new BitSet());
+      }
       BitSet columns = stringColumns(transpose);
       if (columns.isEmpty()) return decline(node, rejection);
       if (!columns.equals(scalarStrings(transpose))) {
@@ -119,8 +128,13 @@ final class ByteStringInputs {
     Ingress upstream = Ingress.ORDINARY;
     if (join || topN) {
       upstream = Ingress.SERIALIZED_EXCHANGE;
+    } else if (group && ((StreamPhysicalNativeColumnarGroupAggregate) node).usesJsonTextExtrema()) {
+      upstream = Ingress.JSON_EXTREMA_EXCHANGE;
     } else if (group || window) {
       upstream = Ingress.KEY_EXCHANGE;
+    } else if (ingress == Ingress.JSON_EXTREMA_EXCHANGE
+        && node instanceof StreamPhysicalNativeColumnarExchange) {
+      upstream = Ingress.JSON_EXTREMA_ROWS;
     } else if (ingress == Ingress.SERIALIZED_EXCHANGE && exchange
         || ingress == Ingress.SERIALIZED_ROWS && (forwardsSchema
             || node instanceof StreamPhysicalNativeCalc

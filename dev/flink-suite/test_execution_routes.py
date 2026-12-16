@@ -122,15 +122,17 @@ class RuntimeRoutesTest(unittest.TestCase):
         global_agg = 'tech.streamfusion.operator.NativeColumnarGroupAggregateOperator'
         work = {'NativeColumnarLocalGroupAggregateOperator': 12,
                 'NativeColumnarGroupAggregateOperator': 5}
-        job = self.job([self.SOURCE,
-                        'tech.streamfusion.operator.NativeColumnarMiniBatchAssignerOperator',
-                        local, global_agg, self.SINK], work)
-        self.assertEqual('native', self.classify({'split': job}))
-        job['native_work'] = {'NativeColumnarGroupAggregateOperator': 5}
-        self.assertEqual('unclassified', self.classify({'split': job}))
-        job['native_work'] = work
-        job['graph']['nodes'].insert(2, dict(operator_class=self.MAP))
-        self.assertEqual('mixed', self.classify({'split': job}))
+        for local_type in (local, local + '$SerializedStringPartials'):
+            with self.subTest(local=local_type):
+                job = self.job([self.SOURCE,
+                                'tech.streamfusion.operator.NativeColumnarMiniBatchAssignerOperator',
+                                local_type, global_agg, self.SINK], work)
+                self.assertEqual('native', self.classify({'split': job}))
+                job['native_work'] = {'NativeColumnarGroupAggregateOperator': 5}
+                self.assertEqual('unclassified', self.classify({'split': job}))
+                job['native_work'] = work
+                job['graph']['nodes'].insert(2, dict(operator_class=self.MAP))
+                self.assertEqual('mixed', self.classify({'split': job}))
 
     def test_ordered_split_aggregate_and_rank_require_work_from_every_operator(self):
         classes = [self.SOURCE,

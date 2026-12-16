@@ -94,11 +94,9 @@ class BatchAggregateSqlTest {
     String predicate = " WHERE SHA2(CAST(id AS STRING),256) <> ''";
     for (String sql :
         List.of(
-            "SELECT SUM(CAST(id AS DOUBLE)) FROM input" + predicate,
-            "SELECT COUNT(DISTINCT CAST(id AS DOUBLE)) FROM input" + predicate,
-            "SELECT CAST(id AS DOUBLE),SUM(id) FROM input"
-                + predicate
-                + " GROUP BY CAST(id AS DOUBLE)")) {
+            "SELECT LISTAGG(CAST(id AS STRING)) FROM input" + predicate,
+            "SELECT COUNT(DISTINCT ARRAY[id]) FROM input" + predicate,
+            "SELECT ARRAY[id],SUM(id) FROM input" + predicate + " GROUP BY ARRAY[id]")) {
       String plan = env.explainSql(sql);
       assertFalse(plan.contains("NativeAggregate") || plan.contains("NativeCalc"), plan);
     }

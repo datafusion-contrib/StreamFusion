@@ -202,7 +202,7 @@ class BatchSqlTest {
   @Test
   void unsupportedInteriorRetainsWholeQueryOnStock() throws Exception {
     var env = environment(true, 10);
-    String plan = env.explainSql("SELECT SUM(CAST(id * 2 AS DOUBLE)) FROM input");
+    String plan = env.explainSql("SELECT LISTAGG(CAST(id * 2 AS STRING)) FROM input");
     assertFalse(plan.contains("NativeCalc") || plan.contains("NativeAggregate"), plan);
     String scalar = tech.streamfusion.planner.NativePlanner.explain(env, "SELECT id + 1 FROM input");
     assertTrue(scalar.contains("NativeCalc("), scalar);

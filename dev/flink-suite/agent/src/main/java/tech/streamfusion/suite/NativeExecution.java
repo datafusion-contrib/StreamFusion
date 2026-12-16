@@ -244,6 +244,8 @@ public final class NativeExecution {
             || type.getName().equals(
                 "tech.streamfusion.operator.NativeColumnarStockMiniBatchLocalGroupAggregateOperator")
             || type.getName().equals(
+                "tech.streamfusion.operator.NativeColumnarLocalGroupAggregateOperator$SerializedStringPartials")
+            || type.getName().equals(
                 "tech.streamfusion.operator.NativeColumnarStockRetractingTopNOperator")
             || type.getName().equals(
                 "tech.streamfusion.operator.NativeColumnarTopNOperator$ByteBacked")

@@ -13,8 +13,10 @@ RocksDB key schema matches the live vectors before input, so restore can import 
 immediately. Sixteen ordinary-checkpoint controls cover TIMESTAMP/TIMESTAMP_LTZ at precision
 0/3/6/9, both stores, NULLs, negative epochs and extended-range values.
 
-An ordinary row source without a UTF-8 guarantee can feed the single-phase fixed-window
-`COUNT(*)` path when its flat logical STRING fields are all grouping keys. The exchange and
+An ordinary row source without a UTF-8 guarantee can feed a single-phase event-time fixed window
+with `COUNT(*)` or BIGINT `SUM` when its flat logical STRING fields are all grouping keys.
+SUM keeps Flink's nullable BIGINT accumulator and works with the same keyed state and recovery
+layout. The exchange and
 state use the serialized bytes, including malformed sequences, and the row exit reads them as
 STRING. Nested or representation-sensitive aggregate arguments still require their own
 admission.

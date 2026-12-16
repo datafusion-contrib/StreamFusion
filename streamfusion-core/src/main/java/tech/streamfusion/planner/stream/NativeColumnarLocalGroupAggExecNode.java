@@ -34,6 +34,7 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
   private final int[] keyTimestampPrecisions;
   private boolean stockAppendDistinct;
   private boolean stockMiniBatchOrder;
+  private boolean serializedStringPartials;
 
   public NativeColumnarLocalGroupAggExecNode(
       ReadableConfig tableConfig,
@@ -100,28 +101,20 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
         (Transformation<ArrowBatch>) getInputEdges().get(0).translateToPlan(planner);
     // The size trigger that caps the bundle, like Flink's CountBundleTrigger (mini-batch.size).
     long miniBatchSize = tech.streamfusion.compat.FlinkCompat.miniBatchSize(config);
-    NativeColumnarLocalGroupAggregateOperator operator =
-        stockMiniBatchOrder
-            ? new NativeColumnarStockMiniBatchLocalGroupAggregateOperator(
-                aggregateKinds,
-                valueTypes,
-                valueColumns,
-                filterColumns,
-                keyColumns,
-                distinctViewSources,
-                keyTimestampPrecisions,
-                miniBatchSize,
-                auxiliaryColumns)
-            : new NativeColumnarLocalGroupAggregateOperator(
-                aggregateKinds,
-                valueTypes,
-                valueColumns,
-                filterColumns,
-                keyColumns,
-                distinctViewSources,
-                keyTimestampPrecisions,
-                miniBatchSize,
-                auxiliaryColumns);
+    NativeColumnarLocalGroupAggregateOperator operator;
+    if (serializedStringPartials) {
+      operator = new NativeColumnarLocalGroupAggregateOperator.SerializedStringPartials(
+          aggregateKinds, valueTypes, valueColumns, filterColumns, keyColumns, distinctViewSources,
+          keyTimestampPrecisions, miniBatchSize, auxiliaryColumns, stockMiniBatchOrder);
+    } else if (stockMiniBatchOrder) {
+      operator = new NativeColumnarStockMiniBatchLocalGroupAggregateOperator(
+          aggregateKinds, valueTypes, valueColumns, filterColumns, keyColumns, distinctViewSources,
+          keyTimestampPrecisions, miniBatchSize, auxiliaryColumns);
+    } else {
+      operator = new NativeColumnarLocalGroupAggregateOperator(
+          aggregateKinds, valueTypes, valueColumns, filterColumns, keyColumns, distinctViewSources,
+          keyTimestampPrecisions, miniBatchSize, auxiliaryColumns);
+    }
     if (stockAppendDistinct) operator.withStockAppendDistinct();
     Transformation<ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
@@ -132,6 +125,10 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
             input.getParallelism(),
             false);
     return transformation;
+  }
+
+  void serializeStringPartials() {
+    serializedStringPartials = true;
   }
 
   NativeColumnarLocalGroupAggExecNode withStockMiniBatchOrder(boolean enabled) {
