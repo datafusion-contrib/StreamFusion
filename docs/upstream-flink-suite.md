@@ -90,12 +90,11 @@ the concrete JUnit fixture identity, so inherited methods cannot silently escape
 the contract or attach to the wrong class. Empty SUM/AVG fixtures are parity
 controls without fabricated positive-input credit.
 
-The unchanged batch Table API `AggregationITCase.testAggregationTypes` requires
-positive native aggregate work on both lines. `testWorkingAggregationDataTypes`
-includes unsupported floating-point AVG and still requires
-`batch aggregate: unverified input/result type for AVG`
-and a `batch_host_only` route. Local SQL/operator controls also cover fixed-width
-extrema and typed blocking-shuffle replay against the stock result.
+The unchanged batch Table API fixtures `AggregationITCase.testAggregationTypes` and
+`testWorkingAggregationDataTypes` require positive native aggregate work on both lines.
+The latter includes FLOAT and DOUBLE AVG alongside signed integer AVG and STRING COUNT.
+Local SQL and operator controls also cover fixed-width extrema and typed blocking-shuffle
+replay against the stock result.
 
 Released HashAgg `testTwoPhasesAggregation`, `testNullGroupKeyAggregation` and
 `testGroupByOnly` require positive `NativeBatchAggregateOperator` work on both

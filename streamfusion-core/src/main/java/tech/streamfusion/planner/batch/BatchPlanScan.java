@@ -10,6 +10,7 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory;
@@ -57,6 +58,8 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
   private int substitutions;
   private boolean completePlan;
   private boolean nativeJoinTasks;
+  private RelNode byteLimitSource;
+  private boolean limitPreservesStringCaches;
   private java.util.function.Predicate<RelNode> nativeSources = node -> false;
   private final Map<RelNode, Integer> sharedConsumers = new IdentityHashMap<>();
   private final Map<RelNode, RelNode> sharedRewrites = new IdentityHashMap<>();
@@ -124,6 +127,9 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
                       ShortcutUtils.unwrapTypeFactory(candidate))
                   .head();
         }
+        RelNode limit = candidate instanceof BatchPhysicalSink ? candidate.getInput(0) : candidate;
+        byteLimitSource = completePlan ? retainedTextSource(limit) : null;
+        limitPreservesStringCaches = byteLimitSource != null && onlyLimits(limit);
         admitted = admit(candidate, true, completePlan, expressions, sorts, aggregates, false);
       } catch (NoClassDefFoundError
           | NoSuchMethodError
@@ -180,7 +186,7 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
                 }))
       return decline("batch: nested payload is unverified for " + node.getRelTypeName());
     if (node.getInputs().isEmpty()) {
-      return HostStringInputs.guaranteesUtf8(node)
+      return node == byteLimitSource || HostStringInputs.guaranteesUtf8(node)
           || nativeSources.test(node)
           || decline("batch: row source STRING has no verified UTF-8 or byte representation");
     }
@@ -201,15 +207,24 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         }
         if (encoded == null)
           return decline("batch Calc: " + ExpressionPlanning.reasonForCalc(calc));
-        if (encoded.requiresCollectionRepresentation())
+        boolean fromRows = calc.getInput().getInputs().isEmpty() && !nativeSources.test(calc.getInput());
+        boolean nestedProjection = rowExit && fromRows && projectsNestedStrings(calc);
+        boolean jsonProjection = rowExit && fromRows && JsonStringIdentity.scalarJsonProjection(calc);
+        boolean preserveCollections = nestedProjection
+            || jsonProjection && encoded.requiresCollectionRepresentation();
+        if (encoded.requiresCollectionRepresentation() && !preserveCollections)
           return decline("batch Calc: collection representation is unsupported");
-        int[] byteInputs = textInputs(calc, encoded, rowExit);
+        int[] byteInputs = preserveCollections ? characterColumns(calc.getInput())
+            : textInputs(calc, encoded, rowExit);
         if (byteInputs.length == 0
             && encoded.requiresOriginalStringInputs()
             && allNativeSources(calc.getInput()))
           encoded =
               ExpressionPlanning.encodeHostCalc(
                   calc, "flat native UTF-8 inputs require generated Flink string evaluation");
+        if (encoded != null && byteInputs.length == 0 && encoded.requiresOriginalStringInputs()
+            && hasOnlyCaseAndConcat(calc, true))
+          encoded = ExpressionPlanning.encodeHostCalc(calc, "verified ASCII case conversion");
         if (encoded == null || byteInputs.length == 0 && encoded.requiresOriginalStringInputs())
           return decline("batch Calc: original Java string-cache inputs are unverified");
         for (int projection = 0; projection < encoded.projectionRoots().length; projection++) {
@@ -224,7 +239,8 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
                 encoded,
                 retained,
                 byteInputs,
-                byteInputs.length != 0);
+                byteInputs.length != 0,
+                preserveCollections);
         if (!specification.isAccepted()) return decline("batch Calc: " + specification.reason());
         expressions.put(node, specification.value());
       } else if (node instanceof BatchPhysicalRank) {
@@ -323,15 +339,17 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
               (field.getDirection().isDescending() ? 1 : 0)
                   | (field.nullDirection == RelFieldCollation.NullDirection.FIRST ? 2 : 0);
         }
-        if (!BoundedArrowTypeCheck.keysSupported(sort.getInput().getRowType(), columns, flags))
+        int[] byteKeys = byteLimitSource == null ? new int[0] : characterColumns(sort.getInput());
+        if (!BoundedArrowTypeCheck.keysSupported(
+            sort.getInput().getRowType(), columns, flags, byteKeys))
           return decline("batch sort: native key mapping is unsupported");
         sorts.put(node, new int[][] {columns, flags});
       } else if (node instanceof BatchPhysicalExchange) {
         var distribution = ((BatchPhysicalExchange) node).getDistribution();
         if (distribution.getType() == RelDistribution.Type.HASH_DISTRIBUTED) {
           for (int key : distribution.getKeys()) {
-            if (!BatchAggregateSpec.groupingKey(
-                node.getRowType().getFieldList().get(key).getType().getSqlTypeName()))
+            var type = node.getRowType().getFieldList().get(key).getType().getSqlTypeName();
+            if (!BatchAggregateSpec.groupingKey(type) && !BatchAggregateSpec.floating(type))
               return decline("batch exchange: unverified hash key type");
           }
         } else if (distribution.getType() != RelDistribution.Type.SINGLETON
@@ -415,8 +433,11 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         rewritten =
             new BatchPhysicalRowDataToArrow(
                 rewritten,
-                calc == null ? new int[0] : calc.byteInputs(),
-                calc != null && calc.preservesStringCaches(),
+                input == byteLimitSource ? characterColumns(input)
+                    : calc == null ? new int[0] : calc.byteInputs(),
+                input == byteLimitSource ? limitPreservesStringCaches
+                    : calc != null && calc.preservesStringCaches(),
+                calc != null && calc.preservesInputCollections(),
                 aggregate != null && projectsUnusedRowSource(input, aggregate));
       } else if (!columnar && rewritten instanceof ColumnarOutput)
         rewritten = new BatchPhysicalArrowToRowData(rewritten);
@@ -520,26 +541,80 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         || !input.getInputs().isEmpty()
         || nativeSources.test(input)
         || !encoded.udfBinding().isEmpty()) return new int[0];
+    if (hasNestedText(input) || !hasOnlyCaseAndConcat(calc, false)) return new int[0];
+    return characterColumns(calc.getInput());
+  }
+
+  private static int[] characterColumns(RelNode input) {
     var fields = input.getRowType().getFieldList();
-    if (fields.stream()
-        .anyMatch(
-            field ->
-                JsonStringIdentity.containsCharacter(field.getType())
-                    && !SqlTypeFamily.CHARACTER.contains(field.getType()))) return new int[0];
-    var program = calc.getProgram();
-    if (program.getCondition() != null
-        || program.getProjectList().stream()
-            .map(program::expandLocalRef)
-            .anyMatch(
-                projection ->
-                    !(projection instanceof RexCall)
-                        || (((RexCall) projection).getOperator() != SqlStdOperatorTable.UPPER
-                            && ((RexCall) projection).getOperator() != SqlStdOperatorTable.LOWER)
-                        || !(((RexCall) projection).getOperands().get(0) instanceof RexInputRef)))
-      return new int[0];
     return java.util.stream.IntStream.range(0, fields.size())
-        .filter(i -> SqlTypeFamily.CHARACTER.contains(fields.get(i).getType()))
+        .filter(i -> JsonStringIdentity.containsCharacter(fields.get(i).getType()))
         .toArray();
+  }
+
+  /** Retained byte strings may only reach the stock row exit through limits and binary sorts. */
+  private RelNode retainedTextSource(RelNode root) {
+    if (!(root instanceof BatchPhysicalLimit) && !(root instanceof BatchPhysicalSortLimit)) return null;
+    RelNode node = root;
+    while (node instanceof BatchPhysicalLimit || isSort(node)
+        || node instanceof BatchPhysicalExchange
+            && ((BatchPhysicalExchange) node).getDistribution().getType()
+                == RelDistribution.Type.SINGLETON) {
+      node = node.getInput(0);
+    }
+    return node.getInputs().isEmpty() && !hasNestedText(node)
+        && !HostStringInputs.guaranteesUtf8(node) && !nativeSources.test(node) ? node : null;
+  }
+
+  private static boolean onlyLimits(RelNode node) {
+    while (node instanceof BatchPhysicalLimit) node = node.getInput(0);
+    return node.getInputs().isEmpty();
+  }
+
+  private static boolean hasNestedText(RelNode input) {
+    return input.getRowType().getFieldList().stream().anyMatch(field ->
+        JsonStringIdentity.containsCharacter(field.getType())
+            && !SqlTypeFamily.CHARACTER.contains(field.getType()));
+  }
+
+  private static boolean projectsNestedStrings(BatchPhysicalCalc calc) {
+    var program = calc.getProgram();
+    if (!hasNestedText(calc.getInput()) || program.getCondition() != null) return false;
+    var projections = program.getProjectList().stream().map(program::expandLocalRef)
+        .collect(java.util.stream.Collectors.toList());
+    return projections.stream().anyMatch(project ->
+            project instanceof org.apache.calcite.rex.RexFieldAccess
+                && SqlTypeFamily.CHARACTER.contains(project.getType()))
+        && projections.stream().allMatch(project -> {
+          var type = project.getType();
+          return !type.isStruct() && type.getComponentType() == null && type.getKeyType() == null
+              && ExpressionPlanning.projectedInput(project) >= 0;
+        });
+  }
+
+  private static boolean hasOnlyCaseAndConcat(BatchPhysicalCalc calc, boolean requireAscii) {
+    var program = calc.getProgram();
+    return program.getCondition() == null && program.getProjectList().stream()
+        .map(program::expandLocalRef)
+        .allMatch(project -> safeCaseExpression(project, calc.getInput(), requireAscii));
+  }
+
+  private static boolean safeCaseExpression(RexNode expression, RelNode input, boolean requireAscii) {
+    if (expression instanceof RexInputRef)
+      return !requireAscii || !SqlTypeFamily.CHARACTER.contains(expression.getType())
+          || BatchAggregateSpec.asciiProducer(input, ((RexInputRef) expression).getIndex());
+    if (expression instanceof org.apache.calcite.rex.RexLiteral) {
+      var literal = (org.apache.calcite.rex.RexLiteral) expression;
+      return !requireAscii || literal.isNull() || !SqlTypeFamily.CHARACTER.contains(literal.getType())
+          || literal.getValueAs(String.class).chars().allMatch(unit -> unit < 128);
+    }
+    if (!(expression instanceof RexCall)) return false;
+    var call = (RexCall) expression;
+    return (call.getOperator() == SqlStdOperatorTable.UPPER
+            || call.getOperator() == SqlStdOperatorTable.LOWER
+            || call.getOperator().getName().equals("CONCAT")
+                && tech.streamfusion.compat.FlinkCompat.scalarFunction(call.getOperator()) == null)
+        && call.getOperands().stream().allMatch(arg -> safeCaseExpression(arg, input, requireAscii));
   }
 
   private static boolean isComputation(RelNode node) {

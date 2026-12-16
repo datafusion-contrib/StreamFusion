@@ -20,9 +20,16 @@ public final class BoundedArrowTypeCheck {
   }
 
   public static boolean keysSupported(RelDataType rowType, int[] columns, int[] flags) {
+    return keysSupported(rowType, columns, flags, new int[0]);
+  }
+
+  public static boolean keysSupported(
+      RelDataType rowType, int[] columns, int[] flags, int[] byteStrings) {
     var schema =
         ArrowConversion.toArrowInputSchema(
             FlinkTypeFactory$.MODULE$.toLogicalRowType(rowType), false);
+    if (byteStrings.length != 0)
+      schema = tech.streamfusion.arrow.ByteStringTransport.inputSchema(schema, byteStrings);
     try (var allocator = new RootAllocator();
         var exported = ArrowSchema.allocateNew(allocator)) {
       Data.exportSchema(allocator, schema, null, exported);

@@ -74,8 +74,10 @@ final class BatchAggregateSpec {
       return "unverified physical aggregate";
     if (aggregate.grouping().length != 0) {
       for (int key : aggregate.grouping()) {
-        if (!groupingKey(
-            aggregate.getInput().getRowType().getFieldList().get(key).getType().getSqlTypeName()))
+        var type = aggregate.getInput().getRowType().getFieldList().get(key).getType().getSqlTypeName();
+        if (!groupingKey(type)
+            && !(floating(type) && (aggregate instanceof BatchPhysicalHashAggregate
+                || aggregate instanceof BatchPhysicalLocalHashAggregate)))
           return "unverified grouping key type";
       }
     }
@@ -127,19 +129,14 @@ final class BatchAggregateSpec {
       if (call.getArgList().size() > 1 || kind != 1 && call.getArgList().size() != 1)
         return "unverified aggregate arity";
       var result = call.getType().getSqlTypeName();
-      if (kind == 6
-          ? false
-          : kind == 1
-              ? result != SqlTypeName.BIGINT
-              : (kind == 2 || kind == 3)
-                  ? !extremum(result)
-                  : !(signed(result)
-                      || (kind == 0 || kind == 4 || kind == 5) && result == SqlTypeName.DECIMAL))
+      if (!supportedResult(kind, result))
         return "unverified input/result type for " + call.getAggregation().getName();
       if ((kind == 2 || kind == 3)
           && text(result)
           && !serializedStringExtremum(aggregate, call.getArgList().get(0)))
         return "STRING extrema require serialized comparison or a verified ASCII argument";
+      if (edgeValue && text(result) && !asciiProducer(aggregate.getInput(), call.getArgList().get(0)))
+        return "STRING FIRST_VALUE/LAST_VALUE require a verified ASCII argument";
       if (!aggregate.isMerge()) {
         if (!call.getArgList().isEmpty()) {
           int column = call.getArgList().get(0);
@@ -183,6 +180,8 @@ final class BatchAggregateSpec {
         } else if ((kind == 2 || kind == 3) && text(result)) {
           // Flink's string extrema declare an unbounded STRING accumulator even for VARCHAR(n).
           expected = new VarCharType(VarCharType.MAX_LENGTH);
+        } else if (kind == 4 && bufferIndex == 0 && floating(result)) {
+          expected = new org.apache.flink.table.types.logical.DoubleType();
         } else if (kind == 1 || kind == 4 && (result != SqlTypeName.DECIMAL || bufferIndex == 1)) {
           expected = new BigIntType();
         } else if (kind == 4) {
@@ -312,17 +311,56 @@ final class BatchAggregateSpec {
         || (aggregate instanceof BatchPhysicalHashAggregate
                 || aggregate instanceof BatchPhysicalLocalHashAggregate)
             && aggregate.grouping().length != 0) return true;
-    if (!(input instanceof org.apache.calcite.rel.core.TableScan)
-        || column < 0
-        || column >= input.getRowType().getFieldCount()) return false;
+    return asciiProducer(input, column);
+  }
+
+  static boolean asciiProducer(org.apache.calcite.rel.RelNode input, int column) {
+    if (column < 0 || column >= input.getRowType().getFieldCount()) return false;
+    if (input instanceof org.apache.calcite.rel.core.Calc) {
+      var program = ((org.apache.calcite.rel.core.Calc) input).getProgram();
+      var expression = program.expandLocalRef(program.getProjectList().get(column));
+      while (expression instanceof org.apache.calcite.rex.RexCall) {
+        var call = (org.apache.calcite.rex.RexCall) expression;
+        if (call.getOperator() != org.apache.calcite.sql.fun.SqlStdOperatorTable.LOWER
+            && call.getOperator() != org.apache.calcite.sql.fun.SqlStdOperatorTable.UPPER)
+          return false;
+        expression = call.getOperands().get(0);
+      }
+      return expression instanceof org.apache.calcite.rex.RexInputRef
+          && asciiProducer(input.getInput(0), ((org.apache.calcite.rex.RexInputRef) expression).getIndex());
+    }
+    if (input instanceof BatchPhysicalSort || input instanceof BatchPhysicalExchange)
+      return asciiProducer(input.getInput(0), column);
+    if (!(input instanceof org.apache.calcite.rel.core.TableScan)) return false;
     var table =
         ((org.apache.calcite.rel.core.TableScan) input)
             .getTable()
             .unwrap(org.apache.flink.table.planner.plan.schema.TableSourceTable.class);
-    // The released datagen character generator emits hexadecimal digits.
+    // The released datagen character generators emit hexadecimal or decimal digits.
     return table != null
         && table.tableSource().getClass()
             == org.apache.flink.connector.datagen.table.DataGenTableSource.class;
+  }
+
+  private static boolean supportedResult(int kind, SqlTypeName type) {
+    switch (kind) {
+      case 0:
+      case 4:
+      case 5:
+        return signed(type) || floating(type) || type == SqlTypeName.DECIMAL;
+      case 1:
+        return type == SqlTypeName.BIGINT;
+      case 2:
+      case 3:
+        return extremum(type) || floating(type);
+      case 6:
+        return true;
+      case FIRST_VALUE:
+      case LAST_VALUE:
+        return groupingKey(type);
+      default:
+        return false;
+    }
   }
 
   private static boolean text(SqlTypeName type) {
@@ -338,6 +376,10 @@ final class BatchAggregateSpec {
         || type == SqlTypeName.TIME
         || type == SqlTypeName.TIMESTAMP
         || type == SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+  }
+
+  static boolean floating(SqlTypeName type) {
+    return type == SqlTypeName.FLOAT || type == SqlTypeName.DOUBLE;
   }
 
   private static boolean signed(SqlTypeName type) {

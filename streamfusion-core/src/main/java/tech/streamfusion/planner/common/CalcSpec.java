@@ -11,16 +11,19 @@ public final class CalcSpec {
   private final PreparedExpression expression;
   private final int[] byteInputs;
   private final boolean preserveStringCaches;
+  private final boolean preserveInputCollections;
 
   private CalcSpec(
       RowType outputType,
       EncodedExpression expression,
       int[] byteInputs,
-      boolean preserveStringCaches) {
+      boolean preserveStringCaches,
+      boolean preserveInputCollections) {
     this.outputType = outputType;
     this.expression = PreparedExpression.copyOf(expression);
     this.byteInputs = byteInputs.clone();
     this.preserveStringCaches = preserveStringCaches;
+    this.preserveInputCollections = preserveInputCollections;
   }
 
   public static Admission<CalcSpec> check(Calc calc, EncodedExpression expression, boolean retained) {
@@ -40,9 +43,24 @@ public final class CalcSpec {
       boolean retained,
       int[] byteInputs,
       boolean preserveStringCaches) {
-    String mismatch = CalcOutputTypeCheck.mismatch(expression, input, output, retained, byteInputs);
+    return check(input, output, expression, retained, byteInputs, preserveStringCaches,
+        expression.requiresCollectionRepresentation());
+  }
+
+  public static Admission<CalcSpec> check(
+      RelDataType input,
+      RowType output,
+      EncodedExpression expression,
+      boolean retained,
+      int[] byteInputs,
+      boolean preserveStringCaches,
+      boolean preserveInputCollections) {
+    String mismatch =
+        CalcOutputTypeCheck.mismatch(
+            expression, input, output, retained, byteInputs, preserveInputCollections);
     return mismatch == null
-        ? Admission.accepted(new CalcSpec(output, expression, byteInputs, preserveStringCaches))
+        ? Admission.accepted(new CalcSpec(output, expression, byteInputs, preserveStringCaches,
+            preserveInputCollections))
         : Admission.declined(mismatch);
   }
 
@@ -52,6 +70,10 @@ public final class CalcSpec {
 
   public boolean preservesStringCaches() {
     return preserveStringCaches;
+  }
+
+  public boolean preservesInputCollections() {
+    return preserveInputCollections;
   }
 
   public RowType outputType() { return outputType; }

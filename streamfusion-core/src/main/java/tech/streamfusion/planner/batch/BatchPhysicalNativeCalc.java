@@ -32,7 +32,7 @@ final class BatchPhysicalNativeCalc extends BatchPhysicalNativeSingleRel
   }
 
   boolean requiresRowSink() {
-    return specification.preservesStringCaches();
+    return specification.preservesStringCaches() || specification.preservesInputCollections();
   }
 
   @Override

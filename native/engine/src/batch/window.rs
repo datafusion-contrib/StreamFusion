@@ -1,4 +1,5 @@
 //! Bounded analytic windows use Arroyo's partition/sort/DataFusion plan structure.
+use crate::aggregates::WindowAggregate;
 use crate::batch::exec::BoundedInput;
 use crate::batch::task::{bounded_context, copyable, throw_error, BoundedTask};
 use crate::*;
@@ -206,6 +207,9 @@ impl WindowPlan {
                 let ty = value.data_type(&schema)?;
                 let function = match kind {
                     1 => count_udaf(),
+                    0 | 4 | 5 if super::aggregate::signed_integer(&ty) => {
+                        integer_reduction(kind, ty)
+                    }
                     0 | 5 if matches!(ty, DataType::Decimal128(1..=38, _)) => {
                         if kind == 5 {
                             super::aggregate::decimal_sum_zero(ty, false)
@@ -301,6 +305,41 @@ impl WindowPlan {
             window,
         })
     }
+}
+
+fn integer_reduction(kind: i32, ty: DataType) -> Arc<AggregateUDF> {
+    let (name, accumulator, states) = match kind {
+        0 if ty == DataType::Int64 => return sum_udaf(),
+        0 if ty == DataType::Int32 => (
+            "flink_integer_sum",
+            WindowAggregate::WrappingIntSum,
+            vec![ty.clone()],
+        ),
+        0 => (
+            "flink_integer_sum",
+            WindowAggregate::WrappingNarrowSum(ty.clone()),
+            vec![ty.clone()],
+        ),
+        4 => (
+            "flink_integer_avg",
+            WindowAggregate::IntegerAvg(ty.clone()),
+            vec![DataType::Int64, DataType::Int64],
+        ),
+        5 => (
+            "flink_integer_sum_zero",
+            WindowAggregate::ZeroSum(ty.clone()),
+            vec![ty.clone()],
+        ),
+        _ => unreachable!(),
+    };
+    Arc::new(datafusion::logical_expr::create_udaf(
+        name,
+        vec![ty.clone()],
+        Arc::new(ty),
+        datafusion::logical_expr::Volatility::Immutable,
+        Arc::new(move |_| Ok(accumulator.create_accumulator())),
+        Arc::new(states),
+    ))
 }
 
 fn read_plan(

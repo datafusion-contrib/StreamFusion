@@ -60,7 +60,8 @@ public final class CalcOutputTypeCheck {
 
   private static String mismatch(
       EncodedExpression encoded, RelDataType inputType, RowType declared, boolean retained) {
-    return mismatch(encoded, inputType, declared, retained, new int[0]);
+    return mismatch(encoded, inputType, declared, retained, new int[0],
+        encoded.requiresCollectionRepresentation());
   }
 
   static String mismatch(
@@ -68,14 +69,15 @@ public final class CalcOutputTypeCheck {
       RelDataType inputType,
       RowType declared,
       boolean retained,
-      int[] byteInputs) {
+      int[] byteInputs,
+      boolean preserveInputCollections) {
     if (encoded.exceedsTreeDepth(MAX_NATIVE_TREE_DEPTH)) {
       return "expression nesting exceeds the native compiler limit of " + MAX_NATIVE_TREE_DEPTH;
     }
     Schema input =
         ArrowConversion.toArrowInputSchema(
             FlinkTypeFactory$.MODULE$.toLogicalRowType(inputType),
-            encoded.requiresCollectionRepresentation());
+            preserveInputCollections);
     if (byteInputs.length != 0)
       input = tech.streamfusion.arrow.ByteStringTransport.inputSchema(input, byteInputs);
     try (BufferAllocator allocator = new RootAllocator();
