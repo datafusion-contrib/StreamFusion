@@ -51,16 +51,15 @@ class BatchExtremaSqlTest {
       var stock = BatchSqlTestSupport.environment(false, 1037, new Configuration());
       String predicate = " WHERE SHA2(CAST(id AS STRING),256) <> ''";
       String supported =
-          "SELECT MIN(CAST(id AS DECIMAL(10,2))),MAX(CAST(id AS DECIMAL(10,2))) FROM input"
+          "SELECT MIN(CAST(id AS DECIMAL(10,2))),MAX(CAST(id AS DECIMAL(10,2))),"
+              + "MIN(CAST(id AS DOUBLE)) FROM input"
               + predicate;
       assertTrue(nativeEnv.explainSql(supported).contains("NativeAggregate"));
       assertEquals(
           BatchSqlTestSupport.collect(stock.executeSql(supported)),
           BatchSqlTestSupport.collect(nativeEnv.executeSql(supported)));
-      for (String expression : List.of("CAST(id AS DOUBLE)", "CAST(id AS STRING)")) {
-        String plan = nativeEnv.explainSql("SELECT MIN(" + expression + ") FROM input" + predicate);
-        assertFalse(plan.contains("NativeAggregate") || plan.contains("NativeCalc"), plan);
-      }
+      String plan = nativeEnv.explainSql("SELECT MIN(CAST(id AS STRING)) FROM input" + predicate);
+      assertFalse(plan.contains("NativeAggregate") || plan.contains("NativeCalc"), plan);
       var extrema = environment(true, 3, new Configuration(), 3);
       String plain =
           tech.streamfusion.planner.NativePlanner.explain(
