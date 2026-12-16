@@ -107,7 +107,7 @@ final class StockCompiledPlanLowering {
   private final Map<ExecNode<?>, StockBinding> bindings = new IdentityHashMap<>();
   private final Set<Integer> stockOwners = new HashSet<>();
   private final Set<Integer> stringComparisonInputs = new HashSet<>();
-  private final Set<ExecNode<?>> byteStringIngress = Collections.newSetFromMap(new IdentityHashMap<>());
+  private final Set<ExecNode<?>> verifiedStringIngress = Collections.newSetFromMap(new IdentityHashMap<>());
   private final Map<ExecNode<?>, BitSet> byteStrings = new IdentityHashMap<>();
   private final Map<ExecNode<?>, EncodedExpression> stringPreservingCalcs = new IdentityHashMap<>();
   private final ObjectReader reader;
@@ -219,9 +219,22 @@ final class StockCompiledPlanLowering {
 
   private boolean unverifiedStringIngress(ExecNode<?> node) throws IOException {
     return node instanceof RowDataToArrowExecNode
-        && !byteStringIngress.contains(node)
+        && !verifiedStringIngress.contains(node)
         && containsCharacter(node.getOutputType())
         && !guaranteesUtf8(node.getInputEdges().get(0).getSource());
+  }
+
+  private boolean verifiedJsonExtremaSource(ExecNode<?> node) {
+    // The processing-time mini-batch assigner forwards the original row to the local aggregate.
+    while (node instanceof StreamExecMiniBatchAssigner)
+      node = node.getInputEdges().get(0).getSource();
+    if (!(node instanceof StreamExecTableSourceScan)
+        || !stringComparisonInputs.contains(node.getId())
+        || node.getOutputType().getChildren().stream()
+            .anyMatch(type -> type.is(LogicalTypeFamily.CONSTRUCTED))) return false;
+    var spec = ((StreamExecTableSourceScan) node).getTableSourceSpec();
+    return HostStringInputs.isFilesystemJson(
+        spec.getScanTableSource(planner.getFlinkContext(), planner.getTypeFactory()));
   }
 
   private static boolean containsCharacter(LogicalType type) {
@@ -1303,9 +1316,9 @@ final class StockCompiledPlanLowering {
           || session
           || processingTime
           || finalWindows
-          || !Arrays.stream(calls).allMatch(StockCompiledPlanLowering::countStar)) {
-        return windowFallback(
-            stock, "byte-backed values require single-phase event-time COUNT(*) grouping keys");
+          || !Arrays.stream(calls).allMatch(call -> byteKeyWindowCall(call, inputType))) {
+        return windowFallback(stock,
+            "byte-backed grouping keys require single-phase event-time COUNT(*) or BIGINT SUM");
       }
       byteStringKeys = byteKeys.stream().toArray();
     }
@@ -1516,7 +1529,7 @@ final class StockCompiledPlanLowering {
       if (!(entry instanceof RowDataToArrowExecNode))
         return windowFallback(stock, "unverified byte-backed window input boundary");
       ((RowDataToArrowExecNode) entry).withByteStringColumns(inputBytes.stream().toArray());
-      byteStringIngress.add(entry);
+      verifiedStringIngress.add(entry);
     }
     RowType exchangeType = inputType;
     int[] exchangeKeys = keys;
@@ -2249,6 +2262,14 @@ final class StockCompiledPlanLowering {
     return typed == stock ? lowerJvmGroupAggregate(stock) : typed;
   }
 
+  private static boolean byteKeyWindowCall(AggregateCall call, RowType input) {
+    if (countStar(call)) return true;
+    var kind = call.getAggregation().getKind();
+    return (kind == SqlKind.SUM || kind == SqlKind.SUM0)
+        && !call.isDistinct() && !call.isApproximate() && call.getArgList().size() == 1
+        && input.getTypeAt(call.getArgList().get(0)).is(LogicalTypeRoot.BIGINT);
+  }
+
   private static boolean countStar(AggregateCall call) {
     return call.getAggregation().getKind() == SqlKind.COUNT
         && call.getArgList().isEmpty() && !call.isDistinct() && !call.isApproximate();
@@ -2818,6 +2839,10 @@ final class StockCompiledPlanLowering {
         if (binaryRowKeys) ((RowDataToArrowExecNode) entry).withBinaryRowKeys();
         connect(producer, entry);
       } else entry = arrowInput(producer, config, sourceType, true);
+      if (stringCaches && verifiedJsonExtremaSource(producer)) {
+        verifiedStringIngress.add(entry);
+        localOwner.serializeStringPartials();
+      }
       connect(entry, localOwner);
       bindings.put(localOwner, new StockBinding(local.getId(), stockUids.get(local.getId()), null));
       columnar.add(localOwner);
@@ -2831,10 +2856,19 @@ final class StockCompiledPlanLowering {
               FlinkKeyGroupUtils.stockKeyDescriptor(partialType, keys),
               keys.length == 0);
       connect(localOwner, exchange);
-    } else
+    } else {
+      boolean shuffled = input instanceof StreamExecExchange;
+      var rows = shuffled ? input.getInputEdges().get(0).getSource() : input;
+      boolean jsonExtrema = stringCaches && verifiedJsonExtremaSource(rows);
+      // A stock exchange serializes the entire row, including the non-key STRING arguments.
       exchange =
           (NativeColumnarExchangeExecNode)
-              canonicalJoinInput(input, config, inputType, keys, true, stringCaches, binaryRowKeys);
+              canonicalJoinInput(input, config, inputType, keys, true,
+                  stringCaches && !(jsonExtrema && shuffled), binaryRowKeys);
+      var entry = exchange.getInputEdges().get(0).getSource();
+      if (jsonExtrema && entry instanceof RowDataToArrowExecNode)
+        verifiedStringIngress.add(entry);
+    }
     exchange.withStateMaxParallelism(maximum);
     var owner =
         new NativeColumnarGroupAggExecNode(
@@ -4144,7 +4178,7 @@ final class StockCompiledPlanLowering {
         if (input == null) return false;
       }
       entry.withByteStringColumns(columns);
-      byteStringIngress.add(entry);
+      verifiedStringIngress.add(entry);
     }
     entry.preserveStringCaches();
     return true;
@@ -4203,9 +4237,9 @@ final class StockCompiledPlanLowering {
     if (rawNested) {
       for (int i = 0; i < projections.length; i++) {
         var projection = projections[i];
-        if (projection instanceof org.apache.calcite.rex.RexInputRef
-            && nestedStrings.get(((org.apache.calcite.rex.RexInputRef) projection).getIndex())) {
-          nestedOutputs.set(i);
+        int projected = ExpressionPlanning.projectedInput(projection);
+        if (projected >= 0 && nestedStrings.get(projected)) {
+          if (containsCharacter(outputType.getTypeAt(i))) nestedOutputs.set(i);
         } else if (referencesAny(projection, nestedStrings)) {
           return stock;
         }
@@ -4254,7 +4288,8 @@ final class StockCompiledPlanLowering {
     if (rawNested && !inputBytes.isEmpty()) return stock;
     var outputBytes = inputBytes.isEmpty()
         ? inputBytes : compiledCalcByteStrings(encoded, inputBytes, outputType);
-    var specification = CalcSpec.check(inputRelType, outputType, encoded, false);
+    var specification = CalcSpec.check(inputRelType, outputType, encoded, false,
+        rawNested ? nestedStrings.stream().toArray() : new int[0], false, rawNested);
     if (!specification.isAccepted()) return stock;
     Configuration config = new Configuration(planner.getTableConfig().getConfiguration());
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
@@ -4279,7 +4314,7 @@ final class StockCompiledPlanLowering {
           config, InputProperty.DEFAULT, inputType, "RowDataToArrow", true, null,
           true, 1024, false, true);
       transpose.withByteStringColumns(nestedStrings.stream().toArray());
-      byteStringIngress.add(transpose);
+      verifiedStringIngress.add(transpose);
       connect(input, transpose);
       entry = transpose;
     } else {
@@ -4289,7 +4324,7 @@ final class StockCompiledPlanLowering {
       var transpose = (RowDataToArrowExecNode) entry;
       transpose.withByteStringColumns(inputBytes.stream().toArray());
       transpose.preserveStringCaches();
-      byteStringIngress.add(transpose);
+      verifiedStringIngress.add(transpose);
     }
     connect(entry, nativeCalc);
     bindings.put(nativeCalc, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));

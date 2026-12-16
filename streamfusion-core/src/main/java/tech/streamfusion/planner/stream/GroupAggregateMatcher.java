@@ -451,13 +451,25 @@ final class GroupAggregateMatcher {
     // sits on a columnar producer (a native exchange splits the batch by the grouping keys);
     // otherwise the transition pass inserts a transpose at the host exchange boundary. Same key
     // co-location argument as the window aggregate (divergences/10).
+    var input = agg.getInput();
+    var rows = input instanceof org.apache.calcite.rel.core.Exchange ? input.getInput(0) : input;
+    int[] kinds = spec.kinds();
+    int[] types = spec.valueTypes();
+    if (ChangelogPlanUtils.inputInsertOnly(agg)
+        && tech.streamfusion.planner.HostStringInputs.isFilesystemJson(rows)) {
+      for (int i = 0; i < kinds.length; i++) {
+        if (types[i] != 3) continue;
+        if (kinds[i] == GroupAggregateKind.MIN) kinds[i] = GroupAggregateKind.MIN_APPEND;
+        if (kinds[i] == GroupAggregateKind.MAX) kinds[i] = GroupAggregateKind.MAX_APPEND;
+      }
+    }
     return new StreamPhysicalNativeColumnarGroupAggregate(
         agg.getCluster(),
         agg.getTraitSet(),
         ctx.columnarInput(agg.getInputs().get(0), keyColumns),
         agg.getRowType(),
-        spec.kinds(),
-        spec.valueTypes(),
+        kinds,
+        types,
         spec.valueColumns(),
         keyColumns,
         spec.filterColumns(),

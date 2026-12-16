@@ -34,6 +34,7 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
   private final int[] keyTimestampPrecisions;
   private boolean stockAppendDistinct;
   private boolean stockMiniBatchOrder;
+  private boolean serializedStringPartials;
 
   public NativeColumnarLocalGroupAggExecNode(
       ReadableConfig tableConfig,
@@ -123,6 +124,7 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
                 miniBatchSize,
                 auxiliaryColumns);
     if (stockAppendDistinct) operator.withStockAppendDistinct();
+    if (serializedStringPartials) operator.serializeStringPartials();
     Transformation<ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,
@@ -132,6 +134,10 @@ public class NativeColumnarLocalGroupAggExecNode extends ExecNodeBase<ArrowBatch
             input.getParallelism(),
             false);
     return transformation;
+  }
+
+  void serializeStringPartials() {
+    serializedStringPartials = true;
   }
 
   NativeColumnarLocalGroupAggExecNode withStockMiniBatchOrder(boolean enabled) {

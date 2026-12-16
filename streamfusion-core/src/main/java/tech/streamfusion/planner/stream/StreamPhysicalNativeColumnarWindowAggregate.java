@@ -113,7 +113,11 @@ public class StreamPhysicalNativeColumnarWindowAggregate extends StreamPhysicalN
   BitSet byteKeyOutputs(BitSet input) {
     if (proctime || windowStartColumn >= 0) return null;
     for (int i = 0; i < aggregateKinds.length; i++) {
-      if (aggregateKinds[i] != WindowAggregateKind.COUNT || valueColumns[i] >= 0) return null;
+      int kind = aggregateKinds[i];
+      if (kind == WindowAggregateKind.COUNT && valueColumns[i] < 0) continue;
+      if ((kind == WindowAggregateKind.SUM || kind == WindowAggregateKind.SUM_ZERO)
+          && valueTypes[i] == 0 && valueColumns[i] >= 0 && !input.get(valueColumns[i])) continue;
+      return null;
     }
     return ByteStringInputs.groupingKeyOutputs(input, keyColumns);
   }

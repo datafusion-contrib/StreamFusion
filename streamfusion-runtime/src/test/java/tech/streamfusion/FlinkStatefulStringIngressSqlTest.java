@@ -37,6 +37,8 @@ class FlinkStatefulStringIngressSqlTest {
         "NativeColumnarTopN|SELECT k,s FROM (SELECT k,s, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC)"
             + " AS rn FROM src) WHERE rn<=2",
         "NativeColumnarWindowAggregate|SELECT CAST(COUNT(*) AS INT),s FROM src"
+            + " GROUP BY TUMBLE(ts, INTERVAL '1' MINUTE),s",
+        "NativeColumnarWindowAggregate|SELECT CAST(SUM(v) AS INT),s FROM src"
             + " GROUP BY TUMBLE(ts, INTERVAL '1' MINUTE),s"
       },
       delimiter = '|')
@@ -95,7 +97,8 @@ class FlinkStatefulStringIngressSqlTest {
   @ParameterizedTest(name = "{0}, {1}")
   @CsvSource({
     "join,hashmap", "rank,hashmap", "window,hashmap",
-    "join,rocksdb", "rank,rocksdb", "window,rocksdb"
+    "join,rocksdb", "rank,rocksdb", "window,rocksdb",
+    "window-sum,hashmap", "window-sum,rocksdb"
   })
   void bytePayloadsSurviveTwoCheckpointRestores(String kind, String backend) {
     var input = new ArrayList<Row>();
@@ -137,9 +140,10 @@ class FlinkStatefulStringIngressSqlTest {
                 + "(PARTITION BY k ORDER BY s DESC NULLS LAST, v DESC) AS rn FROM recovery_input) WHERE rn<=2";
         break;
       case "window":
+      case "window-sum":
         operator = "NativeColumnarWindowAggregate";
         sql =
-            "SELECT s, COUNT(*) FROM recovery_input"
+            "SELECT s, " + (kind.equals("window") ? "COUNT(*)" : "SUM(v)") + " FROM recovery_input"
                 + " GROUP BY TUMBLE(ts, INTERVAL '1' SECOND),s";
         break;
       default:
@@ -187,6 +191,64 @@ class FlinkStatefulStringIngressSqlTest {
       assertTrue(runs.nativeRun().plan().contains("byteStrings"), runs.nativeRun().plan());
       RecoveryExecutionMetrics.assertConsumed(recovery.nativeExecution(), operator);
       recovery.verifyRepeatedRecovery();
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"ONE_PHASE,false", "TWO_PHASE,true"})
+  void jsonSourcesKeepRawStringsAndNestedNullsAtTheRowSink(String phase, boolean miniBatch)
+      throws Exception {
+    Files.writeString(files.resolve("nested.json"),
+        "{\"k\":1,\"s\":\"😀\",\"p\":{\"s\":\"\\uD800\"}}\n"
+            + "{\"k\":1,\"s\":\"\",\"p\":null}\n"
+            + "{\"k\":2,\"s\":\"\\uDC00\",\"p\":{\"s\":null}}\n"
+            + "{\"k\":null,\"s\":null,\"p\":{\"s\":\"😀\"}}\n");
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var config = new Configuration();
+      config.setString("parallelism.default", "1");
+      config.setString("table.exec.resource.default-parallelism", "1");
+      config.setString("table.optimizer.agg-phase-strategy", phase);
+      config.setString("table.exec.mini-batch.enabled", Boolean.toString(miniBatch));
+      config.setString("table.exec.mini-batch.size", "2");
+      config.setString("table.exec.mini-batch.allow-latency", "100 ms");
+      Map<String, Map<List<Object>, Long>> expected = new java.util.HashMap<>();
+      for (boolean enabled : List.of(false, true)) {
+        var env = metrics.environment(config, 1, 128L << 20);
+        var table = NativePlannerTestEnvironment.create(env);
+        table.getConfig().set("streamfusion.native.enabled", Boolean.toString(enabled));
+        table.getConfig().set("streamfusion.transpose.batchRows", "2");
+        table.executeSql("CREATE TABLE src(k INT,s STRING,p ROW<s STRING>) WITH"
+            + " ('connector'='filesystem','format'='json','path'='" + files.toUri() + "')");
+        table.executeSql("CREATE TABLE text_results(k INT,s STRING) WITH"
+            + " ('connector'='json-utf16-results','raw-bytes'='true')");
+        table.executeSql("CREATE TABLE extrema_results(k INT,lo STRING,hi STRING) WITH"
+            + " ('connector'='json-utf16-results','raw-bytes'='true')");
+        for (String sql : List.of(
+            "INSERT INTO text_results SELECT k,p.s FROM src",
+            "INSERT INTO extrema_results SELECT k,MIN(s),MAX(s) FROM src GROUP BY k",
+            "INSERT INTO extrema_results SELECT CAST(0 AS INT),MIN(s),MAX(s) FROM src")) {
+          var scan = NativePlanner.install(table);
+          String plan = table.explainSql(sql) + "\n" + scan.explainSummary();
+          boolean projection = sql.contains("text_results");
+          String operator = projection ? "NativeCalc" : "NativeColumnarGroupAggregate";
+          if (enabled && (!miniBatch || projection)) assertTrue(plan.contains(operator), plan);
+          var job = table.executeSql(sql).getJobClient().orElseThrow();
+          List<String> rows = job.getJobExecutionResult().get()
+              .getAccumulatorResult(Utf16ResultTableFactory.RESULTS);
+          assertTrue(rows != null && !rows.isEmpty(), plan);
+          if (enabled) {
+            assertEquals(expected.get(sql), collapse(rows), sql);
+            assertTrue(metrics.recordsIn(job.getJobID().toString(),
+                projection ? "NativeCalc" : "NativeColumnarGroupAggExecNode") > 0,
+                () -> plan + "\n" + metrics.taskNames(""));
+            if (miniBatch && sql.contains("GROUP BY"))
+              assertTrue(metrics.recordsIn(job.getJobID().toString(),
+                  "NativeColumnarLocalGroupAggExecNode") > 0, metrics.taskNames("").toString());
+          } else expected.put(sql, collapse(rows));
+        }
+      }
+    } finally {
+      FlinkTestContexts.clearForRemoteSubmission();
     }
   }
 

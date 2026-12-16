@@ -31,12 +31,15 @@ column, or a potentially cached string forwarded to the row exit, retains Flink 
 
 Direct character JSON_VALUE projections can feed a final UNION ALL and row sink when the JSON
 argument is an input column or a CASE over literal documents and the existing native
-path/default-policy rules admit the call.
+path/default-policy rules admit the call. A branch with direct scalar JSON_VALUE projections
+can also use Flink's generated path and policy evaluation. Its scalar result is materialized
+as serialized STRING bytes at the UNION boundary, including Flink's replacement of isolated
+surrogates.
 Multiple JSON_VALUE outputs, nested unions and ordinary STRING branches are covered. A producing
 JSON Calc may also project safe character literals, direct character references from a
 UTF-8-verified producer, typed NULLs and non-character values that do not consume character
-inputs. Additional character computations, character-dependent filters and JVM function
-callbacks remain outside this admission.
+inputs. Additional character computations, character-dependent filters and user-defined
+function callbacks remain outside this admission.
 
 The JSON input retains original Java UTF-16 until native parsing finishes. The output is ordinary
 UTF-8, matching Flink's row serialization on the fan-in edge. In the released-Flink SQL tests,

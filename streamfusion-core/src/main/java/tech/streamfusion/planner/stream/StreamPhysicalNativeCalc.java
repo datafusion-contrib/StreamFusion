@@ -204,8 +204,13 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
     var output = new BitSet();
     for (int column = 0; column < projectionRoots.length; column++) {
       int root = projectionRoots[column];
-      if (kinds[root] == ExpressionKind.INPUT_REF.code()) {
-        if (input.get(payload[root])) output.set(column);
+      // A field projection preserves the child representation and combines its validity
+      // with that of the parent struct. Other scalar consumers need their own input proof.
+      int leaf = root;
+      while (kinds[leaf] == ExpressionKind.FIELD_ACCESS.code()) leaf++;
+      if (kinds[leaf] == ExpressionKind.INPUT_REF.code()) {
+        if (input.get(payload[leaf]) && JsonStringIdentity.containsCharacter(
+            outputRowType.getFieldList().get(column).getType())) output.set(column);
       } else if (ByteStringInputs.readsRepresentedInput(root, kinds, payload, childCounts, input)) {
         return null;
       }
