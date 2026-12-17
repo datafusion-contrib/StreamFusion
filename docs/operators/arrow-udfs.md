@@ -12,7 +12,7 @@ interface. Keep the regular Flink callbacks for plans that use row execution.
 
 Set `streamfusion.udf.batch.enabled=false` to use the regular callbacks. Vectors are borrowed for
 one call. A Java callback can pass them to Rust in one JNI call. See the
-[Rust implementation](https://github.com/datafusion-contrib/StreamFusion/blob/main/native/bridge/examples/arrow_scalar_udf.rs)
+[Rust implementation](https://github.com/datafusion-contrib/StreamFusion/blob/main/dev/arrow-udf-example/arrow_scalar_udf.rs)
 and [Java wrapper](https://github.com/datafusion-contrib/StreamFusion/blob/main/dev/arrow-udf-example/RustArrowScalar.java).
-Build the example with `cargo build -p streamfusion-bridge --example arrow_scalar_udf --release`
-from `native/`, and put the resulting library on the TaskManagers' `java.library.path`.
+From `dev/arrow-udf-example`, run `cargo build --release` and put the library from
+`target/release` on the TaskManagers' `java.library.path`.
