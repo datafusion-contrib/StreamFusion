@@ -14,7 +14,8 @@ from summarize import execution_contracts
 SHARDS = 4
 PROCESS_TABLE_FIXTURES = {
     "org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionSemanticTests": 56,
-    "org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests": 6,
+    # Surefire also reports the upstream fixture-generation method as skipped.
+    "org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests": 7,
 }
 
 

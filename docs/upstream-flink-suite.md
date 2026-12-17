@@ -2220,7 +2220,8 @@ and exact external effects still have to pass.
 ## Process table functions
 
 The Flink 2.2 runtime shards run 56 of the released `ProcessTableFunctionSemanticTests` programs
-and all six `ProcessTableFunctionRestoreTests` programs. The execution contracts require positive
+and all six `ProcessTableFunctionRestoreTests` programs. The restore shard also counts the upstream
+disabled fixture-generation method as a skip. The execution contracts require positive
 Arrow consumption for row and set semantics, multiple inputs, the event-time timeout, and every
 restore program. The unchanged savepoints cover state, named timers, multiple inputs, map state,
 and upsert output.
