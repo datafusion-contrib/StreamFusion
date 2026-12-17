@@ -12,6 +12,10 @@ from summarize import execution_contracts
 
 
 SHARDS = 4
+PROCESS_TABLE_FIXTURES = {
+    "org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionSemanticTests": 56,
+    "org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests": 6,
+}
 
 
 def record_baseline(reports, output):
@@ -19,7 +23,8 @@ def record_baseline(reports, output):
     for path in sorted(reports.rglob("TEST-*.xml")):
         suite = ET.parse(path).getroot()
         name = suite.attrib["name"]
-        if not name.startswith("org.apache.flink.") or not name.endswith("ITCase"):
+        if not name.startswith("org.apache.flink.") or (
+                not name.endswith("ITCase") and name not in PROCESS_TABLE_FIXTURES):
             continue
         if name in rows:
             raise ValueError(f"Duplicate runtime report: {name}")
@@ -41,6 +46,11 @@ def make_plan(classes, baseline, contracts=None):
         for path in classes.rglob("*ITCase.class")
         if "$" not in path.name
     }
+    process_table_cases = {
+        name: count for name, count in PROCESS_TABLE_FIXTURES.items()
+        if (classes / (name.replace(".", "/") + ".class")).is_file()
+    }
+    candidates.update(process_table_cases)
     with baseline.open() as source:
         timings = {row["class"]: row for row in csv.DictReader(source, delimiter="\t")}
     missing = timings.keys() - candidates
@@ -64,7 +74,10 @@ def make_plan(classes, baseline, contracts=None):
         "schema_version": 1,
         "shards": [sorted(group) for group in groups],
         "estimated_seconds": totals,
-        "expected_cases": {name: int(row["tests"]) for name, row in sorted(timings.items())},
+        "expected_cases": {
+            **{name: int(row["tests"]) for name, row in sorted(timings.items())},
+            **process_table_cases,
+        },
     }
 
 

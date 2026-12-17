@@ -171,3 +171,15 @@ org.apache.flink.table.planner.runtime.batch.sql.CalcITCase#testDateEqualsWithDa
 org.apache.flink.table.planner.runtime.batch.sql.CodeSplitITCase#testManyIns	*	NativeCalcOperator
 org.apache.flink.table.planner.runtime.batch.sql.CodeSplitITCase#testManyOrsInCondition	*	NativeCalcOperator
 org.apache.flink.table.planner.runtime.batch.sql.CodeSplitITCase#testManyAggregationsWithGroupBy	*	NativeBatchAggregateOperator
+
+# Flink 2.2 process table callbacks and released savepoints.
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionSemanticTests#runSteps	program=process_row	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionSemanticTests#runSteps	program=process_set	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionSemanticTests#runSteps	program=process_multi_input	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionSemanticTests#runSteps	program=process_stateful_multi_input_with_timeout	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests#testRestore	program=process_row_semantic_table_restore	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests#testRestore	program=process_multi_state_restore	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests#testRestore	program=process_partitioned_named_timers_restore	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests#testRestore	program=process_multi_input_restore	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests#testRestore	program=process_map_state_restore	NativeProcessTableFunctionOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionRestoreTests#testRestore	program=process_updating_output_upsert_restore	NativeProcessTableFunctionOperator

@@ -165,21 +165,30 @@ public final class NativeExecution {
 
   public static Scope beginRestore(String fixtureClass, Object fixture, Object program) {
     String test = fixtureClass + "#testRestore";
-    return CONTRACTS.containsKey(test) ? begin(test, new RestoreFixture(fixture, program)) : null;
+    return CONTRACTS.containsKey(test) ? begin(test, new ProgramFixture(fixture, program)) : null;
   }
 
-  private record RestoreFixture(Object fixture, Object program) {}
+  public static Scope beginSelectedProgram(String method, Object fixture, Object program) {
+    String test = fixture.getClass().getName() + "#" + method;
+    var contracts = CONTRACTS.get(test);
+    var invocation = new ProgramFixture(fixture, program);
+    return contracts != null && contracts.keySet().stream().anyMatch(selector -> matches(selector, invocation))
+        ? begin(test, invocation)
+        : null;
+  }
+
+  private record ProgramFixture(Object fixture, Object program) {}
 
   static boolean matches(String selector, Object fixture) {
     if (selector.equals("*")) return true;
     for (String condition : selector.split("&")) {
       String[] parts = condition.split("=", 2);
-      Object actual = fixture instanceof RestoreFixture restore ? restore.fixture() : fixture;
+      Object actual = fixture instanceof ProgramFixture restore ? restore.fixture() : fixture;
       Object value =
           switch (parts[0]) {
             case "program" -> {
-              if (!(fixture instanceof RestoreFixture restore) || restore.program() == null)
-                throw new AssertionError("Missing canonical restore program");
+              if (!(fixture instanceof ProgramFixture restore) || restore.program() == null)
+                throw new AssertionError("Missing upstream table test program");
               Object program = restore.program();
               yield (program instanceof String
                       ? (String) program
@@ -236,6 +245,9 @@ public final class NativeExecution {
 
   static String operatorKind(Object operator) {
     Class<?> type = operator.getClass();
+    if (type.getName().startsWith("tech.streamfusion.operator.NativeProcessTableFunctionFactory$")) {
+      return "NativeProcessTableFunctionOperator";
+    }
     return type.getName().equals("tech.streamfusion.operator.NativeAliasedFilterOperator")
             || type.getName().equals("tech.streamfusion.operator.AdaptiveTextCalcOperator")
             || type.getName().equals("tech.streamfusion.operator.NativeBoundedProjectionCalcOperator")
@@ -453,6 +465,10 @@ public final class NativeExecution {
     }
     Object batch = record.getClass().getMethod("getValue").invoke(record);
     return (int) batch.getClass().getMethod("rowCount").invoke(batch);
+  }
+
+  public static int arrowRows(Object operator, Object batch) throws ReflectiveOperationException {
+    return tracked(operator) ? (int) batch.getClass().getMethod("rowCount").invoke(batch) : 0;
   }
 
   private record SubmittedGraph(Scope scope, Map<String, Object> graph) {}

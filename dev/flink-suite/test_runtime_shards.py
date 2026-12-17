@@ -56,6 +56,16 @@ class RuntimeShardsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Contracted runtime classes are missing"):
             runtime_shards.make_plan(self.classes, self.baseline, contracts)
 
+    def test_process_table_programs_keep_their_expected_invocations(self):
+        for case in runtime_shards.PROCESS_TABLE_FIXTURES:
+            path = self.classes / (case.replace(".", "/") + ".class")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        plan = runtime_shards.make_plan(self.classes, self.baseline)
+        for case, count in runtime_shards.PROCESS_TABLE_FIXTURES.items():
+            self.assertEqual(count, plan["expected_cases"][case])
+            self.assertEqual(1, sum(case in group for group in plan["shards"]))
+
     def test_parameter_invocations_and_skips_are_counted(self):
         audit = self.audit(1)
         self.assertEqual(3 * len(self.plan["shards"][0]),

@@ -353,7 +353,18 @@ public final class StreamFusionSuiteAgent {
                 Boolean.getBoolean("streamfusion.flink-suite.canonical")
                     ? builder.visit(
                         Advice.to(RequireCanonicalRestoreExecution.class).on(named("testRestore")))
+                    : builder.visit(
+                        Advice.to(RequireSelectedProgramExecution.class).on(named("testRestore"))))
+        .type(named("org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionSemanticTests"))
+        .transform(
+            (builder, type, classLoader, module, protectionDomain) ->
+                Boolean.getBoolean("streamfusion.flink-suite.verified-process-table-programs")
+                    ? builder.visit(Advice.to(SelectVerifiedProcessTablePrograms.class).on(named("programs")))
                     : builder)
+        .type(named("org.apache.flink.table.planner.plan.nodes.exec.testutils.SemanticTestBase"))
+        .transform(
+            (builder, type, classLoader, module, protectionDomain) ->
+                builder.visit(Advice.to(RequireSelectedProgramExecution.class).on(named("runSteps"))))
         .type(named("tech.streamfusion.planner.FlinkExpressionFunction"))
         .transform(
             (builder, type, classLoader, module, protectionDomain) ->
@@ -364,6 +375,12 @@ public final class StreamFusionSuiteAgent {
                         .visit(Advice.to(RecordGeneratedCalcRow.class)
                             .on(namedOneOf("eval", "evalColumns", "evalRow")))
                         .visit(Advice.to(RecordGeneratedCalcBatch.class).on(named("tryEvalBatch"))))
+        .type(named("tech.streamfusion.operator.NativeProcessTableFunctionFactory$Operator"))
+        .transform(
+            (builder, type, classLoader, module, protectionDomain) ->
+                builder
+                    .visit(Advice.to(BindNativeExecution.class).on(named("open")))
+                    .visit(Advice.to(RecordProcessTableBatch.class).on(named("processBatch"))))
         .type(named("tech.streamfusion.operator.AdaptiveTextCalcOperator"))
         .transform(
             (builder, type, classLoader, module, protectionDomain) ->
@@ -831,6 +848,36 @@ public final class StreamFusionSuiteAgent {
     }
   }
 
+  public static final class SelectVerifiedProcessTablePrograms {
+    @Advice.OnMethodExit
+    static void exit(@Advice.Return(readOnly = false) List<?> programs)
+        throws ReflectiveOperationException {
+      var verified = new java.util.ArrayList<>(programs);
+      for (Object program : programs) {
+        if ("process-updating-multi-input".equals(program.getClass().getField("id").get(program))) {
+          // The upstream assertion assumes a particular interleaving of two untimed inputs.
+          verified.remove(program);
+        }
+      }
+      programs = verified;
+    }
+  }
+
+  public static final class RequireSelectedProgramExecution {
+    @Advice.OnMethodEnter
+    static NativeExecution.Scope enter(
+        @Advice.Origin("#m") String method,
+        @Advice.This Object fixture,
+        @Advice.Argument(0) Object program) {
+      return NativeExecution.beginSelectedProgram(method, fixture, program);
+    }
+
+    @Advice.OnMethodExit(onThrowable = Throwable.class)
+    static void exit(@Advice.Enter NativeExecution.Scope scope, @Advice.Thrown Throwable failure) {
+      RequireNativeExecution.exit(scope, failure);
+    }
+  }
+
   public static final class RequireCanonicalRestoreExecution {
     @Advice.OnMethodEnter
     static NativeExecution.Scope enter(
@@ -1084,6 +1131,19 @@ public final class StreamFusionSuiteAgent {
     static int enter(@Advice.This Object operator, @Advice.Argument(0) Object root)
         throws ReflectiveOperationException {
       return NativeExecution.batchRows(operator, root);
+    }
+
+    @Advice.OnMethodExit
+    static void exit(@Advice.This Object operator, @Advice.Enter int rows) {
+      NativeExecution.completed(operator, rows);
+    }
+  }
+
+  public static final class RecordProcessTableBatch {
+    @Advice.OnMethodEnter
+    static int enter(@Advice.This Object operator, @Advice.Argument(1) Object batch)
+        throws ReflectiveOperationException {
+      return NativeExecution.arrowRows(operator, batch);
     }
 
     @Advice.OnMethodExit

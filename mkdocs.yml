@@ -95,6 +95,7 @@ nav:
       - Changelog normalize: operators/changelog-normalize.md
       - Drop update-before: operators/drop-update-before.md
       - Unnest / Correlate: operators/unnest-correlate.md
+      - Process table functions: operators/process-table-function.md
       - GROUP BY: operators/group-by.md
       - Window aggregate: operators/window-aggregate.md
       - OVER: operators/over.md
