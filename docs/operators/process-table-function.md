@@ -13,4 +13,9 @@ predates this API.
 The upstream suite verifies the unchanged Flink semantic and savepoint assertions. See
 [upstream Flink suite](../upstream-flink-suite.md#process-table-functions).
 
+A local release-build run over 250,000 rows per job used JDK 17, parallelism one, two
+warmups and three alternating measured trials. With both transposes included, the median was
+0.124 s on Flink and 0.196 s on the Arrow path for row semantics, and 0.244 s and 0.269 s for
+keyed set semantics. These measurements establish JVM UDF coverage costs for these jobs.
+
 See [Arrow UDF callbacks](arrow-udfs.md) for the opt-in batch interface.

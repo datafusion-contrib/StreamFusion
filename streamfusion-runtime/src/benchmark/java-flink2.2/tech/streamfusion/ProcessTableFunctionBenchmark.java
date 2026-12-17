@@ -34,7 +34,7 @@ class ProcessTableFunctionBenchmark {
                 StreamTableEnvironment.create(metrics.environment(new Configuration(), 1, 0));
             table.executeSql(
                 "CREATE TABLE src (id BIGINT) WITH ('connector'='datagen',"
-                    + " 'number-of-rows'='"
+                    + " 'rows-per-second'='1000000000', 'number-of-rows'='"
                     + rows
                     + "', 'fields.id.kind'='sequence',"
                     + " 'fields.id.start'='1', 'fields.id.end'='"

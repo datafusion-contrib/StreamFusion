@@ -17,6 +17,7 @@ import org.apache.flink.table.types.logical.DateType;
 import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.DoubleType;
 import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.LocalZonedTimestampType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.ArrayType;
@@ -69,12 +70,50 @@ class JsonDecodeParityTest {
   void fullRangeTimestampsWithDecimalAndNestedValues() {
     RowType type = RowType.of(new LogicalType[] {new TimestampType(3),
         new DecimalType(5, 2), new ArrayType(new TimestampType(9))}, new String[] {"ts", "d", "a"});
-    for (String value : List.of("0001-01-01 00:00:00.123456789", "1582-10-15 23:59:59.999999999",
-        "1969-12-31 23:59:59.999999999", "2262-04-12 00:00:00.123456789", "9999-12-31 23:59:59.999999999")) {
+    for (String value : List.of("-10000-01-01 00:00:00.123456789", "0001-01-01 00:00:00.123456789",
+        "1582-10-15 23:59:59.999999999", "1969-12-31 23:59:59.999999999",
+        "2262-04-12 00:00:00.123456789", "9999-12-31 23:59:59.999999999",
+        "+10000-01-01 00:00:00.123456789")) {
       String json = "{\"ts\":\"" + value + "\",\"d\":1.23,\"a\":[\"" + value + "\",null]}";
       assertParity(type, json, TimestampFormat.SQL, "", false);
       assertParity(type, json.replace(' ', 'T'), TimestampFormat.ISO_8601, "timestamp-format=ISO-8601\n", false);
     }
+  }
+
+  @Test
+  void timestampResolversAndExpandedYearsMatchFlink() {
+    RowType plain = RowType.of(new LogicalType[] {new TimestampType(9)}, new String[] {"ts"});
+    RowType ltz =
+        RowType.of(new LogicalType[] {new LocalZonedTimestampType(9)}, new String[] {"ts"});
+    for (String value : List.of(
+        "2020-02-30 00:00:00",
+        "2021-02-29 00:00:00",
+        "2020-04-31 24:00:00",
+        "2020-01-02 24:00:00",
+        "2020-01-02 24:00:00.000000001",
+        "2020-01-32 00:00:00",
+        "+10000-01-01 00:00:00.123456789",
+        "-10000-02-29 00:00:00.123456789",
+        "+999999999-12-31 23:59:59.999999999",
+        "+999999999-12-31 24:00:00",
+        "+2020-01-01 00:00:00",
+        "10000-01-01 00:00:00",
+        "-0000-01-01 00:00:00")) {
+      String sql = "{\"ts\":\"" + value + "\"}";
+      String iso = sql.replace(' ', 'T');
+      String sqlLtz = "{\"ts\":\"" + value + "Z\"}";
+      String isoLtz = sqlLtz.replace(' ', 'T');
+      for (boolean skipErrors : List.of(false, true)) {
+        assertParity(plain, sql, TimestampFormat.SQL, "", skipErrors);
+        assertParity(ltz, sqlLtz, TimestampFormat.SQL, "", skipErrors);
+        assertParity(plain, iso, TimestampFormat.ISO_8601, "timestamp-format=ISO-8601\n", skipErrors);
+        assertParity(ltz, isoLtz, TimestampFormat.ISO_8601, "timestamp-format=ISO-8601\n", skipErrors);
+      }
+    }
+    assertParity(plain, "{\"ts\":\"2020-01-02t00:00\"}", TimestampFormat.ISO_8601,
+        "timestamp-format=ISO-8601\n", false);
+    assertParity(ltz, "{\"ts\":\"2020-01-02t00:00Z\"}", TimestampFormat.ISO_8601,
+        "timestamp-format=ISO-8601\n", false);
   }
 
   @Test
