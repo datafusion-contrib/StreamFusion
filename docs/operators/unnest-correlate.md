@@ -146,6 +146,8 @@ Arrow island; these results do not imply every scalar expression runs in Rust.
 
 ## JVM table functions
 
+See [Arrow UDF callbacks](arrow-udfs.md) for the opt-in batch interface.
+
 Synchronous JVM `TableFunction` definitions carried by Flink's bridging SQL function support
 INNER/LEFT application with top-level CHAR, STRING/VARCHAR, BOOLEAN, TINYINT, SMALLINT, INT, BIGINT,
 DECIMAL, FLOAT/DOUBLE, BINARY/VARBINARY, DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ and

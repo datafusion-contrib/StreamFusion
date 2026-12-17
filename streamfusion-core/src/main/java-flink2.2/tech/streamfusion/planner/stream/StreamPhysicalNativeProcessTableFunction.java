@@ -49,6 +49,7 @@ import org.apache.flink.table.runtime.operators.process.RuntimeTableSemantics;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.inference.StaticArgumentTrait;
 import org.apache.flink.table.types.logical.RowType;
+import tech.streamfusion.configuration.NativeRuntimeOptions;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchRowKeySelector;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
@@ -296,7 +297,8 @@ final class StreamPhysicalNativeProcessTableFunction extends AbstractRelNode
               inputTypes,
               (RowType) getOutputType(),
               selectors,
-              NativeConfig.transposeBatchRows(config));
+              NativeConfig.transposeBatchRows(config),
+              config.get(NativeRuntimeOptions.BATCH_UDFS));
       var metadata =
           uid == null
               ? createTransformationMeta(

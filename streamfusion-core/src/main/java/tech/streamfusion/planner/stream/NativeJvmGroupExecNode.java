@@ -25,12 +25,14 @@ import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import scala.collection.Seq;
+import tech.streamfusion.configuration.NativeRuntimeOptions;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchRowKeySelector;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeColumnarJvmGroupOperator;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
 import tech.streamfusion.planner.NativeConfig;
+import tech.streamfusion.udf.ArrowAggregateFunction;
 
 public final class NativeJvmGroupExecNode extends ExecNodeBase<ArrowBatch>
     implements StreamExecNode<ArrowBatch>, SingleTransformationTranslator<ArrowBatch> {
@@ -156,6 +158,19 @@ public final class NativeJvmGroupExecNode extends ExecNodeBase<ArrowBatch>
               keyType,
               grouping.length == 1 ? grouping[0] : -1,
               retention);
+    }
+    if (!retract && !miniBatch && calls.size() == 1 && config.get(NativeRuntimeOptions.BATCH_UDFS)) {
+      var call = calls.apply(0);
+      if (!call.isDistinct() && call.filterArg < 0) {
+        for (Object reference : handler.getReferences()) {
+          if (reference instanceof ArrowAggregateFunction) {
+            operator.withArrowEvaluation(
+                (ArrowAggregateFunction) reference,
+                call.getArgList().stream().mapToInt(Integer::intValue).toArray());
+            break;
+          }
+        }
+      }
     }
     var transform =
         ExecNodeUtil.createOneInputTransformation(

@@ -12,3 +12,5 @@ predates this API.
 
 The upstream suite verifies the unchanged Flink semantic and savepoint assertions. See
 [upstream Flink suite](../upstream-flink-suite.md#process-table-functions).
+
+See [Arrow UDF callbacks](arrow-udfs.md) for the opt-in batch interface.

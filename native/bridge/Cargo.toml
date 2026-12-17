@@ -21,3 +21,7 @@ streamfusion-benchmark-support.workspace = true
 [[bench]]
 name = "handoffs"
 harness = false
+
+[[example]]
+name = "arrow_scalar_udf"
+crate-type = ["cdylib"]

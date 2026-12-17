@@ -96,6 +96,7 @@ nav:
       - Drop update-before: operators/drop-update-before.md
       - Unnest / Correlate: operators/unnest-correlate.md
       - Process table functions: operators/process-table-function.md
+      - Arrow UDF callbacks: operators/arrow-udfs.md
       - GROUP BY: operators/group-by.md
       - Window aggregate: operators/window-aggregate.md
       - OVER: operators/over.md

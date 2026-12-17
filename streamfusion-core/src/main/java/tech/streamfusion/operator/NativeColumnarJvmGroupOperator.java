@@ -1,6 +1,7 @@
 package tech.streamfusion.operator;
 
 import java.util.ArrayList;
+import java.util.List;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -20,11 +21,13 @@ import org.apache.flink.types.RowKind;
 import org.apache.flink.util.Collector;
 import org.apache.flink.util.OutputTag;
 import tech.streamfusion.arrow.ArrowConversion;
+import tech.streamfusion.arrow.ArrowReader;
 import tech.streamfusion.arrow.ArrowWriter;
 import tech.streamfusion.compat.FlinkStreamOperator;
 import tech.streamfusion.compat.JvmAggregateCompat;
 import tech.streamfusion.operator.aggregate.stream.JvmAccumulatorCache;
 import tech.streamfusion.operator.aggregate.stream.JvmMiniBatchGroup;
+import tech.streamfusion.udf.ArrowAggregateFunction;
 
 /** JVM accumulators use released Flink managed state behind Arrow batch boundaries. */
 public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBatch>
@@ -40,6 +43,8 @@ public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBat
       miniBatchTrigger;
   private final RowDataKeySelector keySelector;
   private final int batchRows;
+  private ArrowAggregateFunction batchFunction;
+  private int[] batchArguments;
   private final int cacheEntries;
   private final LogicalTypeRoot keyType;
   private final int keyColumn;
@@ -336,6 +341,13 @@ public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBat
         || type.getChildren().stream().anyMatch(NativeColumnarJvmGroupOperator::containsRow);
   }
 
+  public NativeColumnarJvmGroupOperator withArrowEvaluation(
+      ArrowAggregateFunction aggregate, int[] arguments) {
+    batchFunction = aggregate;
+    batchArguments = arguments;
+    return this;
+  }
+
   @Override
   public void processElement(StreamRecord<ArrowBatch> record) throws Exception {
     ColumnarRecordMetrics.countIngested(getMetricGroup(), record.getValue().rowCount());
@@ -354,19 +366,18 @@ public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBat
                   ? ArrowConversion.createBorrowedStringReader(input, inputType)
                   : reader;
       var inputKinds = (TinyIntVector) input.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
-      for (int index = 0; index < input.getRowCount(); index++) {
-        var row = reader.read(index);
-        var keyRow = keyReader == reader ? row : keyReader.read(index);
-        row.setRowKind(
-            inputKinds == null ? RowKind.INSERT : RowKind.fromByteValue(inputKinds.get(index)));
-        RowData key =
-            accumulatorCache == null
-                ? keySelector.getKey(keyRow)
-                : accumulatorCache.keyFor(keyRow, keyColumn, keySelector);
-        if (keyed) setCurrentKey(key);
-        if (inputPartials != null) row = inputPartials.decode(row);
-        if (miniBatch == null) function.processElement(row, context, collector);
-        else miniBatch.add(key, inputCodec == null ? row : inputCodec.decode(row));
+      int rows = input.getRowCount();
+      if (batchFunction != null && rows > 0) {
+        List<FieldVector> arguments = new ArrayList<>(batchArguments.length);
+        for (int argument : batchArguments) arguments.add(input.getVector(argument));
+        var evaluation =
+            new ArrowBatchRowEvaluation(rows, index -> evalRow(reader, keyReader, inputKinds, index));
+        try (evaluation) {
+          batchFunction.evalBatch(List.copyOf(arguments), rows, evaluation);
+          evaluation.finish();
+        }
+      } else {
+        for (int index = 0; index < rows; index++) evalRow(reader, keyReader, inputKinds, index);
       }
       flush();
     } catch (Exception failure) {
@@ -375,6 +386,21 @@ public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBat
     } finally {
       discard();
     }
+  }
+
+  private void evalRow(ArrowReader reader, ArrowReader keyReader, TinyIntVector kinds, int index)
+      throws Exception {
+    var row = reader.read(index);
+    var keyRow = keyReader == reader ? row : keyReader.read(index);
+    row.setRowKind(kinds == null ? RowKind.INSERT : RowKind.fromByteValue(kinds.get(index)));
+    RowData key =
+        accumulatorCache == null
+            ? keySelector.getKey(keyRow)
+            : accumulatorCache.keyFor(keyRow, keyColumn, keySelector);
+    if (keyed) setCurrentKey(key);
+    if (inputPartials != null) row = inputPartials.decode(row);
+    if (miniBatch == null) function.processElement(row, context, collector);
+    else miniBatch.add(key, inputCodec == null ? row : inputCodec.decode(row));
   }
 
   @Override
