@@ -33,6 +33,8 @@ import tech.streamfusion.udf.ArrowAggregateFunction;
 public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch>,
         org.apache.flink.streaming.api.operators.BoundedOneInput {
+  private static final long serialVersionUID = -2144788385399110201L;
+
   private final RowType inputType;
   private final RowType outputType;
   private final GroupAggFunction function;
@@ -43,8 +45,6 @@ public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBat
       miniBatchTrigger;
   private final RowDataKeySelector keySelector;
   private final int batchRows;
-  private ArrowAggregateFunction batchFunction;
-  private int[] batchArguments;
   private final int cacheEntries;
   private final LogicalTypeRoot keyType;
   private final int keyColumn;
@@ -341,11 +341,31 @@ public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBat
         || type.getChildren().stream().anyMatch(NativeColumnarJvmGroupOperator::containsRow);
   }
 
-  public NativeColumnarJvmGroupOperator withArrowEvaluation(
-      ArrowAggregateFunction aggregate, int[] arguments) {
-    batchFunction = aggregate;
-    batchArguments = arguments;
-    return this;
+  /** Stores opt-in configuration without changing the deployed row operator's serialized fields. */
+  public static final class Batch extends NativeColumnarJvmGroupOperator {
+    private static final long serialVersionUID = 1L;
+
+    private final ArrowAggregateFunction batchFunction;
+    private final int[] batchArguments;
+
+    public Batch(
+        RowType inputType,
+        RowType outputType,
+        GroupAggFunction function,
+        RowDataKeySelector keySelector,
+        int batchRows,
+        int cacheEntries,
+        LogicalTypeRoot keyType,
+        int keyColumn,
+        long stateRetentionTime,
+        ArrowAggregateFunction batchFunction,
+        int[] batchArguments) {
+      super(
+          inputType, outputType, function, keySelector, batchRows, cacheEntries, keyType, keyColumn,
+          stateRetentionTime);
+      this.batchFunction = batchFunction;
+      this.batchArguments = batchArguments;
+    }
   }
 
   @Override
@@ -367,13 +387,14 @@ public class NativeColumnarJvmGroupOperator extends FlinkStreamOperator<ArrowBat
                   : reader;
       var inputKinds = (TinyIntVector) input.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
       int rows = input.getRowCount();
-      if (batchFunction != null && rows > 0) {
-        List<FieldVector> arguments = new ArrayList<>(batchArguments.length);
-        for (int argument : batchArguments) arguments.add(input.getVector(argument));
+      if (this instanceof Batch && rows > 0) {
+        var batch = (Batch) this;
+        List<FieldVector> arguments = new ArrayList<>(batch.batchArguments.length);
+        for (int argument : batch.batchArguments) arguments.add(input.getVector(argument));
         var evaluation =
             new ArrowBatchRowEvaluation(rows, index -> evalRow(reader, keyReader, inputKinds, index));
         try (evaluation) {
-          batchFunction.evalBatch(List.copyOf(arguments), rows, evaluation);
+          batch.batchFunction.evalBatch(List.copyOf(arguments), rows, evaluation);
           evaluation.finish();
         }
       } else {

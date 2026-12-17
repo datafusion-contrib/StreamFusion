@@ -35,10 +35,6 @@ public class NativeColumnarTableFunctionOperator extends FlinkStreamOperator<Arr
   private final RowType outputType;
   private final GeneratedClass<? extends StreamOperator<RowData>> generated;
   private final int batchRows;
-  private TableFunction<?> batchFunction;
-  private RowType batchResultType;
-  private int[] batchArguments;
-  private boolean batchLeft;
   private transient boolean vectorized;
   private final int[] projection;
   private final boolean preserveCollections;
@@ -114,13 +110,31 @@ public class NativeColumnarTableFunctionOperator extends FlinkStreamOperator<Arr
     this.projection = projection;
   }
 
-  public NativeColumnarTableFunctionOperator withArrowEvaluation(
-      TableFunction<?> function, RowType resultType, int[] arguments, boolean left) {
-    batchFunction = function;
-    batchResultType = resultType;
-    batchArguments = arguments;
-    batchLeft = left;
-    return this;
+  /** Stores opt-in configuration without changing the deployed row operator's serialized fields. */
+  public static final class Batch extends NativeColumnarTableFunctionOperator {
+    private static final long serialVersionUID = 1L;
+
+    private final TableFunction<?> function;
+    private final RowType resultType;
+    private final int[] arguments;
+    private final boolean left;
+
+    public Batch(
+        RowType inputType,
+        RowType outputType,
+        int[] projection,
+        int batchRows,
+        org.apache.flink.table.runtime.generated.GeneratedProjection resultProjection,
+        TableFunction<?> function,
+        RowType resultType,
+        int[] arguments,
+        boolean left) {
+      super(inputType, outputType, null, projection, batchRows, false, null, resultProjection);
+      this.function = function;
+      this.resultType = resultType;
+      this.arguments = arguments;
+      this.left = left;
+    }
   }
 
   protected boolean preservesInternalStrings() {
@@ -146,8 +160,8 @@ public class NativeColumnarTableFunctionOperator extends FlinkStreamOperator<Arr
         generatedProjection == null
             ? null
             : generatedProjection.newInstance(getUserCodeClassloader());
-    if (batchFunction != null) {
-      batchFunction.open(new FunctionContext(getRuntimeContext()));
+    if (this instanceof Batch) {
+      ((Batch) this).function.open(new FunctionContext(getRuntimeContext()));
       vectorized = true;
       return;
     }
@@ -177,7 +191,7 @@ public class NativeColumnarTableFunctionOperator extends FlinkStreamOperator<Arr
       var reader = ArrowConversion.createArrowReader(input, inputType);
       var kinds = (TinyIntVector) input.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
       if (vectorized) {
-        evaluateBatch(input, reader, kinds);
+        evaluateBatch((Batch) this, input, reader, kinds);
         flush();
         return;
       }
@@ -194,20 +208,21 @@ public class NativeColumnarTableFunctionOperator extends FlinkStreamOperator<Arr
   }
 
   private void evaluateBatch(
-      VectorSchemaRoot input, tech.streamfusion.arrow.ArrowReader inputRows, TinyIntVector kinds)
+      Batch batch, VectorSchemaRoot input, tech.streamfusion.arrow.ArrowReader inputRows,
+      TinyIntVector kinds)
       throws Exception {
-    List<FieldVector> arguments = new ArrayList<>(batchArguments.length);
-    for (int argument : batchArguments) arguments.add(input.getVector(argument));
+    List<FieldVector> arguments = new ArrayList<>(batch.arguments.length);
+    for (int argument : batch.arguments) arguments.add(input.getVector(argument));
     int inputs = input.getRowCount();
     try (var values =
             VectorSchemaRoot.create(
-                runtimeOptions().arrowSchema(batchResultType), NativeAllocator.SHARED);
+                runtimeOptions().arrowSchema(batch.resultType), NativeAllocator.SHARED);
         var parents = new IntVector("parent", NativeAllocator.SHARED)) {
       for (FieldVector field : values.getFieldVectors()) field.setInitialCapacity(inputs);
       values.allocateNew();
       parents.allocateNew(inputs);
       int outputs =
-          ((ArrowTableFunction) batchFunction)
+          ((ArrowTableFunction) batch.function)
               .evalBatch(
                   List.copyOf(arguments), inputs, List.copyOf(values.getFieldVectors()), parents);
       if (outputs < 0) throw new IllegalArgumentException("Negative table function result count");
@@ -224,8 +239,8 @@ public class NativeColumnarTableFunctionOperator extends FlinkStreamOperator<Arr
         }
         previous = parents.get(output);
       }
-      var valueRows = ArrowConversion.createArrowReader(values, batchResultType);
-      var empty = new GenericRowData(batchResultType.getFieldCount());
+      var valueRows = ArrowConversion.createArrowReader(values, batch.resultType);
+      var empty = new GenericRowData(batch.resultType.getFieldCount());
       var joined = new JoinedRowData();
       int output = 0;
       for (int index = 0; index < inputs; index++) {
@@ -235,7 +250,7 @@ public class NativeColumnarTableFunctionOperator extends FlinkStreamOperator<Arr
         while (output < outputs && parents.get(output) == index) {
           appendProjected(joined.replace(left, valueRows.read(output++)));
         }
-        if (batchLeft && output == first) appendProjected(joined.replace(left, empty));
+        if (batch.left && output == first) appendProjected(joined.replace(left, empty));
       }
     }
   }
@@ -307,7 +322,7 @@ public class NativeColumnarTableFunctionOperator extends FlinkStreamOperator<Arr
   public void close() throws Exception {
     NativeResources.closeAll(
         () -> {
-          if (vectorized) batchFunction.close();
+          if (vectorized) ((Batch) this).function.close();
           else if (evaluator != null) evaluator.close();
         },
         this::discard,

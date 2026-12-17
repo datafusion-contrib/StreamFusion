@@ -121,19 +121,6 @@ public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
             : null;
     int batchRows = NativeConfig.transposeBatchRows(config);
     var generatedOperator = generated.getGeneratedClass();
-    var operator =
-        preserveInternalStrings
-            ? new NativeColumnarBuiltinTableFunctionOperator(
-                inputType, outputType, generatedOperator, projection, batchRows, resultProjection)
-            : new NativeColumnarTableFunctionOperator(
-                inputType,
-                outputType,
-                generatedOperator,
-                projection,
-                batchRows,
-                preserveCollections,
-                null,
-                resultProjection);
     var definition =
         invocation.getOperator() instanceof BridgingSqlFunction
             ? ((BridgingSqlFunction) invocation.getOperator()).getDefinition()
@@ -142,6 +129,7 @@ public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
         invocation.getOperands().stream()
             .mapToInt(NativeTableFunctionExecNode::arrowArgument)
             .toArray();
+    NativeColumnarTableFunctionOperator operator;
     if (definition instanceof ArrowTableFunction
         && config.get(NativeRuntimeOptions.BATCH_UDFS)
         && !preserveCollections
@@ -149,11 +137,19 @@ public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
         && (condition == null || condition.isAlwaysTrue())
         && java.util.Arrays.stream(arrowArguments).allMatch(argument -> argument >= 0)) {
       var fields = correlatedType.getFields();
-      operator.withArrowEvaluation(
-          (TableFunction<?>) definition,
-          new RowType(fields.subList(inputType.getFieldCount(), fields.size())),
-          arrowArguments,
-          left);
+      operator =
+          new NativeColumnarTableFunctionOperator.Batch(
+              inputType, outputType, projection, batchRows, resultProjection,
+              (TableFunction<?>) definition,
+              new RowType(fields.subList(inputType.getFieldCount(), fields.size())),
+              arrowArguments, left);
+    } else if (preserveInternalStrings) {
+      operator = new NativeColumnarBuiltinTableFunctionOperator(
+          inputType, outputType, generatedOperator, projection, batchRows, resultProjection);
+    } else {
+      operator = new NativeColumnarTableFunctionOperator(
+          inputType, outputType, generatedOperator, projection, batchRows, preserveCollections,
+          null, resultProjection);
     }
     return ExecNodeUtil.createOneInputTransformation(
         input,

@@ -4,6 +4,7 @@ tech.streamfusion.operator.AbstractNativeStatefulOperator	stream-lifecycle	strea
 tech.streamfusion.operator.AdaptiveTextCalcOperator	calc	stream	deployment-serialization
 tech.streamfusion.operator.ArrowBatch	columnar-transport	shared	shared-transport
 tech.streamfusion.operator.ArrowBatchHandles	columnar-transport	shared	implementation
+tech.streamfusion.operator.ArrowBatchRowEvaluation	jvm-udf	stream	implementation
 tech.streamfusion.operator.ArrowBatchRowKeySelector	columnar-transport	shared	deployment-serialization
 tech.streamfusion.operator.ArrowBatchSerializer	columnar-transport	shared	deployment-serialization
 tech.streamfusion.operator.ArrowBatchSubtaskKeySelector	columnar-transport	shared	deployment-serialization

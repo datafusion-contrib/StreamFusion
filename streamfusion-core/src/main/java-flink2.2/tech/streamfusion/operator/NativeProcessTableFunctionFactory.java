@@ -39,6 +39,8 @@ import tech.streamfusion.udf.ArrowProcessTableFunction;
 /** Keeps Flink's process-table runtime on the task thread with Arrow input and output. */
 public final class NativeProcessTableFunctionFactory
     extends AbstractStreamOperatorFactory<ArrowBatch> {
+  private static final long serialVersionUID = -6892845490137738949L;
+
   private final List<RuntimeTableSemantics> tables;
   private final List<RuntimeStateInfo> states;
   private final GeneratedProcessTableRunner runner;

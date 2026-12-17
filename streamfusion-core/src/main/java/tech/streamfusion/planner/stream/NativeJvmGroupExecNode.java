@@ -121,6 +121,8 @@ public final class NativeJvmGroupExecNode extends ExecNodeBase<ArrowBatch>
     if (keyType != org.apache.flink.table.types.logical.LogicalTypeRoot.INTEGER
         && keyType != org.apache.flink.table.types.logical.LogicalTypeRoot.BIGINT
         && keyType != org.apache.flink.table.types.logical.LogicalTypeRoot.VARCHAR) keyType = null;
+    int batchRows = NativeConfig.transposeBatchRows(config);
+    int keyColumn = grouping.length == 1 ? grouping[0] : -1;
     NativeColumnarJvmGroupOperator operator;
     if (miniBatch) {
       var miniFunction =
@@ -139,38 +141,37 @@ public final class NativeJvmGroupExecNode extends ExecNodeBase<ArrowBatch>
               miniFunction,
               tech.streamfusion.compat.JvmAggregateCompat.miniBatchTrigger(config),
               selector,
-              NativeConfig.transposeBatchRows(config),
+              batchRows,
               keyType,
-              grouping.length == 1 ? grouping[0] : -1,
+              keyColumn,
               retention);
     } else {
       var function =
           new GroupAggFunction(
               handler, equaliser, accTypes, info.getIndexOfCountStar(), updateBefore, retention);
-      operator =
-          new NativeColumnarJvmGroupOperator(
-              inputType,
-              (RowType) getOutputType(),
-              function,
-              selector,
-              NativeConfig.transposeBatchRows(config),
-              NativeConfig.jvmAccumulatorCacheEntries(),
-              keyType,
-              grouping.length == 1 ? grouping[0] : -1,
-              retention);
-    }
-    if (!retract && !miniBatch && calls.size() == 1 && config.get(NativeRuntimeOptions.BATCH_UDFS)) {
-      var call = calls.apply(0);
-      if (!call.isDistinct() && call.filterArg < 0) {
-        for (Object reference : handler.getReferences()) {
-          if (reference instanceof ArrowAggregateFunction) {
-            operator.withArrowEvaluation(
-                (ArrowAggregateFunction) reference,
-                call.getArgList().stream().mapToInt(Integer::intValue).toArray());
-            break;
+      ArrowAggregateFunction batchFunction = null;
+      int[] batchArguments = null;
+      if (!retract && calls.size() == 1 && config.get(NativeRuntimeOptions.BATCH_UDFS)) {
+        var call = calls.apply(0);
+        if (!call.isDistinct() && call.filterArg < 0) {
+          for (Object reference : handler.getReferences()) {
+            if (reference instanceof ArrowAggregateFunction) {
+              batchFunction = (ArrowAggregateFunction) reference;
+              batchArguments = call.getArgList().stream().mapToInt(Integer::intValue).toArray();
+              break;
+            }
           }
         }
       }
+      int cacheEntries = NativeConfig.jvmAccumulatorCacheEntries();
+      operator =
+          batchFunction == null
+              ? new NativeColumnarJvmGroupOperator(
+                  inputType, (RowType) getOutputType(), function, selector, batchRows, cacheEntries,
+                  keyType, keyColumn, retention)
+              : new NativeColumnarJvmGroupOperator.Batch(
+                  inputType, (RowType) getOutputType(), function, selector, batchRows, cacheEntries,
+                  keyType, keyColumn, retention, batchFunction, batchArguments);
     }
     var transform =
         ExecNodeUtil.createOneInputTransformation(
