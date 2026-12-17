@@ -3,12 +3,17 @@ package tech.streamfusion.planner.stream;
 import java.util.Collections;
 import java.util.Optional;
 import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexCorrelVariable;
+import org.apache.calcite.rex.RexFieldAccess;
+import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.table.functions.TableFunction;
 import org.apache.flink.table.planner.codegen.CorrelateCodeGenerator$;
 import org.apache.flink.table.planner.delegation.PlannerBase;
+import org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeBase;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeConfig;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeContext;
@@ -20,12 +25,14 @@ import org.apache.flink.table.planner.utils.JavaScalaConversionUtil;
 import org.apache.flink.table.runtime.operators.TableStreamOperator;
 import org.apache.flink.table.runtime.operators.join.FlinkJoinType;
 import org.apache.flink.table.types.logical.RowType;
+import tech.streamfusion.configuration.NativeRuntimeOptions;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeColumnarBuiltinTableFunctionOperator;
 import tech.streamfusion.operator.NativeColumnarTableFunctionOperator;
 import tech.streamfusion.planner.ExpressionPlanning;
 import tech.streamfusion.planner.NativeConfig;
+import tech.streamfusion.udf.ArrowTableFunction;
 
 /** Uses Flink's own correlate generator for conversion, predicates, outer rows and lifecycle. */
 public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
@@ -114,19 +121,36 @@ public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
             : null;
     int batchRows = NativeConfig.transposeBatchRows(config);
     var generatedOperator = generated.getGeneratedClass();
-    var operator =
-        preserveInternalStrings
-            ? new NativeColumnarBuiltinTableFunctionOperator(
-                inputType, outputType, generatedOperator, projection, batchRows, resultProjection)
-            : new NativeColumnarTableFunctionOperator(
-                inputType,
-                outputType,
-                generatedOperator,
-                projection,
-                batchRows,
-                preserveCollections,
-                null,
-                resultProjection);
+    var definition =
+        invocation.getOperator() instanceof BridgingSqlFunction
+            ? ((BridgingSqlFunction) invocation.getOperator()).getDefinition()
+            : null;
+    int[] arrowArguments =
+        invocation.getOperands().stream()
+            .mapToInt(NativeTableFunctionExecNode::arrowArgument)
+            .toArray();
+    NativeColumnarTableFunctionOperator operator;
+    if (definition instanceof ArrowTableFunction
+        && config.get(NativeRuntimeOptions.BATCH_UDFS)
+        && !preserveCollections
+        && !preserveInternalStrings
+        && (condition == null || condition.isAlwaysTrue())
+        && java.util.Arrays.stream(arrowArguments).allMatch(argument -> argument >= 0)) {
+      var fields = correlatedType.getFields();
+      operator =
+          new NativeColumnarTableFunctionOperator.Batch(
+              inputType, outputType, projection, batchRows, resultProjection,
+              (TableFunction<?>) definition,
+              new RowType(fields.subList(inputType.getFieldCount(), fields.size())),
+              arrowArguments, left);
+    } else if (preserveInternalStrings) {
+      operator = new NativeColumnarBuiltinTableFunctionOperator(
+          inputType, outputType, generatedOperator, projection, batchRows, resultProjection);
+    } else {
+      operator = new NativeColumnarTableFunctionOperator(
+          inputType, outputType, generatedOperator, projection, batchRows, preserveCollections,
+          null, resultProjection);
+    }
     return ExecNodeUtil.createOneInputTransformation(
         input,
         createTransformationMeta("native-table-function", config),
@@ -134,5 +158,14 @@ public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
         ArrowBatchTypeInformation.INSTANCE,
         input.getParallelism(),
         false);
+  }
+
+  private static int arrowArgument(RexNode argument) {
+    if (argument instanceof RexInputRef) return ((RexInputRef) argument).getIndex();
+    if (argument instanceof RexFieldAccess
+        && ((RexFieldAccess) argument).getReferenceExpr() instanceof RexCorrelVariable) {
+      return ((RexFieldAccess) argument).getField().getIndex();
+    }
+    return -1;
   }
 }

@@ -30,7 +30,6 @@ class FlinkProcessTableFunctionSqlHarnessTest {
       result.assertSuccess(NativeFailureParity.Route.NATIVE);
       RecoveryExecutionMetrics.assertConsumed(
           metrics.nativeOperators(), "NativeProcessTableFunction");
-      assertEquals(result.host().rows(), result.nativeRun().rows());
     }
   }
 

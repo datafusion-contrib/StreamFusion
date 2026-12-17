@@ -38,8 +38,11 @@ import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.functions.ScalarFunction;
 import tech.streamfusion.Native;
+import tech.streamfusion.configuration.NativeRuntimeOptions;
+import tech.streamfusion.configuration.StreamFusionConfig;
 import tech.streamfusion.planner.common.CertifiedOp;
 import tech.streamfusion.planner.FlinkExpressionFunction;
+import tech.streamfusion.udf.ArrowScalarFunction;
 
 /**
  * The JVM half of native UDF support (the StreamFusion analog of datafusion-comet's {@code
@@ -121,6 +124,7 @@ public final class NativeUdf {
 
   private static final class Registered {
     final ScalarFunction function;
+    final ArrowScalarFunction batchFunction;
     final Method eval;
     final int[] argTypes;
     final int returnType;
@@ -136,8 +140,11 @@ public final class NativeUdf {
     final tech.streamfusion.configuration.NativeRuntimeOptions options =
         tech.streamfusion.configuration.NativeRuntimeOptions.capture();
 
-    Registered(ScalarFunction function, Method eval, int[] argTypes, int returnType) {
+    Registered(
+        ScalarFunction function, Method eval, int[] argTypes, int returnType, boolean batchEnabled) {
       this.function = function;
+      this.batchFunction =
+          batchEnabled && function instanceof ArrowScalarFunction ? (ArrowScalarFunction) function : null;
       this.eval = eval;
       this.argTypes = argTypes;
       this.returnType = returnType;
@@ -187,9 +194,14 @@ public final class NativeUdf {
    * and result; {@code eval} is the resolved {@code eval} method for that arity.
    */
   public static int register(ScalarFunction function, Method eval, int[] argTypes, int returnType) {
+    return register(function, eval, argTypes, returnType, StreamFusionConfig.get(NativeRuntimeOptions.BATCH_UDFS));
+  }
+
+  private static int register(
+      ScalarFunction function, Method eval, int[] argTypes, int returnType, boolean batchEnabled) {
     eval.setAccessible(true);
     int id = NEXT_ID.getAndIncrement();
-    REGISTRY.put(id, new Registered(function, eval, argTypes, returnType));
+    REGISTRY.put(id, new Registered(function, eval, argTypes, returnType, batchEnabled));
     return id;
   }
 
@@ -203,7 +215,7 @@ public final class NativeUdf {
   public static int registerBuiltin(Method staticMethod, int[] argTypes, int returnType) {
     staticMethod.setAccessible(true);
     int id = NEXT_ID.getAndIncrement();
-    REGISTRY.put(id, new Registered(null, staticMethod, argTypes, returnType));
+    REGISTRY.put(id, new Registered(null, staticMethod, argTypes, returnType, false));
     return id;
   }
 
@@ -240,6 +252,7 @@ public final class NativeUdf {
     private final boolean armMathFallback;
     private final boolean halfPowerFallback;
     private final boolean legacyCalendarCertified;
+    private final boolean batchEnabled;
 
     private Descriptor(
         ScalarFunction function,
@@ -282,6 +295,8 @@ public final class NativeUdf {
       this.armMathFallback = armMathFallback;
       this.halfPowerFallback = halfPowerFallback;
       this.legacyCalendarCertified = legacyCalendarCertified;
+      this.batchEnabled = function instanceof ArrowScalarFunction
+          && StreamFusionConfig.get(NativeRuntimeOptions.BATCH_UDFS);
     }
 
     /** A user {@link ScalarFunction}, invoked via the given {@code eval} overload. */
@@ -343,7 +358,7 @@ public final class NativeUdf {
             "cannot resolve UDF method " + methodName + " on " + owner.getName(), e);
       }
       if (function != null) {
-        return register(function, method, argTypes, returnType);
+        return register(function, method, argTypes, returnType, batchEnabled);
       }
       return registerBuiltin(method, argTypes, returnType);
     }
@@ -588,6 +603,16 @@ public final class NativeUdf {
       }
       try (VectorSchemaRoot out = resultRoot(udf, rows)) {
         FieldVector result = out.getFieldVectors().get(0);
+        if (udf.batchFunction != null) {
+          try {
+            udf.batchFunction.evalBatch(List.of(argVectors), rows, result);
+          } catch (Throwable failure) {
+            throw new InvocationTargetException(failure);
+          }
+          out.setRowCount(rows);
+          exportResult(out, outArrayAddress, outSchemaAddress);
+          return;
+        }
         var timestampWriter =
             udf.returnType == TYPE_TIMESTAMP_DATA
                 ? new tech.streamfusion.arrow.TimestampAccessor(result)
@@ -676,11 +701,7 @@ public final class NativeUdf {
         }
         if (rowWriter == null) out.setRowCount(rows);
         else rowWriter.finish();
-        try (ArrowArray outArray = ArrowArray.wrap(outArrayAddress);
-            ArrowSchema outSchema = ArrowSchema.wrap(outSchemaAddress)) {
-          Data.exportVectorSchemaRoot(
-              NativeAllocator.SHARED, out, NativeAllocator.DICTIONARIES, outArray, outSchema);
-        }
+        exportResult(out, outArrayAddress, outSchemaAddress);
       }
     } catch (InvocationTargetException e) {
       Throwable cause = e.getCause() == null ? e : e.getCause();
@@ -691,6 +712,14 @@ public final class NativeUdf {
       throw new RuntimeException("UDF invocation failed", cause);
     } catch (ReflectiveOperationException e) {
       throw new RuntimeException("UDF invocation failed", e);
+    }
+  }
+
+  private static void exportResult(VectorSchemaRoot out, long arrayAddress, long schemaAddress) {
+    try (ArrowArray array = ArrowArray.wrap(arrayAddress);
+        ArrowSchema schema = ArrowSchema.wrap(schemaAddress)) {
+      Data.exportVectorSchemaRoot(
+          NativeAllocator.SHARED, out, NativeAllocator.DICTIONARIES, array, schema);
     }
   }
 

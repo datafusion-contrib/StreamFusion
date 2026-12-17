@@ -34,10 +34,13 @@ import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.arrow.ArrowWriter;
 import tech.streamfusion.compat.FlinkOutput;
 import tech.streamfusion.shuffle.NativeShuffleDecompression;
+import tech.streamfusion.udf.ArrowProcessTableFunction;
 
 /** Keeps Flink's process-table runtime on the task thread with Arrow input and output. */
 public final class NativeProcessTableFunctionFactory
     extends AbstractStreamOperatorFactory<ArrowBatch> {
+  private static final long serialVersionUID = -6892845490137738949L;
+
   private final List<RuntimeTableSemantics> tables;
   private final List<RuntimeStateInfo> states;
   private final GeneratedProcessTableRunner runner;
@@ -48,6 +51,7 @@ public final class NativeProcessTableFunctionFactory
   private final RowType outputType;
   private final List<RowDataKeySelector> keySelectors;
   private final int batchRows;
+  private final ArrowProcessTableFunction batchFunction;
 
   public NativeProcessTableFunctionFactory(
       List<RuntimeTableSemantics> tables,
@@ -59,7 +63,8 @@ public final class NativeProcessTableFunctionFactory
       List<RowType> inputTypes,
       RowType outputType,
       List<RowDataKeySelector> keySelectors,
-      int batchRows) {
+      int batchRows,
+      boolean batchEnabled) {
     this.tables = tables;
     this.states = states;
     this.runner = runner;
@@ -70,6 +75,14 @@ public final class NativeProcessTableFunctionFactory
     this.outputType = outputType;
     this.keySelectors = keySelectors;
     this.batchRows = batchRows;
+    this.batchFunction =
+        batchEnabled
+            ? Arrays.stream(runner.getReferences())
+                .filter(ArrowProcessTableFunction.class::isInstance)
+                .map(ArrowProcessTableFunction.class::cast)
+                .findFirst()
+                .orElse(null)
+            : null;
   }
 
   @Override
@@ -136,21 +149,37 @@ public final class NativeProcessTableFunctionFactory
       try (var root = batch.root()) {
         var reader = ArrowConversion.createArrowReader(root, inputTypes.get(input));
         var kinds = (TinyIntVector) root.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
-        for (int row = 0; row < root.getRowCount(); row++) {
-          var value = reader.read(row);
-          value.setRowKind(kinds == null ? RowKind.INSERT : RowKind.fromByteValue(kinds.get(row)));
-          if (!keySelectors.isEmpty()) setCurrentKey(keySelectors.get(input).getKey(value));
-          if (!tableSemantics.isEmpty()) {
-            processTableRunner.ingestTableEvent(
-                input, value, tableSemantics.get(input).timeColumn());
+        int rows = root.getRowCount();
+        if (batchFunction != null && rows > 0 && !tableSemantics.isEmpty()) {
+          var evaluation =
+              new ArrowBatchRowEvaluation(
+                  rows, row -> evalRow(input, reader.read(row), kinds, row));
+          try (evaluation) {
+            batchFunction.evalBatch(
+                input,
+                List.copyOf(
+                    root.getFieldVectors().subList(0, inputTypes.get(input).getFieldCount())),
+                rows,
+                evaluation);
+            evaluation.finish();
           }
-          processTableRunner.processEval();
+        } else {
+          for (int row = 0; row < rows; row++) evalRow(input, reader.read(row), kinds, row);
         }
         collector.flush();
         ColumnarRecordMetrics.countIngested(getMetricGroup(), root.getRowCount());
       } finally {
         collector.discard();
       }
+    }
+
+    private void evalRow(int input, RowData value, TinyIntVector kinds, int row) throws Exception {
+      value.setRowKind(kinds == null ? RowKind.INSERT : RowKind.fromByteValue(kinds.get(row)));
+      if (!keySelectors.isEmpty()) setCurrentKey(keySelectors.get(input).getKey(value));
+      if (!tableSemantics.isEmpty()) {
+        processTableRunner.ingestTableEvent(input, value, tableSemantics.get(input).timeColumn());
+      }
+      processTableRunner.processEval();
     }
 
     @Override
