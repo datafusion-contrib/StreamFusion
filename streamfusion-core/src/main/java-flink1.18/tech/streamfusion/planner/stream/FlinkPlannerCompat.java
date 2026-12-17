@@ -1,6 +1,11 @@
 package tech.streamfusion.planner.stream;
 
 import java.util.List;
+import org.apache.calcite.rex.RexCall;
+import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.table.connector.ChangelogMode;
+import org.apache.flink.table.planner.plan.nodes.exec.ExecNode;
+import org.apache.flink.table.types.logical.RowType;
 import org.apache.calcite.rel.RelNode;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalDeduplicate;
@@ -44,6 +49,25 @@ final class FlinkPlannerCompat {
 
   static boolean isLegacyRowSink(org.apache.calcite.rel.RelNode node) {
     return node instanceof PreparedLegacySink;
+  }
+
+  static boolean isProcessTableFunction(ExecNode<?> node) {
+    return false;
+  }
+
+  static int[][] processTableKeys(RexCall invocation, int inputCount) {
+    throw new UnsupportedOperationException("Process table functions require Flink 2.1 or later");
+  }
+
+  static ExecNode<?> processTableFunction(
+      ExecNode<?> stock,
+      ReadableConfig config,
+      RexCall invocation,
+      List<ChangelogMode> inputModes,
+      ChangelogMode outputMode,
+      List<RowType> inputTypes,
+      int maximum) {
+    throw new UnsupportedOperationException("Process table functions require Flink 2.1 or later");
   }
 
   static void addSubstitutions(List<Substitution<?>> entries) {

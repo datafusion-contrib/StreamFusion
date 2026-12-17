@@ -30,7 +30,7 @@ def execution_contracts(
         fields = line.split("\t")
         if (
             len(fields) != 3
-            or not re.fullmatch(r"[\w.$]+#[\w$]+", fields[0])
+            or not re.fullmatch(r"[\w.$]+#[\w$]+(?:\([\w.$, ]*\)\[\d+\])?", fields[0])
             or not re.fullmatch(r"\*|\w+=\w+(?:&\w+=\w+)*", fields[1])
             or not re.fullmatch(r"\w+(?:[+|]\w+)*|!.+|@restore:\w+|@resume:\w+(?:&&\w+(?:[+|]\w+)*)?|@elided:(?:TemporalSort|IntervalJoin)", fields[2])
             or fields[2].startswith("!@") and not re.fullmatch(r"!@\w+:.+", fields[2])

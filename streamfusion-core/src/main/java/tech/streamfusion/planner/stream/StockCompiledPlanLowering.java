@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.calcite.plan.RelOptCostImpl;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
@@ -65,6 +66,7 @@ import org.apache.flink.table.runtime.operators.join.FlinkJoinType;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.*;
 import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
+import org.apache.flink.types.RowKind;
 import tech.streamfusion.compat.FlinkCompat;
 import tech.streamfusion.compat.FlinkPlanCompat;
 import tech.streamfusion.operator.AbstractNativeStatefulOperator;
@@ -977,7 +979,10 @@ final class StockCompiledPlanLowering {
       lowered.put(node, node);
       return node;
     }
-    if (node instanceof StreamExecCorrelate && NativeConfig.operatorEnabled("tableFunction"))
+    if (FlinkPlannerCompat.isProcessTableFunction(node)
+        && NativeConfig.operatorEnabled("processTableFunction"))
+      result = lowerProcessTableFunction(node);
+    else if (node instanceof StreamExecCorrelate && NativeConfig.operatorEnabled("tableFunction"))
       result = lowerBuiltinCorrelate((StreamExecCorrelate) node);
     else if (node instanceof StreamExecTableSourceScan)
       result = lowerSource((StreamExecTableSourceScan) node);
@@ -4104,6 +4109,71 @@ final class StockCompiledPlanLowering {
       return exit;
     }
     return stock;
+  }
+
+  @SuppressWarnings("unchecked")
+  private ExecNode<?> lowerProcessTableFunction(ExecNode<?> stock) throws IOException {
+    var invocation = (RexCall) releasedField(stock, "invocation");
+    var inputModes =
+        (List<org.apache.flink.table.connector.ChangelogMode>)
+            releasedField(stock, "inputChangelogModes");
+    var outputMode =
+        (org.apache.flink.table.connector.ChangelogMode)
+            releasedField(stock, "outputChangelogMode");
+    var rows = stock.getInputEdges().stream().map(ExecEdge::getSource).collect(Collectors.toList());
+    var inputTypes = rows.stream().map(node -> (RowType) node.getOutputType()).collect(Collectors.toList());
+    var outputType = (RowType) stock.getOutputType();
+    var typeFactory = planner.getTypeFactory();
+    if (!JvmFunctionTypes.scalarRow(typeFactory.createFieldTypeFromLogicalType(outputType))
+        || inputTypes.stream()
+            .anyMatch(type -> !JvmFunctionTypes.scalarRow(typeFactory.createFieldTypeFromLogicalType(type)))) {
+      recordFallback("process table function: input and output must have supported JVM scalar fields");
+      return stock;
+    }
+
+    var keys = FlinkPlannerCompat.processTableKeys(invocation, rows.size());
+    var config = new Configuration(planner.getTableConfig().getConfiguration());
+    FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
+    boolean keyed = Arrays.stream(keys).anyMatch(Objects::nonNull);
+    int maximum = keyed ? stockMaximum(stockTransformations.get(stock.getId())) : 0;
+    var owner =
+        FlinkPlannerCompat.processTableFunction(
+            stock, config, invocation, inputModes, outputMode, inputTypes, maximum);
+    var inputs = new ArrayList<ExecEdge>();
+    for (int input = 0; input < rows.size(); input++) {
+      var source = rows.get(input);
+      var type = inputTypes.get(input);
+      boolean changelog = input < inputModes.size() && !inputModes.get(input).containsOnly(RowKind.INSERT);
+      ExecNode<?> entry;
+      if (keys[input] == null) {
+        entry = arrowInput(source, config, type, changelog);
+      } else {
+        // Set semantics requires the same key-group layout as stock, including after restore.
+        if (!(source instanceof StreamExecExchange)) return stock;
+        var exchange =
+            new NativeColumnarExchangeExecNode(
+                    config,
+                    InputProperty.DEFAULT,
+                    type,
+                    "NativeColumnarExchange",
+                    keys[input],
+                    FlinkKeyGroupUtils.stockKeyDescriptor(type, keys[input]),
+                    keys[input].length == 0,
+                    true)
+                .withStateMaxParallelism(maximum);
+        connect(
+            arrowInput(source.getInputEdges().get(0).getSource(), config, type, changelog),
+            exchange);
+        entry = exchange;
+      }
+      inputs.add(ExecEdge.builder().source(entry).target(owner).build());
+    }
+    owner.setInputEdges(inputs);
+    bindings.put(owner, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
+    columnar.add(owner);
+    var exit = new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
+    connect(owner, exit);
+    return exit;
   }
 
   private ExecNode<?> lowerBuiltinCorrelate(StreamExecCorrelate stock) throws IOException {

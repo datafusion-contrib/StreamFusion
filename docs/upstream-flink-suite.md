@@ -2216,3 +2216,17 @@ Kafka completed-handoff controls force committed empty transaction sets at both 
 and final data boundaries. An empty set at any data handoff is accepted only with a recorded
 post-savepoint read-committed count for all input rows; subsequent fresh-engine restoration
 and exact external effects still have to pass.
+
+## Process table functions
+
+The Flink 2.2 runtime shards run 56 of the released `ProcessTableFunctionSemanticTests` programs
+and all six `ProcessTableFunctionRestoreTests` programs. The restore shard also counts the upstream
+disabled fixture-generation method as a skip. The execution contracts require positive
+Arrow consumption for row and set semantics, multiple inputs, the event-time timeout, and every
+restore program. The unchanged savepoints cover state, named timers, multiple inputs, map state,
+and upsert output.
+
+The sharded selection excludes `process-updating-multi-input`. Its output assertion depends on
+the interleaving of two inputs with no event-time ordering. An isolated stock Flink 2.2.1 run
+with four JVM-visible CPUs reproduced the mismatch. The fixture and assertions remain available
+in the unfiltered suite.
