@@ -123,7 +123,7 @@ fn decimal_bearing_schemas_ignore_content_after_the_root_value() {
     assert_eq!(column(&lenient), vec!["a", "]", "}"]);
 }
 
-// An unterminated root leaves arrow-json mid-record: strict mode fails that message rather than
+// An unterminated root leaves the tokenizer mid-record: strict mode fails that message rather than
 // let the next message's bytes complete the record, and skip mode drops it alone.
 #[test]
 fn decimal_bearing_schemas_never_finish_a_root_with_the_next_message() {
@@ -152,6 +152,17 @@ fn decimal_bearing_schemas_never_finish_a_root_with_the_next_message() {
         .iter()
         .collect::<Vec<_>>();
     assert_eq!(ints, vec![Some(3)]);
+
+    let broken_field = bodies(vec![Some(br#"{"d":"junk","e":1}"#.as_slice())]);
+    assert!(std::panic::catch_unwind(
+        std::panic::AssertUnwindSafe(|| strict.decode(&broken_field))
+    )
+    .is_err());
+    let valid = bodies(vec![Some(br#"{"d":2.5,"e":3}"#.as_slice())]);
+    assert_eq!(
+        strict.decode(&valid).column(0).to_data(),
+        lenient.column(0).to_data()
+    );
 }
 
 // Flink parses DATE with the strict ISO_LOCAL_DATE whatever the schema holds; arrow-json's own
@@ -309,30 +320,6 @@ fn cdc_decimal_bearing_schemas_read_zero_number_tokens_unsigned() {
         )
     );
     assert_eq!(strings(&plain), vec!["-0", "q\"-0"]);
-}
-
-#[test]
-fn only_zero_number_tokens_lose_their_sign() {
-    let rewrite = |document: &[u8]| {
-        String::from_utf8(crate::json::unsigned_zero_numbers(document).into_owned()).unwrap()
-    };
-
-    assert_eq!(
-        rewrite(br#"[-0, -0.0, -0.000E-5, -0e+2]"#),
-        "[0, 0.0, 0.000E-5, 0e+2]"
-    );
-    assert_eq!(
-        rewrite(br#"[-0.5, -10, -01, 1e-0, -Infinity]"#),
-        "[-0.5, -10, -01, 1e-0, -Infinity]"
-    );
-    assert_eq!(
-        rewrite(br#"{"-0": "-0", "e": "\\", "k": -0}"#),
-        r#"{"-0": "-0", "e": "\\", "k": 0}"#
-    );
-    assert!(matches!(
-        crate::json::unsigned_zero_numbers(br#"{"k": -1}"#),
-        std::borrow::Cow::Borrowed(_)
-    ));
 }
 
 #[test]
@@ -1781,7 +1768,7 @@ fn json_decode_array_element_granularity_follows_flink() {
     assert!(ids.is_null(1));
 }
 
-// The decimal-bearing (arrow-json) subpath fans arrays out with the same granularity as the simd
+// The decimal-bearing token walk fans arrays out with the same granularity as the simd
 // path, keeping each element's exact raw literal for the decimal parse.
 #[test]
 fn json_decimal_path_fans_out_top_level_arrays() {
@@ -1849,7 +1836,7 @@ fn json_decimal_path_fans_out_top_level_arrays() {
 // mode junk elements are dropped from the fan-out first, so a lone envelope among junk still
 // decodes there. Every other shape is corrupt, and Maxwell/Canal (tree-converter entry) reject
 // any array root — on the simd path and, with a decimal-bearing physical schema, on the
-// arrow-json path.
+// raw-token path.
 #[test]
 fn cdc_array_roots_unwrap_or_reject_like_flink() {
     use std::panic::{catch_unwind, AssertUnwindSafe};

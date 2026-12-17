@@ -1,5 +1,6 @@
 use crate::flink_text;
 use crate::*;
+use arrow::array::Decimal128Builder;
 
 /// Decodes a column of raw JSON message bodies — one complete document per row, as a source hands
 /// them off untouched — into a typed Arrow batch matching `schema`. This replaces Flink's per-record
@@ -41,8 +42,7 @@ pub(crate) struct JsonEnv {
     /// remaining keys (the default, `false`); the CDC dialects run Flink's tree-based
     /// deserializer (`readTree` + `JsonToRowDataConverters`), where the object is rebuilt as a
     /// map first — the last occurrence simply wins and no counter exists (`true`). That tree
-    /// also reads a DECIMAL-bearing schema's zero number tokens unsigned
-    /// ([`unsigned_zero_numbers`]).
+    /// also reads a DECIMAL-bearing schema's zero number tokens unsigned.
     pub(crate) tree_duplicates: bool,
 }
 
@@ -441,6 +441,7 @@ impl JsonAppend for BooleanJsonAppender {
             simd_json::ValueType::I64 | simd_json::ValueType::U64 | simd_json::ValueType::F64 => {
                 self.builder.append_value(false)
             }
+            _ if self.env.tree_duplicates => self.builder.append_value(false),
             _ if self.env.lenient => self.builder.append_null(),
             other => panic!("failed to decode JSON {other:?} as BOOLEAN"),
         }
@@ -956,10 +957,58 @@ impl JsonAppend for MapJsonAppender {
     }
 }
 
-/// The types here are exactly the ones the format-owned plan gate admits
-/// (`JsonFormatProvider.decodableColumns`, kept in lockstep with this dispatch) minus DECIMAL,
-/// which `JsonDecoder` routes to the arrow-json path instead — anything else falls back to Flink
-/// at plan time and can never reach a native decode.
+struct DecimalJsonAppender {
+    builder: Decimal128Builder,
+    precision: u8,
+    scale: i8,
+    env: JsonEnv,
+}
+
+impl JsonAppend for DecimalJsonAppender {
+    fn append(&mut self, value: Option<simd_json::tape::Value<'_, '_>>) {
+        use simd_json::prelude::*;
+        // The raw-token walk emits decimal number literals as strings, with every digit intact.
+        match value {
+            Some(value) if value.value_type() == simd_json::ValueType::String => {
+                self.append_key(value.as_str().expect("string node"));
+            }
+            None => self.builder.append_null(),
+            Some(value) if value.value_type() == simd_json::ValueType::Null => {
+                self.builder.append_null();
+            }
+            _ if self.env.lenient => self.builder.append_null(),
+            _ => panic!(
+                "failed to decode JSON as DECIMAL({}, {})",
+                self.precision, self.scale
+            ),
+        }
+    }
+
+    fn append_key(&mut self, text: &str) {
+        match flink_text::parse_flink_decimal(
+            flink_text::trim_java(text),
+            self.precision,
+            self.scale,
+        ) {
+            Ok(value) => self.builder.append_option(value),
+            Err(()) if self.env.lenient => self.builder.append_null(),
+            Err(()) => panic!(
+                "failed to parse {text:?} as DECIMAL({}, {})",
+                self.precision, self.scale
+            ),
+        }
+    }
+
+    fn append_nulls(&mut self, count: usize) {
+        self.builder.append_nulls(count);
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        Arc::new(self.builder.finish())
+    }
+}
+
+/// Builds the appender for a type admitted by the JSON format provider.
 pub(crate) fn make_json_appender(
     data_type: &DataType,
     capacity: usize,
@@ -967,6 +1016,12 @@ pub(crate) fn make_json_appender(
 ) -> Box<dyn JsonAppend> {
     use arrow::datatypes::TimeUnit;
     match data_type {
+        DataType::Decimal128(precision, scale) => Box::new(DecimalJsonAppender {
+            builder: Decimal128Builder::with_capacity(capacity).with_data_type(data_type.clone()),
+            precision: *precision,
+            scale: *scale,
+            env,
+        }),
         DataType::Int8 => Box::new(PrimitiveJsonAppender::<Int8Type>::new(
             data_type, capacity, false, env,
         )),
@@ -1207,9 +1262,8 @@ fn f32_parse_ambiguous(value: f64) -> bool {
 }
 
 /// Whether any (nested) leaf is DECIMAL. simd-json's tape parses numbers eagerly to i64/f64 and
-/// drops the raw literal, so a decimal with more significant digits than an f64 carries would round;
-/// arrow-json and Flink both parse the raw digit string exactly. Decimal-bearing schemas therefore
-/// stay on the arrow-json path.
+/// drops the raw literal, so a decimal with more significant digits than an f64 carries would
+/// round. The token walk keeps the raw literal until the decimal appender parses it.
 pub(crate) fn json_needs_raw_number_literals(data_type: &DataType) -> bool {
     match data_type {
         DataType::Decimal128(_, _) => true,
@@ -1298,6 +1352,10 @@ fn decode_json_bodies_simd(
             assert!(env.lenient, "JSON body was not a single object");
             continue;
         }
+        if retryable && contains_negative_integer_zero(bytes) {
+            append_rewritten(root, bytes, schema.fields(), env, scan_binary, array_roots);
+            continue;
+        }
         scratch.clear();
         scratch.extend_from_slice(bytes);
         let mut tape = reusable_tape
@@ -1316,7 +1374,7 @@ fn decode_json_bodies_simd(
             // rewrites them into sanitized rows this fast path appends.
             Err(_) if retryable => {
                 *reusable_tape = Some(tape.reset());
-                append_rewritten(root, bytes, schema.fields(), env, scan_binary);
+                append_rewritten(root, bytes, schema.fields(), env, scan_binary, array_roots);
                 continue;
             }
             Err(_) if env.lenient => {
@@ -1338,7 +1396,7 @@ fn decode_json_bodies_simd(
                     .iter()
                     .any(|element| element_needs_token_walk(drift, element))
                 {
-                    append_rewritten(root, bytes, schema.fields(), env, scan_binary);
+                    append_rewritten(root, bytes, schema.fields(), env, scan_binary, array_roots);
                 } else {
                     for element in &array {
                         match element.as_object() {
@@ -1377,7 +1435,14 @@ fn decode_json_bodies_simd(
                     if !(scan_binary && object_poisoned(schema.fields(), &object))
                         && !root.try_append_object(&object, retryable.then_some(drift))
                     {
-                        append_rewritten(root, bytes, schema.fields(), env, scan_binary);
+                        append_rewritten(
+                            root,
+                            bytes,
+                            schema.fields(),
+                            env,
+                            scan_binary,
+                            array_roots,
+                        );
                     }
                 }
                 None if env.lenient => {}
@@ -1411,9 +1476,9 @@ fn append_rewritten(
     fields: &Fields,
     env: JsonEnv,
     scan_binary: bool,
+    array_roots: ArrayRootPolicy,
 ) {
-    use simd_json::prelude::*;
-    for row in crate::json_retry::rewrite_message(bytes, fields, env) {
+    for row in crate::json_retry::rewrite_message(bytes, fields, env, array_roots) {
         let mut buf = row.into_bytes();
         let tape = simd_json::to_tape(&mut buf).expect("sanitized row reparses");
         let value = tape.as_value();
@@ -1500,12 +1565,7 @@ fn value_poisoned(data_type: &DataType, value: simd_json::tape::Value<'_, '_>) -
 
 pub(crate) struct JsonDecoder {
     pub(crate) schema: SchemaRef,
-    /// DECIMAL columns need the raw number literal for exactness (see
-    /// `json_needs_raw_number_literals`); those schemas decode via arrow-json, all others via the
-    /// simd-json tape walk. On the arrow-json path DECIMAL, DATE, TIME, TIMESTAMP, VARBINARY and
-    /// BOOLEAN leaves convert from their text through the simd path's Flink-exact parsers; what
-    /// arrow-json still reads differently from Flink, in both directions, is documented in
-    /// divergences/21.
+    /// DECIMAL columns need their raw number literals, which the SIMD tape discards.
     raw_literals: bool,
     /// The table's `timestamp-format.standard` and skip mode.
     env: JsonEnv,
@@ -1583,13 +1643,34 @@ impl JsonDecoder {
     /// element; a null body contributes no row.
     pub(crate) fn decode(&self, bodies: &RecordBatch) -> RecordBatch {
         if self.raw_literals {
-            return self.decode_raw_literals(bodies);
+            // Discard partial column builders on a strict failure, as on the previous raw path.
+            let mut root =
+                StructJsonAppender::new(self.schema.fields(), bodies.num_rows(), self.env);
+            let scan_binary = !self.env.tree_duplicates
+                && self.env.lenient
+                && self
+                    .schema
+                    .fields()
+                    .iter()
+                    .any(|f| contains_binary(f.data_type()));
+            for row in 0..bodies.num_rows() {
+                if let Some(bytes) = binary_body(bodies.column(0), row) {
+                    if !skip_blank_body(bytes, self.env.lenient) {
+                        append_rewritten(
+                            &mut root,
+                            bytes,
+                            self.schema.fields(),
+                            self.env,
+                            scan_binary,
+                            self.array_roots,
+                        );
+                    }
+                }
+            }
+            return RecordBatch::try_new(self.schema.clone(), root.finish_columns())
+                .expect("failed to build JSON batch");
         }
-        let mut root = self
-            .root
-            .as_ref()
-            .expect("simd JSON decoder has no appender plan")
-            .borrow_mut();
+        let mut root = self.root.as_ref().expect("SIMD appender plan").borrow_mut();
         let mut buffers = self.buffers.borrow_mut();
         let mut scratch = self.scratch.borrow_mut();
         let mut tape = self.tape.borrow_mut();
@@ -1606,707 +1687,33 @@ impl JsonDecoder {
             &mut tape,
         )
     }
-
-    /// The arrow-json path for decimal-bearing schemas: its tape keeps each number's raw literal.
-    /// DECIMAL columns are decoded as *text* (`coerce_primitive` writes a number token's raw
-    /// literal) and converted here with Flink's exact semantics — `new BigDecimal(String)` then a
-    /// HALF_UP rescale that goes NULL on precision overflow. arrow-json's own decimal parse
-    /// truncates extra fraction digits and errors on overflow, which silently diverged from Flink
-    /// on valid data. DATE, TIME, TIMESTAMP, VARBINARY and BOOLEAN leaves sharing such a schema
-    /// also ride as text and convert through the same Flink-exact parsers the simd path uses —
-    /// arrow-json's own handling of those types has a different envelope. Documents feed one at
-    /// a time to keep the decoder's record boundaries aligned with the input rows.
-    fn decode_raw_literals(&self, bodies: &RecordBatch) -> RecordBatch {
-        let column = bodies.column(0);
-        let text_schema = Arc::new(Schema::new(
-            self.schema
-                .fields()
-                .iter()
-                .map(|f| Arc::new(exact_leaves_as_text(f)))
-                .collect::<Vec<FieldRef>>(),
-        ));
-        let build = |batch_size: usize| {
-            arrow::json::ReaderBuilder::new(text_schema.clone())
-                .with_batch_size(batch_size.max(1))
-                .with_coerce_primitive(true)
-                .build_decoder()
-                .expect("failed to build JSON decoder")
-        };
-        // In skip mode each message decodes through its own decoder so a bad one drops alone
-        // (arrow-json's decoder state is unusable after an error), and each fanned-out array
-        // element through its own so a bad element drops alone — the same per-element granularity
-        // as the simd path. A value arrow-json itself rejects still drops its whole message or
-        // element, where Flink converts each field on its own (divergences/21); a bad text-restored
-        // leaf (DECIMAL, DATE, TIME, TIMESTAMP, VARBINARY) nulls per FIELD in restore_exact_leaves,
-        // like the host.
-        let mut batches = Vec::new();
-        if self.env.lenient {
-            for row in 0..bodies.num_rows() {
-                let Some(bytes) = binary_body(column, row) else {
-                    continue;
-                };
-                if skip_blank_body(bytes, true) {
-                    continue;
-                }
-                let bytes = self.root_document(bytes);
-                let elements = match self.array_body(bytes) {
-                    ArrayBody::Not => vec![bytes],
-                    ArrayBody::Elements(elements) => elements,
-                    // A non-fanned (CDC-envelope) array root drops the whole message.
-                    ArrayBody::Corrupt => continue,
-                };
-                for element in elements {
-                    if !starts_with_object(element) {
-                        continue; // a non-object array element drops alone, like the simd path
-                    }
-                    let element = self.literal_document(element);
-                    let mut decoder = build(1);
-                    let decoded = decoder
-                        .decode(&element)
-                        .ok()
-                        .filter(|&consumed| consumed == element.len())
-                        .and_then(|_| decoder.flush().ok().flatten());
-                    if let Some(batch) = decoded {
-                        batches.push(batch);
-                    }
-                }
-            }
-        } else {
-            // Fanned-out arrays can exceed the input row count, and the decoder stops consuming
-            // at its batch size — so gather every document first and size the decoder to fit.
-            let mut documents: Vec<std::borrow::Cow<[u8]>> = Vec::with_capacity(bodies.num_rows());
-            for row in 0..bodies.num_rows() {
-                let Some(bytes) = binary_body(column, row) else {
-                    continue;
-                };
-                if skip_blank_body(bytes, false) {
-                    continue;
-                }
-                let bytes = self.root_document(bytes);
-                match self.array_body(bytes) {
-                    ArrayBody::Not => documents.push(self.literal_document(bytes)),
-                    ArrayBody::Elements(elements) => {
-                        for element in elements {
-                            assert!(
-                                starts_with_object(element),
-                                "JSON array element was not an object"
-                            );
-                            documents.push(self.literal_document(element));
-                        }
-                    }
-                    ArrayBody::Corrupt => panic!("JSON body was not a single object"),
-                }
-            }
-            let mut decoder = build(documents.len());
-            for document in documents {
-                let consumed = decoder
-                    .decode(&document)
-                    .expect("failed to decode JSON record");
-                // An unterminated root would otherwise be completed by the next message's bytes.
-                assert!(
-                    consumed == document.len() && !decoder.has_partial_record(),
-                    "JSON body was not a single complete document"
-                );
-            }
-            if let Some(batch) = decoder.flush().expect("failed to flush JSON batch") {
-                batches.push(batch);
-            }
-        }
-        let decoded = match batches.len() {
-            0 => RecordBatch::new_empty(text_schema),
-            1 => batches.into_iter().next().expect("one batch"),
-            _ => {
-                let schema = batches[0].schema();
-                concat_batches(&schema, &batches).expect("raw-literal batch concat failed")
-            }
-        };
-        let columns = self
-            .schema
-            .fields()
-            .iter()
-            .zip(decoded.columns())
-            .map(|(field, column)| {
-                let column = restore_exact_leaves(column, field.data_type(), self.env);
-                collapse_duplicate_map_keys(&column, field.data_type())
-            })
-            .collect();
-        RecordBatch::try_new(self.schema.clone(), columns).expect("failed to build JSON batch")
-    }
-
-    /// The part of a message Flink's plain `json` format reads: Jackson parses one root value and
-    /// never looks past it, so content trailing a root object or array (`{"a":1}}`) is ignored,
-    /// as the simd path's Jackson-faithful walk ignores it. The CDC dialects keep their strict
-    /// parse (divergences/21).
-    fn root_document<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
-        if self.retryable {
-            first_root_value(bytes)
-        } else {
-            bytes
-        }
-    }
-
-    /// A document as arrow-json reads it: on Flink's tree path (the CDC dialects) zero number
-    /// tokens first lose their sign ([`unsigned_zero_numbers`]).
-    fn literal_document<'a>(&self, document: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-        if self.env.tree_duplicates {
-            unsigned_zero_numbers(document)
-        } else {
-            std::borrow::Cow::Borrowed(document)
-        }
-    }
-
-    /// Classifies a body for the raw-literals path: `Not` (the root is not an array — decode it as
-    /// a single document), `Elements` (a fanned-out top-level array's raw element slices — or the
-    /// single unwrapped envelope slice — exact literals intact), or `Corrupt` (an array root the
-    /// policy rejects, so the message fails whole in strict mode and drops whole in skip mode). A
-    /// malformed document behaves like the simd path: strict fails the job here, skip mode drops
-    /// the whole message.
-    fn array_body<'a>(&self, bytes: &'a [u8]) -> ArrayBody<'a> {
-        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&&b'[') {
-            return ArrayBody::Not;
-        }
-        if self.array_roots == ArrayRootPolicy::Corrupt {
-            return ArrayBody::Corrupt;
-        }
-        // Validate before scanning boundaries: the scanner assumes well-formed JSON, and a
-        // malformed document must fail/drop whole, never element by element.
-        let mut scratch = bytes.to_vec();
-        match simd_json::to_tape(&mut scratch) {
-            Ok(_) => {
-                let elements = top_level_array_elements(bytes);
-                match self.array_roots {
-                    ArrayRootPolicy::FanOut => ArrayBody::Elements(elements),
-                    ArrayRootPolicy::UnwrapSingle => {
-                        unwrap_single_element(elements, self.env.lenient)
-                    }
-                    ArrayRootPolicy::Corrupt => unreachable!("returned above"),
-                }
-            }
-            Err(_) if self.env.lenient => ArrayBody::Corrupt,
-            Err(e) => panic!("failed to decode JSON record: {e}"),
-        }
-    }
 }
 
-enum ArrayBody<'a> {
-    Not,
-    Elements(Vec<&'a [u8]>),
-    Corrupt,
-}
-
-/// The bytes through the end of a message's root object or array; a message whose root is not a
-/// closed container is returned whole.
-pub(crate) fn first_root_value(bytes: &[u8]) -> &[u8] {
-    let Some(start) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
-        return bytes;
-    };
-    if !matches!(bytes[start], b'{' | b'[') {
-        return bytes;
+/// An integer `-0` loses its sign in simd-json. Look for it outside string tokens before parsing;
+/// ordinary documents without the byte pair need no second scan.
+fn contains_negative_integer_zero(bytes: &[u8]) -> bool {
+    if memchr::memmem::find(bytes, b"-0").is_none() {
+        return false;
     }
-    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
-    for (i, &byte) in bytes.iter().enumerate().skip(start) {
-        if in_string {
-            in_string = escaped || byte != b'"';
-            escaped = !escaped && byte == b'\\';
-        } else {
-            match byte {
-                b'"' => in_string = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return &bytes[..=i];
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    bytes
-}
-
-/// Flink's CDC dialects read their envelope into a tree with `USE_BIG_DECIMAL_FOR_FLOATS` once
-/// the schema declares a DECIMAL — exactly when the raw-literals path runs — so a float token
-/// becomes a `BigDecimal` and an integer token an `IntNode`, neither of which holds a negative
-/// zero: a zero number token reads as +0.0 under DOUBLE/FLOAT, and an integer `-0` reads as `0`
-/// under STRING. arrow-json keeps the literal's sign, so the minus is dropped from such tokens
-/// before it decodes. A quoted `"-0.0"` keeps its sign in both. A float token under STRING still
-/// reads as its literal here, where the tree spells its BigDecimal (`1.50` as `1.5`).
-pub(crate) fn unsigned_zero_numbers(document: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if !document.windows(2).any(|pair| pair == b"-0") {
-        return std::borrow::Cow::Borrowed(document);
-    }
-    let mut out = Vec::with_capacity(document.len());
-    let (mut in_string, mut escaped) = (false, false);
-    let mut i = 0;
-    while i < document.len() {
-        let byte = document[i];
-        if in_string {
-            in_string = escaped || byte != b'"';
-            escaped = !escaped && byte == b'\\';
-        } else if byte == b'"' {
-            in_string = true;
-        } else if byte == b'-' || byte.is_ascii_digit() {
-            let length = document[i..]
-                .iter()
-                .take_while(|b| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
-                .count();
-            let token = &document[i..i + length];
-            let mantissa = token[1..].split(|b| matches!(b, b'e' | b'E')).next();
-            let zero = mantissa
-                .is_some_and(|m| m.contains(&b'0') && m.iter().all(|b| matches!(b, b'0' | b'.')));
-            out.extend_from_slice(if byte == b'-' && zero {
-                &token[1..]
-            } else {
-                token
-            });
-            i += length;
-            continue;
-        }
-        out.push(byte);
-        i += 1;
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-/// [`ArrayRootPolicy::UnwrapSingle`] on the raw-literals path: the message decodes as its lone
-/// envelope object exactly when the deprecated one-row Flink entry would have unwrapped it (in
-/// default mode any junk element fails the message first; in skip mode junk is skipped and only
-/// the surviving-row count matters).
-fn unwrap_single_element(elements: Vec<&[u8]>, lenient: bool) -> ArrayBody<'_> {
-    let objects: Vec<&[u8]> = elements
-        .iter()
-        .copied()
-        .filter(|element| starts_with_object(element))
-        .collect();
-    if objects.len() == 1 && (lenient || elements.len() == 1) {
-        ArrayBody::Elements(objects)
-    } else {
-        ArrayBody::Corrupt
-    }
-}
-
-fn starts_with_object(element: &[u8]) -> bool {
-    element.iter().find(|b| !b.is_ascii_whitespace()) == Some(&&b'{')
-}
-
-/// The raw element slices of a top-level JSON array (whitespace-trimmed only at the edges the
-/// separators leave behind — each slice is the element's exact bytes, so raw number literals
-/// survive for the decimal parse). The input must already be validated as well-formed JSON with an
-/// array root; the scan then only needs string/escape state and container depth to find the
-/// top-level commas.
-fn top_level_array_elements(bytes: &[u8]) -> Vec<&[u8]> {
-    let start = bytes.iter().position(|b| *b == b'[').expect("array root") + 1;
-    let end = bytes.iter().rposition(|b| *b == b']').expect("array root");
-    let mut elements = Vec::new();
-    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
-    let mut element_start = start;
-    for i in start..end {
-        let byte = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
+    let mut quoted = false;
+    let mut chars = bytes.iter().copied().peekable();
+    while let Some(byte) = chars.next() {
         match byte {
-            b'"' => in_string = true,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth -= 1,
-            b',' if depth == 0 => {
-                elements.push(&bytes[element_start..i]);
-                element_start = i + 1;
+            b'\\' if quoted => {
+                chars.next();
+            }
+            b'"' => quoted = !quoted,
+            b'-' if !quoted && chars.peek() == Some(&b'0') => {
+                chars.next();
+                if matches!(
+                    chars.peek(),
+                    None | Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
+                ) {
+                    return true;
+                }
             }
             _ => {}
         }
     }
-    let last = &bytes[element_start..end];
-    if !last.iter().all(u8::is_ascii_whitespace) {
-        elements.push(last);
-    }
-    elements
-}
-
-/// The leaves the raw-literals path decodes as Utf8 and converts with a Flink-exact parser after
-/// arrow-json: DECIMAL (needs the raw number literal), DATE, TIME, TIMESTAMP, VARBINARY and BOOLEAN
-/// (arrow-json's own envelopes differ from Flink's; it rejects the quoted boolean `parseBoolean`
-/// reads and accepts the unpadded date `ISO_LOCAL_DATE` rejects).
-fn text_restored_leaf(data_type: &DataType) -> bool {
-    streamfusion_bridge::timestamp::is_timestamp(data_type)
-        || matches!(
-            data_type,
-            DataType::Decimal128(_, _)
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Binary
-                | DataType::Boolean
-                | DataType::Date32
-        )
-}
-
-/// Whether a (nested) leaf of this type is converted by [`restore_exact_leaves`].
-fn needs_text_restore(data_type: &DataType) -> bool {
-    if text_restored_leaf(data_type) {
-        return true;
-    }
-    match data_type {
-        DataType::Struct(fields) => fields.iter().any(|f| needs_text_restore(f.data_type())),
-        DataType::List(field) => needs_text_restore(field.data_type()),
-        DataType::Map(entries, _) => needs_text_restore(entries.data_type()),
-        other => text_restored_leaf(other),
-    }
-}
-
-/// The arrow-json decode schema for the raw-literals path: every (nested) text-restored leaf
-/// ([`text_restored_leaf`]) becomes Utf8, so `coerce_primitive` captures the exact literal for
-/// [`restore_exact_leaves`] to convert.
-fn exact_leaves_as_text(field: &Field) -> Field {
-    let data_type = match field.data_type() {
-        leaf if text_restored_leaf(leaf) => DataType::Utf8,
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Arc::new(exact_leaves_as_text(f)))
-                .collect::<Fields>(),
-        ),
-        DataType::List(f) => DataType::List(Arc::new(exact_leaves_as_text(f))),
-        DataType::Map(entries, sorted) => {
-            DataType::Map(Arc::new(exact_leaves_as_text(entries)), *sorted)
-        }
-        other => other.clone(),
-    };
-    field.clone().with_data_type(data_type)
-}
-
-/// Converts a raw-literals column back to its declared type: a Utf8-decoded DECIMAL leaf parses
-/// with Flink's `BigDecimal` + `DecimalData.fromBigDecimal` (HALF_UP, precision overflow → NULL,
-/// garbage fails), TIME with the `SQL_TIME_FORMAT`-and-truncate rule, TIMESTAMP with the table's
-/// `timestamp-format.standard`, VARBINARY with Jackson's base64 read, BOOLEAN with `parseBoolean`
-/// over trimmed text (a number renders to text that is simply false), DATE with the strict
-/// `ISO_LOCAL_DATE` (a number's text fails); containers rebuild around their converted children;
-/// anything else is already its declared type.
-fn restore_exact_leaves(column: &ArrayRef, target: &DataType, env: JsonEnv) -> ArrayRef {
-    if !needs_text_restore(target) {
-        return column.clone();
-    }
-    match target {
-        data_type if streamfusion_bridge::timestamp::is_timestamp(data_type) => {
-            let strings = column
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("timestamp text");
-            let values = strings.iter().map(|text| {
-                let text = text?;
-                match flink_text::parse_flink_timestamp_value(text, env.mode) {
-                    Some(value) => Some(value),
-                    None if env.lenient => None,
-                    None => panic!("failed to parse {text} as timestamp"),
-                }
-            });
-            let pair: ArrayRef = Arc::new(streamfusion_bridge::timestamp::timestamp_array(values));
-            streamfusion_bridge::timestamp::cast_timestamp(&pair, target)
-                .expect("timestamp output type")
-        }
-        DataType::Time32(_) | DataType::Time64(_) => {
-            let strings = column
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("time text");
-            let seconds: Vec<Option<i64>> = strings
-                .iter()
-                .map(|text| {
-                    let text = text?;
-                    match flink_text::parse_sql_time_second_of_day(text) {
-                        Some(seconds) => Some(seconds),
-                        None if env.lenient => None,
-                        None => panic!("failed to parse \"{text}\" as {target}"),
-                    }
-                })
-                .collect();
-            time_array(target, &seconds)
-        }
-        DataType::Boolean => {
-            let strings = column
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("boolean text");
-            let values: BooleanArray = strings
-                .iter()
-                .map(|text| {
-                    text.map(|text| flink_text::parse_java_boolean(flink_text::trim_java(text)))
-                })
-                .collect();
-            Arc::new(values)
-        }
-        DataType::Date32 => {
-            let strings = column
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("date text");
-            let values: arrow::array::Date32Array = strings
-                .iter()
-                .map(|text| {
-                    let text = text?;
-                    match flink_text::parse_iso_local_date(text) {
-                        Some(days) => Some(days),
-                        None if env.lenient => None,
-                        None => panic!("failed to parse \"{text}\" as DATE"),
-                    }
-                })
-                .collect();
-            Arc::new(values)
-        }
-        DataType::Binary => {
-            let strings = column
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("binary text");
-            let values: BinaryArray = strings
-                .iter()
-                .map(|text| {
-                    let text = text?;
-                    match flink_text::parse_jackson_base64(text) {
-                        Ok(bytes) => Some(bytes),
-                        // Message-drop granularity for a quote-consuming shape is not
-                        // reproducible on this path (columns are already built) — the field
-                        // nulls instead, a decimal-path residual noted in divergences/21.
-                        Err(_) if env.lenient => None,
-                        Err(_) => panic!("failed to decode base64 \"{text}\" as VARBINARY"),
-                    }
-                })
-                .collect();
-            Arc::new(values)
-        }
-        DataType::Decimal128(p, s) => {
-            let strings = column
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("decimal text");
-            let values: Decimal128Array = strings
-                .iter()
-                .map(|text| {
-                    let text = text?;
-                    // Flink trims a string-positioned decimal; a number token can't carry spaces,
-                    // so trimming both is exact.
-                    match flink_text::parse_flink_decimal(flink_text::trim_java(text), *p, *s) {
-                        Ok(value) => value,
-                        Err(()) if env.lenient => None,
-                        Err(()) => panic!("failed to parse \"{text}\" as DECIMAL({p}, {s})"),
-                    }
-                })
-                .collect();
-            Arc::new(
-                values
-                    .with_precision_and_scale(*p, *s)
-                    .expect("declared decimal type"),
-            )
-        }
-        DataType::Struct(fields) => {
-            let source = column
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .expect("struct column");
-            let children = fields
-                .iter()
-                .zip(source.columns())
-                .map(|(field, child)| restore_exact_leaves(child, field.data_type(), env))
-                .collect();
-            Arc::new(
-                StructArray::try_new(fields.clone(), children, source.nulls().cloned())
-                    .expect("failed to rebuild struct column"),
-            )
-        }
-        DataType::List(field) => {
-            let source = column
-                .as_any()
-                .downcast_ref::<ListArray>()
-                .expect("list column");
-            let values = restore_exact_leaves(source.values(), field.data_type(), env);
-            Arc::new(
-                ListArray::try_new(
-                    field.clone(),
-                    source.offsets().clone(),
-                    values,
-                    source.nulls().cloned(),
-                )
-                .expect("failed to rebuild list column"),
-            )
-        }
-        DataType::Map(entries_field, sorted) => {
-            let source = column
-                .as_any()
-                .downcast_ref::<MapArray>()
-                .expect("map column");
-            let entries = restore_exact_leaves(
-                &(Arc::new(source.entries().clone()) as ArrayRef),
-                entries_field.data_type(),
-                env,
-            );
-            let entries = entries
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .expect("map entries")
-                .clone();
-            Arc::new(
-                MapArray::try_new(
-                    entries_field.clone(),
-                    source.offsets().clone(),
-                    entries,
-                    source.nulls().cloned(),
-                    *sorted,
-                )
-                .expect("failed to rebuild map column"),
-            )
-        }
-        _ => column.clone(),
-    }
-}
-
-/// Whether a (nested) leaf is a MAP — the raw-literals path must collapse its duplicate keys.
-fn contains_map(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Map(_, _) => true,
-        DataType::Struct(fields) => fields.iter().any(|f| contains_map(f.data_type())),
-        DataType::List(field) => contains_map(field.data_type()),
-        _ => false,
-    }
-}
-
-/// arrow-json's map decoder keeps every entry of a duplicate-keyed JSON object, but Flink's
-/// converter builds a `java.util.Map` — a repeated key holds ONE entry with the final value. This
-/// collapses the arrow-json-built maps to the simd path's last-value-first-position rule (hash
-/// order is not reproducible either way); a map-free column passes through untouched and an
-/// already-unique column rebuilds nothing.
-fn collapse_duplicate_map_keys(column: &ArrayRef, data_type: &DataType) -> ArrayRef {
-    if !contains_map(data_type) {
-        return column.clone();
-    }
-    match data_type {
-        DataType::Struct(fields) => {
-            let source = column
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .expect("struct column");
-            let children = fields
-                .iter()
-                .zip(source.columns())
-                .map(|(field, child)| collapse_duplicate_map_keys(child, field.data_type()))
-                .collect();
-            Arc::new(
-                StructArray::try_new(fields.clone(), children, source.nulls().cloned())
-                    .expect("failed to rebuild struct column"),
-            )
-        }
-        DataType::List(field) => {
-            let source = column
-                .as_any()
-                .downcast_ref::<ListArray>()
-                .expect("list column");
-            let values = collapse_duplicate_map_keys(source.values(), field.data_type());
-            Arc::new(
-                ListArray::try_new(
-                    field.clone(),
-                    source.offsets().clone(),
-                    values,
-                    source.nulls().cloned(),
-                )
-                .expect("failed to rebuild list column"),
-            )
-        }
-        DataType::Map(entries_field, sorted) => {
-            let source = column
-                .as_any()
-                .downcast_ref::<MapArray>()
-                .expect("map column");
-            let entry_fields = match entries_field.data_type() {
-                DataType::Struct(kv) if kv.len() == 2 => kv.clone(),
-                other => panic!("MAP entries must be a two-field struct, got {other}"),
-            };
-            let keys = source
-                .entries()
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("string map keys");
-            let values = collapse_duplicate_map_keys(
-                source.entries().column(1),
-                entry_fields[1].data_type(),
-            );
-            let offsets = source.offsets();
-            let mut surviving: Vec<u32> = Vec::with_capacity(keys.len());
-            let mut new_offsets: Vec<i32> = Vec::with_capacity(offsets.len());
-            new_offsets.push(0);
-            let mut kept: Vec<u32> = Vec::new();
-            for window in offsets.windows(2) {
-                kept.clear();
-                for entry in window[0] as usize..window[1] as usize {
-                    let key = keys.value(entry);
-                    match kept.iter().position(|&k| keys.value(k as usize) == key) {
-                        Some(at) => kept[at] = entry as u32,
-                        None => kept.push(entry as u32),
-                    }
-                }
-                surviving.extend_from_slice(&kept);
-                new_offsets.push(surviving.len() as i32);
-            }
-            if surviving.len() == keys.len() && Arc::ptr_eq(&values, source.entries().column(1)) {
-                return column.clone();
-            }
-            let indices = UInt32Array::from(surviving);
-            let entries = StructArray::try_new(
-                entry_fields,
-                vec![
-                    arrow::compute::take(keys, &indices, None).expect("take map keys"),
-                    arrow::compute::take(&values, &indices, None).expect("take map values"),
-                ],
-                None,
-            )
-            .expect("failed to rebuild map entries");
-            Arc::new(
-                MapArray::try_new(
-                    entries_field.clone(),
-                    OffsetBuffer::new(ScalarBuffer::from(new_offsets)),
-                    entries,
-                    source.nulls().cloned(),
-                    *sorted,
-                )
-                .expect("failed to rebuild map column"),
-            )
-        }
-        _ => column.clone(),
-    }
-}
-
-/// Builds the declared Arrow time array from whole seconds of the day (the unit follows the
-/// column's declared precision; the value is always whole seconds — see the TIME appender).
-fn time_array(target: &DataType, seconds: &[Option<i64>]) -> ArrayRef {
-    use arrow::datatypes::TimeUnit;
-    fn collect<T>(seconds: &[Option<i64>], per_second: i64) -> ArrayRef
-    where
-        T: ArrowPrimitiveType,
-        T::Native: num_traits::NumCast,
-    {
-        let values: PrimitiveArray<T> = seconds
-            .iter()
-            .map(|s| {
-                s.map(|s| num_traits::NumCast::from(s * per_second).expect("a day fits the unit"))
-            })
-            .collect();
-        Arc::new(values)
-    }
-    match target {
-        DataType::Time32(TimeUnit::Second) => collect::<Time32SecondType>(seconds, 1),
-        DataType::Time32(TimeUnit::Millisecond) => collect::<Time32MillisecondType>(seconds, 1_000),
-        DataType::Time64(TimeUnit::Microsecond) => {
-            collect::<Time64MicrosecondType>(seconds, 1_000_000)
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            collect::<Time64NanosecondType>(seconds, 1_000_000_000)
-        }
-        other => panic!("not a TIME type: {other}"),
-    }
+    false
 }
