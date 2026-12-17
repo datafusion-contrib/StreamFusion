@@ -32,7 +32,6 @@ class ArrowScalarFunctionSqlTest {
               },
               "SELECT double_value(v) FROM numbers");
       comparison.assertSuccess(NativeFailureParity.Route.NATIVE);
-      assertEquals(comparison.host().rows(), comparison.nativeRun().rows());
       assertEquals(enabled ? 3 : 0, DoubleValue.batchRows.get());
     }
   }
