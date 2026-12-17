@@ -1,7 +1,9 @@
 package tech.streamfusion;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -9,10 +11,13 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.annotation.ArgumentHint;
 import org.apache.flink.table.annotation.ArgumentTrait;
 import org.apache.flink.table.annotation.StateHint;
+import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.functions.AggregateFunction;
 import org.apache.flink.table.functions.ProcessTableFunction;
@@ -44,6 +49,7 @@ class ArrowStatefulUdfBatchCallbacksSqlTest {
 
   @Test
   void batchAggregateRetainsItsOrdinaryKeyedAccumulator() throws Exception {
+    ArrowSum.preparedRows.set(0);
     assertArrowParity(
         table -> {
           table.executeSql("CREATE VIEW vals (k, v) AS VALUES (1, 7), (2, 3), (1, 2), (2, 4)");
@@ -57,6 +63,7 @@ class ArrowStatefulUdfBatchCallbacksSqlTest {
 
   @Test
   void batchProcessTableFunctionUsesTheSameFunctionInstanceForBothInputs() throws Exception {
+    BatchPair.preparedRows.set(0);
     assertArrowParity(
         table -> {
           table.executeSql("CREATE VIEW scores_left (k, v) AS VALUES (1, 7), (2, 3)");
@@ -68,6 +75,57 @@ class ArrowStatefulUdfBatchCallbacksSqlTest {
         BatchPair.seen,
         4);
     assertEquals(4, BatchPair.preparedRows.getAndSet(0));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void batchCallbacksKeepStateThroughRepeatedRecovery(boolean processTable) throws Exception {
+    List<Row> values = new ArrayList<>();
+    for (int value = 1; value <= 24; value++) values.add(Row.of(value % 3, value));
+    var schema =
+        Schema.newBuilder().column("k", DataTypes.INT()).column("v", DataTypes.INT()).build();
+    try (var recovery =
+        new PortableSqlRecovery(
+                "hashmap",
+                values,
+                Types.ROW_NAMED(new String[] {"k", "v"}, Types.INT, Types.INT),
+                schema,
+                false,
+                8,
+                16)
+            .withExecutionMetrics()) {
+      String sql =
+          processTable
+              ? "SELECT * FROM batch_total(TABLE recovery_input PARTITION BY k)"
+              : "SELECT k, arrow_sum(v) FROM recovery_input GROUP BY k";
+      var seen = processTable ? BatchTotal.seen : ArrowSum.seen;
+      seen.set(0);
+      var preparedRows = processTable ? BatchTotal.preparedRows : ArrowSum.preparedRows;
+      preparedRows.set(0);
+      var comparison =
+          NativeFailureParity.runRecovery(
+              () -> registerRecoveryFunctions(recovery.uninterrupted()),
+              () -> registerRecoveryFunctions(recovery.get()),
+              sql);
+      comparison.assertSuccess(NativeFailureParity.Route.NATIVE);
+      var order = Comparator.comparing(Object::toString);
+      assertEquals(
+          comparison.host().rows().stream().sorted(order).collect(Collectors.toList()),
+          comparison.nativeRun().rows().stream().sorted(order).collect(Collectors.toList()));
+      recovery.verifyRepeatedRecovery();
+      RecoveryExecutionMetrics.assertConsumed(
+          recovery.nativeExecution(),
+          processTable ? "NativeProcessTableFunction" : "NativeJvmGroup");
+      assertTrue(seen.get() >= values.size());
+      assertTrue(preparedRows.get() >= values.size());
+    }
+  }
+
+  private static org.apache.flink.table.api.TableEnvironment registerRecoveryFunctions(
+      org.apache.flink.table.api.TableEnvironment table) {
+    table.createTemporarySystemFunction("arrow_sum", ArrowSum.class);
+    table.createTemporarySystemFunction("batch_total", BatchTotal.class);
+    return table;
   }
 
   private static void assertArrowParity(
@@ -182,6 +240,41 @@ class ArrowStatefulUdfBatchCallbacksSqlTest {
       if (left != null) state.left = prepared == null ? left.getFieldAs(1) : prepared;
       if (right != null) state.right = prepared == null ? right.getFieldAs(1) : prepared;
       if (state.left != null && state.right != null) collect(state.left + state.right);
+    }
+
+    @Override
+    public void evalBatch(
+        int input, List<FieldVector> columns, int rows, ArrowRowEvaluator evaluator)
+        throws Exception {
+      seen.addAndGet(rows);
+      var values = (IntVector) columns.get(1);
+      try {
+        for (int row = 0; row < rows; row++) {
+          prepared = values.get(row);
+          evaluator.evalRow(row);
+        }
+      } finally {
+        prepared = null;
+      }
+    }
+  }
+
+  public static class BatchTotal extends ProcessTableFunction<Integer>
+      implements ArrowProcessTableFunction {
+    static final AtomicInteger seen = new AtomicInteger();
+    static final AtomicInteger preparedRows = new AtomicInteger();
+    private transient Integer prepared;
+
+    public static class Total {
+      public int result;
+    }
+
+    public void eval(
+        @StateHint(name = "total") Total total,
+        @ArgumentHint(ArgumentTrait.SET_SEMANTIC_TABLE) Row input) {
+      if (prepared != null) preparedRows.incrementAndGet();
+      total.result += prepared == null ? input.<Integer>getFieldAs(1) : prepared;
+      collect(total.result);
     }
 
     @Override
