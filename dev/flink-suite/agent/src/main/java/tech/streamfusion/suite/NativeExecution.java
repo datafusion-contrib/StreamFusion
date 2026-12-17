@@ -56,7 +56,7 @@ public final class NativeExecution {
         }
         String[] fields = line.split("\t", -1);
         if (fields.length != 3
-            || !fields[0].matches("[\\w.$]+#[\\w$]+")
+            || !fields[0].matches("[\\w.$]+#[\\w$]+(?:\\([\\w.$, ]*\\)\\[\\d+\\])?")
             || !fields[1].matches("\\*|\\w+=\\w+(?:&\\w+=\\w+)*")
             || !(fields[2].matches("\\w+(?:[+|]\\w+)*")
                 || fields[2].matches("!.+")
@@ -170,11 +170,17 @@ public final class NativeExecution {
 
   public static Scope beginSelectedProgram(String method, Object fixture, Object program) {
     String test = fixture.getClass().getName() + "#" + method;
-    var contracts = CONTRACTS.get(test);
     var invocation = new ProgramFixture(fixture, program);
-    return contracts != null && contracts.keySet().stream().anyMatch(selector -> matches(selector, invocation))
-        ? begin(test, invocation)
-        : null;
+    var selected =
+        CONTRACTS.entrySet().stream()
+            .filter(entry -> entry.getKey().equals(test) || entry.getKey().startsWith(test + "("))
+            .filter(entry -> entry.getValue().keySet().stream().anyMatch(selector -> matches(selector, invocation)))
+            .map(Map.Entry::getKey)
+            .collect(Collectors.toList());
+    if (selected.size() > 1) {
+      throw new AssertionError("Multiple native execution contracts for " + test);
+    }
+    return selected.isEmpty() ? null : begin(selected.get(0), invocation);
   }
 
   private record ProgramFixture(Object fixture, Object program) {}
