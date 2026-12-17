@@ -10,7 +10,10 @@ can be used in, and [Configuration](../../configuration.md) for the global nativ
 ## Decode (Kafka source)
 
 Both `timestamp-format.standard` modes (`SQL` and `ISO-8601`) are native on every JSON-decoded
-path. Scalar coercion follows Flink's converters exactly: string-encoded numbers with trimming,
+path and accept signed expanded years. SQL timestamps and ISO-8601 timestamps with a trailing
+`Z` use Flink's SMART resolution, which clamps days 1–31 to the end of a shorter month and
+rolls exactly 24:00 to the next midnight. Plain ISO-8601 timestamps use STRICT resolution
+and reject both cases. Scalar coercion follows Flink's converters: string-encoded numbers with trimming,
 `Infinity`/`NaN`/suffix floats, never-failing booleans, strict `ISO_LOCAL_DATE` dates, and
 integer/boolean/container echo under `STRING`. DECIMAL parses the exact raw literal with
 `BigDecimal`'s HALF_UP-or-NULL rounding. `ignore-parse-errors` skips at Flink's own per-field
@@ -117,7 +120,7 @@ General sink-shape fallbacks that apply to every value format (an upsert-materia
 keyed ordinary `kafka` table, `sink.parallelism` on a changelog input, and so on) are covered on the
 [Kafka](../kafka.md) page, not repeated here.
 
-Timestamp decode and encode retain years 0001–9999 and all runtime fractional nanos, including
+Timestamp decode and encode retain all runtime fractional nanos, including
 fractions present below the declared precision. The columnar timestamp uses separate millisecond
 and fractional buffers; no signed 64-bit nanosecond conversion sits on the format boundary.
 

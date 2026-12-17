@@ -24,6 +24,9 @@ allocating a divisor, while retaining Java's scale and supported-integer-range e
 
 Decode supports BOOLEAN, integer and floating-point types, CHAR/VARCHAR, DATE, TIMESTAMP,
 TIMESTAMP_LTZ, and DECIMAL. It does not admit TIME, binary, or container types.
+SQL timestamp decoding accepts signed expanded years and follows Flink's SMART resolution.
+Days 1–31 are clamped to the end of a shorter month, and exactly 24:00:00 rolls to the next
+midnight.
 
 | Fallback condition | Why |
 |---|---|
@@ -82,7 +85,7 @@ General sink-shape fallbacks that apply to every value format (an upsert-materia
 keyed ordinary `kafka` table, `sink.parallelism` on a changelog input, and so on) are covered on the
 [Kafka](../kafka.md) page, not repeated here.
 
-Timestamp decode and encode retain years 0001–9999 and all runtime fractional nanos, including
+Timestamp decode and encode retain all runtime fractional nanos, including
 fractions present below the declared precision. The columnar timestamp uses separate millisecond
 and fractional buffers; no signed 64-bit nanosecond conversion sits on the format boundary.
 
