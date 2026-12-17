@@ -4,9 +4,8 @@
 //! `BigDecimal` + `DecimalData.fromBigDecimal` for decimals, and the `TimeFormats` formatters for
 //! temporals. These functions reproduce those envelopes — what parses, what fails, and the produced
 //! value — so a native decode accepts and rejects exactly the strings the host would. Deliberate
-//! residual leniencies (a trailing 'Z' accepted on any timestamp column, Java-only exotica like hex
-//! float literals and expanded ISO years inside a timestamp rejected) are documented in
-//! `divergences/21-ingest-text-envelope.md`.
+//! residual differences, including the timestamp 'Z' suffix and hex float literals, are documented
+//! in `divergences/21-ingest-text-envelope.md`.
 
 /// `Boolean.parseBoolean`: case-insensitive "true" is true, anything else — including numbers and
 /// garbage — is false. Never fails. The caller trims first (both Flink converters do).
@@ -213,11 +212,23 @@ fn parse_java_float_body<T: JavaFloat>(t: &str) -> Option<T> {
     t.parse::<T>().ok()
 }
 
-/// `DateTimeFormatter.ISO_LOCAL_DATE` (strict): a four-digit year, or a signed one per
-/// `EXCEEDS_PAD` — `+` with 5–10 digits, `-` with 4–10 digits that are not all zero — within
-/// ±999,999,999, then a zero-padded `-MM-dd` forming a real proleptic-Gregorian date. Returns
-/// the epoch day narrowed the way Flink's `(int) date.toEpochDay()` narrows it.
+/// `DateTimeFormatter.ISO_LOCAL_DATE` (strict), with the epoch day narrowed like
+/// Flink's `(int) date.toEpochDay()`.
 pub fn parse_iso_local_date(s: &str) -> Option<i32> {
+    Some(parse_iso_epoch_day(s, DateTimeResolver::Strict)? as i32)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DateTimeResolver {
+    Strict,
+    Smart,
+}
+
+const MAX_ISO_YEAR: i64 = 999_999_999;
+
+/// A four-digit year, or a signed one per `EXCEEDS_PAD`: `+` with 5–10 digits, `-` with
+/// 4–10 digits that are not all zero. Both resolvers require the same zero-padded `-MM-dd`.
+fn parse_iso_epoch_day(s: &str, resolver: DateTimeResolver) -> Option<i64> {
     let b = s.as_bytes();
     let sign = b.first().copied().filter(|c| matches!(c, b'+' | b'-'));
     let unsigned = &b[usize::from(sign.is_some())..];
@@ -237,7 +248,7 @@ pub fn parse_iso_local_date(s: &str) -> Option<i32> {
     };
     let magnitude = digits(year_digits)?;
     let negative = sign == Some(b'-');
-    if magnitude > 999_999_999 || (negative && magnitude == 0) {
+    if magnitude > MAX_ISO_YEAR || (negative && magnitude == 0) {
         return None;
     }
     let year = if negative { -magnitude } else { magnitude };
@@ -249,14 +260,14 @@ pub fn parse_iso_local_date(s: &str) -> Option<i32> {
         1..=12 => 31,
         _ => return None,
     };
-    if !(1..=month_length).contains(&day) {
+    if !(1..=31).contains(&day) || (resolver == DateTimeResolver::Strict && day > month_length) {
         return None;
     }
-    Some(epoch_day(year, month, day) as i32)
+    Some(epoch_day(year, month, day.min(month_length)))
 }
 
 /// `LocalDate.toEpochDay` for a valid proleptic-Gregorian date, over java.time's full year range.
-fn epoch_day(year: i64, month: i64, day: i64) -> i64 {
+const fn epoch_day(year: i64, month: i64, day: i64) -> i64 {
     let mut total = 365 * year;
     if year >= 0 {
         total += (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400;
@@ -270,7 +281,7 @@ fn epoch_day(year: i64, month: i64, day: i64) -> i64 {
     total - 719_528
 }
 
-fn is_leap_year(year: i64) -> bool {
+const fn is_leap_year(year: i64) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
@@ -299,21 +310,16 @@ pub fn parse_java_sql_date(s: &str) -> Option<i32> {
 /// Whether a `timestamp-format.standard` string parse follows Flink's SQL or ISO-8601 formatter.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum TimestampMode {
-    /// `TimeFormats.SQL_TIMESTAMP_FORMAT`: `yyyy-MM-dd HH:mm:ss[.f{1,9}]` — space separator,
+    /// `TimeFormats.SQL_TIMESTAMP_FORMAT`: `yyyy-MM-dd HH:mm:ss[.f{0,9}]` — space separator,
     /// seconds required.
     #[default]
     Sql,
     /// `TimeFormats.ISO8601_TIMESTAMP_FORMAT` (`DateTimeFormatter.ISO_LOCAL_DATE_TIME`):
-    /// `yyyy-MM-dd'T'HH:mm[:ss[.f{1,9}]]` — 'T' separator, seconds optional.
+    /// `yyyy-MM-dd'T'HH:mm[:ss[.f{0,9}]]` — 'T' separator, seconds optional.
     Iso8601,
 }
 
-/// A Flink timestamp string per `TimeFormats`, as nanoseconds since the epoch. One deliberate
-/// leniency (documented): the trailing `Z` the `*_WITH_LOCAL_TIMEZONE` variants require is accepted
-/// but not required here, and also tolerated on a plain-timestamp column — the boundary schema
-/// carries no LTZ marker, and the produced value is identical either way. Everything else is
-/// strict: the mode's separator, padded two-digit fields, a real calendar date, 1–9 fraction
-/// digits after a mandatory '.', and full-string consumption.
+/// A Flink timestamp string per `TimeFormats`, narrowed to signed 64-bit nanoseconds.
 pub fn parse_flink_timestamp(s: &str, mode: TimestampMode) -> Option<i64> {
     i64::try_from(parse_flink_timestamp_value(s, mode)?.nanos()).ok()
 }
@@ -322,22 +328,30 @@ pub fn parse_flink_timestamp_value(
     s: &str,
     mode: TimestampMode,
 ) -> Option<crate::timestamp::TimestampValue> {
-    let b = s.as_bytes();
-    if b.len() < 11 {
+    const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+    const MAX_EPOCH_DAY: i64 = epoch_day(MAX_ISO_YEAR, 12, 31);
+    // The boundary schema carries no LTZ marker. A literal Z identifies the LTZ formatter,
+    // whose ISO variant uses SMART resolution and a case-sensitive separator.
+    let without_zone = s.strip_suffix('Z');
+    let (parts, resolver) = match (mode, without_zone) {
+        (TimestampMode::Sql, _) => (
+            without_zone.unwrap_or(s).split_once(' '),
+            DateTimeResolver::Smart,
+        ),
+        (TimestampMode::Iso8601, Some(text)) => (text.split_once('T'), DateTimeResolver::Smart),
+        (TimestampMode::Iso8601, None) => (s.split_once(['T', 't']), DateTimeResolver::Strict),
+    };
+    let (date, time) = parts?;
+    let days = parse_iso_epoch_day(date, resolver)?;
+    let nanos = parse_flink_time(time, mode == TimestampMode::Iso8601)?;
+    if nanos == NANOS_PER_DAY && (resolver == DateTimeResolver::Strict || days == MAX_EPOCH_DAY) {
         return None;
     }
-    let days = parse_iso_local_date(s.get(..10)?)? as i64;
-    match (mode, b[10]) {
-        (TimestampMode::Sql, b' ') | (TimestampMode::Iso8601, b'T') => {}
-        _ => return None,
-    }
-    let time = s.get(11..)?;
-    let time = time.strip_suffix('Z').unwrap_or(time);
-    let nanos_of_day = parse_flink_time(time, mode == TimestampMode::Iso8601)?;
-    crate::timestamp::TimestampValue::from_nanos(
-        i128::from(days) * 86_400_000_000_000 + i128::from(nanos_of_day),
-    )
-    .ok()
+    // TimestampData uses Java long arithmetic, including for years outside the i64 millisecond range.
+    let millis = days
+        .wrapping_mul(NANOS_PER_DAY / 1_000_000)
+        .wrapping_add(nanos / 1_000_000);
+    crate::timestamp::TimestampValue::new(millis, (nanos % 1_000_000) as u32).ok()
 }
 
 /// A TIME column string per Flink's `SQL_TIME_FORMAT` (`HH:mm:ss[.f{0,9}]` — seconds required,
