@@ -22,11 +22,9 @@ columns (TINYINT/SMALLINT reject float tokens: their converters fall through to 
 the raw literal), never-failing booleans, the strict `ISO_LOCAL_DATE`, and the table's
 `timestamp-format.standard` (SQL or ISO-8601) — and the JSON `ignore-parse-errors` reproduces
 Flink's per-FIELD granularity at every nesting level (a bad value nulls just that value; only a
-structurally bad document drops the message). DECIMAL-bearing JSON schemas keep the arrow-json
-path for its raw number literals, but the decimal columns decode as raw *text*
-(`coerce_primitive`) and convert through the same `BigDecimal` + HALF_UP-or-NULL — arrow-json's
-own decimal parse truncates extra fraction digits and errors on precision overflow, which silently
-diverged from Flink on valid data.
+structurally bad document drops the message). DECIMAL-bearing JSON schemas use the raw-token
+walk and the same column appenders. The walk retains the number's digits until the decimal
+converter applies Flink's `BigDecimal` and HALF_UP-or-NULL rules.
 
 Decimal text accepts Java BMP decimal digits in coefficients and exponents, bounds the exponent
 and resulting source scale like `BigDecimal(String)`, and preserves deterministic Java scale/power
@@ -88,8 +86,8 @@ differ even then, or that skip a different amount than Flink under `ignore-parse
   `ignore-parse-errors` the field nulls — a null where Flink keeps a value, a lenient-mode value
   divergence. On the Jackson-faithful retry walk (below) the raw literal IS available, so a float
   token at a scalar STRING position echoes exactly there; a float inside an echoed *container* keeps
-  this rule on both paths (the tree rendering re-spells it). A decimal-bearing schema echoes the raw
-  literal instead (below).
+  this rule on the plain JSON paths (the tree rendering re-spells it). CDC schemas containing
+  DECIMAL render scalar and nested floating-point tokens using Jackson's normalized BigDecimal text.
 - **The Jackson-faithful retry covers the plain `json` format only.** Messages simd-json rejects
   but Jackson tokenizes — out-of-range number literals (converted per field from the raw text),
   raw control characters inside strings (`ALLOW_UNESCAPED_CONTROL_CHARS`), content trailing the
@@ -97,8 +95,8 @@ differ even then, or that skip a different amount than Flink under `ignore-parse
   (`native/json/src/json_retry.rs`) and rewrite into sanitized rows for the fast-path appenders. The
   CDC envelope dialects keep the spec-strict parse (their `old`-presence pre-scans mirror the
   skip conditions row for row), so a Jackson-only CDC message still fails/drops as before; for
-  the same reason a FLOAT physical column in a CDC envelope (or on the decimal-bearing
-  arrow-json path) keeps the tape's f64-then-narrow rounding, which is one ULP off Jackson's
+  the same reason a FLOAT physical column in a CDC envelope without a DECIMAL column keeps the
+  tape's f64-then-narrow rounding, which is one ULP off Jackson's
   direct-to-float parse exactly when the f64 lands on an f32 rounding midpoint — the plain
   `json` format re-decodes those messages with the raw literal. Two
   tokenizer residuals, both message-level failures exactly like before the retry existed: an
@@ -111,8 +109,8 @@ differ even then, or that skip a different amount than Flink under `ignore-parse
   at all diverges from a hang, and a loud failure is the sane floor.
 - **Top-level JSON arrays fan out with the tree walk's element granularity.** Flink's `json`
   format turns an array-rooted message into one row per element, and the native decode does the
-  same (both subpaths — the simd tape walk fans elements directly, the decimal-bearing arrow-json
-  path splits the validated document into raw element slices so decimal literals survive). On a
+  same. The SIMD tape walk fans elements out directly, and the decimal-bearing path retains the raw
+  tokens while converting each element. On a
   bad ELEMENT the two Flink paths disagree: in strict mode both fail the message (reproduced — a
   non-object element or a failing value fails the job); under `ignore-parse-errors` the tree path
   drops the element alone (its `result != null` filter) while the parser path hands the collector
@@ -121,46 +119,15 @@ differ even then, or that skip a different amount than Flink under `ignore-parse
   native decode pins the tree path's deterministic per-element drop (a bad value inside an
   element stays the usual per-field null). One parser-path artifact is deliberately not
   reproduced: a malformed array document keeps its already-collected prefix elements in Flink
-  (natively the whole message drops, like any structurally bad document). A NESTED-array element
-  — which garbles the parser's element loop — now replays through the Jackson-faithful walk like
-  every other cursor drift (a container token under a scalar non-STRING column, or a container
-  of the wrong kind): the drift is deterministic over the token stream, so the walk reproduces
-  Flink's exact outcome, parity-pinned. The exception is a drift that would spin Flink's loop
-  past end-of-input (below).
-- **A decimal-bearing JSON schema converts only its text-restored leaves field by field.** Such a
-  schema decodes through arrow-json to keep raw number literals. Its DECIMAL, DATE, TIME, TIMESTAMP,
-  VARBINARY and BOOLEAN leaves decode as text and convert afterwards with the Flink-exact parsers,
-  so a bad value there nulls just that field like Flink, and BOOLEAN's `parseBoolean` never fails.
-  arrow-json reads every other value itself, all-or-nothing per document. It rejects a container
-  token under any scalar column, text-restored ones included, and under a numeric column a boolean
-  token, an out-of-range number, or a string Java parses differently: its numeric parse neither
-  trims nor reads Java's suffixes or non-ASCII digits (`" 42 "`, `" 1.5"`, `"1.5d"`). A rejected
-  value fails the message in strict mode and drops the whole message (or the whole fanned-out array
-  element) in skip mode. Flink converts each such value on its own: it reads those strings, a
-  container under STRING as its JSON text (under BOOLEAN on the CDC tree path, as `false`), and
-  nulls just the field for the rest. In the other direction arrow-json accepts values Flink rejects:
-  a number token with a fraction or an exponent truncates under TINYINT and SMALLINT (`1.9` reads 1
-  and `1e2` reads 100, where `parseByte`/`parseShort` fail), and FLOAT and DOUBLE read `inf`,
-  `infinity` and `nan` in any case, where Java reads only `NaN` and `Infinity`. There a strict job
-  runs natively where Flink fails, and skip mode keeps the value Flink nulls. A float token under
-  STRING reads as its raw literal, as plain `json`'s parser path does, but the CDC dialects' tree
-  path spells the BigDecimal Jackson parsed (`1.50` as `1.5`, `100.0` as `1E+2`), so a
-  decimal-bearing CDC table produces a different string even in strict mode. The simd path (every
-  schema without a DECIMAL) has Flink's exact per-field behavior. On a decimal-bearing
-  **Maxwell/Canal** table the same all-or-nothing behavior can trip the `old`-presence alignment
-  check under skip mode — a loud failure where Flink skips, never a silent divergence.
-- **TIME/VARBINARY leaves on a decimal-bearing JSON schema ride arrow-json as coerced text**, and
-  the coercion erases the token's type: a number or boolean token under such a column converts
-  from its rendered literal, so a base64-shaped literal (`42`, `true`) decodes into a VARBINARY
-  where Flink's `getBinaryValue` fails the job — accept-where-Flink-rejects, decimal-path only
-  (the simd path sees the token type and fails like Flink). Likewise, the quote-consuming base64
-  shapes (below) null the field on this path instead of dropping the message — the columns are
-  already built when the text converts.
+  (natively the whole message drops, like any structurally bad document). On the SIMD path, a
+  nested-array element replays the message through Flink's cursor walk. On the decimal-bearing
+  path, each element has its own token boundary, so a nested-array element follows the same rule
+  as any other non-object element.
 - **Jackson's quote-consuming base64 shapes drop the whole message under `ignore-parse-errors`.**
   A base64 group cut after one character or after a single `=` makes Jackson's streaming decoder
   read — and consume — the string's closing quote before throwing; the corrupted parser then
   fails outside Flink's per-field catch and the deserializer's message-level catch swallows the
-  document. Parity-pinned and reproduced on the simd path by a pre-scan (lenient, BINARY-bearing
+  document. Parity-pinned and reproduced on the plain JSON path by a pre-scan (lenient, BINARY-bearing
   schemas only) that drops such a message before anything is appended.
 
 ## Options gated to fallback (not divergences — the query runs on Flink)

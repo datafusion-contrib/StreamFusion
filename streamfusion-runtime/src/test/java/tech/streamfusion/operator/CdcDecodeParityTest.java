@@ -80,6 +80,64 @@ class CdcDecodeParityTest {
     }
   }
 
+  @Test
+  void booleanContainersReadAsFalseAcrossCdcDecodePaths() {
+    RowType simd =
+        RowType.of(new LogicalType[] {new BigIntType(), new BooleanType()}, new String[] {"id", "b"});
+    RowType decimal =
+        RowType.of(
+            new LogicalType[] {new DecimalType(10, 2), new BooleanType()},
+            new String[] {"id", "b"});
+    for (RowType type : List.of(simd, decimal)) {
+      DecodeParityHarness harness = new DecodeParityHarness(type, true);
+      for (String token : List.of("{\"k\":1}", "[1]", "null")) {
+        assertInsertParity(harness, type, "{\"id\":1,\"b\":" + token + "}");
+      }
+    }
+  }
+
+  @Test
+  void decimalEnvelopesUseJacksonsNormalizedNumberText() {
+    RowType type =
+        RowType.of(
+            new LogicalType[] {new DecimalType(10, 2), new VarCharType(VarCharType.MAX_LENGTH)},
+            new String[] {"x", "s"});
+    DecodeParityHarness harness = new DecodeParityHarness(type, true);
+    for (String token : List.of(
+        "1.50", "100.0", "-100.0", "1.2300e-6", "1.2300e-7", "-0.00", "\"1.50\"",
+        "123456789012345678901234567890123456789.00", "{\"k\":1.50,\"arr\":[100.0,-0.0]}")) {
+      assertInsertParity(harness, type, "{\"x\":1.5,\"s\":" + token + "}");
+    }
+  }
+
+  @Test
+  void decimalUpdatesKeepBothImagesWhenOneFieldIsInvalid() {
+    RowType type =
+        RowType.of(
+            new LogicalType[] {new DecimalType(10, 2), new BigIntType()},
+            new String[] {"x", "id"});
+    DecodeParityHarness harness = new DecodeParityHarness(type, true);
+    for (boolean skipErrors : List.of(false, true)) {
+      assertParity(
+          harness, type, MAXWELL,
+          "{\"data\":{\"x\":1.5,\"id\":4},\"old\":{\"id\":true},\"type\":\"update\"}",
+          skipErrors);
+      assertParity(
+          harness, type, CANAL,
+          "{\"data\":[{\"x\":1.5,\"id\":4}],\"old\":[{\"id\":true}],\"type\":\"UPDATE\"}",
+          skipErrors);
+    }
+  }
+
+  private static void assertInsertParity(DecodeParityHarness harness, RowType type, String image) {
+    for (boolean skipErrors : List.of(false, true)) {
+      assertParity(harness, type, MAXWELL, "{\"data\":" + image + ",\"type\":\"insert\"}", skipErrors);
+      assertParity(harness, type, CANAL, "{\"data\":[" + image + "],\"type\":\"INSERT\"}", skipErrors);
+      assertParity(harness, type, DEBEZIUM, "{\"before\":null,\"after\":" + image + ",\"op\":\"c\"}", skipErrors);
+      assertParity(harness, type, OGG, "{\"before\":null,\"after\":" + image + ",\"op_type\":\"I\"}", skipErrors);
+    }
+  }
+
   /** A DECIMAL-bearing envelope reads BOOLEAN through {@code parseBoolean} over trimmed text. */
   @Test
   void decimalSchemasReadBooleansLikeFlink() throws Exception {

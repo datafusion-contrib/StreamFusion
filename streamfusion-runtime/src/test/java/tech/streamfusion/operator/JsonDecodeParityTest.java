@@ -361,7 +361,7 @@ class JsonDecodeParityTest {
   @Test
   void topLevelArraysCoverNestedRowsAndDecimals() throws Exception {
     // The fan-out on both native subpaths: nested containers ride the simd tape walk, a DECIMAL
-    // column routes the whole schema through the arrow-json (raw-literal) path.
+    // column routes the schema through the raw-token walk.
     String[] nestedScenarios = {
       "[{\"r\": {\"a\": 1, \"b\": \"x\", \"c\": {\"d\": 2.5}}, \"arr\": [1, null, 3]},"
           + " {\"m\": {\"k1\": 10}, \"rows\": [{\"x\": 1}, {\"x\": \"2\"}]}]",
@@ -674,6 +674,64 @@ class JsonDecodeParityTest {
     for (String scenario : scenarios) {
       assertParity(
           SCALAR_TYPE, scenario, TimestampFormat.ISO_8601, "timestamp-format=ISO-8601\n", false);
+    }
+  }
+
+  @Test
+  void decimalSchemasUseFlinkCoercionsForOtherFields() {
+    RowType type =
+        RowType.of(
+            new LogicalType[] {
+              new DecimalType(10, 2), new IntType(), new TinyIntType(), new SmallIntType(),
+              new DoubleType(), new FloatType(), new VarCharType(VarCharType.MAX_LENGTH)
+            },
+            new String[] {"x", "i", "t", "h", "f", "g", "s"});
+    for (String fields : List.of(
+        "\"i\":\" 42 \"",
+        "\"i\":\"٤٢\"",
+        "\"f\":\"1.5d\",\"g\":\" 2.5f \"",
+        "\"s\":{\"k\":1}",
+        "\"s\":[1,\"item\",true]",
+        "\"t\":1.9",
+        "\"h\":1e2",
+        "\"f\":\"inf\"",
+        "\"f\":\"NAN\"",
+        "\"g\":\"infinity\"",
+        "\"i\":true",
+        "\"t\":300")) {
+      for (boolean skipErrors : List.of(false, true)) {
+        assertParity(type, "{\"x\":1.5," + fields + "}", TimestampFormat.SQL, "", skipErrors);
+      }
+    }
+  }
+
+  @Test
+  void decimalSchemasCountMatchedOccurrencesLikeFlinksParser() {
+    RowType type =
+        RowType.of(new LogicalType[] {new DecimalType(10, 2), new IntType()}, new String[] {"x", "i"});
+    for (String message : List.of(
+        "{\"x\":1.5,\"i\":1,\"i\":2}",
+        "{\"i\":1,\"i\":2,\"x\":1.5}",
+        "{\"i\":true,\"i\":2,\"x\":1.5}")) {
+      for (boolean skipErrors : List.of(false, true)) {
+        assertParity(type, message, TimestampFormat.SQL, "", skipErrors);
+      }
+    }
+  }
+
+  @Test
+  void simdSchemasPreserveNegativeIntegerZero() {
+    RowType type =
+        RowType.of(
+            new LogicalType[] {new DoubleType(), new FloatType(), new VarCharType(VarCharType.MAX_LENGTH)},
+            new String[] {"f", "g", "s"});
+    for (String message : List.of(
+        "{\"f\":-0,\"g\":-0,\"s\":-0}",
+        "[{\"f\":-0,\"s\":\"-0\"},{\"g\":-0,\"s\":0}]",
+        "{\"f\":-0.5,\"g\":0,\"s\":\"embedded \\\"-0\\\"\"}")) {
+      for (boolean skipErrors : List.of(false, true)) {
+        assertParity(type, message, TimestampFormat.SQL, "", skipErrors);
+      }
     }
   }
 

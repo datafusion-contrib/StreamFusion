@@ -34,18 +34,13 @@ apply only to decimal literals: `NaNf` and `InfinityD` are invalid. Malformed Un
 or timestamp input returns the ordinary conversion failure, including per-field nulls under
 `ignore-parse-errors`.
 
-A schema that declares a DECIMAL decodes through arrow-json, which keeps each number's raw literal.
-Its DECIMAL, DATE, TIME, TIMESTAMP, VARBINARY and BOOLEAN values convert afterwards with the same
-parsers as the SIMD path, field by field as in Flink. arrow-json reads every other value itself and
-rejects the whole document on one it can't read: a container under any scalar column, or under a
-numeric column a boolean, an out-of-range number, or a string Java would parse differently
-(`" 42 "`, `"1.5d"`, non-ASCII digits). Flink converts each such value on its own — it reads those
-strings, and a container under `STRING` as its JSON text — while natively the message fails the
-job, or drops whole under `ignore-parse-errors`. arrow-json also reads values Flink rejects: a
-number with a fraction or an exponent truncates under `TINYINT` and `SMALLINT`, and `FLOAT` and
-`DOUBLE` accept `inf`, `infinity` and `nan` in any case.
-[The ingest divergence note](https://github.com/datafusion-contrib/StreamFusion/blob/main/divergences/21-ingest-text-envelope.md)
-records the details.
+A schema with a `DECIMAL` column keeps each raw number token and uses the same field converters as
+other schemas. Numeric strings follow Java's trim, digit and float suffix rules, and invalid values
+null just their field under `ignore-parse-errors`. `TINYINT` and `SMALLINT` reject fractional and
+exponent number tokens. A numeric `-0` retains its sign when read as a float or as text. Plain JSON
+counts each matched key, including duplicates, and skips the remaining keys once the count reaches
+the row arity. See [the ingest divergence note](https://github.com/datafusion-contrib/StreamFusion/blob/main/divergences/21-ingest-text-envelope.md)
+for residual cases.
 
 Decimal zero accepts the full Java exponent range without constructing exponent-sized powers
 of ten. Nonzero rescaling detects precision overflow and complete fractional discard before

@@ -25,8 +25,9 @@
 //! job. The retry fails the message in strict mode and drops it in skip mode instead
 //! (divergences/21).
 
-use crate::json::{make_json_appender, write_json_string, JsonEnv};
+use crate::json::{make_json_appender, write_json_string, ArrayRootPolicy, JsonEnv};
 use crate::*;
+use streamfusion_bridge::timestamp::is_component_timestamp;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Token {
@@ -83,14 +84,22 @@ impl Cursor<'_> {
 /// Decodes one message Jackson's way and rewrites it into sanitized single-row documents for the
 /// fast path to append (possibly none — every skip-mode drop returns an empty vec). Strict-mode
 /// failures panic, like the appenders they mirror.
-pub(crate) fn rewrite_message(bytes: &[u8], fields: &Fields, env: JsonEnv) -> Vec<String> {
-    let tokens = match tokenize(bytes) {
+pub(crate) fn rewrite_message(
+    bytes: &[u8],
+    fields: &Fields,
+    env: JsonEnv,
+    array_roots: ArrayRootPolicy,
+) -> Vec<String> {
+    let tokens = match tokenize(bytes, env.tree_duplicates) {
         Ok(tokens) => tokens,
         Err(reason) => {
             assert!(env.lenient, "failed to decode JSON record: {reason}");
             return Vec::new();
         }
     };
+    if env.tree_duplicates {
+        return tree_rows(&tokens, fields, env, array_roots);
+    }
     let mut cursor = Cursor {
         tokens: &tokens,
         pos: 0,
@@ -107,21 +116,47 @@ pub(crate) fn rewrite_message(bytes: &[u8], fields: &Fields, env: JsonEnv) -> Ve
         }
         Some(Token::StartObject) => row_object(&mut cursor, fields, env).map(|row| vec![row]),
         // Only the plain `json` format (top-level arrays fan out) retries — see the decode loop.
-        Some(Token::StartArray) => fan_out(&mut cursor, fields, env),
+        Some(Token::StartArray) if array_roots == ArrayRootPolicy::FanOut => {
+            if fields
+                .iter()
+                .any(|f| crate::json::json_needs_raw_number_literals(f.data_type()))
+            {
+                // Preserve the decimal route's per-element fan-out, with each raw literal intact.
+                return tree_array(&tokens)
+                    .filter_map(|element| {
+                        if matches!(element.first(), Some(Token::StartObject)) {
+                            let mut cursor = Cursor {
+                                tokens: element,
+                                pos: 0,
+                            };
+                            handle_walk(row_object(&mut cursor, fields, env), env)
+                        } else {
+                            assert!(env.lenient, "JSON array element was not an object");
+                            None
+                        }
+                    })
+                    .collect();
+            }
+            fan_out(&mut cursor, fields, env)
+        }
         Some(_) => {
             assert!(env.lenient, "JSON body was not a single object");
             return Vec::new();
         }
     };
-    match rows {
-        Ok(rows) => rows,
+    handle_walk(rows, env).unwrap_or_default()
+}
+
+fn handle_walk<T>(result: Walk<T>, env: JsonEnv) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
         Err(WalkSpins) => {
             assert!(
                 env.lenient,
                 "failed to decode JSON record: the converter walk ran past end-of-input \
                  (Flink's parser loop would spin forever here) — divergences/21"
             );
-            Vec::new()
+            None
         }
     }
 }
@@ -171,10 +206,11 @@ fn row_object(cursor: &mut Cursor, fields: &Fields, env: JsonEnv) -> Walk<String
                 match fields.iter().position(|f| f.name() == &name) {
                     Some(idx) => {
                         let snippet = convert_value(cursor, fields[idx].data_type(), env, &name)?;
-                        if !env.lenient {
-                            validate(&snippet, fields[idx].data_type(), env, &name);
+                        if let Some(previous) = slots[idx].replace(snippet) {
+                            if !env.lenient {
+                                validate(&previous, fields[idx].data_type(), env, &name);
+                            }
                         }
-                        slots[idx] = Some(snippet);
                         cursor.advance();
                         cnt += 1;
                     }
@@ -237,6 +273,7 @@ fn convert_value(
         return Ok("null".into());
     }
     match target {
+        target if is_component_timestamp(target) => Ok(scalar_snippet(token, target)),
         DataType::Struct(fields) => match token {
             Token::StartObject => row_object(cursor, fields, env),
             _ => Ok(fail_field(env, field)),
@@ -271,7 +308,7 @@ fn scalar_snippet(token: &Token, target: &DataType) -> String {
     match token {
         Token::Number { raw, .. } => match target {
             // parseFloat/parseDouble read the literal text — FLOAT gets its single rounding.
-            DataType::Float32 | DataType::Float64 => quoted(raw),
+            DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => quoted(raw),
             _ if reparses(raw.as_bytes()) => raw.clone(),
             // An out-of-range literal: the appender's text parse fails (or coerces) the field
             // exactly like Jackson's number accessors on the raw literal.
@@ -295,10 +332,8 @@ fn fail_field(env: JsonEnv, field: &str) -> String {
     "null".into()
 }
 
-/// Strict mode converts every matched occurrence in document order (an occurrence a later
-/// duplicate overwrites can still fail the message), so each snippet replays eagerly through a
-/// throwaway fast-path appender — the coercion envelope stays in one place — and a failure
-/// resurfaces as Flink's row-converter error.
+/// A field lost to a duplicate still has to convert in Flink's parser path. The batch appender
+/// validates the surviving value, so only the overwritten value needs a temporary appender.
 fn validate(snippet: &str, target: &DataType, env: JsonEnv, field: &str) {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let outcome = streamfusion_format_support::silence_expected_decode_panics(|| {
@@ -360,11 +395,13 @@ fn map_value(cursor: &mut Cursor, entries: &FieldRef, env: JsonEnv, field: &str)
                 };
                 cursor.advance();
                 let value = convert_value(cursor, value_type, env, field)?;
-                if !env.lenient {
-                    validate(&value, value_type, env, field);
-                }
                 match keys.iter().position(|k| k == &key) {
-                    Some(at) => values[at] = value,
+                    Some(at) => {
+                        let previous = std::mem::replace(&mut values[at], value);
+                        if !env.lenient {
+                            validate(&previous, value_type, env, field);
+                        }
+                    }
                     None => {
                         keys.push(key);
                         values.push(value);
@@ -489,7 +526,7 @@ fn echo_tokens(tokens: &[Token], pos: &mut usize, out: &mut String) {
         }
         Token::Number { raw, float } => {
             assert!(!float, "float tokens are pre-checked before echoing");
-            out.push_str(raw);
+            out.push_str(if raw == "-0" { "0" } else { raw });
             *pos += 1;
         }
         Token::True => {
@@ -510,6 +547,288 @@ fn echo_tokens(tokens: &[Token], pos: &mut usize, out: &mut String) {
     }
 }
 
+/// Splits a balanced sequence of values without reparsing their scalar tokens.
+fn take_tree_value<'a>(remaining: &mut &'a [Token]) -> &'a [Token] {
+    let cursor = Cursor {
+        tokens: remaining,
+        pos: 0,
+    };
+    let (value, rest) = remaining.split_at(subtree_end(&cursor) + 1);
+    *remaining = rest;
+    value
+}
+
+fn tree_array(tokens: &[Token]) -> impl Iterator<Item = &[Token]> {
+    let mut remaining = &tokens[1..tokens.len() - 1];
+    std::iter::from_fn(move || (!remaining.is_empty()).then(|| take_tree_value(&mut remaining)))
+}
+
+/// Jackson's object tree binds duplicate keys to their last value in their original position.
+fn tree_fields(tokens: &[Token]) -> Vec<(&str, &[Token])> {
+    let mut remaining = &tokens[1..tokens.len() - 1];
+    let mut fields = Vec::new();
+    while let Some((Token::FieldName(name), rest)) = remaining.split_first() {
+        remaining = rest;
+        let value = take_tree_value(&mut remaining);
+        if let Some((_, previous)) = fields.iter_mut().find(|(key, _)| *key == name) {
+            *previous = value;
+        } else {
+            fields.push((name.as_str(), value));
+        }
+    }
+    fields
+}
+
+fn tree_rows(
+    tokens: &[Token],
+    fields: &Fields,
+    env: JsonEnv,
+    policy: ArrayRootPolicy,
+) -> Vec<String> {
+    let rows = match tokens.first() {
+        Some(Token::StartObject) => return vec![tree_row(tokens, fields, env)],
+        Some(Token::StartArray) if policy != ArrayRootPolicy::Corrupt => tree_array(tokens)
+            .filter_map(|element| {
+                if matches!(element.first(), Some(Token::StartObject)) {
+                    Some(element)
+                } else {
+                    assert!(env.lenient, "JSON array element was not an object");
+                    None
+                }
+            })
+            .collect::<Vec<_>>(),
+        _ => {
+            assert!(env.lenient, "JSON body was not a single object");
+            return Vec::new();
+        }
+    };
+    if policy == ArrayRootPolicy::UnwrapSingle && rows.len() != 1 {
+        assert!(
+            env.lenient,
+            "CDC message array root did not hold exactly one envelope"
+        );
+        return Vec::new();
+    }
+    rows.into_iter()
+        .map(|row| tree_row(row, fields, env))
+        .collect()
+}
+
+fn tree_row(tokens: &[Token], fields: &Fields, env: JsonEnv) -> String {
+    tree_object(tree_fields(tokens).into_iter().filter_map(|(name, value)| {
+        fields
+            .iter()
+            .find(|field| field.name() == name)
+            .map(|field| (name, tree_snippet(value, field.data_type(), env, name)))
+    }))
+}
+
+fn tree_object(fields: impl IntoIterator<Item = (impl AsRef<str>, String)>) -> String {
+    let mut out = String::from("{");
+    for (name, value) in fields {
+        if out.len() > 1 {
+            out.push(',');
+        }
+        write_json_string(&mut out, name.as_ref());
+        out.push(':');
+        out.push_str(&value);
+    }
+    out.push('}');
+    out
+}
+
+fn tree_snippet(tokens: &[Token], target: &DataType, env: JsonEnv, field: &str) -> String {
+    let token = &tokens[0];
+    if matches!(token, Token::Null) {
+        return "null".into();
+    }
+    match (target, token) {
+        (target, token) if is_component_timestamp(target) => scalar_snippet(token, target),
+        (DataType::Struct(fields), Token::StartObject) => tree_row(tokens, fields, env),
+        (DataType::List(element), Token::StartArray) => tree_list(
+            tree_array(tokens).map(|value| tree_snippet(value, element.data_type(), env, field)),
+        ),
+        (DataType::Map(entries, _), Token::StartObject) => {
+            let DataType::Struct(pair) = entries.data_type() else {
+                unreachable!("map entries must be a struct");
+            };
+            tree_object(
+                tree_fields(tokens).into_iter().map(|(key, value)| {
+                    (key, tree_snippet(value, pair[1].data_type(), env, field))
+                }),
+            )
+        }
+        (DataType::Struct(_) | DataType::List(_) | DataType::Map(_, _), _) => {
+            fail_field(env, field)
+        }
+        (DataType::Boolean, Token::StartObject | Token::StartArray) => "false".into(),
+        (DataType::Utf8, Token::StartObject | Token::StartArray) => quoted(&tree_echo(tokens)),
+        (DataType::Binary, Token::Str(value)) => quoted(value),
+        (DataType::Binary, _) => "null".into(),
+        (_, Token::StartObject | Token::StartArray) => fail_field(env, field),
+        (_, Token::Number { raw, float }) => tree_number(raw, *float, target, env, field),
+        _ => scalar_snippet(token, target),
+    }
+}
+
+fn tree_list(values: impl Iterator<Item = String>) -> String {
+    let mut out = String::from("[");
+    for value in values {
+        if out.len() > 1 {
+            out.push(',');
+        }
+        out.push_str(&value);
+    }
+    out.push(']');
+    out
+}
+
+fn tree_echo(tokens: &[Token]) -> String {
+    match &tokens[0] {
+        Token::StartObject => tree_object(
+            tree_fields(tokens)
+                .into_iter()
+                .map(|(name, value)| (name, tree_echo(value))),
+        ),
+        Token::StartArray => tree_list(tree_array(tokens).map(tree_echo)),
+        Token::Str(value) => quoted(value),
+        Token::Number { raw, float } => {
+            tree_number_text(raw, *float).unwrap_or_else(|| raw.clone())
+        }
+        token => text_of(token).into(),
+    }
+}
+
+fn tree_number(raw: &str, float: bool, target: &DataType, env: JsonEnv, field: &str) -> String {
+    let Some(text) = tree_number_text(raw, float) else {
+        return fail_field(env, field);
+    };
+    match target {
+        DataType::Int32 | DataType::Int64 if float => {
+            // DecimalNode checks the exact range before truncating. Do not round via f64 at
+            // either bound, and only materialize digits within a Java long's width.
+            let (unscaled, scale) =
+                flink_text::parse_java_big_decimal(&text).expect("decimal text");
+            let digits = unscaled.to_str_radix(10);
+            let magnitude = digits.trim_start_matches('-');
+            let integer_digits = magnitude.len() as i64 - scale;
+            if integer_digits <= 0 {
+                return "0".into();
+            }
+            if integer_digits > 19 {
+                return fail_field(env, field);
+            }
+            let mut integer = String::new();
+            if digits.starts_with('-') {
+                integer.push('-');
+            }
+            let whole = integer_digits as usize;
+            let available = whole.min(magnitude.len());
+            integer.push_str(&magnitude[..available]);
+            integer.extend(std::iter::repeat_n('0', whole - available));
+            let value = integer.parse::<i64>().ok();
+            let (min, max) = match target {
+                DataType::Int32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+                _ => (i64::MIN, i64::MAX),
+            };
+            if value.is_some_and(|value| {
+                (min..=max).contains(&value)
+                    && !((value == min || value == max) && whole < magnitude.len())
+            }) {
+                integer
+            } else {
+                fail_field(env, field)
+            }
+        }
+        // Tree byte/short, float, and string conversions read asText(), including the node's
+        // normalized BigDecimal spelling. Text also preserves high-precision decimal digits.
+        _ => quoted(&text),
+    }
+}
+
+fn tree_number_text(raw: &str, float: bool) -> Option<String> {
+    if !float {
+        return Some(if raw == "-0" { "0" } else { raw }.into());
+    }
+    let (unscaled, scale) = flink_text::parse_java_big_decimal(raw)?;
+    if unscaled == num_bigint::BigInt::ZERO {
+        return Some("0".into());
+    }
+    let signed_digits = unscaled.to_str_radix(10);
+    let digits = signed_digits.trim_start_matches('-');
+    let trimmed = digits.trim_end_matches('0');
+    let scale = scale - (digits.len() - trimmed.len()) as i64;
+    let adjusted = trimmed.len() as i64 - 1 - scale;
+    let mut text = String::new();
+    if signed_digits.starts_with('-') {
+        text.push('-');
+    }
+    match (scale, adjusted) {
+        (0, _) => text.push_str(trimmed),
+        (1.., -6..=-1) => {
+            text.push_str("0.");
+            text.extend(std::iter::repeat_n('0', (-1 - adjusted) as usize));
+            text.push_str(trimmed);
+        }
+        (1.., 0..) => {
+            let (whole, fraction) = trimmed.split_at((adjusted + 1) as usize);
+            text.push_str(whole);
+            text.push('.');
+            text.push_str(fraction);
+        }
+        _ => {
+            use std::fmt::Write;
+            let (leading, rest) = trimmed.split_at(1);
+            text.push_str(leading);
+            if !rest.is_empty() {
+                text.push('.');
+                text.push_str(rest);
+            }
+            write!(&mut text, "E{adjusted:+}").expect("write to string");
+        }
+    }
+    Some(text)
+}
+
+/// The raw-token CDC route and its old-image mask use the same tree tokenizer and object policy.
+pub(crate) fn raw_old_key_presence(
+    bytes: &[u8],
+    old_field: &str,
+    names: &[String],
+) -> Option<u128> {
+    let tokens = tokenize(bytes, true).ok()?;
+    if !matches!(tokens.first(), Some(Token::StartObject)) {
+        return None;
+    }
+    let mut mask = 0;
+    if let Some((_, old)) = tree_fields(&tokens)
+        .into_iter()
+        .find(|(name, _)| *name == old_field)
+    {
+        find_tree_keys(old, names, &mut mask);
+    }
+    Some(mask)
+}
+
+fn find_tree_keys(tokens: &[Token], names: &[String], mask: &mut u128) {
+    match tokens[0] {
+        Token::StartObject => {
+            for (key, value) in tree_fields(tokens) {
+                if let Some(field) = names.iter().position(|name| name == key) {
+                    *mask |= 1 << field;
+                }
+                find_tree_keys(value, names, mask);
+            }
+        }
+        Token::StartArray => {
+            for value in tree_array(tokens) {
+                find_tree_keys(value, names, mask);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     write_json_string(&mut out, value);
@@ -520,20 +839,31 @@ fn quoted(value: &str) -> String {
 /// grammar plus raw control characters inside strings, out-of-range numbers kept as raw text,
 /// Jackson's default nesting (1000) and number-length (1000) caps, and — like the pull parser
 /// Flink never reads past the root on — anything after the root value left untouched.
-pub(crate) fn tokenize(bytes: &[u8]) -> Result<Vec<Token>, String> {
-    let mut reader = Reader { bytes, pos: 0 };
+fn tokenize(bytes: &[u8], tree: bool) -> Result<Vec<Token>, String> {
+    let mut reader = Reader {
+        bytes,
+        pos: 0,
+        tree,
+    };
     reader.skip_whitespace();
     if reader.pos == bytes.len() {
         return Ok(Vec::new());
     }
     let mut tokens = Vec::new();
     reader.read_value(&mut tokens, 0)?;
+    if tree {
+        reader.skip_whitespace();
+        if reader.pos != bytes.len() {
+            return Err("trailing content after the JSON value".to_string());
+        }
+    }
     Ok(tokens)
 }
 
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
+    tree: bool,
 }
 
 impl Reader<'_> {
@@ -656,9 +986,12 @@ impl Reader<'_> {
             while !matches!(self.peek()?, b'"' | b'\\') {
                 self.pos += 1;
             }
+            let chunk = &self.bytes[chunk_start..self.pos];
+            if self.tree && chunk.iter().any(|&byte| byte < 0x20) {
+                return Err("unescaped control character in a string".to_string());
+            }
             out.push_str(
-                std::str::from_utf8(&self.bytes[chunk_start..self.pos])
-                    .map_err(|_| "invalid UTF-8 in a string".to_string())?,
+                std::str::from_utf8(chunk).map_err(|_| "invalid UTF-8 in a string".to_string())?,
             );
             if self.peek()? == b'"' {
                 self.pos += 1;

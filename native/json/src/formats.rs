@@ -91,8 +91,7 @@ impl Decoder for CdcJsonDecoder {
 /// drop — matching Flink's default mode; with `ignore-parse-errors` the wrapping [`MessageDecoder`]
 /// isolates each message and turns those failures into per-message skips, matching Flink's skip mode.
 /// This mirrors Flink's `*JsonDeserializationSchema` — decode the envelope to a row, then emit the
-/// physical row(s) by op with a `RowKind` — but vectorized: every body's envelope is decoded in one
-/// `arrow-json` pass, then each physical column is gathered with a single `interleave` choosing the
+/// physical row(s) by op with a `RowKind` — but vectorized: the bodies are decoded in a columnar envelope batch, then each physical column is gathered with a single `interleave` choosing the
 /// right pre/post-image struct child per output row. RisingWave's row-at-a-time `DebeziumChangeEvent`
 /// (`access_field(before/after)` + an `Ops` array) is the reference; this is its batch form, where
 /// `$row_kind$` is our columnar `RowKind` (divergences/13). It feeds the existing native changelog
@@ -310,17 +309,32 @@ impl CdcJsonDecoder {
     /// `root.get` reads. A message without a usable `old` contributes an empty mask (only updates
     /// read it, and a null `old` on an update already failed in `cdc_emit`).
     fn old_key_presence(&self, bodies: &RecordBatch) -> Vec<u128> {
-        use simd_json::prelude::*;
         let spec = self.dialect.spec();
         let column = bodies.column(0);
         let mut masks = Vec::with_capacity(bodies.num_rows());
         let mut scratch: Vec<u8> = Vec::new();
         let mut buffers = simd_json::Buffers::default();
+        let raw_literals = self
+            .envelope
+            .schema
+            .fields()
+            .iter()
+            .any(|field| crate::json::json_needs_raw_number_literals(field.data_type()));
         for row in 0..bodies.num_rows() {
             let Some(bytes) = binary_body(column, row) else {
                 continue;
             };
             if bytes.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            if raw_literals {
+                if let Some(mask) = crate::json_retry::raw_old_key_presence(
+                    bytes,
+                    spec.before_field,
+                    &self.field_names,
+                ) {
+                    masks.push(mask);
+                }
                 continue;
             }
             scratch.clear();
