@@ -36,6 +36,8 @@ public final class NativeRuntimeOptions implements Serializable {
       ConfigOptions.key("streamfusion.experimental.nestedScalarUdfs")
           .booleanType()
           .defaultValue(true);
+  public static final ConfigOption<Boolean> BATCH_UDFS =
+      ConfigOptions.key("streamfusion.udf.batch.enabled").booleanType().defaultValue(true);
   public static final ConfigOption<Boolean> BINARY_ELT =
       ConfigOptions.key("streamfusion.experimental.binaryElt").booleanType().defaultValue(true);
   public static final ConfigOption<Boolean> BORROWED_STRING_EXIT =
@@ -56,6 +58,7 @@ public final class NativeRuntimeOptions implements Serializable {
           TEMPORAL_ALIASES,
           ASYNC_MEMORY_SNAPSHOTS,
           NESTED_SCALAR_UDFS,
+          BATCH_UDFS,
           BINARY_ELT,
           BORROWED_STRING_EXIT,
           JVM_ACCUMULATOR_CACHE_ENTRIES);

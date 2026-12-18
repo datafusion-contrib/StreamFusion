@@ -234,6 +234,8 @@ verify the retained file view. These checks establish correctness, not a through
 
 ## User scalar functions {#user-scalar-functions}
 
+See [Arrow UDF callbacks](arrow-udfs.md) for the opt-in batch interface.
+
 Table API plans can retain an `AS` wrapper around an admitted scalar expression when the alias
 preserves the expression's type. The upstream execution audit requires native Calc work for
 constructor-state, inline and non-static scalar UDF projections, rich UDF job parameters, combined
