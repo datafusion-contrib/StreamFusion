@@ -25,6 +25,7 @@ import org.apache.flink.table.planner.codegen.EqualiserCodeGenerator;
 import org.apache.flink.table.planner.codegen.HashCodeGenerator;
 import org.apache.flink.table.planner.codegen.ProcessTableRunnerGenerator;
 import org.apache.flink.table.planner.delegation.PlannerBase;
+import org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNode;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeBase;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeConfig;
@@ -49,17 +50,21 @@ import org.apache.flink.table.runtime.operators.process.RuntimeTableSemantics;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.inference.StaticArgumentTrait;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.TimestampType;
+import org.apache.flink.table.types.logical.LocalZonedTimestampType;
 import tech.streamfusion.configuration.NativeRuntimeOptions;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchRowKeySelector;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeProcessTableFunctionFactory;
+import tech.streamfusion.operator.NativeRustKeyedFunctionOperator;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
 import tech.streamfusion.planner.JvmFunctionTypes;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.planner.RequiresRowKind;
+import tech.streamfusion.udf.RustUdf;
 
 final class StreamPhysicalNativeProcessTableFunction extends AbstractRelNode
     implements StreamPhysicalRel, ColumnarInput, ColumnarOutput, RequiresRowKind {
@@ -202,6 +207,12 @@ final class StreamPhysicalNativeProcessTableFunction extends AbstractRelNode
       return this;
     }
 
+    private static boolean millisecondTime(org.apache.flink.table.types.logical.LogicalType type) {
+      if (type instanceof TimestampType) return ((TimestampType) type).getPrecision() == 3;
+      return type instanceof LocalZonedTimestampType
+          && ((LocalZonedTimestampType) type).getPrecision() == 3;
+    }
+
     @Override
     protected String getSimplifiedName() {
       return "NativeProcessTableFunctionExecNode";
@@ -286,6 +297,68 @@ final class StreamPhysicalNativeProcessTableFunction extends AbstractRelNode
                               InternalTypeInfo.of(inputTypes.get(table.getInputIndex()))))
                   .collect(Collectors.toList())
               : List.of();
+      var metadata =
+          uid == null
+              ? createTransformationMeta(
+                  StreamExecProcessTableFunction.PROCESS_TRANSFORMATION, config)
+              : new TransformationMetadata(
+                  uid, createTransformationName(config), createTransformationDescription(config));
+      int parallelism = inputs.get(0).getParallelism();
+      if (inputs.size() == 1
+          && tables.size() == 1
+          && uid != null
+          && inputModes.get(0).equals(ChangelogMode.insertOnly())
+          && outputMode.equals(ChangelogMode.insertOnly())
+          && states.stream().allMatch(state -> state.getTimeToLive() == Long.MAX_VALUE)) {
+        var table = tables.get(0);
+        var call = StreamPhysicalProcessTableFunction.toUdfCall(invocation);
+        int time = timeColumns.get(0);
+        var inputType = inputTypes.get(0);
+        if (table.hasSetSemantics()
+            && !table.passColumnsThrough()
+            && java.util.Arrays.equals(table.partitionByColumns(), new int[] {0})
+            && call.getOperands().size() == 1
+            && call.getOperands().get(0) instanceof RexTableArgCall
+            && ((RexTableArgCall) call.getOperands().get(0)).getOrderKeys().length == 0
+            && call.getOperator() instanceof BridgingSqlFunction
+            && inputType.getFieldCount() == (time < 0 ? 2 : 3)
+            && (time < 0 || time == 2 && millisecondTime(inputType.getTypeAt(time)))) {
+          var output = (RowType) getOutputType();
+          if (output.getFieldCount() == (time < 0 ? 2 : 3)
+              && (time < 0 || millisecondTime(output.getTypeAt(2)))) {
+            String rustId =
+                RustUdf.binding(
+                    ((BridgingSqlFunction) call.getOperator()).getDefinition(),
+                    RustUdf.Kind.PROCESS_TABLE,
+                    inputType.getChildren(),
+                    List.of(output.getTypeAt(1)));
+            if (rustId != null) {
+              int maximum =
+                  stateMaxParallelism > 0
+                      ? stateMaxParallelism
+                      : FlinkKeyGroupUtils.maxParallelism(planner.getExecEnv(), parallelism);
+              var operator =
+                  new NativeRustKeyedFunctionOperator(
+                      rustId, RustUdf.Kind.PROCESS_TABLE, output, 0, 1, time, false, maximum);
+              var rustMetadata =
+                  new TransformationMetadata(
+                      "rust-" + uid,
+                      createTransformationName(config),
+                      createTransformationDescription(config));
+              var result =
+                  ExecNodeUtil.createOneInputTransformation(
+                      inputs.get(0),
+                      rustMetadata,
+                      operator,
+                      ArrowBatchTypeInformation.INSTANCE,
+                      parallelism,
+                      false);
+              FlinkKeyGroupUtils.applyColumnarKeying(result, maximum);
+              return result;
+            }
+          }
+        }
+      }
       var factory =
           new NativeProcessTableFunctionFactory(
               tables,
@@ -299,13 +372,6 @@ final class StreamPhysicalNativeProcessTableFunction extends AbstractRelNode
               selectors,
               NativeConfig.transposeBatchRows(config),
               config.get(NativeRuntimeOptions.BATCH_UDFS));
-      var metadata =
-          uid == null
-              ? createTransformationMeta(
-                  StreamExecProcessTableFunction.PROCESS_TRANSFORMATION, config)
-              : new TransformationMetadata(
-                  uid, createTransformationName(config), createTransformationDescription(config));
-      int parallelism = inputs.get(0).getParallelism();
       if (selectors.isEmpty()) {
         return ExecNodeUtil.createOneInputTransformation(
             inputs.get(0),

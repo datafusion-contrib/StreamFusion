@@ -256,6 +256,10 @@
     {
       "name": "CERTIFIED_ROW_BUILTIN",
       "code": 65
+    },
+    {
+      "name": "RUST_SCALAR_UDF",
+      "code": 66
     }
   ],
   "reservedNodeKinds": [

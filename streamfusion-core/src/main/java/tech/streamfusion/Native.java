@@ -15,6 +15,41 @@ import tech.streamfusion.planner.common.ScalarOp;
 /** Entry point to the native data plane. Holds the methods backed by the Rust library. */
 public final class Native {
 
+  public static native boolean supportsRustUdf(
+      String id, int kind, String[] argumentTypes, String[] resultTypes);
+
+  public static native long createRustTableFunction(
+      String id, int[] arguments, int[] projection, long outputSchema, boolean left);
+
+  public static native void pushRustTableFunction(
+      long handle, long inputArray, long inputSchema, long outputArray, long outputSchema);
+
+  public static native void closeRustTableFunction(long handle);
+
+  public static native long createRustKeyedFunction(
+      String id,
+      int kind,
+      int key,
+      int value,
+      int time,
+      long outputSchema,
+      boolean updateBefore,
+      int maxParallelism,
+      long memoryBudget,
+      byte[][] restored);
+
+  public static native long pushRustKeyedFunction(
+      long handle, long inputArray, long inputSchema, long outputArray, long outputSchema);
+
+  public static native long watermarkRustKeyedFunction(
+      long handle, long watermark, long outputArray, long outputSchema);
+
+  public static native byte[][] snapshotRustKeyedFunction(long handle);
+
+  public static native long rustKeyedFunctionStateBytes(long handle);
+
+  public static native void closeRustKeyedFunction(long handle);
+
   public static native boolean supportsBoundedAggregate(
       long inputSchemaAddress,
       long outputSchemaAddress,

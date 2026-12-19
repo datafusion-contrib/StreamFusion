@@ -30,9 +30,11 @@ import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchRowKeySelector;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeColumnarJvmGroupOperator;
+import tech.streamfusion.operator.NativeRustKeyedFunctionOperator;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.udf.ArrowAggregateFunction;
+import tech.streamfusion.udf.RustUdf;
 
 public final class NativeJvmGroupExecNode extends ExecNodeBase<ArrowBatch>
     implements StreamExecNode<ArrowBatch>, SingleTransformationTranslator<ArrowBatch> {
@@ -76,6 +78,53 @@ public final class NativeJvmGroupExecNode extends ExecNodeBase<ArrowBatch>
   protected Transformation<ArrowBatch> translateToPlanInternal(
       PlannerBase planner, ExecNodeConfig config) {
     var input = (Transformation<ArrowBatch>) getInputEdges().get(0).translateToPlan(planner);
+    long retention = stateTtlHint == null ? config.getStateRetentionTime() : stateTtlHint;
+    boolean miniBatch =
+        config.get(
+            org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ENABLED);
+    if (!retract
+        && !miniBatch
+        && retention <= 0
+        && grouping.length == 1
+        && inputType.getTypeAt(grouping[0]).getTypeRoot()
+            == org.apache.flink.table.types.logical.LogicalTypeRoot.INTEGER
+        && calls.size() == 1) {
+      var call = calls.apply(0);
+      if (!call.isDistinct() && call.filterArg < 0 && call.getArgList().size() == 1) {
+        int argument = call.getArgList().get(0);
+        var outputType = (RowType) getOutputType();
+        String rustId =
+            RustUdf.binding(
+                JvmGroupAggregateMatcher.userFunction(call.getAggregation()),
+                RustUdf.Kind.AGGREGATE,
+                java.util.List.of(inputType.getTypeAt(argument)),
+                java.util.List.of(outputType.getTypeAt(1)));
+        if (rustId != null) {
+          int maximum =
+              FlinkKeyGroupUtils.maxParallelism(planner.getExecEnv(), input.getParallelism());
+          var operator =
+              new NativeRustKeyedFunctionOperator(
+                  rustId,
+                  RustUdf.Kind.AGGREGATE,
+                  outputType,
+                  grouping[0],
+                  argument,
+                  -1,
+                  updateBefore,
+                  maximum);
+          var transformation =
+              ExecNodeUtil.createOneInputTransformation(
+                  input,
+                  createTransformationMeta("native-rust-group", config),
+                  operator,
+                  ArrowBatchTypeInformation.INSTANCE,
+                  input.getParallelism(),
+                  false);
+          FlinkKeyGroupUtils.applyColumnarKeying(transformation, maximum);
+          return transformation;
+        }
+      }
+    }
     var generator =
         new AggsHandlerCodeGenerator(
                 new CodeGeneratorContext(config, planner.getFlinkContext().getClassLoader()),
@@ -99,10 +148,6 @@ public final class NativeJvmGroupExecNode extends ExecNodeBase<ArrowBatch>
     var equaliser =
         new EqualiserCodeGenerator(values, planner.getFlinkContext().getClassLoader())
             .generateRecordEqualiser("ColumnarJvmAggEqualiser");
-    long retention = stateTtlHint == null ? config.getStateRetentionTime() : stateTtlHint;
-    boolean miniBatch =
-        config.get(
-            org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ENABLED);
     var selector =
         KeySelectorUtil.getRowDataSelector(
             planner.getFlinkContext().getClassLoader(), grouping, InternalTypeInfo.of(inputType));

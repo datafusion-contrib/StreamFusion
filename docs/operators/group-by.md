@@ -968,7 +968,8 @@ including alongside value aggregates.
 
 ## JVM aggregate investigation
 
-See [Arrow UDF callbacks](arrow-udfs.md) for the opt-in batch interface.
+See [Arrow UDF callbacks](arrow-udfs.md) for the opt-in Java batch interface and
+[registered Rust implementations](arrow-udfs.md#rust-implementations) for native execution.
 
 Complete-job diagnostics use symmetric stock/native preflight. Earlier v1 measurements
 below explained only native before timing and remain historical diagnostics. The corrected

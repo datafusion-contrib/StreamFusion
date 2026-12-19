@@ -681,6 +681,11 @@ public abstract class AbstractNativeStatefulOperator<OUT>
     }
   }
 
+  /** Publishes a state size included in the native operation's result. */
+  protected final void publishStateBytes(long bytes) {
+    if (memoryBudget != null) memoryBudget.publishStateBytes(bytes);
+  }
+
   // ------------------------------------------------------------------------------ schema exports
 
   /**
