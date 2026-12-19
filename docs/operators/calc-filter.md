@@ -94,6 +94,7 @@ Existing bookmarks remain valid. Follow a section to its topic page.
 <a id="user-scalar-functions"></a>
 
 [User scalar functions](calc-filter-jvm-collections.md#user-scalar-functions)
+and [registered Rust scalar implementations](arrow-udfs.md#rust-implementations)
 
 <a id="temporal-scalar-functions"></a>
 

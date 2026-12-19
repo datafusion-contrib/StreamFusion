@@ -68,6 +68,7 @@ mod sorter;
 mod state;
 mod temporal_join;
 mod topn;
+mod udf;
 mod updating_join;
 mod window_agg;
 mod window_calendar;

@@ -85,6 +85,8 @@ tech.streamfusion.operator.NativeMemoryBudget	resources	shared	shared-transport
 tech.streamfusion.operator.NativeOverAggregateOperator	aggregate	stream	deployment-serialization
 tech.streamfusion.operator.NativeResources	resources	shared	implementation
 tech.streamfusion.operator.NativeRowWindowOperatorCore	window	stream	deployment-serialization
+tech.streamfusion.operator.NativeRustKeyedFunctionOperator	functions	stream	deployment-serialization
+tech.streamfusion.operator.NativeRustTableFunctionOperator	functions	stream	deployment-serialization
 tech.streamfusion.operator.NativeSinkConstraintEnforcer	sink	shared	deployment-serialization
 tech.streamfusion.operator.NativeSinkMaterializer	changelog	stream	deployment-serialization
 tech.streamfusion.operator.NativeSourceRecord	source-sink	shared	implementation

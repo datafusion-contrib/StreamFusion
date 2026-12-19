@@ -19,3 +19,9 @@ warmups and three alternating measured trials. With both transposes included, th
 keyed set semantics. These measurements establish JVM UDF coverage costs for these jobs.
 
 See [Arrow UDF callbacks](arrow-udfs.md) for the opt-in batch interface.
+
+A registered Rust implementation can run a single-input, append-only keyed process table function
+with native state and optional event-time timers. The Rust runner receives Arrow batches and fires
+due timers before the operator forwards the watermark. Flink coordinates checkpoints and recovery
+using the native runner's key-group snapshots. Call shapes outside the registered Rust signature
+continue through the JVM operator. See [Rust implementation admission](arrow-udfs.md#rust-implementations).
