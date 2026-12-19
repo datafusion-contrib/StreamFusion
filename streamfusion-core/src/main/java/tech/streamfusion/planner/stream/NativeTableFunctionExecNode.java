@@ -1,7 +1,9 @@
 package tech.streamfusion.planner.stream;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Optional;
+import java.util.stream.Collectors;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexCorrelVariable;
 import org.apache.calcite.rex.RexFieldAccess;
@@ -24,15 +26,18 @@ import org.apache.flink.table.planner.plan.nodes.exec.utils.ExecNodeUtil;
 import org.apache.flink.table.planner.utils.JavaScalaConversionUtil;
 import org.apache.flink.table.runtime.operators.TableStreamOperator;
 import org.apache.flink.table.runtime.operators.join.FlinkJoinType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.configuration.NativeRuntimeOptions;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.NativeColumnarBuiltinTableFunctionOperator;
 import tech.streamfusion.operator.NativeColumnarTableFunctionOperator;
+import tech.streamfusion.operator.NativeRustTableFunctionOperator;
 import tech.streamfusion.planner.ExpressionPlanning;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.udf.ArrowTableFunction;
+import tech.streamfusion.udf.RustUdf;
 
 /** Uses Flink's own correlate generator for conversion, predicates, outer rows and lifecycle. */
 public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
@@ -129,13 +134,44 @@ public final class NativeTableFunctionExecNode extends ExecNodeBase<ArrowBatch>
         invocation.getOperands().stream()
             .mapToInt(NativeTableFunctionExecNode::arrowArgument)
             .toArray();
+    boolean directArguments = Arrays.stream(arrowArguments).allMatch(argument -> argument >= 0);
+    if (directArguments
+        && (condition == null || condition.isAlwaysTrue())
+        && resultProjection == null
+        && !preserveInternalStrings
+        && !preserveCollections
+        && outputType.getChildren().stream()
+            .allMatch(type -> type.getTypeRoot() == LogicalTypeRoot.INTEGER)) {
+      String rustId =
+          RustUdf.binding(
+              definition,
+              RustUdf.Kind.TABLE,
+              Arrays.stream(arrowArguments)
+                  .mapToObj(inputType::getTypeAt)
+                  .collect(Collectors.toList()),
+              correlatedType
+                  .getChildren()
+                  .subList(inputType.getFieldCount(), correlatedType.getFieldCount()));
+      if (rustId != null) {
+        var operator =
+            new NativeRustTableFunctionOperator(
+                rustId, arrowArguments, projection, outputType, left);
+        return ExecNodeUtil.createOneInputTransformation(
+            input,
+            createTransformationMeta("native-rust-table-function", config),
+            operator,
+            ArrowBatchTypeInformation.INSTANCE,
+            input.getParallelism(),
+            false);
+      }
+    }
     NativeColumnarTableFunctionOperator operator;
     if (definition instanceof ArrowTableFunction
         && config.get(NativeRuntimeOptions.BATCH_UDFS)
         && !preserveCollections
         && !preserveInternalStrings
         && (condition == null || condition.isAlwaysTrue())
-        && java.util.Arrays.stream(arrowArguments).allMatch(argument -> argument >= 0)) {
+        && directArguments) {
       var fields = correlatedType.getFields();
       operator =
           new NativeColumnarTableFunctionOperator.Batch(

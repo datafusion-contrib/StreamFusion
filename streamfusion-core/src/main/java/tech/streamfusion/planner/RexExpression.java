@@ -3992,7 +3992,8 @@ final class RexExpression implements EncodedExpression {
         || !(args.get(0) instanceof RexInputRef || args.get(0) instanceof RexLiteral)
         || !knownJsonPaths(args.get(1), JsonPathSpec::normalizeQuery)) {
       return reject(
-          "JSON_QUERY requires a final VARCHAR projection with a direct document and verified path");
+          "JSON_QUERY requires a final VARCHAR projection with a direct document and verified"
+              + " path");
     }
     String wrapper = jsonSymbol(args.get(2));
     if (wrapper != null && wrapper.startsWith("WITH_")) wrapper = wrapper.substring(5);
@@ -5687,6 +5688,7 @@ final class RexExpression implements EncodedExpression {
 
   private static boolean isJvmKind(int kind) {
     return kind == KIND_UDF
+        || kind == ExpressionKind.RUST_SCALAR_UDF.code()
         || kind == KIND_ROW_UDF
         || kind == ExpressionKind.CERTIFIED_ROW_BUILTIN.code()
         || kind == KIND_DECIMAL_ROUND_TEXT
@@ -6737,9 +6739,22 @@ final class RexExpression implements EncodedExpression {
         addUdf(
             tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(
                 scalar, eval, argCodes, returnCode));
-    add(KIND_UDF, writer.longCount(), args.size());
+    String rustId =
+        !rawStringResult
+                && scalar.isDeterministic()
+                && scalar instanceof tech.streamfusion.udf.RustUdf
+            ? ((tech.streamfusion.udf.RustUdf) scalar).rustFunctionId()
+            : null;
+    add(
+        rustId == null ? KIND_UDF : ExpressionKind.RUST_SCALAR_UDF.code(),
+        writer.longCount(),
+        args.size());
     writer.appendLong((long) localIndex);
     writer.appendLong((long) returnCode);
+    if (rustId != null) {
+      writer.appendLong((long) writer.stringCount());
+      writer.appendString(rustId);
+    }
     for (RexNode arg : args) {
       if (!emit(arg)) {
         return false;

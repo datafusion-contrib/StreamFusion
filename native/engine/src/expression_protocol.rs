@@ -67,6 +67,7 @@ pub(crate) enum ExpressionKind {
     FloatingRound = 63,
     ZonedDateFormat = 64,
     CertifiedRowBuiltin = 65,
+    RustScalarUdf = 66,
 }
 
 impl ExpressionKind {
@@ -136,6 +137,7 @@ impl ExpressionKind {
             63 => Self::FloatingRound,
             64 => Self::ZonedDateFormat,
             65 => Self::CertifiedRowBuiltin,
+            66 => Self::RustScalarUdf,
             _ => return None,
         })
     }

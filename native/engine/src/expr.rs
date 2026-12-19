@@ -776,6 +776,7 @@ pub(crate) fn build_expr(
         // A JVM UDF node: `arg` indexes the long pool at [udf id, return-type code]; the children are the
         // argument expressions. Builds a JvmUdf scalar function that upcalls the JVM per batch.
         ExpressionKind::Udf
+        | ExpressionKind::RustScalarUdf
         | ExpressionKind::RowUdf
         | ExpressionKind::CertifiedRowBuiltin
         | ExpressionKind::DecimalRoundText
@@ -848,6 +849,12 @@ pub(crate) fn build_expr(
                 }
             }
             let mut function = JvmUdf::new(id, return_type, row_result);
+            if kind == ExpressionKind::RustScalarUdf {
+                let name = strings[longs[arg + 2] as usize]
+                    .as_deref()
+                    .expect("Rust UDF ID");
+                function.rust = crate::udf::ScalarKernel::resolve(name);
+            }
             if kind == ExpressionKind::CertifiedBuiltin
                 && matches!(
                     longs[arg + 2],
@@ -3187,6 +3194,7 @@ pub(crate) struct JvmUdf {
     decimal_runtime_round: Option<bool>,
     numeric_cast: bool,
     certified_builtin: Option<(i64, usize)>,
+    rust: Option<&'static crate::udf::ScalarKernel>,
 }
 
 impl JvmUdf {
@@ -3198,6 +3206,7 @@ impl JvmUdf {
             decimal_runtime_round: None,
             numeric_cast: false,
             certified_builtin: None,
+            rust: None,
             signature: datafusion::logical_expr::Signature::variadic_any(if row_result {
                 datafusion::logical_expr::Volatility::Volatile
             } else {
@@ -3224,6 +3233,11 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
         use datafusion::common::DataFusionError;
         use datafusion::logical_expr::ColumnarValue;
         let exec = |e: String| DataFusionError::Execution(e);
+        if let Some(kernel) = self.rust {
+            if let Some(result) = kernel.evaluate(&args, &self.return_type)? {
+                return Ok(result);
+            }
+        }
         if let Some((12, count)) = self.certified_builtin {
             if let [ColumnarValue::Array(source), ColumnarValue::Array(bits)] = &args.args[..count]
             {

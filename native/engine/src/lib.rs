@@ -62,6 +62,7 @@ mod over_agg;
 mod owned;
 pub(crate) use owned::own_array_data;
 mod rowtime;
+mod udf;
 mod session_agg;
 mod sink_materializer;
 mod sorter;
