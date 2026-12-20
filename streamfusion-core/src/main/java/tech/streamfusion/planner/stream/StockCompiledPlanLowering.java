@@ -2841,7 +2841,7 @@ final class StockCompiledPlanLowering {
                 false,
                 1024,
                 false,
-                stringCaches && !jsonExtrema);
+                stringCaches);
         if (binaryRowKeys) ((RowDataToArrowExecNode) entry).withBinaryRowKeys();
         connect(producer, entry);
       } else entry = arrowInput(producer, config, sourceType, true);
