@@ -2827,6 +2827,7 @@ final class StockCompiledPlanLowering {
               FlinkKeyGroupUtils.stockKeyDescriptor(sourceType, localKeys));
       if (!localViewSources.isEmpty()) localOwner.withStockAppendDistinct();
       var producer = local.getInputEdges().get(0).getSource();
+      boolean jsonExtrema = stringCaches && verifiedJsonExtremaSource(producer);
       ExecNode<?> entry;
       if (stringCaches || binaryRowKeys) {
         entry =
@@ -2840,11 +2841,11 @@ final class StockCompiledPlanLowering {
                 false,
                 1024,
                 false,
-                stringCaches);
+                stringCaches && !jsonExtrema);
         if (binaryRowKeys) ((RowDataToArrowExecNode) entry).withBinaryRowKeys();
         connect(producer, entry);
       } else entry = arrowInput(producer, config, sourceType, true);
-      if (stringCaches && verifiedJsonExtremaSource(producer)) {
+      if (jsonExtrema) {
         verifiedStringIngress.add(entry);
         localOwner.serializeStringPartials();
       }
