@@ -32,9 +32,13 @@ argument as a Rust Arrow array and receives a Rust Arrow array. Each compiled-in
 implementation belongs in the corresponding registry in `native/engine/src/udf`.
 Use the same StreamFusion engine build on the planner and workers.
 
+The `streamfusion.examples.add-int.v1` scalar example accepts two nullable `INT` arguments and
+returns `NULL` if either argument is `NULL`; otherwise it uses Java-compatible wrapping `INT`
+addition. Its regular Java `eval(Integer, Integer)` remains the fallback implementation.
+
 | Function | Native scope | Example ID |
 |---|---|---|
-| Scalar | Deterministic calls with a registered argument and result signature in a native Calc | `streamfusion.examples.toggle-int.v1` |
+| Scalar | Deterministic calls with a registered argument and result signature in a native Calc | `streamfusion.examples.toggle-int.v1`, `streamfusion.examples.add-int.v1` |
 | Table | Synchronous INNER or LEFT lateral calls with direct column arguments, INT output fields, and no residual join predicate | `streamfusion.examples.fanout-int.v1` |
 | Aggregate | One append-only, unfiltered, non-DISTINCT grouped aggregate with an INT key, one INT argument, a BIGINT result, and mini-batching and state TTL disabled | `streamfusion.examples.sum-int.v1` |
 | Process table | Flink 2.2 append-only set semantics with one INT partition key, one INT value, one BIGINT result, and optional millisecond event time. Additional inputs, SQL ordering, pass-through columns, and TTL use the existing Flink path. | `streamfusion.examples.running-total.v1`, `streamfusion.examples.timer-total.v1` |

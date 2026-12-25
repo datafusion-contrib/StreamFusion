@@ -35,6 +35,27 @@ class RustArrowUdfSqlTest {
     }
   }
 
+  @Test
+  void scalarSupportsTwoNullableIntegerArguments() throws Exception {
+    Add.calls.set(0);
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var comparison =
+          NativeFailureParity.run(
+              () -> {
+                var table =
+                    StreamTableEnvironment.create(metrics.environment(new Configuration(), 1, 0));
+                table.executeSql(
+                    "CREATE VIEW vals (a, b) AS VALUES (7, 2), (-3, 5), (CAST(NULL AS INT), 9),"
+                        + " (2147483647, 1)");
+                table.createTemporarySystemFunction("rust_add", Add.class);
+                return table;
+              },
+              "SELECT rust_add(a, b) FROM vals");
+      comparison.assertSuccess(NativeFailureParity.Route.NATIVE);
+      assertEquals(4, Add.calls.get(), comparison.nativeRun().plan());
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void tableHandlesUnmatchedParents(boolean left) throws Exception {
@@ -89,6 +110,20 @@ class RustArrowUdfSqlTest {
     @Override
     public String rustFunctionId() {
       return "streamfusion.examples.toggle-int.v1";
+    }
+  }
+
+  public static class Add extends ScalarFunction implements RustUdf {
+    static final AtomicInteger calls = new AtomicInteger();
+
+    public Integer eval(Integer left, Integer right) {
+      calls.incrementAndGet();
+      return left == null || right == null ? null : left + right;
+    }
+
+    @Override
+    public String rustFunctionId() {
+      return "streamfusion.examples.add-int.v1";
     }
   }
 
