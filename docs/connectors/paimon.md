@@ -13,6 +13,15 @@ staging retains every accepted change for Paimon's separate compactor.
 For admitted [compactions](#compaction), the released Rust reader and native format writers also
 process the selected data files through the shared maintenance adapter.
 
+Native reads request at least millisecond storage precision for TIMESTAMP/TIMESTAMP_LTZ leaves,
+including nested fields. The table's logical schema remains unchanged. This preserves fractions
+already present in Flink/Paimon runtime or file values declared at precision 0/1/2, rather than
+letting the released native reader narrow precision zero to seconds. The same read descriptor
+serves native compaction, so first-row rewrites preserve those stored values as well. NULLs and
+negative epochs follow the same lossless timestamp boundary. A separate ORC boundary for runtime
+TIMESTAMP(6) values containing extra sub-microsecond digits remains tracked in
+[#771](https://github.com/datafusion-contrib/StreamFusion/issues/771).
+
 Both file formats share the same Java lifecycle, native routing and merge paths. ORC's physical
 encoding options and UTC timestamp restrictions are detailed on the [ORC page](orc.md).
 
