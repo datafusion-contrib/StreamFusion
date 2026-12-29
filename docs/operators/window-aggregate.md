@@ -21,6 +21,13 @@ state use the serialized bytes, including malformed sequences, and the row exit 
 STRING. Nested or representation-sensitive aggregate arguments still require their own
 admission.
 
+Pruning projections may carry grouping STRINGs as lossless represented vectors. Fixed-window
+input extraction reads their original byte child, just as it reads flat UTF-8 or byte-backed
+keys, rather than assuming every logical STRING is a `VarCharVector`. This keeps the existing
+serialized grouping-key/state layout, including nullable keys, through single-phase and
+attached-window updates. Projected one/two-phase COUNT DISTINCT, SUM and COUNT have stock/native
+runtime parity controls with multiple input batches.
+
 See the [filesystem JSON string comparison](joins/regular-join.md#filesystem-json-string-measurements)
 for the local release-build measurements.
 
