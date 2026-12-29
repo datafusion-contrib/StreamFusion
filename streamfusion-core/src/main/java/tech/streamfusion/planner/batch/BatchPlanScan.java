@@ -60,6 +60,8 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
   private boolean nativeJoinTasks;
   private RelNode byteLimitSource;
   private boolean limitPreservesStringCaches;
+  private final java.util.Set<RelNode> serializedJsonSources =
+      java.util.Collections.newSetFromMap(new IdentityHashMap<>());
   private java.util.function.Predicate<RelNode> nativeSources = node -> false;
   private final Map<RelNode, Integer> sharedConsumers = new IdentityHashMap<>();
   private final Map<RelNode, RelNode> sharedRewrites = new IdentityHashMap<>();
@@ -130,6 +132,12 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         RelNode limit = candidate instanceof BatchPhysicalSink ? candidate.getInput(0) : candidate;
         byteLimitSource = completePlan ? retainedTextSource(limit) : null;
         limitPreservesStringCaches = byteLimitSource != null && onlyLimits(limit);
+        serializedJsonSources.clear();
+        if (completePlan) {
+          var sources = java.util.Collections.newSetFromMap(new IdentityHashMap<RelNode, Boolean>());
+          if (hasJoin(candidate) && serializedJsonJoin(candidate, sources))
+            serializedJsonSources.addAll(sources);
+        }
         admitted = admit(candidate, true, completePlan, expressions, sorts, aggregates, false);
       } catch (NoClassDefFoundError
           | NoSuchMethodError
@@ -186,7 +194,8 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
                 }))
       return decline("batch: nested payload is unverified for " + node.getRelTypeName());
     if (node.getInputs().isEmpty()) {
-      return node == byteLimitSource || HostStringInputs.guaranteesUtf8(node)
+      return node == byteLimitSource || serializedJsonSources.contains(node)
+          || HostStringInputs.guaranteesUtf8(node)
           || nativeSources.test(node)
           || decline("batch: row source STRING has no verified UTF-8 or byte representation");
     }
@@ -552,9 +561,9 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         .toArray();
   }
 
-  /** Retained byte strings may only reach the stock row exit through limits and binary sorts. */
+  /** Retained byte strings reach the stock row exit through limits and binary sorts. */
   private RelNode retainedTextSource(RelNode root) {
-    if (!(root instanceof BatchPhysicalLimit) && !(root instanceof BatchPhysicalSortLimit)) return null;
+    if (!(root instanceof BatchPhysicalLimit) && !isSort(root)) return null;
     RelNode node = root;
     while (node instanceof BatchPhysicalLimit || isSort(node)
         || node instanceof BatchPhysicalExchange
@@ -568,6 +577,46 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
             && !nativeSources.test(node)
         ? node
         : null;
+  }
+
+  private static boolean hasJoin(RelNode node) {
+    return node instanceof BatchPhysicalJoinBase
+        || node.getInputs().stream().anyMatch(BatchPlanScan::hasJoin);
+  }
+
+  private boolean serializedJsonJoin(RelNode node, java.util.Set<RelNode> sources) {
+    if (node.getInputs().isEmpty()) {
+      if (HostStringInputs.isFilesystemJson(node) && !hasNestedText(node)) {
+        sources.add(node);
+        return true;
+      }
+      return HostStringInputs.guaranteesUtf8(node) || nativeSources.test(node);
+    }
+    if (node instanceof BatchPhysicalCalc) {
+      var program = ((BatchPhysicalCalc) node).getProgram();
+      if (program.getCondition() != null || program.getProjectList().stream()
+          .map(program::expandLocalRef).anyMatch(project -> !(project instanceof RexInputRef)))
+        return false;
+    } else if (node instanceof BatchPhysicalJoinBase) {
+      var join = (BatchPhysicalJoinBase) node;
+      var keys = join.joinSpec();
+      if (join instanceof BatchPhysicalNestedLoopJoin || keys.getLeftKeys().length == 0
+          || keys.getNonEquiCondition().isPresent()) return false;
+      for (int key : keys.getLeftKeys())
+        if (!SqlTypeFamily.INTEGER.contains(join.getLeft().getRowType().getFieldList().get(key).getType()))
+          return false;
+      for (int key : keys.getRightKeys())
+        if (!SqlTypeFamily.INTEGER.contains(join.getRight().getRowType().getFieldList().get(key).getType()))
+          return false;
+    } else if (isSort(node)) {
+      for (var field : ((Sort) node).getCollation().getFieldCollations())
+        if (JsonStringIdentity.containsCharacter(node.getRowType().getFieldList()
+            .get(field.getFieldIndex()).getType())) return false;
+    } else if (!(node instanceof BatchPhysicalSink || node instanceof BatchPhysicalExchange
+        || node instanceof BatchPhysicalLimit)) return false;
+    // These joins serialize rows before retaining them. JSON's Java-text decoder guarantees
+    // valid encoded bytes; its optional Java cache is not part of that serialized contract.
+    return node.getInputs().stream().allMatch(input -> serializedJsonJoin(input, sources));
   }
 
   private static boolean onlyLimits(RelNode node) {
