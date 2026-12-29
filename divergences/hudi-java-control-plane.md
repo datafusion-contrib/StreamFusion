@@ -46,9 +46,10 @@ they can produce a different range contract; only the verified version-9 exact
 instant-set path is admitted.
 
 For local staged writes, Java keeps Hudi's bucket index, flush boundaries,
-markers and coordinator. Rust accepts selected Arrow rows with keys and delete flags,
+and coordinator. Rust accepts selected Arrow rows with keys and delete flags,
 applies the file-group mutation and returns the file metadata for Java to commit.
-The pinned hudi-rs dependency provides the create, merge and append handles.
+Released hudi-rs provides create, merge and append handles and creates their
+direct markers. The coordinator still reconciles staged files and markers.
 
 Append and MOR writers share one adapter for the released graph, preserving the
 original writer coordinator and identities. Multiple MOR tasks use Hudi's own

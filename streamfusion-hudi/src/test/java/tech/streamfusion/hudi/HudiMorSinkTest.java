@@ -284,7 +284,8 @@ class HudiMorSinkTest {
                 "metadata.enabled", "true",
                 "hoodie.metadata.enable", "true",
                 "hoodie.datasource.write.drop.partition.columns", "true",
-                "hoodie.allow.operation.metadata.field", "true")
+                "hoodie.allow.operation.metadata.field", "true",
+                "hoodie.write.markers.type", "TIMELINE_SERVER_BASED")
             .entrySet()) {
       String fallback =
           sql.explainSql(

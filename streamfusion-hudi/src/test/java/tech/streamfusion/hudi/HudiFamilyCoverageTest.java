@@ -1,5 +1,6 @@
 package tech.streamfusion.hudi;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -18,6 +19,7 @@ import org.apache.flink.table.api.TableEnvironment;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.util.StreamerUtil;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -110,6 +112,90 @@ class HudiFamilyCoverageTest {
             () -> mode + ", continuous=" + streaming + ", native=" + nativeExecution);
       }
     }
+  }
+
+  @Test
+  @EnabledIfSystemProperty(named = "sf.hudi.benchmark", matches = "true")
+  void benchmarkBoundedCdc() throws Exception {
+    assertTrue(System.getProperty("java.library.path").contains("/release"), "Use -Pbench");
+    int count = Integer.getInteger("sf.hudi.benchmark.rows", 100000);
+    var path = temporary.resolve("cdc-benchmark");
+    var writer = environment(false, false);
+    var tableOptions =
+        Map.of(
+            "write.operation", "upsert",
+            "cdc.enabled", "true",
+            "cdc.supplemental.logging.mode", "DATA_BEFORE_AFTER");
+    writer.executeSql(ddl("target", path, "COPY_ON_WRITE", tableOptions));
+    writer.executeSql(
+        "CREATE TABLE seed (id BIGINT) WITH ('connector'='datagen',"
+            + "'fields.id.kind'='sequence','fields.id.start'='0','fields.id.end'='"
+            + (count - 1)
+            + "','rows-per-second'='10000000')");
+    for (int ts : new int[] {10, 20}) {
+      await(
+          writer,
+          "INSERT INTO target SELECT id, CONCAT(REPEAT('x',80),CAST(id AS STRING)), CAST("
+              + ts
+              + " AS BIGINT) FROM seed");
+    }
+
+    var options = new java.util.HashMap<>(tableOptions);
+    options.put("hoodie.datasource.query.type", "incremental");
+    var latest = lastCompletion(path);
+    options.put("read.start-commit", latest);
+    options.put("read.end-commit", latest);
+    var sql = environment(false, true);
+    sql.executeSql(ddl("changes", path, "COPY_ON_WRITE", options));
+    var config = sql.getConfig().getConfiguration();
+    var trials = List.of(new ArrayList<Double>(), new ArrayList<Double>());
+    String statement = "SELECT id+ts,CONCAT(payload,'-cdc'),ts FROM changes";
+    long[] expected = new long[2];
+    for (int id = 0; id < count; id++) {
+      int payload = ("x".repeat(80) + id + "-cdc").hashCode();
+      expected[0] += (id + 10L) * 31 + payload;
+      expected[1] += (id + 20L) * 31 + payload;
+    }
+    for (int iteration = -2; iteration < 5; iteration++) {
+      for (int side = 0; side < 2; side++) {
+        int route = Math.floorMod(iteration + side, 2);
+        config.setString("streamfusion.native.enabled", Boolean.toString(route == 1));
+        assertEquals(route == 1, sql.explainSql(statement).contains("NativeHudiSource"));
+        long start = System.nanoTime();
+        long[] counts = new long[2];
+        long[] checksums = new long[2];
+        try (var records = sql.executeSql(statement).collect()) {
+          while (records.hasNext()) {
+            var row = records.next();
+            int image;
+            switch (row.getKind()) {
+              case UPDATE_BEFORE:
+                image = 0;
+                break;
+              case UPDATE_AFTER:
+                image = 1;
+                break;
+              default:
+                throw new AssertionError("Unexpected CDC row " + row);
+            }
+            assertEquals(image == 0 ? 10L : 20L, row.getField(2));
+            counts[image]++;
+            checksums[image] += (long) row.getField(0) * 31 + row.getField(1).hashCode();
+          }
+        }
+        double millis = (System.nanoTime() - start) / 1_000_000.0;
+        assertArrayEquals(new long[] {count, count}, counts);
+        assertArrayEquals(expected, checksums);
+        if (iteration >= 0) trials.get(route).add(millis);
+      }
+    }
+    System.out.println(
+        "HUDI_CDC_BENCH rows="
+            + count * 2
+            + " stock_ms="
+            + trials.get(0)
+            + " native_ms="
+            + trials.get(1));
   }
 
   private static List<String> takeRows(TableEnvironment sql, String statement, int count)

@@ -9,6 +9,7 @@ import org.apache.flink.streaming.api.datastream.DataStreamSink;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.configuration.OptionsResolver;
@@ -55,6 +56,7 @@ public final class NativeHudiMorSink {
     var effective = HudiWriteAdmission.validateFormat(table, type);
     for (var field : type.getFields()) HudiTypes.validate(field.getType(), false);
     if (effective.getWriteVersion().versionCode() != 9
+        || effective.getMarkersType() != MarkerType.DIRECT
         || !effective.populateMetaFields()
         || effective.allowOperationMetadataField()
         || effective.allowDuplicateInserts()

@@ -5,10 +5,10 @@ and Flink 1.18.1. An eligible query uses native Arrow file I/O or lookup cache
 loading and matches stock Flink results. The matrix covers 16 batch and 16
 streaming families, with 20 distinct families overall.
 
-Hudi's released Java connector plans splits, routes changes to buckets, creates
-markers, manages checkpoint recovery, and commits. The hudi-rs library reads
-eligible local file groups and stages COW and MOR mutations. Arrow C Data
-exchanges payload batches between libraries.
+Hudi's released Java connector plans splits, routes changes to buckets, manages
+checkpoint recovery, and commits. The hudi-rs library reads eligible local file
+groups, stages COW and MOR mutations, and creates their direct write markers.
+Arrow C Data exchanges payload batches between libraries.
 
 ## SQL coverage
 
@@ -60,13 +60,12 @@ uses that planner, with incremental query type and a start/end commit.
 
 The staged handles use `MergeHandle::with_empty_file_group()` for COW upserts
 into a fresh bucket and `AppendHandle::with_precombine(false)` for MOR flushes
-that retain every mutation. StreamFusion pins
-[jordepic/hudi-rs at `4a7df6b`](https://github.com/jordepic/hudi-rs/commit/4a7df6b5f317bea3e0c018e977efafe786f30c63),
-which adds those options to
-[Apache hudi-rs at `4b9b43f`](https://github.com/apache/hudi-rs/commit/4b9b43fa0429e592b7599682cfe4740acff16997).
-The native hudi-rs paths are for local storage. Unsupported
-schemas, cloud-backed staged mutations, metadata-table writes, and CDC
-log writing use the stock path.
+that retain every mutation. Both options ship in
+[Apache hudi-rs 0.8.0-rc.2](https://crates.io/crates/hudi-core/0.8.0-rc.2).
+Staged writes use the released handles' direct markers. The Java coordinator
+still reconciles marked files at commit or rollback. Unsupported schemas,
+cloud-backed staged mutations, timeline-server-based markers, metadata-table
+writes, and CDC log writing retain the stock path.
 
 `HudiFamilyCoverageTest` checks native SQL plan selection and stock parity
 across batch and streaming. `NativeHudiSourceTest`, `NativeHudiMorSourceTest`,
@@ -74,15 +73,60 @@ and `HudiMorSinkTest` verify scan, append and mutation recovery.
 
 ## Local build
 
-Use Rust 1.95 and JDK 17. Maven builds the hudi-rs library from its locked
-Git revision and packages it in the Hudi module.
+Use Rust 1.95 and JDK 17. Maven builds the hudi-rs library from the locked
+crates.io release and packages it in the Hudi module. Use a UTF-8 locale on
+macOS for Hadoop's Unicode partition fixture.
 
 ```sh
 mvn -Phudi,flink-1.18 -pl streamfusion-hudi -am test \
   '-Dtest=*Hudi*Test' -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
-## Bounded CDC performance
+## Release-candidate performance
+
+Local release builds used Apple M4, macOS 15.3.1, Temurin 17.0.17, Flink
+1.18.1 and Hudi 1.2.1. Each engine ran two warmups and five timed trials
+in rotating order. The two StreamFusion builds used the same engine and
+SQL workloads. The stock control ran in each comparison. Timings are median
+milliseconds with min–max ranges, through job completion or result collection.
+
+| Workload | Stock in RC comparison | RC | Stock in fork comparison | Previous fork |
+|---|---:|---:|---:|---:|
+| MOR snapshot aggregate, 1M records and 250k updates | 846 (836–1,103) | 724 (619–776) | 847 (812–999) | 780 (735–872) |
+| COW read, Calc and MOR upsert, 200k rows | 6,007 (3,094–7,542) | 1,384 (854–1,657) | 2,926 (2,913–3,071) | 705 (679–803) |
+| COW read, Calc and MOR upsert, 1M rows | 13,416 (12,497–25,648) | 1,984 (1,415–2,794) | 17,317 (12,730–31,081) | 1,648 (1,501–3,313) |
+| Bounded CDC, 200k change images | 1,177 (1,159–1,236) | 1,276 (1,117–1,421) | 1,174 (1,126–1,223) | 1,177 (1,132–1,268) |
+| Bounded CDC, 1M change images | 3,102 (3,009–3,581) | 3,103 (3,003–3,294) | 3,036 (2,823–3,240) | 2,868 (2,816–2,986) |
+
+The RC MOR snapshot aggregate took 14% less time than stock and 7% less time
+than the fork. The RC MOR upsert pipeline completed 4.3–6.8× faster than its
+paired stock trials. The large upsert ranges overlapped between native versions.
+Concurrent host activity shifted the stock control in the 200k upsert
+comparison, so that run cannot establish a release-to-fork change. The RC
+bounded CDC scan was 8% slower than stock at 200k images and matched stock at
+1M. Its medians were higher than the fork's at both sizes.
+
+An isolated MOR append comparison alternated the Rust builds using 131,072
+rows in 4,096-row batches, with precombine disabled. In two sets of 35 timed
+flushes per build, the RC medians were 28.77 and 29.00 ms. The fork medians
+were 30.18 and 30.63 ms. Both builds wrote 1,204,144 bytes per flush.
+
+Each MOR write trial verifies stock readback and the log block's encoder.
+The CDC fixture updates every key in one COW commit with `DATA_BEFORE_AFTER`
+logging, then verifies the before/after counts and checksums from the bounded
+query. Set the number of updated keys with `sf.hudi.benchmark.rows`.
+
+```sh
+mvn -Phudi,flink-1.18,bench -pl streamfusion-hudi -am test \
+  '-Dtest=HudiFamilyCoverageTest#benchmarkBoundedCdc' \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dsf.hudi.benchmark=true -Dsf.hudi.benchmark.rows=500000
+```
+
+The Hudi native library was 28.7 MiB with the RC and 59.2 MiB with the fork on
+this machine.
+
+## Earlier bounded CDC performance
 
 A release-mode run on Apple Silicon read a local COW commit that updated 100,000
 keys with `DATA_BEFORE_AFTER` logging. Each job ran the same bounded query
@@ -103,9 +147,10 @@ The ranges overlapped.
 
 ## Earlier staged-handle profile
 
-The original staged-handle comparison used a predecessor of the current pin. The standalone example stages local files. A run of 25 measured flushes
-per case used 131,072 rows in 4,096-row batches on Apple Silicon. Timings are
-median wall-clock milliseconds per flush, after one warmup.
+The original staged-handle comparison used a predecessor of the former Git
+dependency. A run of 25 measured local flushes per case used 131,072 rows in
+4,096-row batches on Apple Silicon. Timings are median wall-clock milliseconds
+per flush, after one warmup.
 
 | Handle | PR head | Preview |
 |---|---:|---:|

@@ -233,23 +233,6 @@ pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_openWriter(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_writerPath(
-    env: JNIEnv,
-    _: JClass,
-    handle: jlong,
-) -> jstring {
-    invoke(env, |env| {
-        let writer = unsafe { &*(handle as *const Writer) };
-        let path = match writer {
-            Writer::Create(handle) => handle.path(),
-            Writer::Merge(handle) => handle.path(),
-            Writer::Append(handle) => handle.path(),
-        };
-        Ok(env.new_string(path)?.into_raw())
-    })
-}
-
-#[no_mangle]
 pub extern "system" fn Java_tech_streamfusion_hudi_HudiRs_writerCanWrite(
     env: JNIEnv,
     _: JClass,

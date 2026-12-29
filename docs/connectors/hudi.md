@@ -188,8 +188,9 @@ the Arrow view preserves NULL. The adapter does not reproduce stale field bytes.
 
 For eligible local targets, hudi-rs stages MOR log writes and COW base-file
 rewrites. Java chooses the file group, instant, and write token, creates
-markers, and commits the returned write status. Arrow batches carry the payload,
-record keys and delete flags through the staging boundary.
+partition metadata, and commits the returned write status. The released Rust
+handles create direct write markers before staging files. Arrow batches carry
+the payload, record keys and delete flags through that boundary.
 
 The graph adapter retains Hudi's original SIMPLE bucket index and writer coordinator.
 When Flink requires sink materialization, the existing native sink materializer
@@ -287,7 +288,8 @@ The following retain the stock connector:
   conversion, bounded commit-range options, and unverified read/Parquet reader options.
 - Portable compiled-plan source lowering.
 - Unverified sink options including Bloom and consistent hashing. Index operations,
-  compaction and clustering remain Java-owned.
+  compaction and clustering remain Java-owned. Staged writes configured for
+  timeline-server-based markers use the stock writer.
 - Sinks that drop partition columns from their physical payload, or override the
   write schema with columns/types different from the declared table. Native reads
   also require each requested partition column to exist in its physical files.

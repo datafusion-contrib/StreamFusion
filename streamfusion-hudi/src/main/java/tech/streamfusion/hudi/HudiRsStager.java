@@ -12,12 +12,10 @@ import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieWriteStat;
-import org.apache.hudi.common.model.IOType;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.action.commit.BucketInfo;
 import org.apache.hudi.table.action.commit.BucketType;
-import org.apache.hudi.table.marker.WriteMarkersFactory;
 import org.apache.hudi.util.FlinkTaskContextSupplier;
 
 /** Keeps attempt-local output paths while Hudi owns bucket selection and commit publication. */
@@ -106,7 +104,6 @@ final class HudiRsStager {
     var mode = mor ? "append" : insertOnly ? "create" : creating ? "merge-empty" : "merge";
     var logs = mor && previous != null ? List.of(previous.path) : List.<String>of();
     try (var writer = open(time, partition, fileId, mode, baseFile, logs, version)) {
-      var path = writer.path();
       if (!payload.write(writer, insertOnly)) return List.of();
       HoodieWriteStat stat =
           mor ? writer.finish(HoodieDeltaWriteStat.class) : writer.finish(HoodieWriteStat.class);
@@ -116,7 +113,7 @@ final class HudiRsStager {
         stat.setNumInserts(inserting ? stat.getNumWrites() : 0);
         stat.setNumUpdateWrites(inserting ? 0 : stat.getNumWrites());
       }
-      outputs.put(group, new Staged(path, version));
+      outputs.put(group, new Staged(stat.getPath(), version));
       return List.of(status(stat));
     }
   }
@@ -161,9 +158,6 @@ final class HudiRsStager {
       var basePath = meta.getBasePath();
       var partitionPath = FSUtils.constructAbsolutePath(basePath, partition);
       storage.createDirectory(partitionPath);
-      var file = new StoragePath(basePath, writer.path()).getName();
-      WriteMarkersFactory.get(client.getConfig().getMarkersType(), table, time)
-          .createIfNotExists(partition, file, "merge".equals(mode) ? IOType.MERGE : IOType.CREATE);
       new HoodiePartitionMetadata(
               storage, time, basePath, partitionPath, table.getPartitionMetafileFormat())
           .trySave();
