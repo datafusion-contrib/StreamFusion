@@ -88,7 +88,8 @@ public final class NativeHudiSource
               original.isParallelismConfigured());
       if (original.getMaxParallelism() > 0) result.setMaxParallelism(original.getMaxParallelism());
       result.setDescription(original.getDescription());
-      result.setUid(original.getUid());
+      // One Hudi source can be translated into multiple bounded scan vertices. Let Flink
+      // derive the identity of each vertex from the batch graph.
       if (original.getUserProvidedNodeHash() != null)
         result.setUidHash(original.getUserProvidedNodeHash());
       result.setResources(original.getMinResources(), original.getPreferredResources());

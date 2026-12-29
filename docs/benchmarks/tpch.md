@@ -628,3 +628,28 @@ SF_PARQUET_SPLIT_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench \
   "-Dsf.extraJvmArgs=-Djava.io.tmpdir=$sf_parquet_work -Dsf.parquet.benchmark.directory=$sf_parquet_work -Dsf.parquet.benchmark.rows=8000000"
 cp "$sf_parquet_work/report.json" parquet-split-report.json
 ```
+
+## Hudi input and output
+
+`HudiTpchBenchmark` uses the same 22 SQL queries and stock-created Hudi 1.2.1
+copy-on-write inputs with Snappy Parquet. Each trial times SQL submission through
+the final Hudi output commit, including I/O, compute and conversions. The
+benchmark reads back each committed result using stock Hudi and compares SQL
+types and row multiplicities outside the timed interval. Result tables use a
+constant Hudi record key with deduplication disabled, so queries that return
+NULLs or repeated rows retain their result semantics. The report records
+job-specific native compute and source rows, entry transposes and the sink
+file encoders.
+
+```sh
+sf_hudi_work=$(mktemp -d "${TMPDIR:-/tmp}/streamfusion-hudi-tpch.XXXXXX")
+trap 'rm -rf "$sf_hudi_work"' EXIT
+SF_TPCH=true mvn -pl streamfusion-hudi -am test \
+  -Phudi,flink-1.18,tpch,bench -Dtest=HudiTpchBenchmark \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  "-Dsf.extraJvmArgs=-Djava.io.tmpdir=$sf_hudi_work" \
+  "-Dsf.tpch.directory=$sf_hudi_work" -Dsf.tpch.scale=1 -Dsf.tpch.mode=compare
+```
+
+The report is `report-hudi-compare.json` in the working directory. For a shorter
+correctness run, use `sf.tpch.scale=0.01` and `sf.tpch.mode=verify`.

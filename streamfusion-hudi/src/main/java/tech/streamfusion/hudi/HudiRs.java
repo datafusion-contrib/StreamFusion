@@ -56,6 +56,8 @@ final class HudiRs {
                 case BIGINT:
                 case FLOAT:
                 case DOUBLE:
+                case DATE:
+                case DECIMAL:
                 case CHAR:
                 case VARCHAR:
                 case BINARY:

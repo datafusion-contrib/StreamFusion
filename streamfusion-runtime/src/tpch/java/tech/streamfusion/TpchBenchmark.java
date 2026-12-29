@@ -165,7 +165,9 @@ class TpchBenchmark {
                         System.getProperty(
                             "sf.tpch.requireNativeSource",
                             Boolean.toString(
-                                (format.equals("parquet") || format.equals("paimon"))
+                                (format.equals("parquet")
+                                        || format.equals("paimon")
+                                        || format.equals("hudi"))
                                     && Boolean.parseBoolean(
                                         System.getProperty("sf.tpch.fileSource", "true")))))) {
                   assertTrue(

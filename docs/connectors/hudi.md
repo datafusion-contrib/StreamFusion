@@ -3,6 +3,7 @@
 **Status: experimental.**
 
 See the [coverage matrix](hudi-rs-preview.md) for the 20 tracked SQL workload families and their supported modes.
+The [TPC-H benchmark](../benchmarks/tpch.md#hudi-input-and-output) measures batch queries from Hudi input through the output commit.
 
 The optional `streamfusion-hudi-flink1.18` module targets the released Hudi 1.2.1
 Flink 1.18 bundle. There is no released Hudi Flink 2.2 bundle. Build with
@@ -26,7 +27,10 @@ reordered columns and NULLs remain columnar. SQL admission requires
 an immediate columnar consumer, such as a native Calc or aggregate; a bare scan
 returning rows retains stock Hudi to avoid a decode-to-Arrow-to-row detour. Every selected base file must have the requested physical
 column names and matching types. Java Hudi resolves the visible base files and
-checks footer schemas once during admission; mismatches retain the stock source.
+checks footer schemas during admission. Schema mismatches retain the stock source.
+Batch SQL can feed the verified Arrow UTF-8 strings into native text operations,
+joins and aggregation. When one query scans the same table several times, Flink
+assigns distinct graph identities to the bounded scan vertices.
 Partitioned tables retain Hudi's partition discovery and pruning. SQL filter
 pushdown is admitted because the pinned Hudi source leaves every input filter
 in Flink's remaining-filter list; the downstream Calc evaluates the residual
@@ -40,16 +44,19 @@ because Hudi normalizes their table schemas differently from their file encoding
 Hudi's original factory constructs its source before the task reader is replaced,
 following the existing version-gated Iceberg adapter pattern. The factory method
 is accessed only for the pinned released implementation. Java retains timeline
-visibility, discovery, assignment, split state and checkpoint serializers. The
-native Parquet decoder requests byte ranges through Hudi's authenticated Java
-seekable storage stream and exports Arrow batches into the native pipeline.
+visibility, discovery, assignment, split state and checkpoint serializers.
+The local hudi-rs file-group reader emits Arrow directly for supported primitive
+projections, including DATE and DECIMAL. The shared native Parquet decoder handles
+other admitted projections and storage schemes through Hudi's Java seekable
+stream. That stream uses a 64 KiB input buffer so projected reads avoid refetching
+a full filesystem block on each seek.
 
 Checkpoint offsets count emitted logical rows, not prefetched batches. Restoration
 can change decoder batch size and resume inside a batch. Unclaimed fetched batches
 are explicitly released during reader close; emitted batches remain owned by the
 downstream consumer and survive decoder close. Native decoder memory has a
-conservative compressed-plus-uncompressed row-group reservation and a 64 KiB Java
-transfer buffer; Arrow output is separately charged to the shared allocator.
+conservative compressed-plus-uncompressed row-group reservation and allowances for
+the 64 KiB input and transfer buffers. Arrow output is separately charged to the shared allocator.
 These estimates are not a strict bound on all transient decoder/footer allocations.
 `nativeHudiBatches` and `nativeHudiRows` witness task-side native output. The source
 input-record counter counts logical rows rather than Arrow batches.

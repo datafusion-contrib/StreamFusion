@@ -26,7 +26,9 @@ final class HudiParquetReader implements AutoCloseable {
 
   HudiParquetReader(HoodieStorage storage, StoragePath path, RowType output, int rows)
       throws IOException {
-    input = storage.openSeekable(path, true);
+    // Parquet reads projected ranges. The Hudi default buffers an entire filesystem block
+    // and can refetch it on each seek, even when the decoder only needs a small range.
+    input = storage.openSeekable(path, chunk.length, true);
     try (var schema = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
       Data.exportSchema(
           NativeAllocator.SHARED,
@@ -44,7 +46,7 @@ final class HudiParquetReader implements AutoCloseable {
           TaskOffHeapMemory.reserve(
               "hudi-parquet",
               path.toString(),
-              Math.addExact(chunk.length, NativeParquet.parquetDecoderMaxRowGroupBytes(handle)));
+              Math.addExact(2L * chunk.length, NativeParquet.parquetDecoderMaxRowGroupBytes(handle)));
     } catch (Throwable failure) {
       try {
         close();
