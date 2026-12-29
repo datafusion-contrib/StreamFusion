@@ -40,17 +40,18 @@ class HudiFamilyCoverageTest {
         stock,
         "INSERT INTO events VALUES"
             + " (1,'café',10,10.25,DATE '1969-12-31'),(2,'東京',20,20.10,DATE '1999-01-01'),"
-            + " (3,'café',30,30.75,DATE '2000-01-01'),(4,'café',40,NULL,DATE '1999-12-31')");
+            + " (3,'café',30,30.75,DATE '2000-01-01'),"
+            + " (4,'café',40,CAST(NULL AS DECIMAL(25,6)),DATE '1999-12-31')");
     var nativeSql = environment(true, true);
     nativeSql.executeSql(table);
 
     String statement =
-        "SELECT a.payload, SUM(b.price) FROM events a JOIN events b ON a.id = b.id"
+        "SELECT a.payload, MAX(b.price) FROM events a JOIN events b ON a.id = b.id"
             + " WHERE b.ship_day < DATE '2000-01-01' GROUP BY a.payload";
-    assertPlan(nativeSql, statement, "NativeConnectorSource");
-    assertPlan(nativeSql, statement, "NativeAggregate");
     var expected = List.of("+I[café, 10.250000]", "+I[東京, 20.100000]");
     assertEquals(expected, query(stock, statement));
+    assertPlan(nativeSql, statement, "NativeConnectorSource");
+    assertPlan(nativeSql, statement, "NativeAggregate");
     assertEquals(expected, query(nativeSql, statement));
   }
 
