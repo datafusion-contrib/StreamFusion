@@ -1,0 +1,2228 @@
+{
+  "mode": "compare",
+  "format": "hudi",
+  "resultOrderValidation": "Complete row multiset of committed Hudi results",
+  "profile": false,
+  "scale": 1.0,
+  "javaVersion": "17.0.17",
+  "javaVm": "OpenJDK 64-Bit Server VM",
+  "os": "Mac OS X aarch64",
+  "maxHeapBytes": 8589934592,
+  "generator": "io.airlift.tpch:tpch:0.10",
+  "schema": "TPC-H identifiers BIGINT, integer INT, numeric DECIMAL(15,2), date DATE, text STRING",
+  "parallelism": 2,
+  "nativeBytes": 536870912,
+  "nativeBatchRows": 8192,
+  "fileSource": true,
+  "warmups": 3,
+  "trials": 7,
+  "tables": {
+    "customer": {
+      "sha256": "a035a33a703d3a043ecf97746b4e3a7988316c1c04923fda63231a59d5e46092",
+      "rows": 150000,
+      "bytes": 24196144
+    },
+    "orders": {
+      "sha256": "3f111871419ea6f319fcc51c235d199b3edf16754c5e100be92927527e5f6c97",
+      "rows": 1500000,
+      "bytes": 170452161
+    },
+    "lineitem": {
+      "sha256": "4feb529dfa255799bbf0243d2f2c5028375dfb684e592eb94775345602aa2728",
+      "rows": 6001215,
+      "bytes": 753862072
+    },
+    "part": {
+      "sha256": "cecd01146ae002aebe47e6b58bd81644df1d51d9c14da3425aea2b4976e02d60",
+      "rows": 200000,
+      "bytes": 23935125
+    },
+    "partsupp": {
+      "sha256": "3a68b7b7757cd3aacccb39c4bc092dc3edf3b7e0e7609a259c39238cae0be41e",
+      "rows": 800000,
+      "bytes": 118184616
+    },
+    "supplier": {
+      "sha256": "f5699b5df22724f41bee9b8521798d8fc0cecd5beb0bd3bca96547ac58095547",
+      "rows": 10000,
+      "bytes": 1399184
+    },
+    "nation": {
+      "sha256": "7d47bc9397da331054fa92b8fb92e4c074004bad72dcbb893012093218dccf6c",
+      "rows": 25,
+      "bytes": 2199
+    },
+    "region": {
+      "sha256": "5a7c2fe9718db00ff5e5bc82a9ebfa8abc492cc75260d3c0ffb411974f235ab0",
+      "rows": 5,
+      "bytes": 384
+    }
+  },
+  "hudiInputs": {
+    "customer": {
+      "nativeOutputFiles": 0,
+      "outputFiles": 1,
+      "committedRows": 150000
+    },
+    "orders": {
+      "nativeOutputFiles": 0,
+      "outputFiles": 1,
+      "committedRows": 1500000
+    },
+    "lineitem": {
+      "nativeOutputFiles": 0,
+      "outputFiles": 2,
+      "committedRows": 6001215
+    },
+    "part": {
+      "nativeOutputFiles": 0,
+      "outputFiles": 1,
+      "committedRows": 200000
+    },
+    "partsupp": {
+      "nativeOutputFiles": 0,
+      "outputFiles": 1,
+      "committedRows": 800000
+    },
+    "supplier": {
+      "nativeOutputFiles": 0,
+      "outputFiles": 1,
+      "committedRows": 10000
+    },
+    "nation": {
+      "nativeOutputFiles": 0,
+      "outputFiles": 1,
+      "committedRows": 25
+    },
+    "region": {
+      "nativeOutputFiles": 0,
+      "outputFiles": 1,
+      "committedRows": 5
+    }
+  },
+  "sourceCsvManifestSha256": "2087637bbeb54624bc11246101da422aa030cc719c093fdb8a3d35f0d2c704c7",
+  "sink": "Unpartitioned COW Hudi with commit inside timing and stock readback outside",
+  "completeWorkload": true,
+  "sourceCommit": "2377dd041e1c64e4e368a5365719bb89226cb2e4",
+  "stockHudiVersion": "1.2.1",
+  "hudiRsVersion": "0.8.0-rc.2",
+  "flinkVersion": "1.18.1",
+  "platform": "Apple M4, local warm-cache shared host",
+  "releaseNativeLibrarySha256": {
+    "streamfusion": "6574aed65b8afadf686f9e41ff05ddc9f331f7d3cbf730e510be2812fb3fe893",
+    "streamfusion_hudi": "abffb998ea06d97b367ba97a0e8cefdbd87b1b756c2f7a9265136014af0a0063",
+    "streamfusion_parquet": "31d4f47e2a9b62cd8b8b55b7f6d4c8e5408bed6f4e5eb83c1fc5dc89358ebcc8"
+  },
+  "stockFasterQueries": [],
+  "geometricMeanSpeedup": 2.4025,
+  "stockSumOfMediansMs": 102626.421,
+  "nativeSumOfMediansMs": 28187.624,
+  "queries": [
+    {
+      "query": 1,
+      "sqlSha256": "864a088f29bb394a6397b71c28a5bdb1dbd74e667f690917feff0d9e293df4e6",
+      "resultType": "ROW<`l_returnflag` STRING, `l_linestatus` STRING, `sum_qty` DECIMAL(38, 2), `sum_base_price` DECIMAL(38, 2), `sum_disc_price` DECIMAL(38, 4), `sum_charge` DECIMAL(38, 6), `avg_qty` DECIMAL(38, 6), `avg_price` DECIMAL(38, 6), `avg_disc` DECIMAL(38, 6), `count_order` BIGINT NOT NULL> NOT NULL",
+      "resultRows": 4,
+      "resultSha256": "25510cc27944ade10f79659078255e62b67a443db84d89357894740eb0b9c28a",
+      "stockMs": [
+        7249.426,
+        7565.875,
+        6780.017,
+        8869.378,
+        8781.381,
+        9217.571,
+        7034.997
+      ],
+      "nativeMs": [
+        1722.398,
+        1782.088,
+        1607.184,
+        1731.947,
+        1815.627,
+        2355.649,
+        1511.504
+      ],
+      "stockJobRuntimeMs": [
+        7005,
+        7146,
+        6383,
+        8580,
+        8521,
+        8900,
+        6667
+      ],
+      "nativeJobRuntimeMs": [
+        1432,
+        1535,
+        1386,
+        1461,
+        1505,
+        2019,
+        1282
+      ],
+      "stockMedianMs": 7565.875,
+      "nativeMedianMs": 1731.947,
+      "speedup": 4.3684,
+      "nativeSourceRowsPerRun": [
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        11917818,
+        11917818,
+        11917818,
+        11917818,
+        11917818,
+        11917818,
+        11917818,
+        11917818,
+        11917818,
+        11917818
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 2,
+      "sqlSha256": "f42e396d36f43602ff020b8f4d37f44a3734aaf0cfb5ce468f674f07555cb79d",
+      "resultType": "ROW<`s_acctbal` DECIMAL(15, 2), `s_name` STRING, `n_name` STRING, `p_partkey` BIGINT, `p_mfgr` STRING, `s_address` STRING, `s_phone` STRING, `s_comment` STRING> NOT NULL",
+      "resultRows": 100,
+      "resultSha256": "f52f12438b412752e3762d63a85ee46be6335684950eaf62d8dac9e554e63776",
+      "stockMs": [
+        8142.473,
+        8853.24,
+        10379.247,
+        7919.62,
+        8142.219,
+        9057.186,
+        9289.071
+      ],
+      "nativeMs": [
+        2024.796,
+        2077.115,
+        1784.003,
+        1808.063,
+        1716.718,
+        2184.596,
+        1730.031
+      ],
+      "stockJobRuntimeMs": [
+        7616,
+        8368,
+        9633,
+        7522,
+        7664,
+        8544,
+        8725
+      ],
+      "nativeJobRuntimeMs": [
+        775,
+        755,
+        770,
+        820,
+        789,
+        800,
+        750
+      ],
+      "stockMedianMs": 8853.24,
+      "nativeMedianMs": 1808.063,
+      "speedup": 4.8965,
+      "nativeSourceRowsPerRun": [
+        1010030,
+        1010030,
+        1010030,
+        1010030,
+        1010030,
+        1010030,
+        1010030,
+        1010030,
+        1010030,
+        1010030
+      ],
+      "nativeComputeInputRowsPerRun": [
+        7213591,
+        7213591,
+        7213591,
+        7213591,
+        7213591,
+        7213591,
+        7213591,
+        7213591,
+        7213591,
+        7213591
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 3,
+      "sqlSha256": "d8d2f7579eac245cd2609e49f572025a6efa1725dc30e3ccc3c6887f4c4f0bbf",
+      "resultType": "ROW<`l_orderkey` BIGINT, `revenue` DECIMAL(38, 4), `o_orderdate` DATE, `o_shippriority` INT> NOT NULL",
+      "resultRows": 10,
+      "resultSha256": "0d3113cf920b0819afef422f54c9948652a1f3dbea516a9508d87b9e7a27af4a",
+      "stockMs": [
+        3089.312,
+        3851.653,
+        3546.288,
+        3766.851,
+        4571.984,
+        4537.929,
+        3600.094
+      ],
+      "nativeMs": [
+        1635.188,
+        1900.969,
+        1627.754,
+        2014.33,
+        1944.586,
+        1841.9,
+        1783.672
+      ],
+      "stockJobRuntimeMs": [
+        2870,
+        3681,
+        3250,
+        3388,
+        4269,
+        4265,
+        3362
+      ],
+      "nativeJobRuntimeMs": [
+        1084,
+        1165,
+        1081,
+        1307,
+        1383,
+        1381,
+        1160
+      ],
+      "stockMedianMs": 3766.851,
+      "nativeMedianMs": 1841.9,
+      "speedup": 2.0451,
+      "nativeSourceRowsPerRun": [
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        12017378,
+        12017378,
+        12017378,
+        12017378,
+        12017378,
+        12017378,
+        12017378,
+        12017378,
+        12017378,
+        12017378
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 4,
+      "sqlSha256": "04297c2ddbbcc2bd3999494f3f531235e8bf5d723e678796ee485c0309711594",
+      "resultType": "ROW<`o_orderpriority` STRING, `order_count` BIGINT NOT NULL> NOT NULL",
+      "resultRows": 5,
+      "resultSha256": "d14e778383aebcc943b65d6f9829a6021c1e57378445162013227039db753f88",
+      "stockMs": [
+        2348.057,
+        4085.636,
+        3254.087,
+        3574.729,
+        3021.863,
+        2958.593,
+        2843.392
+      ],
+      "nativeMs": [
+        1406.175,
+        1329.681,
+        1424.055,
+        1244.818,
+        1236.141,
+        1262.014,
+        1324.867
+      ],
+      "stockJobRuntimeMs": [
+        2064,
+        3661,
+        2819,
+        3120,
+        2818,
+        2623,
+        2568
+      ],
+      "nativeJobRuntimeMs": [
+        844,
+        886,
+        862,
+        789,
+        742,
+        856,
+        836
+      ],
+      "stockMedianMs": 3021.863,
+      "nativeMedianMs": 1324.867,
+      "speedup": 2.2809,
+      "nativeSourceRowsPerRun": [
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        11456790,
+        11456790,
+        11456790,
+        11456790,
+        11456790,
+        11456790,
+        11456790,
+        11456790,
+        11456790,
+        11456790
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 5,
+      "sqlSha256": "c4fe1313161ee7e67d0c554a54126ac20560c0df04b86e33aa5ec251f908c315",
+      "resultType": "ROW<`n_name` STRING, `revenue` DECIMAL(38, 4)> NOT NULL",
+      "resultRows": 5,
+      "resultSha256": "1a94a2e7179874bf2297881d4c07fa9839cb73ed553911bacb2753b65b1f224c",
+      "stockMs": [
+        6602.199,
+        5953.4,
+        5455.623,
+        5565.395,
+        5627.162,
+        5821.637,
+        5880.986
+      ],
+      "nativeMs": [
+        2420.603,
+        3171.798,
+        2449.125,
+        2740.274,
+        2983.366,
+        2195.137,
+        2333.289
+      ],
+      "stockJobRuntimeMs": [
+        6112,
+        5472,
+        5025,
+        5155,
+        5252,
+        5324,
+        5262
+      ],
+      "nativeJobRuntimeMs": [
+        1473,
+        2114,
+        1631,
+        1834,
+        1992,
+        1442,
+        1630
+      ],
+      "stockMedianMs": 5821.637,
+      "nativeMedianMs": 2449.125,
+      "speedup": 2.377,
+      "nativeSourceRowsPerRun": [
+        7661245,
+        7661245,
+        7661245,
+        7661245,
+        7661245,
+        7661245,
+        7661245,
+        7661245,
+        7661245,
+        7661245
+      ],
+      "nativeComputeInputRowsPerRun": [
+        10324515,
+        10324515,
+        10324515,
+        10324515,
+        10324515,
+        10324515,
+        10324515,
+        10324515,
+        10324515,
+        10324515
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 6,
+      "sqlSha256": "9a0f373ae3a61ce5596f4b77647988f09b3f8261661853a11db1930708771c21",
+      "resultType": "ROW<`revenue` DECIMAL(38, 4)> NOT NULL",
+      "resultRows": 1,
+      "resultSha256": "3b7d6014c113dcbe7abf123c80dfb895bfa79c896008fedd40cd7660be86ddec",
+      "stockMs": [
+        3133.343,
+        3293.497,
+        3186.887,
+        3468.912,
+        2811.028,
+        3234.649,
+        3435.861
+      ],
+      "nativeMs": [
+        937.029,
+        947.773,
+        915.28,
+        1107.409,
+        1026.172,
+        1011.966,
+        1012.313
+      ],
+      "stockJobRuntimeMs": [
+        2992,
+        3160,
+        2957,
+        3248,
+        2663,
+        3035,
+        3299
+      ],
+      "nativeJobRuntimeMs": [
+        723,
+        693,
+        638,
+        741,
+        792,
+        737,
+        782
+      ],
+      "stockMedianMs": 3234.649,
+      "nativeMedianMs": 1011.966,
+      "speedup": 3.1964,
+      "nativeSourceRowsPerRun": [
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215,
+        6001215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        6115378,
+        6115378,
+        6115378,
+        6115378,
+        6115378,
+        6115378,
+        6115378,
+        6115378,
+        6115378,
+        6115378
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 7,
+      "sqlSha256": "ae45f801e45c97c4a69a9156b2709b29a7373b5a3a82741bf1a4fb1415fa100b",
+      "resultType": "ROW<`supp_nation` STRING, `cust_nation` STRING, `l_year` BIGINT, `revenue` DECIMAL(38, 4)> NOT NULL",
+      "resultRows": 4,
+      "resultSha256": "a2d4b7be4e7dbb1aea2ebd6ddc590b150616eeeb3c76478bbfe055380221ef4a",
+      "stockMs": [
+        6073.04,
+        8198.507,
+        9949.083,
+        7693.174,
+        7716.689,
+        6794.427,
+        7802.976
+      ],
+      "nativeMs": [
+        2865.102,
+        2528.711,
+        3720.825,
+        3011.035,
+        3941.261,
+        3696.659,
+        3492.531
+      ],
+      "stockJobRuntimeMs": [
+        5667,
+        7906,
+        9262,
+        7244,
+        7205,
+        6410,
+        7508
+      ],
+      "nativeJobRuntimeMs": [
+        2347,
+        2064,
+        2814,
+        2151,
+        2931,
+        2938,
+        2773
+      ],
+      "stockMedianMs": 7716.689,
+      "nativeMedianMs": 3492.531,
+      "speedup": 2.2095,
+      "nativeSourceRowsPerRun": [
+        7661240,
+        7661240,
+        7661240,
+        7661240,
+        7661240,
+        7661240,
+        7661240,
+        7661240,
+        7661240,
+        7661240
+      ],
+      "nativeComputeInputRowsPerRun": [
+        20763658,
+        20763658,
+        20763658,
+        20763658,
+        20763658,
+        20763658,
+        20763658,
+        20763658,
+        20763658,
+        20763658
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 8,
+      "sqlSha256": "32f7a9d5fa9a84fecdc2c25f2acf33491d1cf8e176eaca5c2d48bcf5a8c41c31",
+      "resultType": "ROW<`o_year` BIGINT, `mkt_share` DECIMAL(38, 6)> NOT NULL",
+      "resultRows": 2,
+      "resultSha256": "4558a064de7ba5f6a8060c6615404d1a15c94e534df78bb232c4bdbc754e856f",
+      "stockMs": [
+        15769.508,
+        19238.708,
+        19943.997,
+        22793.361,
+        24457.686,
+        16613.682,
+        13356.627
+      ],
+      "nativeMs": [
+        3011.321,
+        2565.605,
+        4221.897,
+        3713.89,
+        3893.236,
+        3787.985,
+        2699.193
+      ],
+      "stockJobRuntimeMs": [
+        15130,
+        18608,
+        19214,
+        21912,
+        23738,
+        15485,
+        12856
+      ],
+      "nativeJobRuntimeMs": [
+        1883,
+        1587,
+        2422,
+        2424,
+        2481,
+        2218,
+        1661
+      ],
+      "stockMedianMs": 19238.708,
+      "nativeMedianMs": 3713.89,
+      "speedup": 5.1802,
+      "nativeSourceRowsPerRun": [
+        7861245,
+        7861245,
+        7861245,
+        7861245,
+        7861245,
+        7861245,
+        7861245,
+        7861245,
+        7861245,
+        7861245
+      ],
+      "nativeComputeInputRowsPerRun": [
+        8607154,
+        8607154,
+        8607154,
+        8607154,
+        8607154,
+        8607154,
+        8607154,
+        8607154,
+        8607154,
+        8607154
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 9,
+      "sqlSha256": "0adb679bcda7561efec2c45c9bbc3de42549f21c3aee299cf6ef47f9e58662f0",
+      "resultType": "ROW<`nation` STRING, `o_year` BIGINT, `sum_profit` DECIMAL(38, 4)> NOT NULL",
+      "resultRows": 175,
+      "resultSha256": "214132f5e9706f70d806c852d2e07c469b74955d753e657a15cd73aec98cbc1c",
+      "stockMs": [
+        28552.364,
+        27785.07,
+        28776.482,
+        26460.343,
+        24353.228,
+        26010.242,
+        25689.981
+      ],
+      "nativeMs": [
+        1702.316,
+        1411.724,
+        1311.46,
+        1361.449,
+        1176.123,
+        1232.782,
+        1426.876
+      ],
+      "stockJobRuntimeMs": [
+        28398,
+        27552,
+        28637,
+        26267,
+        24175,
+        25668,
+        25350
+      ],
+      "nativeJobRuntimeMs": [
+        1430,
+        1169,
+        1078,
+        969,
+        960,
+        926,
+        1087
+      ],
+      "stockMedianMs": 26460.343,
+      "nativeMedianMs": 1361.449,
+      "speedup": 19.4354,
+      "nativeSourceRowsPerRun": [
+        8511240,
+        8511240,
+        8511240,
+        8511240,
+        8511240,
+        8511240,
+        8511240,
+        8511240,
+        8511240,
+        8511240
+      ],
+      "nativeComputeInputRowsPerRun": [
+        11716294,
+        11716294,
+        11716294,
+        11716294,
+        11716294,
+        11716294,
+        11716294,
+        11716294,
+        11716294,
+        11716294
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 10,
+      "sqlSha256": "2c82e9ab8c67d6423ed357ef3c945f60cc140f50d489a1a098cbb290fd1f191e",
+      "resultType": "ROW<`c_custkey` BIGINT, `c_name` STRING, `revenue` DECIMAL(38, 4), `c_acctbal` DECIMAL(15, 2), `n_name` STRING, `c_address` STRING, `c_phone` STRING, `c_comment` STRING> NOT NULL",
+      "resultRows": 20,
+      "resultSha256": "2f8ae1eef4e3ea88925eaa5619f44bd631f162a5154bc8a382a308bd6b6bd8bc",
+      "stockMs": [
+        1243.088,
+        1267.02,
+        1281.481,
+        1404.962,
+        1323.102,
+        1377.492,
+        1258.952
+      ],
+      "nativeMs": [
+        648.854,
+        731.037,
+        673.5,
+        695.716,
+        840.001,
+        635.444,
+        649.481
+      ],
+      "stockJobRuntimeMs": [
+        1137,
+        1154,
+        1175,
+        1240,
+        1218,
+        1170,
+        1153
+      ],
+      "nativeJobRuntimeMs": [
+        478,
+        518,
+        491,
+        504,
+        470,
+        471,
+        480
+      ],
+      "stockMedianMs": 1281.481,
+      "nativeMedianMs": 673.5,
+      "speedup": 1.9027,
+      "nativeSourceRowsPerRun": [
+        7651240,
+        7651240,
+        7651240,
+        7651240,
+        7651240,
+        7651240,
+        7651240,
+        7651240,
+        7651240,
+        7651240
+      ],
+      "nativeComputeInputRowsPerRun": [
+        9836131,
+        9836131,
+        9836131,
+        9836131,
+        9836131,
+        9836131,
+        9836131,
+        9836131,
+        9836131,
+        9836131
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 11,
+      "sqlSha256": "6c13dffd3aa87a4bb45ccb379ff54b834d12b87d070ee3dafd63906c8c6ce8ce",
+      "resultType": "ROW<`ps_partkey` BIGINT, `value` DECIMAL(38, 2)> NOT NULL",
+      "resultRows": 1048,
+      "resultSha256": "cc6e96718999346deb51c1e14581f94a5930bece2b405110604112ae01aec6d7",
+      "stockMs": [
+        800.536,
+        778.602,
+        763.753,
+        744.419,
+        742.575,
+        831.76,
+        744.206
+      ],
+      "nativeMs": [
+        536.956,
+        526.3,
+        524.448,
+        515.22,
+        513.102,
+        514.506,
+        514.721
+      ],
+      "stockJobRuntimeMs": [
+        699,
+        658,
+        652,
+        644,
+        642,
+        670,
+        642
+      ],
+      "nativeJobRuntimeMs": [
+        381,
+        368,
+        361,
+        360,
+        363,
+        361,
+        362
+      ],
+      "stockMedianMs": 763.753,
+      "nativeMedianMs": 515.22,
+      "speedup": 1.4824,
+      "nativeSourceRowsPerRun": [
+        810025,
+        810025,
+        810025,
+        810025,
+        810025,
+        810025,
+        810025,
+        810025,
+        810025,
+        810025
+      ],
+      "nativeComputeInputRowsPerRun": [
+        6617437,
+        6617437,
+        6617437,
+        6617437,
+        6617437,
+        6617437,
+        6617437,
+        6617437,
+        6617437,
+        6617437
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 12,
+      "sqlSha256": "8622e45700f76a2b08b67c19a124013fc4e021623a8bd2c0d65845b1a1a3e9b0",
+      "resultType": "ROW<`l_shipmode` STRING, `high_line_count` INT NOT NULL, `low_line_count` INT NOT NULL> NOT NULL",
+      "resultRows": 2,
+      "resultSha256": "c9f74d5ef6d51ff0a6e8c49a733e7f652c03a15b41c92dd14557a51ef47a826c",
+      "stockMs": [
+        819.773,
+        824.261,
+        843.844,
+        827.799,
+        842.462,
+        809.539,
+        828.688
+      ],
+      "nativeMs": [
+        466.33,
+        440.052,
+        442.251,
+        434.124,
+        425.015,
+        429.299,
+        431.95
+      ],
+      "stockJobRuntimeMs": [
+        755,
+        760,
+        779,
+        761,
+        780,
+        745,
+        765
+      ],
+      "nativeJobRuntimeMs": [
+        352,
+        330,
+        339,
+        330,
+        323,
+        326,
+        331
+      ],
+      "stockMedianMs": 827.799,
+      "nativeMedianMs": 434.124,
+      "speedup": 1.9068,
+      "nativeSourceRowsPerRun": [
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215,
+        7501215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        7594185,
+        7594185,
+        7594185,
+        7594185,
+        7594185,
+        7594185,
+        7594185,
+        7594185,
+        7594185,
+        7594185
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 13,
+      "sqlSha256": "38b57cf5cb9b9f964337c1abfada5989add38d7c3bad9d339d49ee812ef387a9",
+      "resultType": "ROW<`c_count` BIGINT NOT NULL, `custdist` BIGINT NOT NULL> NOT NULL",
+      "resultRows": 42,
+      "resultSha256": "4d4996609d120f0be44c9eabe14396e28983b203385013bda23fc6fb0138ff0d",
+      "stockMs": [
+        838.241,
+        806.888,
+        811.379,
+        824.737,
+        805.37,
+        822.833,
+        811.803
+      ],
+      "nativeMs": [
+        464.462,
+        456.638,
+        456.832,
+        465.364,
+        452.815,
+        455.861,
+        462.948
+      ],
+      "stockJobRuntimeMs": [
+        777,
+        750,
+        753,
+        768,
+        747,
+        761,
+        754
+      ],
+      "nativeJobRuntimeMs": [
+        374,
+        368,
+        361,
+        375,
+        364,
+        368,
+        376
+      ],
+      "stockMedianMs": 811.803,
+      "nativeMedianMs": 456.832,
+      "speedup": 1.777,
+      "nativeSourceRowsPerRun": [
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000
+      ],
+      "nativeComputeInputRowsPerRun": [
+        6501889,
+        6501889,
+        6501889,
+        6501889,
+        6501889,
+        6501889,
+        6501889,
+        6501889,
+        6501889,
+        6501889
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 14,
+      "sqlSha256": "a8b179c98ec22511cd9e4333d9ee3000eb89ca2cc83291824e76d71fabe88b2c",
+      "resultType": "ROW<`promo_revenue` DECIMAL(38, 6)> NOT NULL",
+      "resultRows": 1,
+      "resultSha256": "54d5c64f51c2ed70f8a3b2db110a81f77cd36ebcacf5878bd65058d2e7e7fb1b",
+      "stockMs": [
+        789.175,
+        797.66,
+        789.294,
+        784.133,
+        792.738,
+        793.134,
+        789.127
+      ],
+      "nativeMs": [
+        401.223,
+        415.935,
+        393.842,
+        414.226,
+        398.385,
+        405.89,
+        398.975
+      ],
+      "stockJobRuntimeMs": [
+        737,
+        746,
+        737,
+        732,
+        739,
+        742,
+        737
+      ],
+      "nativeJobRuntimeMs": [
+        308,
+        317,
+        304,
+        320,
+        308,
+        317,
+        310
+      ],
+      "stockMedianMs": 789.294,
+      "nativeMedianMs": 401.223,
+      "speedup": 1.9672,
+      "nativeSourceRowsPerRun": [
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        6429167,
+        6429167,
+        6429167,
+        6429167,
+        6429167,
+        6429167,
+        6429167,
+        6429167,
+        6429167,
+        6429167
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 15,
+      "sqlSha256": "24ffeb12ad93550c3241dbea68868484c9ad6fe71d3185aeb49b844539b0ec27",
+      "resultType": "ROW<`s_suppkey` BIGINT, `s_name` STRING, `s_address` STRING, `s_phone` STRING, `total_revenue` DECIMAL(38, 4)> NOT NULL",
+      "resultRows": 1,
+      "resultSha256": "448d06e546087f558f8cdf7b4d6d62301dc29e2ffed3da6a0d32d2851607a5af",
+      "stockMs": [
+        784.48,
+        845.458,
+        865.185,
+        791.357,
+        899.698,
+        853.442,
+        904.222
+      ],
+      "nativeMs": [
+        384.352,
+        372.818,
+        434.334,
+        444.06,
+        379.949,
+        509.888,
+        382.349
+      ],
+      "stockJobRuntimeMs": [
+        714,
+        721,
+        794,
+        721,
+        718,
+        720,
+        816
+      ],
+      "nativeJobRuntimeMs": [
+        270,
+        266,
+        323,
+        328,
+        271,
+        271,
+        273
+      ],
+      "stockMedianMs": 853.442,
+      "nativeMedianMs": 384.352,
+      "speedup": 2.2205,
+      "nativeSourceRowsPerRun": [
+        6011215,
+        6011215,
+        6011215,
+        6011215,
+        6011215,
+        6011215,
+        6011215,
+        6011215,
+        6011215,
+        6011215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        6317175,
+        6317175,
+        6317175,
+        6317175,
+        6317175,
+        6317175,
+        6317175,
+        6317175,
+        6317175,
+        6317175
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 16,
+      "sqlSha256": "71a2bdd941e0fe9929daed3b93b988e6d666625b7ed7c70faa9678d3d5ce6079",
+      "resultType": "ROW<`p_brand` STRING, `p_type` STRING, `p_size` INT, `supplier_cnt` BIGINT NOT NULL> NOT NULL",
+      "resultRows": 18314,
+      "resultSha256": "0fe871726a602250f1d7ff292c3b9ed2eca30df6a8549d4195de47f3c44fbeac",
+      "stockMs": [
+        541.52,
+        549.494,
+        543.311,
+        558.774,
+        544.103,
+        543.202,
+        558.11
+      ],
+      "nativeMs": [
+        449.15,
+        470.718,
+        394.69,
+        395.64,
+        394.364,
+        406.624,
+        410.482
+      ],
+      "stockJobRuntimeMs": [
+        460,
+        462,
+        459,
+        476,
+        459,
+        460,
+        476
+      ],
+      "nativeJobRuntimeMs": [
+        322,
+        345,
+        269,
+        269,
+        264,
+        272,
+        279
+      ],
+      "stockMedianMs": 544.103,
+      "nativeMedianMs": 406.624,
+      "speedup": 1.3381,
+      "nativeSourceRowsPerRun": [
+        1010000,
+        1010000,
+        1010000,
+        1010000,
+        1010000,
+        1010000,
+        1010000,
+        1010000,
+        1010000,
+        1010000
+      ],
+      "nativeComputeInputRowsPerRun": [
+        1684612,
+        1684612,
+        1684612,
+        1684612,
+        1684612,
+        1684612,
+        1684612,
+        1684612,
+        1684612,
+        1684612
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 17,
+      "sqlSha256": "3bf63af45d8c0120013a1dc302df5a4d7923b12522ed10ce0d251922b118cd4b",
+      "resultType": "ROW<`avg_yearly` DECIMAL(38, 6)> NOT NULL",
+      "resultRows": 1,
+      "resultSha256": "5dbfa0d0ab5e784baa6c87e36b44b519565752ffe24c0b91d347ebdf34376e94",
+      "stockMs": [
+        2485.224,
+        2339.099,
+        2172.515,
+        2412.165,
+        2139.523,
+        2237.011,
+        2108.235
+      ],
+      "nativeMs": [
+        1521.423,
+        1606.315,
+        1946.506,
+        1522.002,
+        1415.303,
+        1426.576,
+        1412.959
+      ],
+      "stockJobRuntimeMs": [
+        2404,
+        2256,
+        2090,
+        2316,
+        2056,
+        2156,
+        2027
+      ],
+      "nativeJobRuntimeMs": [
+        1396,
+        1476,
+        1793,
+        1386,
+        1297,
+        1309,
+        1298
+      ],
+      "stockMedianMs": 2237.011,
+      "nativeMedianMs": 1521.423,
+      "speedup": 1.4703,
+      "nativeSourceRowsPerRun": [
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        24818417,
+        24818417,
+        24818417,
+        24818417,
+        24818417,
+        24818417,
+        24818417,
+        24818417,
+        24818417,
+        24818417
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 18,
+      "sqlSha256": "99f8f2933f20acf8a17b3886cfd40418749d8a33cb33d126b11cf9e465f393d4",
+      "resultType": "ROW<`c_name` STRING, `c_custkey` BIGINT, `o_orderkey` BIGINT, `o_orderdate` DATE, `o_totalprice` DECIMAL(15, 2), `EXPR$5` DECIMAL(38, 2)> NOT NULL",
+      "resultRows": 57,
+      "resultSha256": "9c782793e40725b4792611e43b27c8bd47b97e8385a865ad60f1872bdb0d4954",
+      "stockMs": [
+        2102.134,
+        2103.105,
+        2088.474,
+        2145.229,
+        2456.703,
+        2177.031,
+        2113.077
+      ],
+      "nativeMs": [
+        1231.605,
+        1293.986,
+        1232.168,
+        1288.968,
+        1250.657,
+        1300.677,
+        1464.592
+      ],
+      "stockJobRuntimeMs": [
+        2009,
+        2011,
+        1999,
+        2056,
+        2259,
+        2077,
+        2021
+      ],
+      "nativeJobRuntimeMs": [
+        1112,
+        1174,
+        1112,
+        1171,
+        1135,
+        1165,
+        1140
+      ],
+      "stockMedianMs": 2113.077,
+      "nativeMedianMs": 1288.968,
+      "speedup": 1.6394,
+      "nativeSourceRowsPerRun": [
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215,
+        7651215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        25654729,
+        25654729,
+        25654729,
+        25654729,
+        25654729,
+        25654729,
+        25654729,
+        25654729,
+        25654729,
+        25654729
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 19,
+      "sqlSha256": "8428fa6c46796c312c1eb99ff458dbd4587c201a5ebb7ed31208e68e34f42e5b",
+      "resultType": "ROW<`revenue` DECIMAL(38, 4)> NOT NULL",
+      "resultRows": 1,
+      "resultSha256": "ee4a62a09da773543a05a1732f5973552565485870f61b8751f4c862c0bb29dc",
+      "stockMs": [
+        1369.368,
+        1415.844,
+        1370.839,
+        1403.736,
+        1394.939,
+        1365.236,
+        1373.22
+      ],
+      "nativeMs": [
+        515.116,
+        501.903,
+        584.841,
+        528.511,
+        513.734,
+        517.102,
+        511.944
+      ],
+      "stockJobRuntimeMs": [
+        1271,
+        1307,
+        1248,
+        1304,
+        1295,
+        1269,
+        1275
+      ],
+      "nativeJobRuntimeMs": [
+        393,
+        382,
+        411,
+        405,
+        389,
+        391,
+        391
+      ],
+      "stockMedianMs": 1373.22,
+      "nativeMedianMs": 515.116,
+      "speedup": 2.6658,
+      "nativeSourceRowsPerRun": [
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215,
+        6201215
+      ],
+      "nativeComputeInputRowsPerRun": [
+        6330316,
+        6330316,
+        6330316,
+        6330316,
+        6330316,
+        6330316,
+        6330316,
+        6330316,
+        6330316,
+        6330316
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 20,
+      "sqlSha256": "4187d0ff2534a26399db48983cd9f4e1c5eb0283c4a43f791d38dfed85007e8d",
+      "resultType": "ROW<`s_name` STRING, `s_address` STRING> NOT NULL",
+      "resultRows": 186,
+      "resultSha256": "03a78da0e1ad70e4845e11f0780c2b572e5342806c6f4fd2f0a799f2fdfd9a8e",
+      "stockMs": [
+        985.802,
+        1024.56,
+        955.263,
+        940.193,
+        964.464,
+        966.17,
+        970.074
+      ],
+      "nativeMs": [
+        740.274,
+        725.26,
+        730.852,
+        717.465,
+        727.43,
+        729.437,
+        742.827
+      ],
+      "stockJobRuntimeMs": [
+        872,
+        906,
+        843,
+        829,
+        852,
+        854,
+        857
+      ],
+      "nativeJobRuntimeMs": [
+        547,
+        531,
+        540,
+        525,
+        535,
+        528,
+        547
+      ],
+      "stockMedianMs": 966.17,
+      "nativeMedianMs": 729.437,
+      "speedup": 1.3245,
+      "nativeSourceRowsPerRun": [
+        7011240,
+        7011240,
+        7011240,
+        7011240,
+        7011240,
+        7011240,
+        7011240,
+        7011240,
+        7011240,
+        7011240
+      ],
+      "nativeComputeInputRowsPerRun": [
+        9174825,
+        9174825,
+        9174825,
+        9174825,
+        9174825,
+        9174825,
+        9174825,
+        9174825,
+        9174825,
+        9174825
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "query": 21,
+      "sqlSha256": "07ae101f42fa177606cf17744335782723f50c4149ea0dcb02c528b9732b0c7a",
+      "resultType": "ROW<`s_name` STRING, `numwait` BIGINT NOT NULL> NOT NULL",
+      "resultRows": 100,
+      "resultSha256": "3d884eb3eb1c0f3da4ce4dd873992778c2101582423590dc4e12eb89f5b7a243",
+      "stockMs": [
+        3794.58,
+        3886.539,
+        4170.463,
+        3965.27,
+        3807.688,
+        4343.459,
+        3878.196
+      ],
+      "nativeMs": [
+        1712.846,
+        1725.465,
+        1869.659,
+        1946.619,
+        1750.025,
+        1820.937,
+        1685.121
+      ],
+      "stockJobRuntimeMs": [
+        3677,
+        3773,
+        4052,
+        3845,
+        3694,
+        4226,
+        3753
+      ],
+      "nativeJobRuntimeMs": [
+        1500,
+        1509,
+        1655,
+        1727,
+        1519,
+        1597,
+        1479
+      ],
+      "stockMedianMs": 3886.539,
+      "nativeMedianMs": 1750.025,
+      "speedup": 2.2208,
+      "nativeSourceRowsPerRun": [
+        7511240,
+        7511240,
+        7511240,
+        7511240,
+        7511240,
+        7511240,
+        7511240,
+        7511240,
+        7511240,
+        7511240
+      ],
+      "nativeComputeInputRowsPerRun": [
+        50837924,
+        50837924,
+        50837924,
+        50837924,
+        50837924,
+        50837924,
+        50837924,
+        50837924,
+        50837924,
+        50837924
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "query": 22,
+      "sqlSha256": "21b5e9cedbbb4bb9ee5a987ce9a901f9aaeb8736e96d7daf0ad3fbfea7632100",
+      "resultType": "ROW<`cntrycode` STRING, `numcust` BIGINT NOT NULL, `totacctbal` DECIMAL(38, 2)> NOT NULL",
+      "resultRows": 7,
+      "resultSha256": "ce1290501d5b6d2dc8537b2c492affd4dbe325084664ea89421bcab62106a8f1",
+      "stockMs": [
+        498.874,
+        497.683,
+        511.835,
+        494.475,
+        506.304,
+        500.181,
+        492.629
+      ],
+      "nativeMs": [
+        378.097,
+        378.248,
+        373.197,
+        378.925,
+        369.315,
+        375.042,
+        374.401
+      ],
+      "stockJobRuntimeMs": [
+        410,
+        409,
+        421,
+        405,
+        407,
+        412,
+        402
+      ],
+      "nativeJobRuntimeMs": [
+        261,
+        264,
+        259,
+        263,
+        255,
+        259,
+        261
+      ],
+      "stockMedianMs": 498.874,
+      "nativeMedianMs": 375.042,
+      "speedup": 1.3302,
+      "nativeSourceRowsPerRun": [
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000,
+        1650000
+      ],
+      "nativeComputeInputRowsPerRun": [
+        2065002,
+        2065002,
+        2065002,
+        2065002,
+        2065002,
+        2065002,
+        2065002,
+        2065002,
+        2065002,
+        2065002
+      ],
+      "nativeEntryTransposeRowsPerRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "nativeSinkFilesPerRun": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    }
+  ],
+  "hudiScanBatchRows": 4096,
+  "q6ReaderControl": {
+    "warmups": 3,
+    "trials": 7,
+    "method": "Rotate stock Flink, the prior native reader settings and the released hudi-rs reader in one JVM. Use the same SF1 source files and committed Hudi sink as the full workload.",
+    "resultSha256": "3b7d6014c113dcbe7abf123c80dfb895bfa79c896008fedd40cd7660be86ddec",
+    "sqlSha256": "9a0f373ae3a61ce5596f4b77647988f09b3f8261661853a11db1930708771c21",
+    "stockMs": [
+      701.797,
+      699.172,
+      710.513,
+      768.458,
+      724.368,
+      766.308,
+      779.601
+    ],
+    "stockMedianMs": 724.368,
+    "priorNativeReaderMs": [
+      1952.926,
+      1937.185,
+      2030.183,
+      2088.051,
+      1965.317,
+      1934.911,
+      1956.793
+    ],
+    "priorNativeReaderMedianMs": 1956.793,
+    "nativeMs": [
+      452.435,
+      382.19,
+      452.683,
+      447.77,
+      375.191,
+      445.085,
+      467.633
+    ],
+    "nativeMedianMs": 447.77
+  }
+}
