@@ -230,17 +230,24 @@ planning, routing, end-of-input commits, and overwrite semantics.
 ## Bounded join candidate
 
 The deployed planner admits hash and sort-merge equijoins over matching signed integer, STRING,
-BOOLEAN, DATE, DECIMAL, TIMESTAMP and TIMESTAMP_LTZ keys, including duplicates and homogeneous
-NULL-safe keys. Timestamp lanes compare both milliseconds and fractional nanoseconds. LTZ
+BOOLEAN, DATE, DECIMAL, TIMESTAMP and TIMESTAMP_LTZ keys, including duplicates and mixed
+ordinary/NULL-safe equality keys. Timestamp lanes compare both milliseconds and fractional nanoseconds. LTZ
 keys compare the instant independently of the session display zone. DataFusion owns the build table and probe stream; Flink's chosen build side
 is retained, including restoring the original output column order after swapping
 DataFusion's build side. INNER/LEFT/RIGHT/FULL and SEMI/ANTI use the same Arrow
 runtime. Broadcast is limited to a nonpreserved build side. Residual predicates reuse the existing expression compiler and DataFusion's
 JoinFilter. Keyless/nested-loop joins use DataFusion's NestedLoopJoinExec. Predicate
 representations requiring original Java string caches, collections or JVM callbacks
-remain outside this initial join whitelist. Mixed per-key NULL equality on keyed
-joins retains stock. Bounded joins follow whole-query compatibility admission; explicit per-operator switches
-still apply.
+remain outside this initial join whitelist. For mixed equality keys, NULL-safe candidate
+matching is combined with native non-NULL checks on ordinary equality keys inside the
+join filter. Residual predicates are conditional on those checks, so rejected NULL-key
+candidates do not evaluate a failing residual. Unmatched NULL-key rows still participate
+in outer and anti-join output. This also covers Flink simplifying NULL-safe equality on
+NOT NULL keys to ordinary equality. Nested-loop joins still require the complete condition
+to be encodable: a mixed-key condition containing division over `COALESCE` operands retains
+the explicit `predicate expression is unsupported` fallback, independently of admitted
+hash/merge residuals. Bounded joins follow whole-query compatibility admission; explicit
+per-operator switches still apply.
 
 A bounded two-input task exposes DataFusion's input demand to Flink's input
 selection and keeps each input's EOF separate. An early native result still drains
@@ -276,8 +283,8 @@ arbitrary batch SQL or larger-data performance guarantee. See the
   zero-function global/intermediate merge-only stages and unverified accumulator layouts.
 - ORDER BY with other key types, sorted OFFSET without finite FETCH, range sorting,
   analytic functions/frames outside the whitelist above, and other batch sort operators.
-- Join predicates requiring unverified JVM/string/collection representations, mixed
-  keyed NULL equality, nested join keys, and preserved-side broadcasts.
+- Join predicates requiring unverified JVM/string/collection representations, nested
+  join keys, and preserved-side broadcasts.
 - Nested payloads across Expand or analytic windows/rank, Expand projections beyond
   references/literals, UNNEST/correlate, and set-operation plans outside UNION ALL.
 - Native bounded connector admission beyond the documented filesystem Parquet, Paimon

@@ -1,8 +1,12 @@
 package tech.streamfusion.planner.batch;
 
+import java.util.ArrayList;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexUtil;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalHashJoin;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalJoinBase;
@@ -25,6 +29,7 @@ final class BatchJoinSpec {
   final boolean nestedLoop;
   final boolean mergeJoin;
   final EncodedPredicate predicate;
+  private final RexNode condition;
   private final EncodedExpression encoded;
   private final boolean serializedJson;
 
@@ -63,14 +68,42 @@ final class BatchJoinSpec {
                 : ((BatchPhysicalHashJoin) join).leftIsBuild());
     broadcast =
         !mergeJoin && (nestedLoop ? kind != 3 : ((BatchPhysicalHashJoin) join).isBroadcast());
-    var condition = nestedLoop ? join.getCondition() : spec.getNonEquiCondition().orElse(null);
+    condition = matchingCondition(join);
     var direct = condition == null ? null : ExpressionPlanning.encodePredicate(condition, join);
     var json = direct == null && condition != null
         ? ExpressionPlanning.encodeSerializedJsonPredicate(condition, join) : null;
     serializedJson = json != null;
     encoded = serializedJson ? json : direct;
     predicate = ExpressionPlanning.predicate(encoded);
-    nullEquals = spec.getFilterNulls().length != 0 && !spec.getFilterNulls()[0];
+    boolean nullSafe = false;
+    for (boolean filterNull : spec.getFilterNulls()) nullSafe |= !filterNull;
+    nullEquals = nullSafe;
+  }
+
+  private static RexNode matchingCondition(BatchPhysicalJoinBase join) {
+    var spec = join.joinSpec();
+    RexNode condition = join instanceof BatchPhysicalNestedLoopJoin
+        ? join.getCondition() : spec.getNonEquiCondition().orElse(null);
+    boolean[] flags = spec.getFilterNulls();
+    boolean mixed = false;
+    for (boolean flag : flags) mixed |= flag != flags[0];
+    if (!mixed) return condition;
+    var builder = join.getCluster().getRexBuilder();
+    var checks = new ArrayList<RexNode>();
+    int rightOffset = join.getLeft().getRowType().getFieldCount();
+    for (int key = 0; key < flags.length; key++) {
+      if (!flags[key]) continue;
+      checks.add(builder.makeCall(SqlStdOperatorTable.IS_NOT_NULL,
+          builder.makeInputRef(join.getLeft(), spec.getLeftKeys()[key])));
+      checks.add(builder.makeCall(SqlStdOperatorTable.IS_NOT_NULL,
+          builder.makeInputRef(join.getRight().getRowType().getFieldList()
+              .get(spec.getRightKeys()[key]).getType(), rightOffset + spec.getRightKeys()[key])));
+    }
+    var matchable = RexUtil.composeConjunction(builder, checks);
+    // DataFusion has one NULL rule for the key tuple. Reject ordinary-key NULLs inside
+    // matching, before a residual can run, so outer and anti joins retain those input rows.
+    return condition == null ? matchable : builder.makeCall(
+        SqlStdOperatorTable.CASE, matchable, condition, builder.makeLiteral(false));
   }
 
   static String unsupportedReason(BatchPhysicalJoinBase join) {
@@ -85,10 +118,7 @@ final class BatchJoinSpec {
                 && join.getJoinType() == org.apache.calcite.rel.core.JoinRelType.RIGHT))
       return "broadcasting a preserved build side is unverified";
     var spec = join.joinSpec();
-    var condition =
-        join instanceof BatchPhysicalNestedLoopJoin
-            ? join.getCondition()
-            : spec.getNonEquiCondition().orElse(null);
+    var condition = candidate.condition;
     var encoded = candidate.encoded;
     if (condition != null && encoded == null) return "predicate expression is unsupported";
     if (encoded != null
@@ -98,9 +128,6 @@ final class BatchJoinSpec {
       return "predicate representation or JVM function is unverified";
     if (!(join instanceof BatchPhysicalNestedLoopJoin) && spec.getLeftKeys().length == 0)
       return "equijoin keys are required";
-    boolean[] flags = spec.getFilterNulls();
-    for (boolean flag : flags)
-      if (flag != flags[0]) return "mixed null-equality keys are unverified";
     return null;
   }
 
