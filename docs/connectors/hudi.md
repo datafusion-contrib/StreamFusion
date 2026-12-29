@@ -3,7 +3,8 @@
 **Status: experimental.**
 
 See the [coverage matrix](hudi-rs-preview.md) for the 20 tracked SQL workload families and their supported modes.
-The [TPC-H benchmark](../benchmarks/tpch.md#hudi-input-and-output) measures batch queries from Hudi input through the output commit.
+The TPC-H and TPC-DS benchmarks measure batch queries from Hudi input through the output commit.
+[TPC-H](../benchmarks/tpch.md#hudi-input-and-output) · [TPC-DS](../benchmarks/tpcds.md#hudi-input-and-output)
 
 The optional `streamfusion-hudi-flink1.18` module targets the released Hudi 1.2.1
 Flink 1.18 bundle. There is no released Hudi Flink 2.2 bundle. Build with

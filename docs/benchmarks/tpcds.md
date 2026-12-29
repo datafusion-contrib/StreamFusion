@@ -1,4 +1,4 @@
-# TPC-DS with Paimon input and output
+# TPC-DS batch workload
 
 The opt-in TPC-DS harness imports all 103 SQL variants for the 99 templates from
 Apache Flink release 2.2.1. It runs the SQL unchanged against 24 Paimon input tables
@@ -90,6 +90,33 @@ supported Flink lines and the legacy Paimon adapter. These checks require native
 source and compute planning; they do not execute the full suite. SQL operator tests
 cover runtime edge cases separately. SF1 verification and repeated comparisons
 add exact committed results, actual compute counters and output encoder checks.
+
+## Hudi input and output
+
+`HudiTpcdsBenchmark` uses the same 103 SQL variants, data generator, catalog
+statistics and result checks. Stock Flink writes the 24 SF1 COPY_ON_WRITE
+tables using Snappy Parquet. Views expose the original TPC-DS columns while
+the physical tables carry the Hudi record key. Both engines append each
+query's result to a Hudi table with record-key deduplication disabled.
+
+The timed interval spans SQL submission through the final Hudi commit. Stock
+Hudi reads back the result outside timing. The comparison checks declared SQL
+types and row multiplicity, actual native Hudi source rows and compute,
+and the Rust Parquet footer on each native output file.
+
+```sh
+sf_hudi_ds_work=$(mktemp -d "${TMPDIR:-/tmp}/streamfusion-hudi-tpcds.XXXXXX")
+trap 'rm -rf "$sf_hudi_ds_work"' EXIT
+SF_TPCDS=true mvn -pl streamfusion-hudi -am test \
+  -Phudi,flink-1.18,tpcds,bench -Dtest=HudiTpcdsBenchmark \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  "-Dsf.extraJvmArgs=-Djava.io.tmpdir=$sf_hudi_ds_work" \
+  "-Dsf.tpcds.directory=$sf_hudi_ds_work" \
+  -Dsf.tpcds.scale=1 -Dsf.tpcds.mode=compare -Dsf.tpcds.requireSpeedup=true
+```
+
+`sf.tpcds.requireSpeedup` requires a lower StreamFusion median for every
+selected variant and retains timings for any losses in the report.
 
 ## Native LZ4 matched comparison, 2026-11-15
 
