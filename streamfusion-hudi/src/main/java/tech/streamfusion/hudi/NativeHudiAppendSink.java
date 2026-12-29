@@ -4,6 +4,7 @@ import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.DataStreamSink;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.sink.append.AppendWriteFunctions;
@@ -71,6 +72,7 @@ public final class NativeHudiAppendSink {
     }
     var effective = HudiWriteAdmission.validateFormat(table, type);
     if (effective.getWriteVersion().versionCode() != 9
+        || effective.getMarkersType() != MarkerType.DIRECT
         || !effective.populateMetaFields()
         || effective.allowOperationMetadataField()
         || !effective.getWriteConcurrencyMode().name().equals("SINGLE_WRITER")) {

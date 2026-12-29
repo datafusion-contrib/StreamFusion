@@ -134,10 +134,6 @@ final class HudiRs {
       }
     }
 
-    String path() throws IOException {
-      return writerPath(handle);
-    }
-
     boolean canWrite() {
       return writerCanWrite(handle);
     }
@@ -206,8 +202,6 @@ final class HudiRs {
   private static native String nativeBuildVersion();
 
   private static native long openWriter(String options, long schema) throws IOException;
-
-  private static native String writerPath(long handle) throws IOException;
 
   private static native boolean writerCanWrite(long handle);
 
