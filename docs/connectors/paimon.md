@@ -90,6 +90,22 @@ jobs. Postpone tables use the released bounded fixed-bucket protocol by default,
 partition's known bucket count; `postpone.batch-write-fixed-bucket=false` selects staging writes.
 Configured batch clustering retains Paimon's Java sorting and sink topology, with native Parquet
 encoding at the file boundary.
+
+Ordinary batch `INSERT INTO` append tables with top-level INT/BIGINT bitmap file indexes also
+retain the Java sink topology and use native Parquet encoding. Paimon receives finalized rows
+in their file order and owns the bitmap positions, embedded/independent index artifacts,
+file metadata, rolling, end-of-input commits and abort cleanup. The native encoder only writes
+the data-file bytes. This path does not install a `NativeConnectorSink`; verify file encoding
+from the Parquet footer and upstream computation from its own native-work metrics separately.
+Other index kinds/types, indexed primary-key tables, indexed overwrite/mutation/clustering,
+and indexed ORC output retain stock encoding.
+
+`PaimonIndexedBatchSqlTest` compares committed rows with stock, verifies Rust-written Parquet
+footers and exact bitmap row positions for NULL/equality predicates, and covers embedded and
+independent index files, file rolling, repeated commits and an injected batch-attempt failure.
+Its reconciliation case retains DISTINCT, nullable STRING keys, NOT NULL partition keys,
+FULL OUTER JOIN and DECIMAL aggregation with positive native join/aggregate work.
+
 Bucket-unaware append writes use Paimon's default local routing when the input and writer
 parallelism match: partition-grouped Arrow batches flow directly into the writer, preserving
 operator chaining. When `sink.parallelism` changes the writer count, row-level round-robin
@@ -136,8 +152,9 @@ continues to supply the admitted read/merge logic, without moving Java's table a
 `streamfusion.operator.paimonBatchEncoding.enabled=false` retains the previous Java encoder for
 these operations while preserving native source/compute execution. The master native switch and
 `paimonSink` switch also disable this boundary. Missing native modules, unsupported Parquet writer
-types/options, per-level formats, row tracking, data evolution, BLOBs and specialized file indexes
-retain stock handling. Paimon 1.0 external log stores also retain the original sink. ORC encoding
+types/options, per-level formats, row tracking, data evolution, BLOBs and file indexes outside
+the append bitmap whitelist retain stock handling. Paimon 1.0 external log stores also retain
+the original sink. ORC encoding
 for these Java batch operations remains stock.
 `PaimonBatchSqlTest` checks overwrite partition selection, DELETE/UPDATE row kinds, clustering,
 nested values, nanosecond timestamps, independent job switches and retry commits against stock

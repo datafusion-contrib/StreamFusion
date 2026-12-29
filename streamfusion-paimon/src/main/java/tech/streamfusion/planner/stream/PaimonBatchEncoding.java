@@ -9,7 +9,9 @@ import org.apache.flink.table.planner.plan.abilities.sink.RowLevelDeleteSpec;
 import org.apache.flink.table.planner.plan.abilities.sink.RowLevelUpdateSpec;
 import org.apache.flink.table.planner.plan.abilities.sink.SinkAbilitySpec;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
+import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.flink.sink.FlinkTableSink;
+import org.apache.paimon.table.FileStoreTable;
 import tech.streamfusion.compat.FlinkCompat;
 import tech.streamfusion.paimon.NativePaimonParquetFormat;
 import tech.streamfusion.planner.NativeConfig;
@@ -38,11 +40,12 @@ final class PaimonBatchEncoding {
                         || ability instanceof RowLevelDeleteSpec
                         || ability instanceof RowLevelUpdateSpec);
     operation |= table.primaryKeys().isEmpty() && PaimonSinkMatcher.clustering(table);
-    if (!operation) return sink;
+    var indexes = new FileIndexOptions(table.coreOptions());
+    if (!operation && indexes.isEmpty()) return sink;
     String fallback =
         tech.streamfusion.paimon.PaimonCodecs.specialWriteFeatures(table.coreOptions());
-    if (fallback == null
-        && !new org.apache.paimon.fileindex.FileIndexOptions(table.coreOptions()).isEmpty())
+    if (fallback == null && !indexes.isEmpty()
+        && (operation || !indexedAppendEncoding(table, indexes)))
       fallback = "file indexes";
     if (fallback == null
         && !table
@@ -82,5 +85,24 @@ final class PaimonBatchEncoding {
         encodingSink,
         sink.targetColumns(),
         abilities.toArray(new SinkAbilitySpec[0]));
+  }
+
+  private static boolean indexedAppendEncoding(FileStoreTable table, FileIndexOptions indexes) {
+    if (!table.primaryKeys().isEmpty()) return false;
+    for (var index : indexes.entrySet()) {
+      var column = index.getKey();
+      if (column.isNestedColumn() || !index.getValue().keySet().equals(java.util.Set.of("bitmap")))
+        return false;
+      int ordinal = table.rowType().getFieldNames().indexOf(column.getColumnName());
+      if (ordinal < 0) return false;
+      switch (table.rowType().getTypeAt(ordinal).getTypeRoot()) {
+        case INTEGER:
+        case BIGINT:
+          break;
+        default:
+          return false;
+      }
+    }
+    return true;
   }
 }
