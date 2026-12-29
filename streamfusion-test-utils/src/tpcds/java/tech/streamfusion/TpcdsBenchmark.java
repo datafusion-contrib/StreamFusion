@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import jdk.jfr.Recording;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.catalog.ObjectPath;
@@ -61,7 +62,11 @@ abstract class TpcdsBenchmark {
 
   void prepareOutput(Path path, RowType type) throws Exception {}
 
-  String resultInsert(String name, String sql) {
+  RowType resultStorageType(RowType resultType) {
+    return resultType;
+  }
+
+  String resultInsert(String name, String sql, RowType type) {
     return "INSERT INTO " + name + " " + sql;
   }
 
@@ -93,6 +98,9 @@ abstract class TpcdsBenchmark {
     boolean requireSpeedup = Boolean.getBoolean("sf.tpcds.requireSpeedup");
     assertTrue(
         !requireSpeedup || mode.equals("compare"), "The speedup check requires compare mode");
+    assertFalse(
+        Boolean.getBoolean("sf.tpcds.profile") && mode.equals("compare"),
+        "Record profiles in audit or verify mode");
     long nativeBytes = Long.getLong("sf.tpcds.nativeBytes", 512L << 20);
     boolean shuffleCompression =
         Boolean.parseBoolean(System.getProperty("sf.tpcds.shuffleCompression", "true"));
@@ -598,35 +606,56 @@ abstract class TpcdsBenchmark {
         "tpcds_result_q" + id + "_" + (nativeRun ? "native" : "stock") + "_" + (trial + 100);
     Path path = root.resolve("outputs").resolve(name);
     assertFalse(Files.exists(path), "Refusing to replace an existing query output: " + path);
-    prepareOutput(path, new RowType(fields));
+    var resultType = new RowType(fields);
+    var storageType = resultStorageType(resultType);
+    prepareOutput(path, storageType);
     String create =
         ddl(
             name,
-            java.util.stream.IntStream.range(0, fields.size())
-                .mapToObj(i -> "c" + i + " " + fields.get(i).getType().asSerializableString())
+            storageType.getFields().stream()
+                .map(field -> field.getName() + " " + field.getType().asSerializableString())
                 .collect(java.util.stream.Collectors.joining(",")),
             path);
     env.executeSql(create);
     if (env != verifier) verifier.executeSql(create);
     try {
-      String insert = resultInsert(name, sql);
+      String input = sql;
+      if (!storageType.equals(resultType)) {
+        input =
+            "SELECT "
+                + projectResult(resultType, storageType)
+                + " FROM ("
+                + sql.stripTrailing().replaceFirst(";$", "")
+                + "\n) AS answer("
+                + String.join(",", resultType.getFieldNames())
+                + ")";
+      }
+      String insert = resultInsert(name, input, storageType);
       String outputPlan = env.explainSql(insert);
       boolean nativeSink = outputPlan.contains("NativeConnectorSink");
       assertEquals(nativeRun, nativeSink, outputPlan);
-      long start = System.nanoTime();
-      var result = env.executeSql(insert);
-      result.await();
-      var client = result.getJobClient().orElseThrow();
-      long runtime = client.getJobExecutionResult().get().getNetRuntime();
-      long elapsed = System.nanoTime() - start;
+      String jobId;
+      long runtime;
+      long elapsed;
+      try (var recording =
+          Boolean.getBoolean("sf.tpcds.profile")
+              ? new Recording(jdk.jfr.Configuration.getConfiguration("profile"))
+              : null) {
+        if (recording != null) recording.start();
+        long start = System.nanoTime();
+        var result = env.executeSql(insert);
+        result.await();
+        var client = result.getJobClient().orElseThrow();
+        runtime = client.getJobExecutionResult().get().getNetRuntime();
+        elapsed = System.nanoTime() - start;
+        jobId = client.getJobID().toString();
+        if (recording != null) {
+          recording.stop();
+          recording.dump(root.resolve(name + ".jfr"));
+        }
+      }
       var readback =
-          verifier.executeSql(
-              "SELECT "
-                  + fields.stream()
-                      .map(RowType.RowField::getName)
-                      .collect(java.util.stream.Collectors.joining(","))
-                  + " FROM "
-                  + name);
+          verifier.executeSql("SELECT " + projectResult(storageType, resultType) + " FROM " + name);
       assertEquals(schema.getColumnDataTypes(), readback.getResolvedSchema().getColumnDataTypes());
       var rows = new ArrayList<String>();
       try (var iterator = readback.collect()) {
@@ -663,7 +692,7 @@ abstract class TpcdsBenchmark {
       observed.put("trial", trial);
       observed.put("elapsedNanos", elapsed);
       observed.put("netRuntimeMillis", runtime);
-      observed.put("jobId", client.getJobID().toString());
+      observed.put("jobId", jobId);
       observed.put("nativeSinkPlanned", nativeSink);
       observed.put("outputPlanSha256", hash(outputPlan));
       observed.put("resultType", schema.toPhysicalRowDataType().toString());
@@ -675,6 +704,24 @@ abstract class TpcdsBenchmark {
       env.executeSql("DROP TABLE " + name);
       delete(path);
     }
+  }
+
+  private static String projectResult(RowType from, RowType to) {
+    var fields = new ArrayList<String>();
+    for (int i = 0; i < to.getFieldCount(); i++) {
+      String name = to.getFieldNames().get(i);
+      var target = to.getTypeAt(i);
+      fields.add(
+          target.equals(from.getTypeAt(i))
+              ? name
+              : "CAST("
+                  + name
+                  + " AS "
+                  + target.copy(true).asSerializableString()
+                  + ") AS "
+                  + name);
+    }
+    return String.join(",", fields);
   }
 
   static String columns(JsonNode def) {

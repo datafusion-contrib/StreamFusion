@@ -13,7 +13,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
@@ -76,12 +78,27 @@ final class HudiTpcdsBenchmark extends TpcdsBenchmark {
   }
 
   @Override
-  String resultInsert(String name, String sql) {
+  String resultInsert(String name, String sql, RowType type) {
     return "INSERT INTO "
         + name
         + " SELECT CAST(1 AS BIGINT), answer.* FROM ("
         + sql.stripTrailing().replaceFirst(";$", "")
-        + "\n) AS answer";
+        + "\n) AS answer("
+        + String.join(",", type.getFieldNames())
+        + ")";
+  }
+
+  @Override
+  RowType resultStorageType(RowType result) {
+    var fields = new ArrayList<RowType.RowField>();
+    for (var field : result.getFields()) {
+      var type = field.getType();
+      // Hudi persists SQL character types as unbounded Avro strings.
+      if (type.isAnyOf(LogicalTypeRoot.CHAR, LogicalTypeRoot.VARCHAR))
+        type = new VarCharType(type.isNullable(), VarCharType.MAX_LENGTH);
+      fields.add(new RowType.RowField(field.getName(), type));
+    }
+    return new RowType(fields);
   }
 
   @Override
@@ -125,7 +142,7 @@ final class HudiTpcdsBenchmark extends TpcdsBenchmark {
               + "')");
       loader.executeSql(ddl(sink, fields, path));
       try {
-        var result = loader.executeSql(resultInsert(sink, "SELECT * FROM " + source));
+        var result = loader.executeSql(resultInsert(sink, "SELECT * FROM " + source, type));
         result.await();
         result.getJobClient().orElseThrow().getJobExecutionResult().get();
       } finally {

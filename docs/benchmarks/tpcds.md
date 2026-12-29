@@ -98,6 +98,8 @@ statistics and result checks. Stock Flink writes the 24 SF1 COPY_ON_WRITE
 tables using Snappy Parquet. Views expose the original TPC-DS columns while
 the physical tables carry the Hudi record key. Both engines append each
 query's result to a Hudi table with record-key deduplication disabled.
+Fixed-width and bounded character results use Hudi's unbounded string storage.
+The stock readback restores the query's declared character types before comparison.
 
 The timed interval spans SQL submission through the final Hudi commit. Stock
 Hudi reads back the result outside timing. The comparison checks declared SQL
@@ -117,6 +119,8 @@ SF_TPCDS=true mvn -pl streamfusion-hudi -am test \
 
 `sf.tpcds.requireSpeedup` requires a lower StreamFusion median for every
 selected variant and retains timings for any losses in the report.
+Use `sf.tpcds.mode=verify` with `sf.tpcds.profile=true` to record the timed
+interval separately for each engine and query.
 
 ## Native LZ4 matched comparison, 2026-11-15
 
