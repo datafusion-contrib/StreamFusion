@@ -32,6 +32,8 @@ checks footer schemas during admission. Schema mismatches retain the stock sourc
 Batch SQL can feed the verified Arrow UTF-8 strings into native text operations,
 joins and aggregation. When one query scans the same table several times, Flink
 assigns distinct graph identities to the bounded scan vertices.
+The batch planner shares each verified scan between UTF-8 admission and source
+replacement, so both steps use the same footer checks.
 Partitioned tables retain Hudi's partition discovery and pruning. SQL filter
 pushdown is admitted because the pinned Hudi source leaves every input filter
 in Flink's remaining-filter list; the downstream Calc evaluates the residual
