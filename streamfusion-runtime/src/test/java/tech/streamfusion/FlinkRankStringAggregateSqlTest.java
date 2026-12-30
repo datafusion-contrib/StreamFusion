@@ -12,10 +12,10 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.PlanReference;
 import org.apache.flink.types.Row;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.compat.FlinkTestContexts;
 import tech.streamfusion.runtime.common.NativeParity;
 
@@ -27,8 +27,9 @@ class FlinkRankStringAggregateSqlTest {
           + "SELECT k,v,s,ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS rn"
           + " FROM src) WHERE rn<=2) GROUP BY k";
 
-  @Test
-  void jsonRankAndRetractingAggregateBothConsumeNativeInput() throws Exception {
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2})
+  void jsonRankAndRetractingAggregateBothConsumeNativeInput(int bound) throws Exception {
     Files.writeString(files.resolve("rows.json"),
         "{\"k\":1,\"v\":10,\"s\":\"alpha\"}\n"
             + "{\"k\":1,\"v\":20,\"s\":\"beta\"}\n"
@@ -50,8 +51,9 @@ class FlinkRankStringAggregateSqlTest {
         table.getConfig().set("streamfusion.native.enabled", Boolean.toString(enabled));
         table.executeSql("CREATE TABLE src(k INT,v BIGINT,s STRING) WITH"
             + " ('connector'='filesystem','format'='json','path'='" + files.toUri() + "')");
-        String plan = table.explainSql(QUERY);
-        var result = table.executeSql(QUERY);
+        String query = QUERY.replace("rn<=2", "rn<=" + bound);
+        String plan = table.explainSql(query);
+        var result = table.executeSql(query);
         var rows = new ArrayList<List<Object>>();
         try (var iterator = result.collect()) {
           while (iterator.hasNext()) {
@@ -76,8 +78,8 @@ class FlinkRankStringAggregateSqlTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void ordinaryAndReloadedInsertsConsumeRankAndAggregate(boolean compiled) throws Exception {
+  @CsvSource({"false,1", "true,1", "false,2", "true,2"})
+  void ordinaryAndReloadedInsertsConsumeRankAndAggregate(boolean compiled, int bound) throws Exception {
     Files.writeString(files.resolve("rows.json"),
         "{\"k\":1,\"v\":10,\"s\":\"alpha\"}\n{\"k\":1,\"v\":20,\"s\":\"beta\"}\n"
             + "{\"k\":1,\"v\":30,\"s\":\"\\uD800\"}\n{\"k\":2,\"v\":40,\"s\":null}\n"
@@ -92,7 +94,7 @@ class FlinkRankStringAggregateSqlTest {
           + " ('connector'='filesystem','format'='json','path'='" + files.toUri() + "')");
       table.executeSql("CREATE TABLE out_rows(k INT,mn STRING,mx STRING,n BIGINT)"
           + " WITH ('connector'='blackhole')");
-      String sql = "INSERT INTO out_rows " + QUERY;
+      String sql = "INSERT INTO out_rows " + QUERY.replace("rn<=2", "rn<=" + bound);
       var result = compiled ? table.loadPlan(PlanReference.fromJsonString(
           table.compilePlanSql(sql).asJsonString())).execute() : table.executeSql(sql);
       result.await();
