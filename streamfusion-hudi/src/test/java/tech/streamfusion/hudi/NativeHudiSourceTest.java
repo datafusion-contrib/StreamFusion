@@ -535,7 +535,7 @@ class NativeHudiSourceTest {
   @Test
   void sqlAppendsStayColumnarAndRetainStockFallback() throws Exception {
     fixture(103, true);
-    String path = temporary.resolve("sql-output").toUri().toString();
+    String path = temporary.resolve("sql-output").toAbsolutePath().toString();
     sql.executeSql(
         "CREATE TABLE native_output (name STRING, id BIGINT, n INT, active BOOLEAN,"
             + " PRIMARY KEY(id) NOT ENFORCED) WITH ('connector'='hudi','path'='"

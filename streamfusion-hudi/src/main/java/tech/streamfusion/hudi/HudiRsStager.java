@@ -13,7 +13,6 @@ import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.action.commit.BucketInfo;
 import org.apache.hudi.table.action.commit.BucketType;
 import org.apache.hudi.util.FlinkTaskContextSupplier;
@@ -152,7 +151,6 @@ final class HudiRsStager {
       int version)
       throws IOException {
     var request = new HashMap<String, Object>();
-    request.put("baseUri", new StoragePath(base).toUri().toASCIIString());
     request.put("options", options);
     request.put("instant", time);
     request.put("partition", partition);
@@ -167,6 +165,7 @@ final class HudiRsStager {
     var table = client.getHoodieTable();
     var meta = table.getMetaClient();
     var storage = meta.getStorage();
+    request.put("baseUri", HudiRs.baseUri(storage, meta.getBasePath()));
     var writer = new HudiRs.Writer(request, schema, storage, meta.getBasePath());
     try {
       var basePath = meta.getBasePath();

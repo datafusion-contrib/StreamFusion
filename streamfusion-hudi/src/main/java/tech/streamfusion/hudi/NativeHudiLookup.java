@@ -119,7 +119,7 @@ public final class NativeHudiLookup implements LookupTableSource {
       reader =
           new HudiRs.Reader(
               Map.of(
-                  "baseUri", meta.getBasePath().toUri().toASCIIString(),
+                  "baseUri", HudiRs.baseUri(meta.getStorage(), meta.getBasePath()),
                   "options", HudiRs.options(meta.getTableConfig()),
                   "baseFile",
                       HudiRs.relative(

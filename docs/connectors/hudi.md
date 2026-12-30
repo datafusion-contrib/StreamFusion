@@ -41,7 +41,10 @@ because Hudi normalizes their table schemas differently from their file encoding
 Hudi's original factory constructs its source before the task reader is replaced,
 following the existing version-gated Iceberg adapter pattern. The factory method
 is accessed only for the pinned released implementation. Java retains timeline
-visibility, discovery, assignment, split state and checkpoint serializers. hudi-rs requests byte ranges through Hudi's authenticated Java seekable storage stream and exports Arrow record batches.
+visibility, discovery, assignment, split state and checkpoint serializers.
+Java qualifies absolute paths that omit a URI scheme with the table's storage
+URI. hudi-rs requests byte ranges through Hudi's authenticated Java seekable
+storage stream and exports Arrow record batches.
 
 Checkpoint offsets count emitted logical rows, not prefetched batches. Restoration
 can change decoder batch size and resume inside a batch. Unclaimed fetched batches
@@ -218,7 +221,9 @@ focused Surefire selection, `--mode stock|native|both` for engines and
 work/fallback observations per JUnit invocation, rejects native work in stock,
 and compares both engines' invocation inventories. All 349 enabled invocations
 have maintained execution contracts that reject missing expected work,
-unexpected routes and changed fallback reasons. The unchanged upstream
+unexpected routes and changed fallback reasons. The Hudi payload witnesses count
+rows returned by the Rust reader and rows accepted by the Rust writer after a
+successful JNI call. The unchanged upstream
 cases retain their original legacy-source and row-result choices, so many Hudi
 boundaries stay stock while eligible native Calcs execute. Twenty nested batch
 invocations retain their existing execution routes and report the row source's
@@ -267,6 +272,13 @@ The [original failed observer replay and focused regression proof](https://githu
 remain separate from the [complete restored inventory and bounded contract review](https://github.com/jordepic/StreamFusion-contrib/releases/tag/benchmark-evidence-hudi-routes-20261115-e57ee4ce2).
 The inventory retains its inventory status; it does not qualify the default
 both-mode hosted gate or establish additional native Hudi I/O coverage.
+The Rust payload change updates admission diagnostics to identify unsupported
+write settings, missing record keys or metadata fields, and MOR layouts that
+use Avro logs or supplemental CDC. The partitioned COW Source V2 limit fixture
+requires positive Rust reader and native limit work for an unqualified
+absolute path. Its stock and native replays match. The complete local inventory
+retains the 349 enabled invocations and their other native-work minima.
+
 CI runs the default corpus
 in the Hudi JDK 17 lane and uploads the concise report.
 CI also runs the runner's failure-path regressions: missing or duplicate invocations,

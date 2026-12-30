@@ -77,7 +77,7 @@ final class HudiSplitReader implements SplitReaderFunction<ArrowBatch>, AutoClos
     var request =
         new java.util.HashMap<String, Object>(
             Map.of(
-                "baseUri", meta.getBasePath().toUri().toASCIIString(),
+                "baseUri", HudiRs.baseUri(meta.getStorage(), meta.getBasePath()),
                 "options", options,
                 "baseFile", split.getBasePath().map(path -> HudiRs.relative(root, path)).orElse(""),
                 "logs",

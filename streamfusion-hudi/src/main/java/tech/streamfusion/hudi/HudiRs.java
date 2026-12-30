@@ -12,6 +12,7 @@ import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.source.split.HoodieCdcSourceSplit;
@@ -64,6 +65,10 @@ final class HudiRs {
                   return false;
               }
             });
+  }
+
+  static String baseUri(HoodieStorage storage, StoragePath base) {
+    return FSUtils.makeQualified(storage, base).toUri().toASCIIString();
   }
 
   /** Convert Flink/Hadoop storage paths to the spelling used by the staged Rust API. */
@@ -132,7 +137,7 @@ final class HudiRs {
     String table = base.toString();
     var request =
         Map.of(
-            "baseUri", base.toUri().toASCIIString(),
+            "baseUri", baseUri(meta.getStorage(), base),
             "options", options(meta.getTableConfig()),
             "baseFiles",
                 baseFiles.stream()
