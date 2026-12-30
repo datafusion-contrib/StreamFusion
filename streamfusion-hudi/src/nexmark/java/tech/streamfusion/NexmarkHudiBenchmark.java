@@ -497,13 +497,10 @@ class NexmarkHudiBenchmark {
       var scan = engine.equals("stock") ? null : NativePlanner.install(tables);
       String plan = tables.explainSql(insert);
       boolean nativeSink = plan.contains("NativeHudiSink");
-      boolean supportedOutput = schema.getColumnDataTypes().stream().noneMatch(type ->
-          type.getLogicalType() instanceof org.apache.flink.table.types.logical.DecimalType
-              && ((org.apache.flink.table.types.logical.DecimalType) type.getLogicalType()).getPrecision() <= 18);
       if (engine.equals("native")) {
         String expectedSource = KAFKA_SOURCE ? "NativeKafkaDecode" : "NativeHudiSource";
         assertTrue(plan.contains(expectedSource), plan + "\n" + scan.explainSummary());
-        assertEquals(supportedOutput, nativeSink, plan + "\n" + scan.explainSummary());
+        assertTrue(nativeSink, plan + "\n" + scan.explainSummary());
         if (nativeSink) {
           assertFalse(plan.contains("RowDataToArrow"), plan);
           assertFalse(plan.contains("ArrowToRow"), plan);
@@ -588,6 +585,7 @@ class NexmarkHudiBenchmark {
         reader.executeSql(ddl);
         long processingTimeCounts = 0;
         long outputRows = 0;
+        var channelIds = new java.util.HashSet<String>();
         var partitions = new java.util.HashSet<Integer>();
         try (var rows =
             reader
@@ -605,6 +603,7 @@ class NexmarkHudiBenchmark {
             int partition = ((Number) row.getField(columns.size())).intValue();
             assertTrue(partition >= 0 && partition < 4);
             partitions.add(partition);
+            if (query.label.equals("q21")) channelIds.add((String) row.getField(4));
             if (query.label.equals("q12")) {
               long count = ((Number) row.getField(1)).longValue();
               assertTrue(count > 0 && count <= inputBids);
@@ -620,6 +619,12 @@ class NexmarkHudiBenchmark {
               () -> query.label + "/" + engine + " physical output: " + parquetRows(target));
           if (ROWS >= 1000)
             assertEquals(4, partitions.size(), "q0 must populate all four sink partitions");
+        }
+        if (query.label.equals("q21")) {
+          assertEquals(NexmarkKafkaBenchmark.q21BidCount(ROWS), outputRows, "Q21 matched bids");
+          if (ROWS >= 12) {
+            assertEquals(java.util.Set.of("0", "1", "2", "3", "104", "105"), channelIds);
+          }
         }
         verifyEncoding(target, nativeSink, outputRows);
         success = true;
