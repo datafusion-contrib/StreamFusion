@@ -1090,7 +1090,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 [[package]]
 name = "hudi-core"
 version = "0.8.0-rc.2"
-source = "git+https://github.com/jordepic/hudi-rs.git?rev=b7d8a2d6ea4f7e21ffdbae602f6a40cfa4216119#b7d8a2d6ea4f7e21ffdbae602f6a40cfa4216119"
+source = "git+https://github.com/jordepic/hudi-rs.git?rev=e8c787064ea36045e0c6756dbb5d1066fc176e82#e8c787064ea36045e0c6756dbb5d1066fc176e82"
 dependencies = [
  "apache-avro",
  "apache-avro-derive",

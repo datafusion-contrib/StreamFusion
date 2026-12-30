@@ -35,7 +35,7 @@ class HudiExpandedCoverageTest {
     String source =
         "CREATE TABLE timed (id BIGINT,ts TIMESTAMP(3),WATERMARK FOR ts AS ts - INTERVAL '1'"
             + " SECOND) WITH ("
-            + watermarkOptions("timed", true)
+            + watermarkOptions("timed")
             + ")";
     stock.executeSql(source);
     stock
@@ -59,7 +59,7 @@ class HudiExpandedCoverageTest {
             "CREATE TABLE "
                 + name
                 + " (id BIGINT,ts TIMESTAMP(3)) WITH ("
-                + watermarkOptions(name, false)
+                + watermarkOptions(name)
                 + ")");
         String select =
             kind.equals("join")
@@ -82,7 +82,7 @@ class HudiExpandedCoverageTest {
             "CREATE TABLE "
                 + name
                 + " (id BIGINT,ts TIMESTAMP(3)) WITH ("
-                + watermarkOptions(name, false)
+                + watermarkOptions(name)
                 + ")");
       }
       assertEquals(
@@ -90,14 +90,13 @@ class HudiExpandedCoverageTest {
     }
   }
 
-  private String watermarkOptions(String name, boolean metadata) {
+  private String watermarkOptions(String name) {
     return "'connector'='hudi','path'='"
         + temporary.resolve(name).toUri()
         + "','table.type'='COPY_ON_WRITE','write.operation'='insert','write.tasks'='1',"
         + "'read.tasks'='1','read.source-v2.enabled'='true','metadata.enabled'='false',"
-        + "'hoodie.populate.meta.fields'='"
-        + metadata
-        + "','hoodie.datasource.write.recordkey.field'='id','hoodie.parquet.block.size'='1048576'";
+        + "'hoodie.populate.meta.fields'='true','hoodie.datasource.write.recordkey.field'='id',"
+        + "'hoodie.parquet.block.size'='1048576'";
   }
 
   @Test
@@ -105,7 +104,7 @@ class HudiExpandedCoverageTest {
     String source =
         "CREATE TABLE timed (id BIGINT,ts TIMESTAMP(3),WATERMARK FOR ts AS ts - INTERVAL '1'"
             + " SECOND) WITH ("
-            + watermarkOptions("window_input", true)
+            + watermarkOptions("window_input")
             + ")";
     var seed = environment();
     seed.executeSql(source);
@@ -115,7 +114,7 @@ class HudiExpandedCoverageTest {
     sql.executeSql(source);
     sql.executeSql(
         "CREATE TABLE window_result (id BIGINT,total BIGINT,lo TIMESTAMP(3),hi TIMESTAMP(3)) WITH ("
-            + watermarkOptions("window_result", false)
+            + watermarkOptions("window_result")
             + ")");
     var scan = NativePlanner.install(sql);
     for (boolean observed : List.of(false, true)) {
@@ -160,7 +159,7 @@ class HudiExpandedCoverageTest {
     String source =
         "CREATE TABLE timed (id BIGINT,ts TIMESTAMP(3),WATERMARK FOR ts AS ts - INTERVAL '1'"
             + " SECOND) WITH ("
-            + watermarkOptions("aggregate_input", true)
+            + watermarkOptions("aggregate_input")
             + ")";
     seed.executeSql(source);
     seed.executeSql(
@@ -240,7 +239,7 @@ class HudiExpandedCoverageTest {
     String source =
         "CREATE TABLE timed (id BIGINT,ts TIMESTAMP(3),WATERMARK FOR ts AS ts"
             + " - INTERVAL '1' SECOND) WITH ("
-            + watermarkOptions("rank_input", true)
+            + watermarkOptions("rank_input")
             + ")";
     seed.executeSql(source);
     seed.executeSql(
@@ -368,7 +367,7 @@ class HudiExpandedCoverageTest {
   @Test
   void fourPartitionReadAndAppendKeepNestedAndScalarPayloadsInArrow() throws Exception {
     var sql = environment();
-    sql.executeSql(ddl("seed", true));
+    sql.executeSql(ddl("seed"));
     var values = new ArrayList<String>();
     for (int i = 0; i < 40; i++)
       values.add(
@@ -400,7 +399,7 @@ class HudiExpandedCoverageTest {
             + ")");
     sql.executeSql("INSERT INTO seed VALUES " + String.join(",", values)).await();
     var expected = read(sql, "seed");
-    sql.executeSql(ddl("output", false));
+    sql.executeSql(ddl("output"));
     var scan = NativePlanner.install(sql);
     String insert = "INSERT INTO output SELECT * FROM seed";
     String plan = sql.explainSql(insert);
@@ -409,9 +408,9 @@ class HudiExpandedCoverageTest {
     assertFalse(plan.contains("ArrowToRow"), plan);
     sql.executeSql(insert).await();
     var stock = environment();
-    stock.executeSql(ddl("output", false));
+    stock.executeSql(ddl("output"));
     assertEquals(expected, read(stock, "output"));
-    sql.executeSql(ddl("filtered", false));
+    sql.executeSql(ddl("filtered"));
     String filtered =
         "INSERT INTO filtered SELECT * FROM seed WHERE p IN ('p0','p2') AND tiny=-7 AND"
             + " small=32000";
@@ -420,7 +419,7 @@ class HudiExpandedCoverageTest {
     assertTrue(filteredPlan.contains("NativeHudiSink"), filteredPlan);
     assertFalse(filteredPlan.contains("ArrowToRow"), filteredPlan);
     sql.executeSql(filtered).await();
-    stock.executeSql(ddl("filtered", false));
+    stock.executeSql(ddl("filtered"));
     assertEquals(
         expected.stream()
             .filter(
@@ -446,7 +445,7 @@ class HudiExpandedCoverageTest {
     }
   }
 
-  private String ddl(String name, boolean metadata) {
+  private String ddl(String name) {
     return "CREATE TABLE "
         + name
         + " ("
@@ -456,16 +455,15 @@ class HudiExpandedCoverageTest {
         + temporary.resolve(name).toUri()
         + "','table.type'='COPY_ON_WRITE','write.operation'='insert','write.tasks'='4',"
         + "'read.tasks'='4','read.source-v2.enabled'='true','metadata.enabled'='false',"
-        + "'write.insert.deduplicate'='false','hoodie.populate.meta.fields'='"
-        + metadata
-        + "','hoodie.parquet.block.size'='1048576','hoodie.parquet.page.size'='65536')";
+        + "'write.insert.deduplicate'='false','hoodie.populate.meta.fields'='true',"
+        + "'hoodie.parquet.block.size'='1048576','hoodie.parquet.page.size'='65536')";
   }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void multiplePartitionColumnsRetainNullsAndEscapedPaths(boolean mor) throws Exception {
     var seed = environment();
-    seed.executeSql(partitionDdl("partition_input", false, true));
+    seed.executeSql(partitionDdl("partition_input", false));
     seed.executeSql(
             "INSERT INTO partition_input VALUES (1,'north/é = %','a/b',10,'first'),"
                 + "(2,CAST(NULL AS STRING),'plain',10,'second'),"
@@ -475,9 +473,9 @@ class HudiExpandedCoverageTest {
     var expected = read(seed, "partition_input");
     for (boolean nativeEngine : List.of(false, true)) {
       var sql = environment();
-      sql.executeSql(partitionDdl("partition_input", false, true));
+      sql.executeSql(partitionDdl("partition_input", false));
       String target = "partition_" + mor + "_" + nativeEngine;
-      sql.executeSql(partitionDdl(target, mor, mor));
+      sql.executeSql(partitionDdl(target, mor));
       var scan = nativeEngine ? NativePlanner.install(sql) : null;
       String insert = "INSERT INTO " + target + " SELECT * FROM partition_input";
       if (nativeEngine) {
@@ -488,7 +486,7 @@ class HudiExpandedCoverageTest {
       }
       sql.executeSql(insert).await();
       var reader = environment();
-      reader.executeSql(partitionDdl(target, mor, mor));
+      reader.executeSql(partitionDdl(target, mor));
       assertEquals(expected, read(reader, target));
     }
     assertEquals(
@@ -517,7 +515,7 @@ class HudiExpandedCoverageTest {
     }
   }
 
-  private String partitionDdl(String name, boolean mor, boolean metadata) {
+  private String partitionDdl(String name, boolean mor) {
     return "CREATE TABLE "
         + name
         + " (id BIGINT,region STRING,bucket STRING,version BIGINT NOT NULL,payload STRING,"
@@ -529,9 +527,7 @@ class HudiExpandedCoverageTest {
         + "','write.operation'='"
         + (mor ? "upsert" : "insert")
         + "','write.tasks'='2','read.tasks'='2','read.source-v2.enabled'='true',"
-        + "'metadata.enabled'='false','hoodie.populate.meta.fields'='"
-        + metadata
-        + "',"
+        + "'metadata.enabled'='false','hoodie.populate.meta.fields'='true',"
         + "'hoodie.datasource.write.hive_style_partitioning'='true',"
         + "'hoodie.datasource.write.partitionpath.urlencode'='true',"
         + "'hoodie.parquet.block.size'='1048576'"

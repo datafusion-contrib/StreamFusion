@@ -13,6 +13,7 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.util.StreamerUtil;
+import tech.streamfusion.arrow.ArrowFileBatch;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.NativeAllocator;
 
@@ -79,9 +80,10 @@ final class HudiBucketRouter extends AbstractStreamOperator<ArrowBatch>
   @Override
   public void processElement(StreamRecord<ArrowBatch> record) throws Exception {
     long route;
-    try (var root = record.getValue().root()) {
+    try (var root = record.getValue().root();
+        var payload = ArrowFileBatch.of(root)) {
       var fields = new ArrayList<>(schema.getFields());
-      var vectors = root.getFieldVectors();
+      var vectors = payload.root().getFieldVectors();
       if (vectors.size() > fields.size()) fields.add(vectors.get(fields.size()).getField());
       route = HudiRs.route(routing, new VectorSchemaRoot(fields, vectors, root.getRowCount()));
     }

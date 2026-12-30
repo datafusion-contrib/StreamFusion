@@ -21,7 +21,7 @@ async-trait = "0.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false }
 futures = "0.3"
-hudi-core = { version = "=0.8.0-rc.2", git = "https://github.com/jordepic/hudi-rs.git", rev = "b7d8a2d6ea4f7e21ffdbae602f6a40cfa4216119", default-features = false }
+hudi-core = { version = "=0.8.0-rc.2", git = "https://github.com/jordepic/hudi-rs.git", rev = "e8c787064ea36045e0c6756dbb5d1066fc176e82", default-features = false }
 jni = "0.21"
 object_store = { version = "0.13", default-features = false }
 parquet = { version = "59", default-features = false, features = ["async", "arrow"] }

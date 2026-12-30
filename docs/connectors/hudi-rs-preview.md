@@ -5,10 +5,12 @@ and Flink 1.18.1. An eligible query uses native Arrow file I/O or lookup cache
 loading and matches stock Flink results. The matrix covers 16 batch and 16
 streaming families, with 20 distinct families overall.
 
-Hudi's released Java connector plans splits, routes changes to buckets, manages
-checkpoint recovery, and commits. The hudi-rs library reads eligible local file
-groups, stages COW and MOR mutations, and creates their direct write markers.
-Arrow C Data exchanges payload batches between libraries.
+Hudi's released Java connector plans splits, resolves file-group assignments,
+accesses configured storage, and coordinates checkpoints and commits. hudi-rs
+decodes and merges file groups, routes Arrow batches, and stages COW and MOR
+payloads. It requests byte ranges, output streams, and marker creation through
+Java on local files and object stores. Arrow C Data exchanges payload batches
+between libraries.
 
 ## SQL coverage
 
@@ -17,7 +19,7 @@ Arrow C Data exchanges payload batches between libraries.
 | COW snapshot | Arrow scan | Bounded Arrow scan |
 | MOR snapshot | Arrow scan | Bounded Arrow scan |
 | Continuous COW | — | Exact-instant Arrow scan |
-| Continuous MOR | — | Arrow scan with Hudi's Java merger and key deletes |
+| Continuous MOR | — | Rust file-group merge and key deletes |
 | MOR read-optimized | Base files only | Bounded base-file scan |
 | Bounded COW incremental | Completion-time window | Bounded completion-time window |
 | Bounded MOR incremental | Completion-time window | Bounded completion-time window |
@@ -41,11 +43,11 @@ Arrow C Data exchanges payload batches between libraries.
 The bounded incremental scans reuse the released Flink source's split
 enumerator and check the selected file schemas during admission.
 Read-optimized queries take its base-file-only path. The lookup reader
-loads local COW Arrow batches into the released Hudi lookup cache,
+loads COW Arrow batches into the released Hudi lookup cache,
 which handles refresh and sync/async lookup behavior in both runtimes.
-Plain insert reuses the unbuffered append path with metadata fields
-disabled. Bulk insert stages Parquet for unpartitioned local tables with
-the FLINK_STATE index and v9 metadata. Staged upserts and overwrites use
+Plain insert reuses the unbuffered append path. Bulk insert stages Parquet for
+unpartitioned tables with the FLINK_STATE index and v9 metadata. Staged upserts
+and overwrites use
 the SIMPLE BUCKET index. Standalone SQL UPDATE and DELETE are batch DML,
 while streaming jobs express the same mutations with RowKinds.
 
@@ -63,9 +65,10 @@ into a fresh bucket and `AppendHandle::with_precombine(false)` for MOR flushes
 that retain every mutation. Both options ship in
 [Apache hudi-rs 0.8.0-rc.2](https://crates.io/crates/hudi-core/0.8.0-rc.2).
 Staged writes use the released handles' direct markers. The Java coordinator
-still reconciles marked files at commit or rollback. Unsupported schemas,
-cloud-backed staged mutations, timeline-server-based markers, metadata-table
-writes, and CDC log writing retain the stock path.
+still reconciles marked files at commit or rollback. Native writes require
+populated Hudi metadata fields and Parquet MOR data logs. Unsupported schemas,
+timeline-server-based markers, metadata-table writes, Avro MOR log writes, and
+supplemental CDC log writes retain the stock path.
 
 `HudiFamilyCoverageTest` checks native SQL plan selection and stock parity
 across batch and streaming. `NativeHudiSourceTest`, `NativeHudiMorSourceTest`,
@@ -74,9 +77,9 @@ and `HudiMorSinkTest` verify scan, append and mutation recovery.
 ## Local build
 
 Use Rust 1.95 and JDK 17. Maven builds and packages the locked hudi-rs
-revision. StreamFusion pins a patch on 0.8.0-rc.2 that enables the fixed-length
-Parquet DECIMAL layout used by Hudi Flink. Use a UTF-8 locale on
-macOS for Hadoop's Unicode partition fixture.
+revision. StreamFusion pins 0.8.0-rc.2 with patches for the fixed-length
+Parquet DECIMAL layout used by Hudi Flink and Avro schema metadata for TIME
+columns. Use a UTF-8 locale on macOS for Hadoop's Unicode partition fixture.
 
 ```sh
 mvn -Phudi,flink-1.18 -pl streamfusion-hudi -am test \

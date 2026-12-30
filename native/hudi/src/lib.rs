@@ -109,8 +109,15 @@ fn write_field(field: &FieldRef) -> FieldRef {
             }
             DataType::Struct(children.iter().map(write_field).collect())
         }
-        DataType::List(child) => DataType::List(write_field(child)),
-        DataType::Map(child, sorted) => DataType::Map(write_field(child), *sorted),
+        // Java's Arrow vectors can rename list elements and map entries during exchange.
+        // Hudi's write handles require the same child names as the encoder schema.
+        DataType::List(child) => DataType::List(Arc::new(
+            write_field(child).as_ref().clone().with_name("element"),
+        )),
+        DataType::Map(child, sorted) => DataType::Map(
+            Arc::new(write_field(child).as_ref().clone().with_name("items")),
+            *sorted,
+        ),
         _ => return field.clone(),
     };
     Arc::new(field.as_ref().clone().with_data_type(data_type))
