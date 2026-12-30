@@ -222,6 +222,7 @@
                                         <include>**/PaimonSourceSqlTest.java</include>
                                         <include>**/PaimonBatchSqlTest.java</include>
                                         <include>**/PaimonBatchEncodingTest.java</include>
+                                        <include>**/PaimonIndexedBatchSqlTest.java</include>
                                         <include>**/PaimonOperatorDescriptionTest.java</include>
                                         <include>**/PaimonAppendRouting*Test.java</include>
                                         <include>**/PaimonDynamicOptionsTest.java</include>

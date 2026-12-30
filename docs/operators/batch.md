@@ -26,10 +26,18 @@ A row source with character fields normally requires a producer that guarantees 
 Final case conversion and its verified CONCAT compositions can use byte-preserving scalar ingress.
 The transpose retains any original Java UTF-16 cache for the expression and the row exit can
 consume the represented result. Datagen's hexadecimal and decimal strings also qualify for case conversion and
-STRING extrema through direct projections. Terminal LIMIT and finite sorted LIMIT can carry raw
+STRING extrema through direct projections. Terminal LIMIT, full ORDER BY and finite sorted LIMIT can carry raw
 STRING bytes from the released filesystem JSON decoder through an owned Arrow path. The bounded
 sorter compares the materialized bytes in Flink's binary order. Terminal nested ROW field projection preserves parent and child validity
 and can carry a STRING field's bytes and Java cache to the row exit.
+
+The released filesystem JSON decoder also supplies STRING payloads to signed-integer equijoins.
+This path verifies the whole source-to-consumer graph: only direct projections, exchanges,
+integer-key joins without residual predicates, limits and non-character presorts may intervene.
+Flink's join retains serialized rows, so JSON's Java-text-derived bytes use the flat UTF-8
+carriage without preserving the source's optional Java cache. Character join keys, nested text,
+filters and computed projections retain their independent admission checks. This is a scoped
+consumer contract and does not declare all filesystem JSON sources safe for arbitrary expressions.
 
 Terminal scalar JSON_VALUE programs can carry represented results to the row sink when the
 program needs Flink's generated evaluation for mixed literal paths and shared parser semantics.
@@ -230,17 +238,24 @@ planning, routing, end-of-input commits, and overwrite semantics.
 ## Bounded join candidate
 
 The deployed planner admits hash and sort-merge equijoins over matching signed integer, STRING,
-BOOLEAN, DATE, DECIMAL, TIMESTAMP and TIMESTAMP_LTZ keys, including duplicates and homogeneous
-NULL-safe keys. Timestamp lanes compare both milliseconds and fractional nanoseconds. LTZ
+BOOLEAN, DATE, DECIMAL, TIMESTAMP and TIMESTAMP_LTZ keys, including duplicates and mixed
+ordinary/NULL-safe equality keys. Timestamp lanes compare both milliseconds and fractional nanoseconds. LTZ
 keys compare the instant independently of the session display zone. DataFusion owns the build table and probe stream; Flink's chosen build side
 is retained, including restoring the original output column order after swapping
 DataFusion's build side. INNER/LEFT/RIGHT/FULL and SEMI/ANTI use the same Arrow
 runtime. Broadcast is limited to a nonpreserved build side. Residual predicates reuse the existing expression compiler and DataFusion's
 JoinFilter. Keyless/nested-loop joins use DataFusion's NestedLoopJoinExec. Predicate
 representations requiring original Java string caches, collections or JVM callbacks
-remain outside this initial join whitelist. Mixed per-key NULL equality on keyed
-joins retains stock. Bounded joins follow whole-query compatibility admission; explicit per-operator switches
-still apply.
+remain outside this initial join whitelist. For mixed equality keys, NULL-safe candidate
+matching is combined with native non-NULL checks on ordinary equality keys inside the
+join filter. Residual predicates are conditional on those checks, so rejected NULL-key
+candidates do not evaluate a failing residual. Unmatched NULL-key rows still participate
+in outer and anti-join output. This also covers Flink simplifying NULL-safe equality on
+NOT NULL keys to ordinary equality. Nested-loop joins still require the complete condition
+to be encodable: a mixed-key condition containing division over `COALESCE` operands retains
+the explicit `predicate expression is unsupported` fallback, independently of admitted
+hash/merge residuals. Bounded joins follow whole-query compatibility admission; explicit
+per-operator switches still apply.
 
 A bounded two-input task exposes DataFusion's input demand to Flink's input
 selection and keeps each input's EOF separate. An early native result still drains
@@ -276,8 +291,8 @@ arbitrary batch SQL or larger-data performance guarantee. See the
   zero-function global/intermediate merge-only stages and unverified accumulator layouts.
 - ORDER BY with other key types, sorted OFFSET without finite FETCH, range sorting,
   analytic functions/frames outside the whitelist above, and other batch sort operators.
-- Join predicates requiring unverified JVM/string/collection representations, mixed
-  keyed NULL equality, nested join keys, and preserved-side broadcasts.
+- Join predicates requiring unverified JVM/string/collection representations, nested
+  join keys, and preserved-side broadcasts.
 - Nested payloads across Expand or analytic windows/rank, Expand projections beyond
   references/literals, UNNEST/correlate, and set-operation plans outside UNION ALL.
 - Native bounded connector admission beyond the documented filesystem Parquet, Paimon

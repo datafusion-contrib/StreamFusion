@@ -851,7 +851,7 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
         ((TimeMilliVector) value).setSafe(i, ((TimeMilliVector) source).get(i));
         break;
       case TYPE_STRING:
-        ((VarCharVector) value).setSafe(i, ((VarCharVector) source).get(i));
+        ((VarCharVector) value).setSafe(i, stringBytes(source, i));
         break;
       case TYPE_DATE:
         ((DateDayVector) value).setSafe(i, ((DateDayVector) source).get(i));
@@ -920,10 +920,10 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
         ((IntVector) target).setSafe(i, ((IntVector) source).get(i));
         break;
       case KEY_BINARY:
-        ((VarBinaryVector) target).setSafe(i, (byte[]) source.getObject(i));
+        ((VarBinaryVector) target).setSafe(i, stringBytes(source, i));
         break;
       case TYPE_STRING:
-        ((VarCharVector) target).setSafe(i, ((VarCharVector) source).get(i));
+        ((VarCharVector) target).setSafe(i, stringBytes(source, i));
         break;
       case TYPE_BOOLEAN:
         ((BitVector) target).setSafe(i, ((BitVector) source).get(i));
@@ -937,6 +937,14 @@ public abstract class NativeWindowOperatorCore<OUT> extends AbstractNativeStatef
         if (target instanceof IntVector) ((IntVector) target).setSafe(i, (int) value);
         else ((BigIntVector) target).setSafe(i, value);
     }
+  }
+
+  private static byte[] stringBytes(FieldVector source, int row) {
+    // Group keys use Flink's serialized bytes, even when a projection retains a Java cache.
+    FieldVector bytes = tech.streamfusion.arrow.ByteStringTransport.bytes(source);
+    return bytes instanceof VarBinaryVector
+        ? ((VarBinaryVector) bytes).get(row)
+        : ((VarCharVector) bytes).get(row);
   }
 
   /**

@@ -199,7 +199,7 @@ class PaimonCompactionMergeEngineTest {
     }
   }
 
-  private static List<String> physical(FileStoreTable table, List<DataFileMeta> files)
+  static List<String> physical(FileStoreTable table, List<DataFileMeta> files)
       throws Exception {
     var values = new ArrayList<String>();
     var layout = PaimonKeyValueLayout.of(table);

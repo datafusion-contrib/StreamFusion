@@ -117,6 +117,10 @@ class PaimonSnapshotKeyTypesTest {
         }
       }
     }
+    var runtimeMillis = Stream.of(212L, 789L, 1700000000212L, 1700000000789L)
+        .map(Timestamp::fromEpochMillis).collect(ListCollectors.toList());
+    add(cases, DataTypes.TIMESTAMP(0), runtimeMillis);
+    add(cases, DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(0), runtimeMillis);
     for (String format : List.of("parquet", "orc")) {
       cases.add(
           Arguments.of(
