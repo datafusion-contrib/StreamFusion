@@ -9,9 +9,6 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelWriter;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.type.RelDataType;
-import org.apache.calcite.rex.RexCall;
-import org.apache.calcite.rex.RexFieldAccess;
-import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexProgram;
 import org.apache.calcite.rex.RexUtil;
@@ -24,6 +21,7 @@ import tech.streamfusion.operator.NativeUdf;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
 import tech.streamfusion.planner.ExpressionPlanning;
+import tech.streamfusion.planner.HostStringInputs;
 import tech.streamfusion.planner.JsonStringIdentity;
 import tech.streamfusion.planner.JvmFunctionConversions;
 import tech.streamfusion.planner.NativeCalcExecNode;
@@ -226,25 +224,10 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
   }
 
   private boolean readsRepresentedText(RexNode expression, BitSet input) {
-    if (expression instanceof RexInputRef) {
-      int column = ((RexInputRef) expression).getIndex();
+    return HostStringInputs.observesRepresentedInput(expression, column -> {
       int physical = originalInputMapping == null ? column : originalInputMapping[column];
       return physical >= 0 && input.get(physical);
-    }
-    if (expression instanceof RexFieldAccess) {
-      RexNode parent = expression;
-      while (parent instanceof RexFieldAccess)
-        parent = ((RexFieldAccess) parent).getReferenceExpr();
-      // Reading a timestamp or numeric child does not observe character siblings in its ROW.
-      return readsRepresentedText(parent, input)
-          && (!(parent instanceof RexInputRef)
-              || expression.getType().isStruct()
-              || expression.getType().getComponentType() != null
-              || expression.getType().getKeyType() != null
-              || JsonStringIdentity.containsCharacter(expression.getType()));
-    }
-    return expression instanceof RexCall && ((RexCall) expression).getOperands().stream()
-        .anyMatch(operand -> readsRepresentedText(operand, input));
+    });
   }
 
   StreamPhysicalNativeCalc withAdaptiveText(

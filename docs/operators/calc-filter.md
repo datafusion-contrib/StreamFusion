@@ -15,6 +15,12 @@ contains them. Character-consuming expressions and callbacks retain their existi
 checks. Computed rowtime still follows Flink's NULL failure contract, and unused malformed text
 is covered through heap/RocksDB window recovery.
 
+The same field observation proof applies to ordinary INSERT and reloaded stock compiled plans.
+The compiled path reuses the columnar watermark assigner with per-record emission boundaries,
+and retains the idle-source timeout guard. Local JSON file sinks verify the INSERT results as
+well as consumed Calc/watermark/window work; a SELECT-only plan is not sufficient evidence for
+these routes.
+
 This page describes streaming expression coverage. [Batch SQL](batch.md) reuses
 the encoder with batch-specific type and plan-shape compatibility checks.
 

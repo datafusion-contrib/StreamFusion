@@ -965,7 +965,7 @@ final class StockCompiledPlanLowering {
     node.setInputEdges(edges);
     ExecNode<?> result = node;
     if (!byteStrings.isEmpty()
-        && !(node instanceof StreamExecCalc)
+        && !(node instanceof StreamExecCalc || node instanceof StreamExecWatermarkAssigner)
         && edges.stream()
             .anyMatch(
                 edge ->
@@ -989,6 +989,8 @@ final class StockCompiledPlanLowering {
     else if (node instanceof StreamExecSink) result = lowerSink(node);
     else if (node instanceof StreamExecCalc && NativeConfig.operatorEnabled("calc"))
       result = lowerCalc((StreamExecCalc) node);
+    else if (node instanceof StreamExecWatermarkAssigner
+        && NativeConfig.operatorEnabled("watermark")) result = lowerWatermark(node);
     else if (node
             instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecTemporalJoin
         && nativeKeyedState
@@ -4278,6 +4280,35 @@ final class StockCompiledPlanLowering {
         planner.getTypeFactory().createFieldTypeFromLogicalType(output), new BitSet());
   }
 
+  private ExecNode<?> lowerWatermark(ExecNode<?> stock) throws IOException {
+    var config = new Configuration(planner.getTableConfig().getConfiguration());
+    FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
+    if (config.get(org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_SOURCE_IDLE_TIMEOUT)
+        .toMillis() > 0) return stock;
+    var definition = definitions.get(stock.getId());
+    int time = definition.path("rowtimeFieldIndex").asInt(-1);
+    if (time < 0) return stock;
+    var input = stock.getInputEdges().get(0).getSource();
+    var type = (RowType) input.getOutputType();
+    var rex = reader.forType(RexNode.class).<RexNode>readValue(definition.path("watermarkExpr"));
+    var expression = WatermarkExpressionPlanner.encode(
+        rex, time, false, planner.getTypeFactory().createFieldTypeFromLogicalType(type));
+    if (expression == null || HostStringInputs.observesRepresentedInput(rex, byteStringsAt(input)::get))
+      return stock;
+    var entry = arrowInput(input, config, type, true);
+    var owner = new NativeWatermarkAssignerExecNode(config, InputProperty.DEFAULT,
+        (RowType) stock.getOutputType(), "NativeWatermarkAssigner", time, expression);
+    connect(entry, owner);
+    bindings.put(owner, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
+    columnar.add(owner);
+    var exit = new ArrowToRowDataExecNode(config, InputProperty.DEFAULT,
+        (RowType) stock.getOutputType(), "ArrowToRowData");
+    connect(owner, exit);
+    var represented = byteStringsAt(input);
+    if (!represented.isEmpty()) byteStrings.put(exit, represented);
+    return exit;
+  }
+
   private ExecNode<?> lowerCalc(StreamExecCalc stock) throws IOException {
     ExecNode<?> input = stock.getInputEdges().get(0).getSource();
     var inheritedBytes = byteStringsAt(input);
@@ -4291,9 +4322,10 @@ final class StockCompiledPlanLowering {
       if (type.is(LogicalTypeFamily.CONSTRUCTED) && containsCharacter(type)) nestedStrings.set(i);
     }
     boolean rawNested = rawIngress && !nestedStrings.isEmpty();
+    boolean representedNested = rawNested || inheritedBytes.intersects(nestedStrings);
     if (Stream.concat(inputType.getChildren().stream(), outputType.getChildren().stream())
-        .anyMatch(type -> !rawNested && type.is(LogicalTypeFamily.CONSTRUCTED)
-            || inheritedBytes.isEmpty() && LogicalTypeChecks.isTimeAttribute(type))) return stock;
+        .anyMatch(type -> !representedNested && type.is(LogicalTypeFamily.CONSTRUCTED)
+            || !representedNested && inheritedBytes.isEmpty() && LogicalTypeChecks.isTimeAttribute(type))) return stock;
     if (!RowDataArrowConverter.supports(inputType) || !RowDataArrowConverter.supports(outputType))
       return stock;
     JsonNode definition = definitions.get(stock.getId());
@@ -4304,17 +4336,18 @@ final class StockCompiledPlanLowering {
             ? null
             : reader.forType(RexNode.class).<RexNode>readValue(definition.path("condition"));
     var nestedOutputs = new BitSet();
-    if (rawNested) {
+    if (representedNested) {
       for (int i = 0; i < projections.length; i++) {
         var projection = projections[i];
         int projected = ExpressionPlanning.projectedInput(projection);
         if (projected >= 0 && nestedStrings.get(projected)) {
           if (containsCharacter(outputType.getTypeAt(i))) nestedOutputs.set(i);
-        } else if (referencesAny(projection, nestedStrings)) {
+        } else if (HostStringInputs.observesRepresentedInput(projection, nestedStrings::get)) {
           return stock;
         }
       }
-      if (condition != null && referencesAny(condition, nestedStrings)) return stock;
+      if (condition != null && HostStringInputs.observesRepresentedInput(condition, nestedStrings::get))
+        return stock;
     }
     var builder = new RexBuilder(planner.getTypeFactory());
     var cluster =
@@ -4338,7 +4371,7 @@ final class StockCompiledPlanLowering {
     for (var projection : projections) projection.accept(inputCheck);
     if (condition != null) condition.accept(inputCheck);
     if (!matchingInputs[0]) return stock;
-    if (!inheritedBytes.isEmpty()
+    if (!representedNested && !inheritedBytes.isEmpty()
         && inputType.getChildren().stream().anyMatch(LogicalTypeChecks::isTimeAttribute)
         && (condition != null
             || Arrays.stream(projections)
@@ -4352,14 +4385,15 @@ final class StockCompiledPlanLowering {
     var calc = LogicalCalc.create(LogicalValues.createEmpty(cluster, inputRelType), program);
     var encoded = ExpressionPlanning.encodeCalc(calc);
     if (encoded == null || encoded.requiresCollectionRepresentation()) return stock;
-    var inputBytes = rawIngress ? characterColumns(inputType) : inheritedBytes;
+    var inputBytes = rawIngress ? characterColumns(inputType) : (BitSet) inheritedBytes.clone();
+    if (representedNested) inputBytes.andNot(nestedStrings);
     // Representation-preserving transposes also give top-level strings a cache-bearing struct.
     // Certify nested passthrough independently of scalar byte kernels, which need flat columns.
     if (rawNested && !inputBytes.isEmpty()) return stock;
     var outputBytes = inputBytes.isEmpty()
         ? inputBytes : compiledCalcByteStrings(encoded, inputBytes, outputType);
     var specification = CalcSpec.check(inputRelType, outputType, encoded, false,
-        rawNested ? nestedStrings.stream().toArray() : new int[0], false, rawNested);
+        representedNested ? nestedStrings.stream().toArray() : new int[0], false, representedNested);
     if (!specification.isAccepted()) return stock;
     Configuration config = new Configuration(planner.getTableConfig().getConfiguration());
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
@@ -4378,8 +4412,8 @@ final class StockCompiledPlanLowering {
       nativeCalc = new NativeCalcExecNode(config, InputProperty.DEFAULT, "NativeCalc", specification.value());
     }
     ExecNode<?> entry;
+    if (representedNested) outputBytes.or(nestedOutputs);
     if (rawNested) {
-      outputBytes.or(nestedOutputs);
       var transpose = new RowDataToArrowExecNode(
           config, InputProperty.DEFAULT, inputType, "RowDataToArrow", true, null,
           true, 1024, false, true);

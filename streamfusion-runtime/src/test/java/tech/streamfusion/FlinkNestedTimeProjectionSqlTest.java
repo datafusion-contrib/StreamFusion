@@ -10,6 +10,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
+import org.apache.flink.table.api.PlanReference;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.data.binary.BinaryStringData;
@@ -19,6 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.compat.FlinkTestContexts;
 import tech.streamfusion.runtime.common.NativeParity;
 
@@ -87,6 +89,56 @@ class FlinkNestedTimeProjectionSqlTest {
     }, "SELECT b.k,t,b.extra.v FROM src WHERE event_type=2")
         .assertFailure(RuntimeException.class, "RowTime field should not be null",
             NativeFailureParity.Phase.ROW_EVALUATION, NativeFailureParity.Route.NATIVE);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void ordinaryAndReloadedInsertsKeepTheTimePipeline(boolean compiled, boolean window)
+      throws Exception {
+    Path input = Files.createDirectory(files.resolve("input"));
+    Files.writeString(input.resolve("rows.json"),
+        "{\"event_type\":2,\"b\":{\"k\":1,\"s\":\"\\uD800\",\"ts\":\"2024-01-01 00:00:01\",\"extra\":{\"v\":10}}}\n"
+            + "{\"event_type\":0,\"p\":{\"k\":2,\"s\":\"\\uDC00\",\"ts\":\"2024-01-01 00:00:03\"}}\n"
+            + "{\"event_type\":2,\"b\":{\"k\":1,\"s\":\"unused\",\"ts\":\"2024-01-01 00:01:02\",\"extra\":{\"v\":20}}}\n");
+    try (var metrics = RecoveryExecutionMetrics.countersOnly()) {
+      var config = new Configuration();
+      config.setString("streamfusion.transpose.batchRows", "2");
+      config.setString("table.optimizer.agg-phase-strategy", "ONE_PHASE");
+      metrics.setAsContext(config, 1, 128L << 20);
+      List<String> expected = null;
+      for (boolean enabled : List.of(false, true)) {
+        var table = NativePlannerTestEnvironment.create(config);
+        table.getConfig().set("streamfusion.native.enabled", Boolean.toString(enabled));
+        table.executeSql(sourceDdl(false).replace(files.toUri().toString(), input.toUri().toString()));
+        Path output = files.resolve(enabled ? "native-output" : "stock-output");
+        table.executeSql("CREATE TABLE out_rows(k INT," + (window ? "v BIGINT" : "t TIMESTAMP(3),v BIGINT")
+            + ") WITH ('connector'='filesystem','format'='json','path'='" + output.toUri() + "')");
+        String query = window ? "SELECT b.k,SUM(b.extra.v) FROM src WHERE event_type=2"
+            + " GROUP BY b.k,TUMBLE(t,INTERVAL '1' MINUTE)"
+            : "SELECT b.k,t,b.extra.v FROM src WHERE event_type=2";
+        String sql = "INSERT INTO out_rows " + query;
+        var result = compiled ? table.loadPlan(PlanReference.fromJsonString(
+            table.compilePlanSql(sql).asJsonString())).execute() : table.executeSql(sql);
+        result.await();
+        var rows = new ArrayList<String>();
+        try (var paths = Files.walk(output)) {
+          for (Path path : (Iterable<Path>) paths.filter(Files::isRegularFile)
+              .filter(path -> !path.getFileName().toString().startsWith("."))::iterator)
+            rows.addAll(Files.readAllLines(path));
+        }
+        rows.sort(String::compareTo);
+        assertFalse(rows.isEmpty());
+        if (enabled) {
+          assertEquals(expected, rows);
+          String job = result.getJobClient().orElseThrow().getJobID().toString();
+          for (String operator : List.of("NativeCalc", "NativeWatermarkAssigner"))
+            assertTrue(metrics.recordsIn(job, operator) > 0, () -> metrics.taskNames(job).toString());
+          if (window) assertTrue(metrics.recordsIn(job, "NativeColumnarWindowAgg") > 0);
+        } else expected = rows;
+      }
+    } finally {
+      FlinkTestContexts.clearForRemoteSubmission();
+    }
   }
 
   @ParameterizedTest
