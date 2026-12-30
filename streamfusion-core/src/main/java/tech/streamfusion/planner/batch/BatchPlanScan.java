@@ -234,7 +234,7 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
               ExpressionPlanning.encodeHostCalc(
                   calc, "flat native UTF-8 inputs require generated Flink string evaluation");
         if (encoded != null && byteInputs.length == 0 && encoded.requiresOriginalStringInputs()
-            && hasOnlyCaseAndConcat(calc, true))
+            && hasOnlyTextEdits(calc, true))
           encoded = ExpressionPlanning.encodeHostCalc(calc, "verified ASCII case conversion");
         if (encoded == null || byteInputs.length == 0 && encoded.requiresOriginalStringInputs())
           return decline("batch Calc: original Java string-cache inputs are unverified");
@@ -552,7 +552,7 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         || !input.getInputs().isEmpty()
         || nativeSources.test(input)
         || !encoded.udfBinding().isEmpty()) return new int[0];
-    if (hasNestedText(input) || !hasOnlyCaseAndConcat(calc, false)) return new int[0];
+    if (hasNestedText(input) || !hasOnlyTextEdits(calc, false)) return new int[0];
     return characterColumns(calc.getInput());
   }
 
@@ -660,14 +660,14 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         });
   }
 
-  private static boolean hasOnlyCaseAndConcat(BatchPhysicalCalc calc, boolean requireAscii) {
+  private static boolean hasOnlyTextEdits(BatchPhysicalCalc calc, boolean requireAscii) {
     var program = calc.getProgram();
     return program.getCondition() == null && program.getProjectList().stream()
         .map(program::expandLocalRef)
-        .allMatch(project -> safeCaseExpression(project, calc.getInput(), requireAscii));
+        .allMatch(project -> safeTextEdit(project, calc.getInput(), requireAscii));
   }
 
-  private static boolean safeCaseExpression(RexNode expression, RelNode input, boolean requireAscii) {
+  private static boolean safeTextEdit(RexNode expression, RelNode input, boolean requireAscii) {
     if (expression instanceof RexInputRef)
       return !requireAscii || !SqlTypeFamily.CHARACTER.contains(expression.getType())
           || BatchAggregateSpec.asciiProducer(input, ((RexInputRef) expression).getIndex());
@@ -680,9 +680,13 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
     var call = (RexCall) expression;
     return (call.getOperator() == SqlStdOperatorTable.UPPER
             || call.getOperator() == SqlStdOperatorTable.LOWER
+            || call.getOperator().getName().equals("REVERSE")
+                && tech.streamfusion.compat.FlinkCompat.scalarFunction(call.getOperator()) == null
+                && (HostStringInputs.guaranteesUtf8(input)
+                    || HostStringInputs.isFilesystemJson(input))
             || call.getOperator().getName().equals("CONCAT")
                 && tech.streamfusion.compat.FlinkCompat.scalarFunction(call.getOperator()) == null)
-        && call.getOperands().stream().allMatch(arg -> safeCaseExpression(arg, input, requireAscii));
+        && call.getOperands().stream().allMatch(arg -> safeTextEdit(arg, input, requireAscii));
   }
 
   private static boolean isComputation(RelNode node) {

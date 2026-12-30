@@ -23,7 +23,8 @@ projection forwards the input row kinds. A Calc that builds projected rows
 drops the Arrow row-kind vector and uses the default insert kind.
 
 A row source with character fields normally requires a producer that guarantees valid UTF-8.
-Final case conversion and its verified CONCAT compositions can use byte-preserving scalar ingress.
+Final UPPER/LOWER/REVERSE projections and their verified CONCAT compositions can use
+byte-preserving scalar ingress, including combinations over runtime Values and JSON rows.
 The transpose retains any original Java UTF-16 cache for the expression and the row exit can
 consume the represented result. Datagen's hexadecimal and decimal strings also qualify for case conversion and
 STRING extrema through direct projections. Terminal LIMIT, full ORDER BY and finite sorted LIMIT can carry raw
