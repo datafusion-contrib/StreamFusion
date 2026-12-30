@@ -135,7 +135,9 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         serializedJsonSources.clear();
         if (completePlan) {
           var sources = java.util.Collections.newSetFromMap(new IdentityHashMap<RelNode, Boolean>());
-          if (hasJoin(candidate) && serializedJsonJoin(candidate, sources))
+          boolean aggregateConsumer = hasSerializedAggregate(candidate);
+          if ((hasJoin(candidate) || aggregateConsumer)
+              && serializedJsonConsumers(candidate, sources, aggregateConsumer))
             serializedJsonSources.addAll(sources);
         }
         admitted = admit(candidate, true, completePlan, expressions, sorts, aggregates, false);
@@ -584,7 +586,15 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
         || node.getInputs().stream().anyMatch(BatchPlanScan::hasJoin);
   }
 
-  private boolean serializedJsonJoin(RelNode node, java.util.Set<RelNode> sources) {
+  private static boolean hasSerializedAggregate(RelNode node) {
+    return node instanceof BatchPhysicalGroupAggregateBase
+        || node instanceof BatchPhysicalOverAggregate
+        || node instanceof BatchPhysicalRank
+        || node.getInputs().stream().anyMatch(BatchPlanScan::hasSerializedAggregate);
+  }
+
+  private boolean serializedJsonConsumers(
+      RelNode node, java.util.Set<RelNode> sources, boolean aggregateConsumer) {
     if (node.getInputs().isEmpty()) {
       if (HostStringInputs.isFilesystemJson(node) && !hasNestedText(node)) {
         sources.add(node);
@@ -608,15 +618,20 @@ public class BatchPlanScan implements FlinkOptimizeProgram<BatchOptimizeContext>
       for (int key : keys.getRightKeys())
         if (!SqlTypeFamily.INTEGER.contains(join.getRight().getRowType().getFieldList().get(key).getType()))
           return false;
-    } else if (isSort(node)) {
+    } else if (node instanceof BatchPhysicalGroupAggregateBase
+        || node instanceof BatchPhysicalOverAggregate
+        || node instanceof BatchPhysicalRank) {
+      if (!aggregateConsumer) return false;
+    } else if (isSort(node) && !aggregateConsumer) {
       for (var field : ((Sort) node).getCollation().getFieldCollations())
         if (JsonStringIdentity.containsCharacter(node.getRowType().getFieldList()
             .get(field.getFieldIndex()).getType())) return false;
-    } else if (!(node instanceof BatchPhysicalSink || node instanceof BatchPhysicalExchange
-        || node instanceof BatchPhysicalLimit)) return false;
-    // These joins serialize rows before retaining them. JSON's Java-text decoder guarantees
-    // valid encoded bytes; its optional Java cache is not part of that serialized contract.
-    return node.getInputs().stream().allMatch(input -> serializedJsonJoin(input, sources));
+    } else if (!(isSort(node) || node instanceof BatchPhysicalSink
+        || node instanceof BatchPhysicalExchange || node instanceof BatchPhysicalLimit)) return false;
+    // Joins, grouping keys and the sort feeding OVER materialize binary rows. JSON's Java-text
+    // decoder supplies valid encoded bytes; its optional cache is not retained by those consumers.
+    return node.getInputs().stream()
+        .allMatch(input -> serializedJsonConsumers(input, sources, aggregateConsumer));
   }
 
   private static boolean onlyLimits(RelNode node) {

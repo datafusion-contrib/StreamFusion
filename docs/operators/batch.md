@@ -39,6 +39,13 @@ carriage without preserving the source's optional Java cache. Character join key
 filters and computed projections retain their independent admission checks. This is a scoped
 consumer contract and does not declare all filesystem JSON sources safe for arbitrary expressions.
 
+The same released JSON source can feed batch GROUP BY/DISTINCT and analytic rank/OVER chains
+whose intervening nodes are direct projections, exchanges, sorts and verified aggregates.
+Grouping keys and sorted analytic inputs follow Flink's binary-row materialization, so this
+path does not carry the decoder's optional Java cache into the consumer. Scalar expressions,
+filters, character join keys and nested text retain their own guards. Aggregate signatures,
+state layouts and ordering still have to pass their normal independent checks.
+
 Terminal scalar JSON_VALUE programs can carry represented results to the row sink when the
 program needs Flink's generated evaluation for mixed literal paths and shared parser semantics.
 A direct global COUNT(*) over an unverified row source can omit all columns at the transpose when
