@@ -69,6 +69,8 @@ final class HudiRsStager {
               if (key.startsWith("hoodie.parquet.") || key.startsWith("hoodie.logfile."))
                 options.put(key, value);
             });
+    // Match the Parquet DECIMAL layout required by Hudi Flink readers.
+    options.put("hoodie.parquet.write.fixed.decimal", "true");
     options.put("hoodie.record.merge.mode", meta.getTableConfig().getRecordMergeMode().name());
     return options;
   }

@@ -48,10 +48,7 @@ final class HudiWriteAdmission {
           || key.startsWith("hadoop.parquet.")
           || key.startsWith("hoodie.parquet.") && !parquetOptions.contains(key))
         throw new IllegalArgumentException("Hudi Parquet writer option is not admitted: " + key);
-    for (var field : type.getFields()) {
-      HudiTypes.validate(field.getType(), true);
-      validateParquetEncoding(field.getType());
-    }
+    for (var field : type.getFields()) HudiTypes.validate(field.getType(), true);
     var expected = declaredType(table);
     if (expected.getFieldCount() != type.getFieldCount())
       throw new IllegalArgumentException("Partial Hudi write schemas are not admitted");
@@ -81,16 +78,6 @@ final class HudiWriteAdmission {
         throw new IllegalArgumentException(
             "Hadoop Parquet overrides are not admitted: " + entry.getKey());
     return effective;
-  }
-
-  private static void validateParquetEncoding(
-      org.apache.flink.table.types.logical.LogicalType type) {
-    if (type instanceof org.apache.flink.table.types.logical.DecimalType
-        && ((org.apache.flink.table.types.logical.DecimalType) type).getPrecision() <= 18) {
-      throw new IllegalArgumentException(
-          "Stock Hudi Flink requires fixed-byte Parquet encoding for DECIMAL precision up to 18");
-    }
-    type.getChildren().forEach(HudiWriteAdmission::validateParquetEncoding);
   }
 
   static RowType canonicalType(RowType type) {

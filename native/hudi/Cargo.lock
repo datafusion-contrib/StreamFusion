@@ -1090,8 +1090,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 [[package]]
 name = "hudi-core"
 version = "0.8.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c380df4d867657fb87caf8e6181998511e843d556c02e9c610cb1e1266774e6"
+source = "git+https://github.com/jordepic/hudi-rs.git?rev=8099f685fcd5bcaa65c0378e766dea614b485037#8099f685fcd5bcaa65c0378e766dea614b485037"
 dependencies = [
  "apache-avro",
  "apache-avro-derive",

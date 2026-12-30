@@ -73,8 +73,9 @@ and `HudiMorSinkTest` verify scan, append and mutation recovery.
 
 ## Local build
 
-Use Rust 1.95 and JDK 17. Maven builds the hudi-rs library from the locked
-crates.io release and packages it in the Hudi module. Use a UTF-8 locale on
+Use Rust 1.95 and JDK 17. Maven builds and packages the locked hudi-rs
+revision. StreamFusion pins a patch on 0.8.0-rc.2 that enables the fixed-length
+Parquet DECIMAL layout used by Hudi Flink. Use a UTF-8 locale on
 macOS for Hadoop's Unicode partition fixture.
 
 ```sh

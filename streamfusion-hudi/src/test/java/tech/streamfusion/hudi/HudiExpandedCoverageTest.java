@@ -305,8 +305,8 @@ class HudiExpandedCoverageTest {
   void fourMorWritersUseHudiPartitionRoutingAndRustLogsAcrossCommits() throws Exception {
     var sql = environment();
     String schema =
-        "id BIGINT,p STRING,ts BIGINT NOT NULL,v DECIMAL(25,6),event_time TIMESTAMP(6),payload"
-            + " BYTES";
+        "id BIGINT,p STRING,ts BIGINT NOT NULL,v DECIMAL(25,6),small DECIMAL(4,2),medium"
+            + " DECIMAL(12,3),event_time TIMESTAMP(6),payload BYTES";
     String common =
         ",'metadata.enabled'='false','write.tasks'='4','read.tasks'='4',"
             + "'read.source-v2.enabled'='true','hoodie.parquet.block.size'='1048576'";
@@ -326,9 +326,10 @@ class HudiExpandedCoverageTest {
               + ",'p"
               + i % 4
               + "',10,CAST('1234567890123456789.123456' AS DECIMAL(25,6)),"
+              + "CAST('-99.99' AS DECIMAL(4,2)),CAST('999999999.999' AS DECIMAL(12,3)),"
               + "TIMESTAMP '2026-01-02 03:04:05.123456',X'0001FF')");
     sql.executeSql("INSERT INTO input VALUES " + String.join(",", values)).await();
-    sql.executeSql(
+    String outputDdl =
         "CREATE TABLE output ("
             + schema
             + ",PRIMARY KEY(id,p) NOT ENFORCED) PARTITIONED BY(p) WITH ('connector'='hudi','path'='"
@@ -338,7 +339,8 @@ class HudiExpandedCoverageTest {
             + "'precombine.field'='ts','hoodie.logfile.data.block.format'='parquet',"
             + "'compaction.async.enabled'='false','compaction.schedule.enabled'='false'"
             + common
-            + ")");
+            + ")";
+    sql.executeSql(outputDdl);
     var scan = NativePlanner.install(sql);
     String insert = "INSERT INTO output SELECT * FROM input";
     String plan = sql.explainSql(insert);
@@ -347,13 +349,19 @@ class HudiExpandedCoverageTest {
     assertFalse(plan.contains("ArrowToRow"), plan);
     sql.executeSql(insert).await();
     assertEquals(64, read(sql, "output").size(), "First MOR commit");
-    String update = "INSERT INTO output SELECT id,p,ts+1,v,event_time,payload FROM input";
+    String update =
+        "INSERT INTO output SELECT id,p,ts+1,v,small,medium,event_time,payload FROM input";
     assertTrue(sql.explainSql(update).contains("NativeHudiSink"));
     sql.executeSql(update).await();
     var actual = read(sql, "output");
     assertEquals(64, actual.size(), actual.toString());
+    var stock = environment();
+    stock.executeSql(outputDdl);
+    assertEquals(actual, read(stock, "output"));
     assertTrue(
-        actual.stream().allMatch(row -> row.contains(", 11, 1234567890123456789.123456,")),
+        actual.stream()
+            .allMatch(
+                row -> row.contains(", 11, 1234567890123456789.123456, -99.99, 999999999.999,")),
         actual.toString());
   }
 
