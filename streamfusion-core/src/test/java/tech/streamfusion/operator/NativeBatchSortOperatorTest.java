@@ -57,6 +57,56 @@ class NativeBatchSortOperatorTest {
   }
 
   @Test
+  void fullByteStringSortRetainsOwnedPayloadsThroughSpill() throws Exception {
+    var type = RowType.of(new org.apache.flink.table.types.logical.VarCharType(), new IntType());
+    var schema = tech.streamfusion.arrow.ByteStringTransport.inputSchema(
+        tech.streamfusion.arrow.ArrowConversion.toArrowSchema(type), new int[] {0});
+    int count = 8192;
+    try (var allocator = new org.apache.arrow.memory.RootAllocator();
+        var harness = harness(new int[] {0}, new int[] {2}, 256)) {
+      int[] expected = {1};
+      var output = org.apache.flink.streaming.api.operators.AbstractStreamOperator.class
+          .getDeclaredField("output");
+      output.setAccessible(true);
+      output.set(harness.getOperator(), new tech.streamfusion.compat.FlinkOutput<ArrowBatch>(null) {
+        @Override
+        public void collect(StreamRecord<ArrowBatch> record) {
+          try (var root = record.getValue().root()) {
+            var text = (org.apache.arrow.vector.VarBinaryVector) root.getVector(0);
+            var id = (org.apache.arrow.vector.IntVector) root.getVector(1);
+            for (int row = 0; row < root.getRowCount(); row++) {
+              assertEquals(expected[0], id.get(row));
+              org.junit.jupiter.api.Assertions.assertArrayEquals(
+                  spillString(expected[0]++), text.get(row));
+            }
+          }
+        }
+      });
+      for (int end = count; end > 0; end -= 256) {
+        var root = org.apache.arrow.vector.VectorSchemaRoot.create(schema, allocator);
+        var text = (org.apache.arrow.vector.VarBinaryVector) root.getVector(0);
+        var id = (org.apache.arrow.vector.IntVector) root.getVector(1);
+        for (int row = 0; row < 256; row++) {
+          int value = end - row;
+          text.setSafe(row, spillString(value));
+          id.setSafe(row, value);
+        }
+        root.setRowCount(256);
+        harness.processElement(new StreamRecord<>(new ArrowBatch(root)));
+      }
+      assertTrue(spillFiles(harness) > 0, "full STRING sort must exercise native spill");
+      harness.endInput();
+      assertEquals(count + 1, expected[0]);
+      assertEquals(0, spillFiles(harness));
+    }
+  }
+
+  private static byte[] spillString(int key) {
+    return (String.format(java.util.Locale.ROOT, "%08d", key) + "x".repeat(256))
+        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+  }
+
+  @Test
   void sortsPastTheTaskMemoryLimitWithSpill() throws Exception {
     try (var harness = harness(new int[] {0}, new int[] {0}, 1024)) {
       int count = 262144;

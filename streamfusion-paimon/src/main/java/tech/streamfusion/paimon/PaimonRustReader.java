@@ -29,6 +29,13 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.LocalZonedTimestampType;
+import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
+import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.SerializationUtils;
 import tech.streamfusion.arrow.ArrowConversion;
@@ -180,6 +187,10 @@ final class PaimonRustReader implements AutoCloseable {
       boolean dropDelete) {
     Map<String, Object> value = new LinkedHashMap<>();
     Map<String, Object> schema = JsonSerdeUtil.fromJson(table.schema().toString(), Map.class);
+    List<DataField> storageFields = table.rowType().getFields().stream()
+        .map(PaimonRustReader::runtimeReadField).collect(Collectors.toList());
+    // Snapshot merging derives its retained/key layout from the table, including omitted keys.
+    schema.put("fields", storageFields);
     schema.putIfAbsent("timeMillis", 0L);
     value.put("schema", schema);
     value.put("location", table.location().toString());
@@ -188,7 +199,7 @@ final class PaimonRustReader implements AutoCloseable {
         output.getFieldNames().stream()
             .map(
                 name ->
-                    table.rowType().getFields().stream()
+                    storageFields.stream()
                         .filter(field -> field.name().equals(name))
                         .findFirst()
                         .orElseThrow())
@@ -205,6 +216,37 @@ final class PaimonRustReader implements AutoCloseable {
         "files",
         split.dataFiles().stream().map(file -> file(file, split)).collect(Collectors.toList()));
     return JsonSerdeUtil.toJson(value);
+  }
+
+  private static DataField runtimeReadField(DataField field) {
+    return field.newType(runtimeReadType(field.type()));
+  }
+
+  private static DataType runtimeReadType(DataType type) {
+    // Flink's compact timestamp storage retains milliseconds even at logical precision zero.
+    // Request that storage width before paimon-rust casts the decoded file to its read type.
+    switch (type.getTypeRoot()) {
+      case TIMESTAMP_WITHOUT_TIME_ZONE:
+        return new TimestampType(type.isNullable(),
+            Math.max(3, ((TimestampType) type).getPrecision()));
+      case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+        return new LocalZonedTimestampType(type.isNullable(),
+            Math.max(3, ((LocalZonedTimestampType) type).getPrecision()));
+      case ARRAY:
+        return new ArrayType(type.isNullable(), runtimeReadType(((ArrayType) type).getElementType()));
+      case MAP:
+        var map = (MapType) type;
+        return new MapType(type.isNullable(),
+            runtimeReadType(map.getKeyType()), runtimeReadType(map.getValueType()));
+      case MULTISET:
+        return new MultisetType(type.isNullable(), runtimeReadType(((MultisetType) type).getElementType()));
+      case ROW:
+        return new org.apache.paimon.types.RowType(type.isNullable(),
+            ((org.apache.paimon.types.RowType) type).getFields().stream()
+                .map(PaimonRustReader::runtimeReadField).collect(Collectors.toList()));
+      default:
+        return type;
+    }
   }
 
   private static Map<String, Object> file(DataFileMeta file, DataSplit split) {

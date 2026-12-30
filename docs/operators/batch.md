@@ -26,10 +26,18 @@ A row source with character fields normally requires a producer that guarantees 
 Final case conversion and its verified CONCAT compositions can use byte-preserving scalar ingress.
 The transpose retains any original Java UTF-16 cache for the expression and the row exit can
 consume the represented result. Datagen's hexadecimal and decimal strings also qualify for case conversion and
-STRING extrema through direct projections. Terminal LIMIT and finite sorted LIMIT can carry raw
+STRING extrema through direct projections. Terminal LIMIT, full ORDER BY and finite sorted LIMIT can carry raw
 STRING bytes from the released filesystem JSON decoder through an owned Arrow path. The bounded
 sorter compares the materialized bytes in Flink's binary order. Terminal nested ROW field projection preserves parent and child validity
 and can carry a STRING field's bytes and Java cache to the row exit.
+
+The released filesystem JSON decoder also supplies STRING payloads to signed-integer equijoins.
+This path verifies the whole source-to-consumer graph: only direct projections, exchanges,
+integer-key joins without residual predicates, limits and non-character presorts may intervene.
+Flink's join retains serialized rows, so JSON's Java-text-derived bytes use the flat UTF-8
+carriage without preserving the source's optional Java cache. Character join keys, nested text,
+filters and computed projections retain their independent admission checks. This is a scoped
+consumer contract and does not declare all filesystem JSON sources safe for arbitrary expressions.
 
 Terminal scalar JSON_VALUE programs can carry represented results to the row sink when the
 program needs Flink's generated evaluation for mixed literal paths and shared parser semantics.
