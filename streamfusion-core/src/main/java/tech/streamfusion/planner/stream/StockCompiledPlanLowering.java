@@ -4289,6 +4289,7 @@ final class StockCompiledPlanLowering {
     int time = definition.path("rowtimeFieldIndex").asInt(-1);
     if (time < 0) return stock;
     var input = stock.getInputEdges().get(0).getSource();
+    if (!(input instanceof ArrowToRowDataExecNode) && !guaranteesUtf8(input)) return stock;
     var type = (RowType) input.getOutputType();
     var rex = reader.forType(RexNode.class).<RexNode>readValue(definition.path("watermarkExpr"));
     var expression = WatermarkExpressionPlanner.encode(

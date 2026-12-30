@@ -21,6 +21,10 @@ and retains the idle-source timeout guard. Local JSON file sinks verify the INSE
 well as consumed Calc/watermark/window work; a SELECT-only plan is not sufficient evidence for
 these routes.
 
+Watermark lowering starts at an already verified columnar entry or a producer with a proven
+UTF-8 contract. Otherwise the stock row assigner remains in place so that a later verified
+consumer can choose its preserving transpose without creating an unverified Utf8 boundary.
+
 This page describes streaming expression coverage. [Batch SQL](batch.md) reuses
 the encoder with batch-specific type and plan-shape compatibility checks.
 
