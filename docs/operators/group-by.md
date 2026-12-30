@@ -2759,6 +2759,14 @@ path uses a separate serialized operator type to materialize local STRING partia
 global merge, matching Flink's exchange. Arbitrary byte-backed aggregate values and unsupported
 retracting shapes retain their existing admission checks.
 
+Single-phase retracting STRING MIN/MAX and COUNT(DISTINCT) can also consume that decoder
+through numeric-key native rank, field-only projections and exchanges. This graph uses
+Flink's serialized-row comparison contract rather than the source's optional Java cache.
+The producer proof stops at computed string projections, nested character fields, unsupported
+aggregate kinds and non-JSON unverified sources. It does not relax general malformed-byte
+aggregate admission. Runtime comparisons cover NULL/empty/duplicate text and Unicode;
+the same rank/aggregate state chain is checked across repeated heap and RocksDB recovery.
+
 ## Character grouping keys
 
 A single-phase streaming `COUNT(*)` can group byte-backed logical STRING keys, including
