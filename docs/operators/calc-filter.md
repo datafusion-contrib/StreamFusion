@@ -7,6 +7,14 @@ Java string caches through Arrow to the row exit. The projection combines the en
 validity with the child's validity. Additional operations on the projected value require a consumer
 that supports its represented STRING schema.
 
+Numeric and temporal field reads can also carry a represented ROW through a Calc and native
+watermark assignment before the final projection. The proof follows each referenced field:
+a CASE over timestamp children does not observe their STRING siblings. Original nested bytes
+and caches remain intact; they are neither declared UTF-8 nor decoded merely because the ROW
+contains them. Character-consuming expressions and callbacks retain their existing admission
+checks. Computed rowtime still follows Flink's NULL failure contract, and unused malformed text
+is covered through heap/RocksDB window recovery.
+
 This page describes streaming expression coverage. [Batch SQL](batch.md) reuses
 the encoder with batch-specific type and plan-shape compatibility checks.
 
