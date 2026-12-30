@@ -21,7 +21,7 @@ class BatchJsonStringIngressSqlTest {
   @TempDir Path files;
 
   @ParameterizedTest
-  @ValueSource(strings = {"sort", "limit", "inner", "left", "full", "nullSafe", "merge", "broadcast"})
+  @ValueSource(strings = {"sort", "limit", "inner", "left", "full", "nullSafe", "mixedNull", "merge", "broadcast"})
   void jsonStringsReachVerifiedConsumersWithNativeWork(String shape) throws Exception {
     Files.writeString(files.resolve("input.json"),
         "{\"a\":1,\"b\":11,\"c\":\"beta\"}\n"
@@ -42,7 +42,8 @@ class BatchJsonStringIngressSqlTest {
       String join = shape.equals("left") ? "LEFT JOIN"
           : shape.equals("full") ? "FULL JOIN" : "JOIN";
       query = "SELECT l.a,l.c,r.c FROM src l " + join + " src r ON l.a"
-          + (shape.equals("nullSafe") ? " IS NOT DISTINCT FROM " : "=") + "r.a";
+          + (shape.equals("nullSafe") ? " IS NOT DISTINCT FROM " : "=") + "r.a"
+          + (shape.equals("mixedNull") ? " AND l.b IS NOT DISTINCT FROM r.b" : "");
     }
     try (var metrics = new RecoveryExecutionMetrics()) {
       var config = new Configuration();
