@@ -44,6 +44,22 @@ requires all 198 timing identities and Q7's exact stock planner exclusion per
 configuration. Required CI, upstream Flink and docs checks validate the final
 candidate separately from these source-pinned performance observations.
 
+## Kafka-to-Hudi Q21 verification
+
+The Kafka fixture supplies all four names handled by Q21, two additional
+`channel_id` values in URLs, and bids that the unchanged query filters out.
+Stock and StreamFusion each committed 1,360,000 matching rows from 2,000,000
+input events. All four sink partitions were populated, and stock Hudi read
+back identical row multisets. The StreamFusion job used native Kafka decoding
+and Rust-written Hudi Parquet.
+
+The local Apple M4 run used Flink 1.18.1, Hudi 1.2.1, JDK 17.0.17, four
+TaskManagers, four Kafka partitions, four Hudi partitions, RocksDB and
+mini-batching. With two warmups and three alternating measured trials,
+median throughput through commit was 869,242 input records/s on stock Flink
+(range 682,241–924,924) and 1,283,836 on StreamFusion (range
+1,133,011–1,429,410), a 1.48× improvement.
+
 ## Full Linux matrix (2026-11-15)
 
 The [complete hosted campaign](https://github.com/jordepic/StreamFusion-contrib/actions/runs/43680106018)
