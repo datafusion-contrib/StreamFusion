@@ -395,14 +395,18 @@ impl<V> WorkingSet<V> {
         self.bytes.set(self.bytes.get() - before + after);
     }
 
-    fn resident_bytes(&self, codec: &impl RocksStateCodec<Value = V>) -> usize {
+    fn refresh_accounting(&self, codec: &impl RocksStateCodec<Value = V>) {
         // A point mutation borrows the entire store. Only its last borrowed value can have
         // changed since the counter was updated.
         if let Some(before) = self.pending_bytes.take() {
             let slot = &self.slots[self.pending_key.as_slice()];
             self.adjust_bytes(before, Self::value_bytes(codec, slot));
         }
-        self.bytes.get()
+    }
+
+    fn resident_bytes(&self, codec: &impl RocksStateCodec<Value = V>) -> usize {
+        self.refresh_accounting(codec);
+        self.bytes.get() + self.pending_key.capacity()
     }
 
     fn put(&mut self, codec: &impl RocksStateCodec<Value = V>, key: ByteKey, slot: Slot<V>) {
@@ -418,7 +422,8 @@ impl<V> WorkingSet<V> {
     ) -> &mut Slot<V> {
         use std::collections::hash_map::Entry;
 
-        let bytes = self.resident_bytes(codec);
+        self.refresh_accounting(codec);
+        let bytes = self.bytes.get();
         let after = Self::value_bytes(codec, &slot);
         if borrow {
             self.pending_key.clear();
@@ -448,7 +453,7 @@ impl<V> WorkingSet<V> {
     ) -> Option<(&mut V, &mut bool)> {
         let same_pending = self.pending_bytes.get().is_some() && self.pending_key == key;
         if !same_pending {
-            self.resident_bytes(codec);
+            self.refresh_accounting(codec);
         }
         let Slot::Present { state, dirty } = self.slots.get_mut(key)? else {
             return None;
@@ -473,6 +478,7 @@ impl<V> WorkingSet<V> {
     fn reset_accounting(&mut self) {
         debug_assert!(self.slots.is_empty());
         self.pending_bytes.set(None);
+        self.pending_key = Vec::new();
         self.bytes.set(0);
     }
 }
@@ -1209,7 +1215,8 @@ impl<C: RocksStateCodec> RocksStore<C> {
         let tables = self.multisets.len();
         let mut scalars: Vec<Vec<ScalarValue>> = vec![Vec::new(); tables];
         let mut entries: Vec<Vec<(ByteKey, Option<CompanionValue>)>> = vec![Vec::new(); tables];
-        let mut resident = self.working.resident_bytes(&self.codec);
+        self.working.refresh_accounting(&self.codec);
+        let mut resident = self.working.bytes.get();
         for (key, slot) in &mut self.working.slots {
             if let Slot::Present { state, dirty: true } = slot {
                 let before = self.codec.resident_bytes(state);

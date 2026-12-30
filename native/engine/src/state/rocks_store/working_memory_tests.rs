@@ -74,15 +74,22 @@ fn working_set_accounts_for_mutations_and_replacements() {
     *first = vec![1; 64];
     let (second, _) = working.present_mut(&codec, b"b", |_| true).unwrap();
     *second = vec![2; 128];
-    assert_eq!(working.resident_bytes(&codec), initial + 64 + 128);
-    assert_eq!(working.resident_bytes(&codec), initial + 64 + 128);
+    let key_buffer = working.pending_key.capacity();
+    assert_eq!(
+        working.resident_bytes(&codec),
+        initial + 64 + 128 + key_buffer
+    );
+    assert_eq!(
+        working.resident_bytes(&codec),
+        initial + 64 + 128 + key_buffer
+    );
 
     working.put(
         &codec,
         ByteKey::from(b"a".as_slice()),
         Slot::Absent { dirty: true },
     );
-    assert_eq!(working.resident_bytes(&codec), initial + 128);
+    assert_eq!(working.resident_bytes(&codec), initial + 128 + key_buffer);
     let slot = working.put_slot(
         &codec,
         ByteKey::from(b"a".as_slice()),
@@ -96,7 +103,27 @@ fn working_set_accounts_for_mutations_and_replacements() {
         unreachable!()
     };
     *state = vec![4; 256];
-    assert_eq!(working.resident_bytes(&codec), initial + 128 + 256);
+    assert_eq!(
+        working.resident_bytes(&codec),
+        initial + 128 + 256 + key_buffer
+    );
+
+    let wide_key = vec![b'c'; 4096];
+    working.put(
+        &codec,
+        ByteKey::from(wide_key.as_slice()),
+        Slot::Present {
+            state: Vec::new(),
+            dirty: false,
+        },
+    );
+    let before_borrow = working.resident_bytes(&codec) - key_buffer;
+    working.present_mut(&codec, &wide_key, |_| true).unwrap();
+    assert!(working.pending_key.capacity() >= wide_key.len());
+    assert_eq!(
+        working.resident_bytes(&codec),
+        before_borrow + working.pending_key.capacity()
+    );
     working.clear();
     assert_eq!(working.resident_bytes(&codec), 0);
 }
