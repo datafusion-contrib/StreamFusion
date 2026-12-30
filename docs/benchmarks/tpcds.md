@@ -106,6 +106,13 @@ Hudi reads back the result outside timing. The comparison checks declared SQL
 types and row multiplicity, actual native Hudi source rows and compute,
 and the Rust Parquet footer on each native output file.
 
+The SF1 verification at parallelism two completed all 103 variants with native
+Hudi reads, compute and writes. Stock Flink read back the same declared types
+and row multisets. All 112 native output files had Rust Parquet footers. The
+eight variants that previously used stock output for small DECIMAL columns
+(Q12, Q20, Q37, Q65, Q78, Q81, Q82 and Q98) used fixed-length Parquet byte
+arrays with their original precision and scale.
+
 ```sh
 sf_hudi_ds_work=$(mktemp -d "${TMPDIR:-/tmp}/streamfusion-hudi-tpcds.XXXXXX")
 trap 'rm -rf "$sf_hudi_ds_work"' EXIT
