@@ -27,7 +27,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_captureGroupTypedCanonicalS
                     canonical::emit(
                         env,
                         receiver,
-                        headers(&kinds, &types, ttl, append_only, &rows)?,
+                        headers(&kinds, &types, ttl, append_only, true, &rows)?,
                         &mut memory,
                     )
                 },

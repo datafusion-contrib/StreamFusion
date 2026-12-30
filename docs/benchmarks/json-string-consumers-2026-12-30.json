@@ -1,0 +1,144 @@
+{
+  "date": "2026-12-30",
+  "flink": "2.2.1",
+  "jdk": 17,
+  "platform": "macOS ARM64",
+  "parallelism": 1,
+  "managed_memory_mib": 128,
+  "allocator": "mimalloc",
+  "profile": "release",
+  "state_backend": "memory",
+  "warmup_pairs": 2,
+  "measured_pairs": 3,
+  "baseline": "05d5903ac480eabd2f8ca417623c6fbb6721414f",
+  "observations": [
+    {
+      "revision": "candidate",
+      "scenario": "rank-aggregate",
+      "rows": 100000,
+      "keys": 64,
+      "stock_net_millis": [
+        292,
+        213,
+        200
+      ],
+      "enabled_net_millis": [
+        184,
+        191,
+        180
+      ]
+    },
+    {
+      "revision": "candidate",
+      "scenario": "nested-time-window",
+      "rows": 100000,
+      "keys": 64,
+      "stock_net_millis": [
+        148,
+        148,
+        148
+      ],
+      "enabled_net_millis": [
+        246,
+        242,
+        244
+      ]
+    },
+    {
+      "revision": "baseline",
+      "scenario": "rank-aggregate",
+      "rows": 100000,
+      "keys": 64,
+      "stock_net_millis": [
+        266,
+        279,
+        272
+      ],
+      "enabled_net_millis": [
+        270,
+        259,
+        262
+      ]
+    },
+    {
+      "revision": "baseline",
+      "scenario": "nested-time-window",
+      "rows": 100000,
+      "keys": 64,
+      "stock_net_millis": [
+        155,
+        146,
+        142
+      ],
+      "enabled_net_millis": [
+        200,
+        199,
+        193
+      ]
+    },
+    {
+      "revision": "baseline",
+      "scenario": "rank-aggregate",
+      "rows": 1000000,
+      "keys": 1024,
+      "stock_net_millis": [
+        1801,
+        1711,
+        1726
+      ],
+      "enabled_net_millis": [
+        1772,
+        1733,
+        1750
+      ]
+    },
+    {
+      "revision": "baseline",
+      "scenario": "nested-time-window",
+      "rows": 1000000,
+      "keys": 1024,
+      "stock_net_millis": [
+        1043,
+        1069,
+        1054
+      ],
+      "enabled_net_millis": [
+        1069,
+        1071,
+        1059
+      ]
+    },
+    {
+      "revision": "candidate",
+      "scenario": "rank-aggregate",
+      "rows": 1000000,
+      "keys": 1024,
+      "stock_net_millis": [
+        1878,
+        1787,
+        1774
+      ],
+      "enabled_net_millis": [
+        1051,
+        1017,
+        1023
+      ]
+    },
+    {
+      "revision": "candidate",
+      "scenario": "nested-time-window",
+      "rows": 1000000,
+      "keys": 1024,
+      "stock_net_millis": [
+        1068,
+        1067,
+        1063
+      ],
+      "enabled_net_millis": [
+        1451,
+        1455,
+        1455
+      ]
+    }
+  ]
+}

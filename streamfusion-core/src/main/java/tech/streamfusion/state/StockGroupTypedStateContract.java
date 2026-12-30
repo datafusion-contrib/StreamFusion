@@ -1,6 +1,7 @@
 package tech.streamfusion.state;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,6 +40,7 @@ public final class StockGroupTypedStateContract implements StockStateContract {
   private final int recordCountField;
   private final boolean ttl, globalMerge;
   private final List<StockGroupDistinctView> views;
+  private final List<StockGroupExtremaView> extrema;
 
   public StockGroupTypedStateContract(
       TypeSerializer<RowData> keys,
@@ -74,6 +76,15 @@ public final class StockGroupTypedStateContract implements StockStateContract {
       boolean ttl,
       List<StockGroupDistinctView> views,
       boolean globalMerge) {
+    this(keys, keyType, accumulatorType, kinds, scalarFields, countFields, recordCountField,
+        ttl, views, globalMerge, List.of());
+  }
+
+  public StockGroupTypedStateContract(
+      TypeSerializer<RowData> keys, RowType keyType, RowType accumulatorType,
+      int[] kinds, int[] scalarFields, int[] countFields, int recordCountField,
+      boolean ttl, List<StockGroupDistinctView> views, boolean globalMerge,
+      List<StockGroupExtremaView> extrema) {
     this.globalMerge = globalMerge;
     if (globalMerge && recordCountField >= 0 && !views.isEmpty())
       throw new IllegalArgumentException("Global DISTINCT merge requires append-only accumulators");
@@ -86,6 +97,9 @@ public final class StockGroupTypedStateContract implements StockStateContract {
     this.recordCountField = recordCountField;
     this.ttl = ttl;
     this.views = List.copyOf(views);
+    this.extrema = List.copyOf(extrema);
+    if (!extrema.isEmpty() && (ttl || globalMerge || recordCountField < 0))
+      throw new IllegalArgumentException("Rank extrema requires non-expiring single-phase state");
     if (ttl && !views.isEmpty())
       throw new IllegalArgumentException("DISTINCT TTL requires per-entry timestamp projection");
     if (kinds.length == 0
@@ -113,6 +127,8 @@ public final class StockGroupTypedStateContract implements StockStateContract {
           && kinds[i] != 22
           && kinds[i] != 40
           && kinds[i] != 7
+          && kinds[i] != 1
+          && kinds[i] != 2
           && kinds[i] != 9) throw new IllegalArgumentException("Unsupported scalar aggregate kind");
       if (kinds[i] == 9 && recordCountField >= 0)
         throw new IllegalArgumentException("SUM DISTINCT requires append-only stock scalar state");
@@ -126,6 +142,19 @@ public final class StockGroupTypedStateContract implements StockStateContract {
       } else if (countFields[i] != -1)
         throw new IllegalArgumentException("Aggregate has no separate physical count");
       var scalarType = accumulatorType.getTypeAt(scalarFields[i]);
+      if (kinds[i] == 1 || kinds[i] == 2) {
+        var children = scalarType.getChildren();
+        if (!scalarType.is(LogicalTypeRoot.STRUCTURED_TYPE) || children.size() != 3
+            || !children.get(0).is(LogicalTypeRoot.VARCHAR)
+            || !children.get(1).is(LogicalTypeRoot.BIGINT)
+            || !(children.get(2) instanceof org.apache.flink.table.types.logical.RawType)
+            || !(((org.apache.flink.table.types.logical.RawType<?>) children.get(2))
+                .getTypeSerializer() instanceof org.apache.flink.table.dataview.NullSerializer))
+          throw new IllegalArgumentException("Rank extrema requires the released STRING header");
+        fields.add(children.get(0).copy(true));
+        fields.add(new BigIntType(false));
+        continue;
+      }
       if (kinds[i] == 40 && !scalarType.is(LogicalTypeRoot.DECIMAL))
         throw new IllegalArgumentException("Nullable decimal SUM requires decimal state");
       switch (scalarType.getTypeRoot()) {
@@ -173,11 +202,18 @@ public final class StockGroupTypedStateContract implements StockStateContract {
     if (placeholders != views.size())
       throw new IllegalArgumentException(
           "View placeholders differ from the generated stock layout");
+    if (Arrays.stream(kinds).filter(kind -> kind == 1 || kind == 2).count() != extrema.size())
+      throw new IllegalArgumentException("Rank extrema views are not fully bound");
     bridgeType = RowType.of(fields.toArray(new LogicalType[0]));
   }
 
   private static boolean nullableScalar(int kind) {
     return kind == 0 || kind == 9 || kind == 10 || kind == 11 || kind == 40;
+  }
+
+  private List<StockGroupExtremaView> extremaViews() {
+    // Older serialized operator contracts predate the rank-extrema companion descriptors.
+    return extrema == null ? List.of() : extrema;
   }
 
   private static boolean nullableScalar(int kind, LogicalType type) {
@@ -195,6 +231,10 @@ public final class StockGroupTypedStateContract implements StockStateContract {
     Map<String, StateDescriptor.Type> result = new java.util.LinkedHashMap<>();
     result.put(STATE, StateDescriptor.Type.VALUE);
     for (var view : views)
+      for (var entry : view.stateDescriptors().entrySet())
+        if (result.putIfAbsent(entry.getKey(), entry.getValue()) != null)
+          throw new IllegalArgumentException("Duplicate stock state descriptor " + entry.getKey());
+    for (var view : extremaViews())
       for (var entry : view.stateDescriptors().entrySet())
         if (result.putIfAbsent(entry.getKey(), entry.getValue()) != null)
           throw new IllegalArgumentException("Duplicate stock state descriptor " + entry.getKey());
@@ -220,7 +260,7 @@ public final class StockGroupTypedStateContract implements StockStateContract {
   @Override
   public org.apache.flink.runtime.state.SavepointResources<RowData> snapshot(
       StockSnapshotContext context, long handle, boolean persistent) throws Exception {
-    if (!views.isEmpty()) return null;
+    if (!views.isEmpty() || !extremaViews().isEmpty()) return null;
     if (persistent) {
       configureNativeState(handle, true);
       return context.nativeValue(
@@ -248,6 +288,8 @@ public final class StockGroupTypedStateContract implements StockStateContract {
           state.update(value, written);
         });
     for (var view : views) view.exportState(backend, keyType, handle, persistent);
+    for (var view : extremaViews())
+      view.exportState(backend, keyType, accumulatorType, state, handle, persistent);
   }
 
   private void visit(
@@ -321,7 +363,11 @@ public final class StockGroupTypedStateContract implements StockStateContract {
     if (recordCountField >= 0) assign(accumulator, assigned, recordCountField, row.getLong(1));
     for (int i = 0; i < kinds.length; i++) {
       var getter = RowData.createFieldGetter(bridgeType.getTypeAt(3 + 2 * i), 3 + 2 * i);
-      assign(accumulator, assigned, scalarFields[i], getter.getFieldOrNull(row));
+      Object value = getter.getFieldOrNull(row);
+      if (kinds[i] == 1 || kinds[i] == 2)
+        value = GenericRowData.of(value, 0L,
+            org.apache.flink.table.data.binary.BinaryRawValueData.fromBytes(new byte[] {0}));
+      assign(accumulator, assigned, scalarFields[i], value);
       if (countFields[i] >= 0)
         assign(accumulator, assigned, countFields[i], row.getLong(4 + 2 * i));
     }
@@ -365,6 +411,8 @@ public final class StockGroupTypedStateContract implements StockStateContract {
           persistent,
           true,
           this::validateKey);
+    for (var view : extremaViews())
+      view.importState(backend, keyType, state(backend), handle, persistent, true, this::validateKey);
     visit(backend, handle, persistent, false);
     for (var view : views)
       view.importState(
@@ -377,6 +425,8 @@ public final class StockGroupTypedStateContract implements StockStateContract {
           persistent,
           false,
           this::validateKey);
+    for (var view : extremaViews())
+      view.importState(backend, keyType, state(backend), handle, persistent, false, this::validateKey);
     clear(backend);
   }
 
@@ -408,6 +458,12 @@ public final class StockGroupTypedStateContract implements StockStateContract {
         row.setField(1, recordCountField >= 0 ? accumulator.getLong(recordCountField) : 1L);
         row.setField(2, wrapped.getLastAccessTimestamp());
         for (int i = 0; i < kinds.length; i++) {
+          if (kinds[i] == 1 || kinds[i] == 2) {
+            var nested = accumulator.getRow(scalarFields[i], 3);
+            row.setField(3 + 2 * i, nested.isNullAt(0) ? null : nested.getString(0));
+            row.setField(4 + 2 * i, nested.getLong(1));
+            continue;
+          }
           row.setField(
               3 + 2 * i,
               RowData.createFieldGetter(accumulatorType.getTypeAt(scalarFields[i]), scalarFields[i])

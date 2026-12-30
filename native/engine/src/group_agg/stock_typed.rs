@@ -25,7 +25,7 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
             .kinds
             .iter()
             .enumerate()
-            .any(|(slot, &kind)| matches!(kind, 7 | 9) && slot >= u8::MAX as usize)
+            .any(|(slot, &kind)| matches!(kind, 1 | 2 | 7 | 9) && slot >= u8::MAX as usize)
         {
             return Err(invalid(
                 "DISTINCT aggregate index exceeds companion table encoding",
@@ -35,7 +35,16 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
             || self.kinds.iter().any(|kind| {
                 !matches!(
                     *kind,
-                    0 | 3 | 4 | 7 | 9 | 10 | 11 | 22 | group_aggregate_kind::RETRACTING_DECIMAL_SUM
+                    0 | 1
+                        | 2
+                        | 3
+                        | 4
+                        | 7
+                        | 9
+                        | 10
+                        | 11
+                        | 22
+                        | group_aggregate_kind::RETRACTING_DECIMAL_SUM
                 )
             })
             || self.record_count_column >= 0 && !self.stock_global_merge
@@ -66,6 +75,17 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
 
     fn configure_typed(&mut self, kinds: &[i64], append_only: bool) -> Result<(), DataFusionError> {
         self.typed_shape()?;
+        if self.kinds.iter().enumerate().any(|(slot, kind)| {
+            matches!(kind, 1 | 2)
+                && (append_only
+                    || self.stock_global_merge
+                    || self.ttl_ms > 0
+                    || self.value_types[slot] != DataType::Utf8)
+        }) {
+            return Err(invalid(
+                "rank extrema requires non-expiring serialized STRING state",
+            ));
+        }
         if self.kinds != kinds
             || append_only
                 && self
@@ -196,6 +216,9 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
                             };
                             *live = value;
                         }
+                        GroupAggState::Extremes { extreme, .. } => {
+                            *extreme = (!scalar.is_null()).then(|| MinMaxKey::from_scalar(&scalar));
+                        }
                         _ => return Err(invalid("unsupported raw accumulator")),
                     }
                     aggs.push(state);
@@ -230,7 +253,7 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
         batch: &'a RecordBatch,
     ) -> Result<(&'a BinaryArray, &'a ArrayRef, &'a Int64Array), DataFusionError> {
         self.typed_contract()?;
-        if !matches!(self.kinds.get(slot), Some(&7) | Some(&9))
+        if !matches!(self.kinds.get(slot), Some(1 | 2 | 7 | 9))
             || batch.num_columns() != 3
             || batch.num_rows() > CHUNK_ROWS
         {
@@ -242,6 +265,11 @@ impl<S: KeyedStateStore<GroupKeyState>> GroupAggregator<S> {
             return Err(invalid("invalid membership type"));
         }
         let counts = required_longs(batch.column(2))?;
+        if matches!(self.kinds[slot], 1 | 2)
+            && (value.null_count() != 0 || counts.values().iter().any(|&count| count <= 0))
+        {
+            return Err(invalid("rank extrema requires positive nonnull membership"));
+        }
         if self.stock_append_only == Some(true) && counts.values().iter().any(|&count| count != 1) {
             return Err(invalid("append DISTINCT must use membership bits"));
         }
@@ -313,6 +341,7 @@ fn headers(
     types: &[DataType],
     ttl: bool,
     append_only: bool,
+    persistent: bool,
     groups: &[(&ByteKey, &GroupKeyState)],
 ) -> Result<RecordBatch, DataFusionError> {
     let mut fields = vec![
@@ -354,6 +383,13 @@ fn headers(
                 }
                 GroupAggState::DistinctRunning { agg, live, .. } => (agg.emit(), *live),
                 GroupAggState::Distinct { live, .. } => (ScalarValue::Int64(Some(*live)), 0),
+                GroupAggState::Extremes { extreme, .. } if persistent => (
+                    extreme
+                        .as_ref()
+                        .map_or_else(|| null_scalar(&types[i]), |value| value.scalar(&types[i])),
+                    0,
+                ),
+                state @ GroupAggState::Extremes { .. } => (state.emit(&types[i]), 0),
                 _ => return Err(invalid("unsupported retained accumulator")),
             };
             counts.push(if append_only && matches!(kind, 0 | 9 | 10 | 11) {
@@ -404,11 +440,21 @@ impl GroupAggregator {
     ) -> Result<(), DataFusionError> {
         self.typed_contract()?;
         if let Some(slot) = slot {
-            if !matches!(self.kinds.get(slot), Some(&7) | Some(&9)) {
+            if !matches!(self.kinds.get(slot), Some(1 | 2 | 7 | 9)) {
                 return Err(invalid("invalid view slot"));
             }
             let mut rows = Vec::with_capacity(CHUNK_ROWS);
             for (key, state) in self.store.iter() {
+                if let GroupAggState::Extremes { counts, .. } = &state.aggs[slot] {
+                    for (value, &count) in counts {
+                        rows.push((key.clone(), value.scalar(&self.value_types[slot]), count));
+                        if rows.len() == CHUNK_ROWS {
+                            receiver(entries(&self.value_types[slot], &rows)?)?;
+                            rows.clear();
+                        }
+                    }
+                    continue;
+                }
                 let set = membership(&state.aggs[slot])?;
                 set.for_each_scalar(|scalar, count| {
                     rows.push((key.clone(), scalar, count));
@@ -432,6 +478,7 @@ impl GroupAggregator {
                         &self.state_types,
                         self.ttl_ms > 0,
                         self.stock_append_only == Some(true),
+                        false,
                         &rows,
                     )?)?;
                     rows.clear();
@@ -443,6 +490,7 @@ impl GroupAggregator {
                     &self.state_types,
                     self.ttl_ms > 0,
                     self.stock_append_only == Some(true),
+                    false,
                     &rows,
                 )?)?;
             }
@@ -466,14 +514,29 @@ impl GroupAggregator {
                 .store
                 .get(keys.value(row))
                 .ok_or_else(|| invalid("orphan membership group"))?;
-            let set = membership(&group.aggs[slot])?;
-            if set.scalar_entry(&scalar).is_some() {
+            let exists = match &group.aggs[slot] {
+                GroupAggState::Extremes { counts, .. } => {
+                    counts.contains_key(&MinMaxKey::from_scalar(&scalar))
+                }
+                state => membership(state)?.scalar_entry(&scalar).is_some(),
+            };
+            if exists {
                 return Err(invalid("duplicate retained membership"));
             }
         }
         self.snapshot_cache = None;
         for row in 0..batch.num_rows() {
             let group = self.store.get_mut(keys.value(row)).unwrap();
+            if matches!(group.aggs[slot], GroupAggState::Extremes { .. }) {
+                let old = group_key_state_bytes(group);
+                group.aggs[slot].import_multiset_entry(
+                    ScalarValue::try_from_array(values, row)?,
+                    counts.value(row),
+                );
+                self.memory
+                    .record(group_key_state_bytes(group) as isize - old as isize);
+                continue;
+            }
             let set = membership_mut(&mut group.aggs[slot])?;
             let old = set.capacity_bytes();
             set.insert_imported(ScalarValue::try_from_array(values, row)?, counts.value(row));
@@ -493,7 +556,7 @@ impl GroupAggregator<RocksGroupStore> {
     ) -> Result<(), DataFusionError> {
         self.typed_contract()?;
         if let Some(slot) = slot {
-            if !matches!(self.kinds.get(slot), Some(&7) | Some(&9)) {
+            if !matches!(self.kinds.get(slot), Some(1 | 2 | 7 | 9)) {
                 return Err(invalid("invalid view slot"));
             }
             let position = self
@@ -520,6 +583,7 @@ impl GroupAggregator<RocksGroupStore> {
                         types,
                         ttl,
                         append_only,
+                        true,
                         &rows.iter().map(|(k, v)| (k, v)).collect::<Vec<_>>(),
                     )?)
                 })

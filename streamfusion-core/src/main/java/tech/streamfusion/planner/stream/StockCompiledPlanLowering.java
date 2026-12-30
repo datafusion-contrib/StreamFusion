@@ -109,6 +109,7 @@ final class StockCompiledPlanLowering {
   private final Map<ExecNode<?>, StockBinding> bindings = new IdentityHashMap<>();
   private final Set<Integer> stockOwners = new HashSet<>();
   private final Set<Integer> stringComparisonInputs = new HashSet<>();
+  private final Set<Integer> serializedRankInputs = new HashSet<>();
   private final Set<ExecNode<?>> verifiedStringIngress = Collections.newSetFromMap(new IdentityHashMap<>());
   private final Map<ExecNode<?>, BitSet> byteStrings = new IdentityHashMap<>();
   private final Map<ExecNode<?>, EncodedExpression> stringPreservingCalcs = new IdentityHashMap<>();
@@ -185,6 +186,10 @@ final class StockCompiledPlanLowering {
       collectUids(original.getRootNodes());
       ExecNodeGraph copy = reader.forType(ExecNodeGraph.class).readValue(json);
       retainStringComparisonInputs(copy.getRootNodes());
+      Set<ExecNode<?>> candidates = Collections.newSetFromMap(new IdentityHashMap<>());
+      collectOrdinaryNodes(copy.getRootNodes(), candidates);
+      for (var node : candidates)
+        if (node instanceof StreamExecGroupAggregate) serializedJsonRankGroup(node);
       // Captured stock producers give string extrema the original caches through their transpose.
       if (!stringComparisonInputs.containsAll(representedCaseCalcs)) return original;
       List<ExecNode<?>> roots = new ArrayList<>();
@@ -321,6 +326,59 @@ final class StockCompiledPlanLowering {
     // Flink compares Java strings differently from binary strings. Keep the captured producer
     // until native expression pipelines preserve that representation, then transport its cache.
     for (ExecEdge edge : node.getInputEdges()) retainStringComparisonInput(edge.getSource());
+  }
+
+  private boolean projectsFields(ExecNode<?> node) throws IOException {
+    if (!(node instanceof StreamExecCalc)) return false;
+    var definition = definitions.get(node.getId());
+    if (definition == null || !definition.path("condition").isNull()
+        && !definition.path("condition").isMissingNode()) return false;
+    RexNode[] projections = reader.forType(RexNode[].class).readValue(definition.path("projection"));
+    return Arrays.stream(projections).allMatch(expr -> expr instanceof org.apache.calcite.rex.RexInputRef);
+  }
+
+  private boolean serializedJsonRankGroup(ExecNode<?> group) throws IOException {
+    var original = stockNodes.getOrDefault(group.getId(), group);
+    var input = original.getInputEdges().get(0).getSource();
+    var grouping = reader.forType(int[].class).<int[]>readValue(definitions.get(group.getId()).path("grouping"));
+    var groupInput = (RowType) input.getOutputType();
+    if (Arrays.stream(grouping).anyMatch(key -> !groupInput.getTypeAt(key).is(LogicalTypeFamily.INTEGER_NUMERIC)))
+      return false;
+    if (!(input instanceof StreamExecExchange)) return false;
+    input = input.getInputEdges().get(0).getSource();
+    while (projectsFields(input)) input = input.getInputEdges().get(0).getSource();
+    if (!(input instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecRank)) return false;
+    var definition = definitions.get(input.getId());
+    if (definition == null) return false;
+    var strategy = reader.forType(org.apache.flink.table.planner.plan.utils.RankProcessStrategy.class)
+        .readValue(definition.path("rankStrategy"));
+    if (!(strategy instanceof org.apache.flink.table.planner.plan.utils.RankProcessStrategy.AppendFastStrategy))
+      return false;
+    var rankInput = input.getInputEdges().get(0).getSource();
+    if (!(rankInput instanceof StreamExecExchange)) return false;
+    var partition = reader.forType(org.apache.flink.table.planner.plan.nodes.exec.spec.PartitionSpec.class)
+        .<org.apache.flink.table.planner.plan.nodes.exec.spec.PartitionSpec>readValue(definition.path("partition"));
+    var sort = reader.forType(org.apache.flink.table.planner.plan.nodes.exec.spec.SortSpec.class)
+        .<org.apache.flink.table.planner.plan.nodes.exec.spec.SortSpec>readValue(definition.path("orderBy"));
+    var rankType = (RowType) rankInput.getOutputType();
+    if (java.util.stream.IntStream.concat(Arrays.stream(partition.getFieldIndices()),
+        Arrays.stream(sort.getFieldIndices())).anyMatch(index ->
+            !rankType.getTypeAt(index).is(LogicalTypeFamily.INTEGER_NUMERIC))) return false;
+    var rows = rankInput.getInputEdges().get(0).getSource();
+    var retained = new ArrayList<Integer>();
+    while (projectsFields(rows)) {
+      retained.add(rows.getId());
+      rows = rows.getInputEdges().get(0).getSource();
+    }
+    if (!(rows instanceof StreamExecTableSourceScan)
+        || rows.getOutputType().getChildren().stream()
+            .anyMatch(type -> type.is(LogicalTypeFamily.CONSTRUCTED))) return false;
+    var spec = ((StreamExecTableSourceScan) rows).getTableSourceSpec();
+    if (!HostStringInputs.isFilesystemJson(
+        spec.getScanTableSource(planner.getFlinkContext(), planner.getTypeFactory()))) return false;
+    serializedRankInputs.add(rows.getId());
+    serializedRankInputs.addAll(retained);
+    return true;
   }
 
   private void insertShares(ExecNodeGraph graph) {
@@ -733,6 +791,8 @@ final class StockCompiledPlanLowering {
     Map<NativeColumnarUpdatingJoinExecNode, ExecNode<?>> regularOwners = new IdentityHashMap<>();
     try {
       var writer = FlinkPlanCompat.createJsonObjectWriter(planner.createSerdeContext());
+      for (JsonNode definition : reader.readTree(writer.writeValueAsString(graph.stock)).path("nodes"))
+        definitions.put(definition.path("id").intValue(), definition);
       for (ExecNode<?> node : nodes) {
         if (ordinaryHelper(node) || replacements.containsKey(node)) continue;
         ExecNode<?> stock = graph.originals.get(node);
@@ -954,7 +1014,7 @@ final class StockCompiledPlanLowering {
 
   private ExecNode<?> lower(ExecNode<?> node) throws IOException {
     if (lowered.containsKey(node)) return lowered.get(node);
-    if (stringComparisonInputs.contains(node.getId())) {
+    if (stringComparisonInputs.contains(node.getId()) || serializedRankInputs.contains(node.getId())) {
       lowered.put(node, node);
       return node;
     }
@@ -2643,6 +2703,9 @@ final class StockCompiledPlanLowering {
         columns = spec.valueColumns(),
         scalars = spec.scalarColumns(),
         counts = spec.countColumns();
+    boolean rankExtrema = Arrays.stream(kinds)
+        .anyMatch(kind -> kind == GroupAggregateKind.MIN || kind == GroupAggregateKind.MAX);
+    if (rankExtrema && (global || !serializedJsonRankGroup(stock))) return stock;
     int[] viewColumns = new int[kinds.length], filters = new int[kinds.length];
     Arrays.fill(viewColumns, -1);
     var nativeIndices = new java.util.HashMap<Integer, Integer>();
@@ -2705,6 +2768,17 @@ final class StockCompiledPlanLowering {
       localFilters.add(-1);
     }
     var views = new ArrayList<tech.streamfusion.state.StockGroupDistinctView>();
+    var extrema = new ArrayList<tech.streamfusion.state.StockGroupExtremaView>();
+    for (int index = 0; index < spec.calls().size(); index++) {
+      var bound = spec.calls().get(index);
+      if (bound.mapView() == null) continue;
+      var view = bound.mapView();
+      extrema.add(new tech.streamfusion.state.StockGroupExtremaView(
+          view.getStateId(), index, bound.scalar(), bound.kind() == GroupAggregateKind.MIN,
+          sourceType.getTypeAt(bound.valueColumn()),
+          view.getKeySerializer().orElseGet(() -> org.apache.flink.table.runtime.typeutils.ExternalSerializer.of(view.getKeyDataType())),
+          view.getValueSerializer().orElseGet(() -> org.apache.flink.table.runtime.typeutils.ExternalSerializer.of(view.getValueDataType()))));
+    }
     for (var distinct : infos.distinctInfos()) {
       if (distinct.excludeAcc() || distinct.dataViewSpec().isEmpty()) return stock;
       var view = distinct.dataViewSpec().get();
@@ -2758,7 +2832,8 @@ final class StockCompiledPlanLowering {
               recordCount,
               ttl.isEnabled(),
               views,
-              global);
+              global,
+              extrema);
     } catch (IllegalArgumentException unsupported) {
       return stock;
     }
@@ -4993,6 +5068,9 @@ final class StockCompiledPlanLowering {
       }
       connect(source, columnarInput);
     } else columnarInput = arrowInput(source, config, type, changelog);
+    if (input instanceof StreamExecExchange && !preserveStringCaches && !binaryRowKeys
+        && serializedRankInputs.contains(source.getId()) && columnarInput instanceof RowDataToArrowExecNode)
+      verifiedStringIngress.add(columnarInput);
     connect(columnarInput, exchange);
     return exchange;
   }

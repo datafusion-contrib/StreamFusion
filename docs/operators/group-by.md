@@ -2767,6 +2767,21 @@ aggregate kinds and non-JSON unverified sources. It does not relax general malfo
 aggregate admission. Runtime comparisons cover NULL/empty/duplicate text and Unicode;
 the same rank/aggregate state chain is checked across repeated heap and RocksDB recovery.
 
+Ordinary INSERT and reloaded stock plans bind this composition to Flink's released
+`accState` and per-aggregate extrema `MapView`s, alongside the shared DISTINCT view. This
+binding is limited to the flat filesystem JSON decoder, integer-keyed append-only rank with
+integer sort fields, field-only projections, real stock exchanges, and single-phase,
+non-expiring aggregation. Rank's balanced updates keep every live extrema membership positive;
+the existing Rust string multiset is reused. Canonical import validates each stock extrema's
+selected value, cardinality and positive counts before modifying either engine. Export restores
+the released nested accumulator headers and exact map descriptors. Arbitrary signed extrema
+views, independent TTL, general retracting producers and local/global partials are not admitted
+by this proof.
+
+The [complete-job comparison](../benchmarks/json-string-consumers.md) records a 1.75x
+million-row rank/STRING aggregate gain over paired stock Flink, alongside a separate
+nested-time/window regression that remains unfinished performance work.
+
 ## Character grouping keys
 
 A single-phase streaming `COUNT(*)` can group byte-backed logical STRING keys, including
