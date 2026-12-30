@@ -60,6 +60,27 @@ median throughput through commit was 869,242 input records/s on stock Flink
 (range 682,241–924,924) and 1,283,836 on StreamFusion (range
 1,133,011–1,429,410), a 1.48× improvement.
 
+## Reviewed Hudi footer comparison
+
+The StreamFusion build at `1e101a69a7` used the reviewed footer change
+on the pinned hudi-rs `0.8.0-rc.2` compatibility revision `b7d8a2d`. The
+matched local run used Apple M4, macOS 15.3.1, JDK 17.0.17, Flink 1.18.1
+and Hudi 1.2.1. Both engines processed two million Kafka events with four
+TaskManagers, four Kafka partitions, four Hudi partitions, RocksDB and
+mini-batching. Both engines used Snappy and populated Hudi metadata fields.
+Updating queries used Parquet MOR logs with supplemental CDC disabled.
+Each query ran two warmups and three alternating measured trials, with timing
+through the final Hudi commit.
+
+Across 22 paired queries, the mean per-query throughput ratio
+was **2.36×**, and StreamFusion was faster on
+22. The arithmetic means of the per-query medians were
+833,116 input records/s on stock Flink and 1,477,692 on StreamFusion.
+Q7 retains the stock planner rejection for the unchanged SQL. The
+comparison checks committed values through stock Hudi readback, with
+bounded counts for the processing-time Q12. The per-query table includes
+all three measured trials for each engine. [Nexmark results](results/nexmark-kafka-hudi-c9c3e04.csv)
+
 ## Full Linux matrix (2026-11-15)
 
 The [complete hosted campaign](https://github.com/jordepic/StreamFusion-contrib/actions/runs/43680106018)
