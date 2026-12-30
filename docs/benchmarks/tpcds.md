@@ -129,6 +129,22 @@ selected variant and retains timings for any losses in the report.
 Use `sf.tpcds.mode=verify` with `sf.tpcds.profile=true` to record the timed
 interval separately for each engine and query.
 
+### Reviewed Hudi footer comparison
+
+The StreamFusion build at `1e101a69a7` uses the reviewed hudi-rs footer change
+from [PR #1761](https://github.com/apache/hudi-rs/pull/1761) on the pinned
+`0.8.0-rc.2` compatibility revision `b7d8a2d`. On an Apple M4 with macOS
+15.3.1, JDK 17.0.17, Flink 1.18.1 and Hudi 1.2.1, both engines ran SF1 at
+parallelism two with one warmup and three measured trials per variant.
+
+The sum of the 103 per-query median runtimes through Hudi commit was
+**150.89 s** for stock Flink and **77.24 s** for
+StreamFusion (**1.95×**). StreamFusion was faster on
+101 variants. The remaining variants were Q5 (1.175 s stock, 1.266 s StreamFusion) and Q90 (0.400 s stock, 0.406 s StreamFusion).
+All variants used native Hudi reads, compute and writes, and stock readback
+matched the types and row multisets. The [per-query results](results/hudi-tpcds-c9c3e04.csv)
+retain the complete set of measured trial runtimes.
+
 ## Native LZ4 matched comparison, 2026-11-15
 
 All **103 variants** completed **3,090 jobs**: three warmups and seven measured
