@@ -30,6 +30,7 @@ hosts, connectors, backends, exact SQL and explicitly labelled expression varian
 | Iceberg batch TPC-DS | [Four-partition SF1 comparison](../connectors/iceberg.md#tpc-ds-regression-follow-up) | Stock Flink and release StreamFusion with exact committed readback, focused worker profiles and separate memory-budget cohorts |
 | Paimon batch writes | [Mutation and clustering comparison](paimon-batch.md) | Java-owned IO and mutation semantics with native Parquet encoding; stock and previous-encoder controls across released adapters |
 | Batch scalar SQL | [Batch scalar comparisons](batch-scalars.md) | Complete row-fed batch jobs, admitted SHA-256 gain, rejected arithmetic/regex candidates and accepted UDF cost |
+| JSON STRING consumers | [Rank and nested-time comparisons](json-string-consumers.md) | Stock/previous/native complete jobs, verified runtime routes, a rank gain and a remaining nested-time regression |
 | Kafka Nexmark headline | [Benchmark table and reproduction](../benchmarks.md#nexmark-parallelism-4) | Historical headline and its sampling convention |
 | Iceberg to Iceberg | [After boundary optimization](iceberg-optimized-20261017/README.md) | Complete repeated matrix, with [previous-matrix comparison](iceberg-optimized-20261017/previous-comparison.md) |
 | Earlier Iceberg matrix | [Before boundary optimization](iceberg-final-20261017/README.md) | Earlier complete cohort; its [previous I/O comparison](iceberg-io-baseline-20261017/README.md) is separate from the stock-Flink matrix |

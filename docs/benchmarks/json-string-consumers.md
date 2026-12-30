@@ -52,14 +52,14 @@ All individual measured trials are versioned in `json-string-consumers-2026-12-3
 | 1,000,000 / 1,024 | Nested computed time + numeric window | 1,054 | 1,069 | 1,067 | 1,455 |
 
 The million-row rank composition is 1.75x faster than its paired stock median. Its candidate
-trials are 1,017-1,051 ms, versus stock 1,774-1,878 ms. The small rank cohort is dominated by
-startup/JIT variability and is not evidence of the same sustained gain.
+trials are 1,017-1,051 ms, versus stock 1,774-1,878 ms. The short rank jobs show substantial
+between-JVM variation and are not evidence of the same sustained gain.
 
 The nested-time/window composition is slower: 1,455 ms versus 1,067 ms at a million rows,
 and 244 ms versus 148 ms at 100,000 rows. It also loses to the previous partial-native route.
-This path is correctness-verified groundwork, **not completed acceleration work**. The PR must
-remain draft until this regression is optimized or the maintainer explicitly accepts the
-measured tradeoff under the repository's performance policy. Do not use these results to claim
+This path is correctness-verified groundwork, **not completed acceleration work**. Its
+performance admission requires optimization or explicit maintainer acceptance of the measured
+tradeoff under the repository's performance policy. Do not use these results to claim
 that native nested-field propagation is faster than Flink.
 
 The next investigation should profile the full worker, including nested row/Arrow conversion,
