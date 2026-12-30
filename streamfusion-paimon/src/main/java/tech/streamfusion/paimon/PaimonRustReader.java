@@ -187,6 +187,10 @@ final class PaimonRustReader implements AutoCloseable {
       boolean dropDelete) {
     Map<String, Object> value = new LinkedHashMap<>();
     Map<String, Object> schema = JsonSerdeUtil.fromJson(table.schema().toString(), Map.class);
+    List<DataField> storageFields = table.rowType().getFields().stream()
+        .map(PaimonRustReader::runtimeReadField).collect(Collectors.toList());
+    // Snapshot merging derives its retained/key layout from the table, including omitted keys.
+    schema.put("fields", storageFields);
     schema.putIfAbsent("timeMillis", 0L);
     value.put("schema", schema);
     value.put("location", table.location().toString());
@@ -195,11 +199,10 @@ final class PaimonRustReader implements AutoCloseable {
         output.getFieldNames().stream()
             .map(
                 name ->
-                    table.rowType().getFields().stream()
+                    storageFields.stream()
                         .filter(field -> field.name().equals(name))
                         .findFirst()
                         .orElseThrow())
-            .map(PaimonRustReader::runtimeReadField)
             .collect(Collectors.toList()));
     value.put("partition", bytes(SerializationUtils.serializeBinaryRow(split.partition())));
     value.put("bucket", split.bucket());

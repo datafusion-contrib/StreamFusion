@@ -18,7 +18,10 @@ including nested fields. The table's logical schema remains unchanged. This pres
 already present in Flink/Paimon runtime or file values declared at precision 0/1/2, rather than
 letting the released native reader narrow precision zero to seconds. The same read descriptor
 serves native compaction, so first-row rewrites preserve those stored values as well. NULLs and
-negative epochs follow the same lossless timestamp boundary. A separate ORC boundary for runtime
+negative epochs follow the same lossless timestamp boundary. The reader's internal table schema
+and read projection use the same storage widths, including primary keys omitted from the output;
+snapshot merge therefore retains compatible key and interleaved-batch layouts. This descriptor
+does not modify the persisted table schema. A separate ORC boundary for runtime
 TIMESTAMP(6) values containing extra sub-microsecond digits remains tracked in
 [#771](https://github.com/datafusion-contrib/StreamFusion/issues/771).
 
