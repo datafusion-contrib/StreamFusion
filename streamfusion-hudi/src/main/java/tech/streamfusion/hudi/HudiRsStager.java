@@ -73,12 +73,19 @@ final class HudiRsStager {
     return options;
   }
 
-  @FunctionalInterface
-  interface Payload {
-    boolean write(HudiRs.Writer writer, boolean insertOnly) throws IOException;
+  static final class StagedWriter {
+    final HudiRs.Writer writer;
+    final BucketInfo bucket;
+    final int version;
+
+    StagedWriter(HudiRs.Writer writer, BucketInfo bucket, int version) {
+      this.writer = writer;
+      this.bucket = bucket;
+      this.version = version;
+    }
   }
 
-  List<WriteStatus> flush(String time, BucketInfo bucket, Payload payload) throws IOException {
+  StagedWriter openMutation(String time, BucketInfo bucket) throws IOException {
     if (!time.equals(instant)) {
       outputs.clear();
       instant = time;
@@ -87,35 +94,40 @@ final class HudiRsStager {
     var fileId = bucket.getFileIdPrefix();
     var group = Pair.of(partition, fileId);
     var previous = outputs.get(group);
-    var table = client.getHoodieTable();
     String baseFile = null;
     if (!mor) {
       if (previous != null) {
         baseFile = previous.path;
       } else if (bucket.getBucketType() == BucketType.UPDATE) {
+        var table = client.getHoodieTable();
         var found = table.getBaseFileOnlyView().getLatestBaseFile(partition, fileId);
         if (!found.isPresent()) throw new IOException("No Hudi base file for bucket " + group);
         baseFile = HudiRs.relative(base, found.get().getPath());
       }
     }
-    var creating = !mor && baseFile == null;
-    var insertOnly = creating && !precombine;
     int version = previous == null ? 1 : previous.version + 1;
-    var mode = mor ? "append" : insertOnly ? "create" : creating ? "merge-empty" : "merge";
+    var mode = mor ? "append" : baseFile != null ? "merge" : precombine ? "merge-empty" : "create";
     var logs = mor && previous != null ? List.of(previous.path) : List.<String>of();
-    try (var writer = open(time, partition, fileId, mode, baseFile, logs, version)) {
-      if (!payload.write(writer, insertOnly)) return List.of();
-      HoodieWriteStat stat =
-          mor ? writer.finish(HoodieDeltaWriteStat.class) : writer.finish(HoodieWriteStat.class);
-      if (stat == null) return List.of();
-      if (mor) {
-        boolean inserting = bucket.getBucketType() == BucketType.INSERT;
-        stat.setNumInserts(inserting ? stat.getNumWrites() : 0);
-        stat.setNumUpdateWrites(inserting ? 0 : stat.getNumWrites());
-      }
-      outputs.put(group, new Staged(stat.getPath(), version));
-      return List.of(status(stat));
+    return new StagedWriter(
+        open(time, partition, fileId, mode, baseFile, logs, version), bucket, version);
+  }
+
+  WriteStatus finishMutation(StagedWriter staged) throws IOException {
+    var bucket = staged.bucket;
+    HoodieWriteStat stat =
+        mor
+            ? staged.writer.finish(HoodieDeltaWriteStat.class)
+            : staged.writer.finish(HoodieWriteStat.class);
+    if (stat == null) return null;
+    if (mor) {
+      boolean inserting = bucket.getBucketType() == BucketType.INSERT;
+      stat.setNumInserts(inserting ? stat.getNumWrites() : 0);
+      stat.setNumUpdateWrites(inserting ? 0 : stat.getNumWrites());
     }
+    outputs.put(
+        Pair.of(bucket.getPartitionPath(), bucket.getFileIdPrefix()),
+        new Staged(stat.getPath(), staged.version));
+    return status(stat);
   }
 
   HudiRs.Writer openCreate(String time, String partition, String fileId) throws IOException {
@@ -150,11 +162,11 @@ final class HudiRsStager {
     request.put("mode", mode);
     request.put("precombine", precombine);
     request.put("version", version);
-    var writer = new HudiRs.Writer(request, schema);
+    var table = client.getHoodieTable();
+    var meta = table.getMetaClient();
+    var storage = meta.getStorage();
+    var writer = new HudiRs.Writer(request, schema, storage, meta.getBasePath());
     try {
-      var table = client.getHoodieTable();
-      var meta = table.getMetaClient();
-      var storage = meta.getStorage();
       var basePath = meta.getBasePath();
       var partitionPath = FSUtils.constructAbsolutePath(basePath, partition);
       storage.createDirectory(partitionPath);

@@ -2460,9 +2460,14 @@ name = "streamfusion-hudi"
 version = "0.1.0-rc5"
 dependencies = [
  "arrow",
+ "async-trait",
+ "bytes",
+ "chrono",
  "futures",
  "hudi-core",
  "jni",
+ "object_store",
+ "parquet",
  "serde",
  "serde_json",
  "tempfile",

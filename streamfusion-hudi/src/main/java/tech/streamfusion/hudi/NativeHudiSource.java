@@ -28,7 +28,6 @@ import org.apache.hudi.table.HoodieTableSource;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowBatchTypeInformation;
 import tech.streamfusion.operator.TaskOffHeapMemory;
-import tech.streamfusion.parquet.NativeParquet;
 
 /** Retains Hudi's enumerators and state formats, replacing only the task payload reader. */
 public final class NativeHudiSource
@@ -88,8 +87,7 @@ public final class NativeHudiSource
               original.isParallelismConfigured());
       if (original.getMaxParallelism() > 0) result.setMaxParallelism(original.getMaxParallelism());
       result.setDescription(original.getDescription());
-      // One Hudi source can be translated into multiple bounded scan vertices. Let Flink
-      // derive the identity of each vertex from the batch graph.
+      // Bounded scans of the same table each need a distinct Flink identity.
       if (original.getUserProvidedNodeHash() != null)
         result.setUidHash(original.getUserProvidedNodeHash());
       result.setResources(original.getMinResources(), original.getPreferredResources());
@@ -219,14 +217,12 @@ public final class NativeHudiSource
     if (cdc || intermediate && skipMerge) return HudiMorReadPlan.validateChangelog(source, output);
     if (!FlinkOptions.REALTIME_PAYLOAD_COMBINE.equals(conf.get(FlinkOptions.MERGE_TYPE)))
       throw new IllegalArgumentException("Hudi snapshot requires the payload-combine reader");
-    if (!NativeParquet.isLoaded())
-      throw new IllegalArgumentException("Native Parquet module is unavailable");
+    if (!HudiRs.isLoaded()) throw new IllegalArgumentException("hudi-rs module is unavailable");
     var selected = incremental && !streaming ? boundedIncrementalSplits(source) : null;
     if (mor && !readOptimized) return HudiMorReadPlan.validate(source, output, selected);
     var physical =
         org.apache.hudi.util.HoodieSchemaConverter.convertToRowType(source.getTableSchema());
     validateProjection(physical, output);
-    var storage = source.getMetaClient().getStorage();
     var files =
         selected == null
             ? source.getBaseFileOnlyFileSlices(source.getMetaClient()).stream()
@@ -240,19 +236,13 @@ public final class NativeHudiSource
                                 () ->
                                     new IllegalArgumentException(
                                         "Hudi COW incremental split has no base file")));
-    for (var paths = files.iterator(); paths.hasNext(); ) {
-      var stored =
-          HudiTypes.fileSchema(storage, new org.apache.hudi.storage.StoragePath(paths.next()));
-      validateProjection(stored, output);
-      if (windowed) {
-        int commit = stored.getFieldNames().indexOf("_hoodie_commit_time");
-        if (commit < 0
-            || stored.getTypeAt(commit).getTypeRoot()
-                != org.apache.flink.table.types.logical.LogicalTypeRoot.VARCHAR)
-          throw new IllegalArgumentException(
-              "Incremental Hudi base-file reads require stored commit strings");
-      }
-    }
+    HudiRs.validateFiles(
+        meta,
+        output,
+        files.collect(java.util.stream.Collectors.toList()),
+        List.of(),
+        windowed,
+        false);
     return null;
   }
 
@@ -326,9 +316,7 @@ public final class NativeHudiSource
         },
         scan,
         context,
-        () ->
-            new HudiSplitReader(
-                configuration, output, batchRows, pending, morSchema, context.getConfiguration()),
+        () -> new HudiSplitReader(configuration, output, batchRows, pending, morSchema),
         new HoodieSourceSplitComparator()) {
       @Override
       public void close() throws Exception {

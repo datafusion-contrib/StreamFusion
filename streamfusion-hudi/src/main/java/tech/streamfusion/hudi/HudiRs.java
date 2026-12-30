@@ -15,6 +15,7 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.source.split.HoodieCdcSourceSplit;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import tech.streamfusion.NativeExtensionLoader;
 import tech.streamfusion.format.ColumnarFileCodec;
@@ -36,9 +37,7 @@ final class HudiRs {
 
   private HudiRs() {}
 
-  static boolean supportsStorage(String uri) {
-    var scheme = new StoragePath(uri).toUri().getScheme();
-    if (scheme != null && !scheme.equals("file")) return false;
+  static boolean isLoaded() {
     try {
       return Library.loaded();
     } catch (LinkageError unavailable) {
@@ -56,8 +55,6 @@ final class HudiRs {
                 case BIGINT:
                 case FLOAT:
                 case DOUBLE:
-                case DATE:
-                case DECIMAL:
                 case CHAR:
                 case VARCHAR:
                 case BINARY:
@@ -73,8 +70,11 @@ final class HudiRs {
   static String relative(String root, String file) {
     var base = new StoragePath(root).toUri();
     var path = new StoragePath(file).toUri();
-    if (path.getScheme() != null && !path.getScheme().equals("file"))
-      throw new IllegalArgumentException("Expected a local Hudi split path: " + file);
+    String scheme = java.util.Objects.requireNonNullElse(base.getScheme(), "file");
+    if (path.getScheme() != null
+        && (!path.getScheme().equals(scheme)
+            || !java.util.Objects.equals(path.getAuthority(), base.getAuthority())))
+      throw new IllegalArgumentException("Hudi split path uses a different filesystem: " + file);
     var parent = Paths.get(base.getPath()).toAbsolutePath().normalize();
     var child = parent.resolve(path.getPath()).normalize();
     if (!child.startsWith(parent) || child.equals(parent))
@@ -121,18 +121,76 @@ final class HudiRs {
     return result;
   }
 
+  static void validateFiles(
+      org.apache.hudi.common.table.HoodieTableMetaClient meta,
+      org.apache.flink.table.types.logical.RowType type,
+      List<String> baseFiles,
+      List<String> logs,
+      boolean requireCommitMetadata,
+      boolean merged) {
+    var base = meta.getBasePath();
+    String table = base.toString();
+    var request =
+        Map.of(
+            "baseUri", base.toUri().toASCIIString(),
+            "options", options(meta.getTableConfig()),
+            "baseFiles",
+                baseFiles.stream()
+                    .map(
+                        path -> {
+                          relative(table, path);
+                          return new StoragePath(path).toUri().getRawPath();
+                        })
+                    .collect(java.util.stream.Collectors.toList()),
+            "logs",
+                logs.stream()
+                    .map(path -> relative(table, path))
+                    .collect(java.util.stream.Collectors.toList()),
+            "requireCommitMetadata", requireCommitMetadata,
+            "merged", merged);
+    try (var storage = new HudiStorageIO(meta.getStorage(), base, false);
+        var exported = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
+      Data.exportSchema(
+          NativeAllocator.SHARED,
+          HudiTypes.encoderSchema(type),
+          NativeAllocator.DICTIONARIES,
+          exported);
+      try {
+        inspectFiles(JSON.writeValueAsString(request), exported.memoryAddress(), storage);
+      } finally {
+        exported.release();
+      }
+    } catch (IOException failure) {
+      throw new IllegalArgumentException(failure.getMessage(), failure);
+    }
+  }
+
+  private static native void inspectFiles(String request, long schema, HudiStorageIO storage)
+      throws IOException;
+
   static final class Writer implements AutoCloseable {
     private long handle;
+    private final HudiStorageIO storage;
 
-    Writer(Map<String, Object> options, Schema schema) throws IOException {
+    Writer(Map<String, Object> options, Schema schema, HoodieStorage storage, StoragePath base)
+        throws IOException {
       Library.loaded();
+      this.storage = new HudiStorageIO(storage, base);
       try (var exported = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
         Data.exportSchema(NativeAllocator.SHARED, schema, NativeAllocator.DICTIONARIES, exported);
         try {
-          handle = openWriter(JSON.writeValueAsString(options), exported.memoryAddress());
+          handle =
+              openWriter(JSON.writeValueAsString(options), exported.memoryAddress(), this.storage);
         } finally {
           exported.release();
         }
+      } catch (Throwable failure) {
+        try {
+          close();
+        } catch (IOException closing) {
+          failure.addSuppressed(closing);
+        }
+        throw failure;
       }
     }
 
@@ -167,25 +225,52 @@ final class HudiRs {
     }
 
     @Override
-    public void close() {
+    public void close() throws IOException {
       long opened = handle;
       handle = 0;
-      if (opened != 0) abortWriter(opened);
+      try {
+        if (opened != 0) abortWriter(opened);
+      } finally {
+        storage.close();
+      }
     }
   }
 
   static final class Reader implements AutoCloseable {
+    private final HudiStorageIO input;
     private long handle;
 
-    Reader(Map<String, Object> options, Schema schema) throws IOException {
+    Reader(
+        Map<String, Object> options,
+        Schema schema,
+        Schema result,
+        HoodieStorage storage,
+        StoragePath base)
+        throws IOException {
       Library.loaded();
-      try (var exported = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
-        Data.exportSchema(NativeAllocator.SHARED, schema, NativeAllocator.DICTIONARIES, exported);
+      input = new HudiStorageIO(storage, base);
+      try (var exported = ArrowSchema.allocateNew(NativeAllocator.SHARED);
+          var returned = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
         try {
-          handle = openReader(JSON.writeValueAsString(options), exported.memoryAddress());
+          Data.exportSchema(NativeAllocator.SHARED, schema, NativeAllocator.DICTIONARIES, exported);
+          Data.exportSchema(NativeAllocator.SHARED, result, NativeAllocator.DICTIONARIES, returned);
+          handle =
+              openReader(
+                  JSON.writeValueAsString(options),
+                  exported.memoryAddress(),
+                  returned.memoryAddress(),
+                  input);
         } finally {
-          exported.release();
+          if (exported.snapshot().release != 0) exported.release();
+          if (returned.snapshot().release != 0) returned.release();
         }
+      } catch (Throwable failure) {
+        try {
+          close();
+        } catch (IOException closing) {
+          failure.addSuppressed(closing);
+        }
+        throw failure;
       }
     }
 
@@ -194,16 +279,57 @@ final class HudiRs {
     }
 
     @Override
-    public void close() {
+    public void close() throws IOException {
       long opened = handle;
       handle = 0;
-      if (opened != 0) closeReader(opened);
+      try {
+        if (opened != 0) closeReader(opened);
+      } finally {
+        input.close();
+      }
     }
   }
 
+  static final String PARTITION = "$hudi_partition$";
+  static final String BUCKET = "$hudi_bucket$";
+
+  static long route(String options, VectorSchemaRoot root) throws IOException {
+    Library.loaded();
+    try (var array = ArrowArray.allocateNew(NativeAllocator.SHARED);
+        var schema = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
+      Data.exportVectorSchemaRoot(
+          NativeAllocator.SHARED, root, NativeAllocator.DICTIONARIES, array, schema);
+      try {
+        return beginWriteRoute(options, array.memoryAddress(), schema.memoryAddress());
+      } finally {
+        if (array.snapshot().release != 0) array.release();
+        if (schema.snapshot().release != 0) schema.release();
+      }
+    }
+  }
+
+  static tech.streamfusion.operator.ArrowBatch nextGroup(long route) {
+    int[] channel = {-1};
+    var root =
+        ColumnarFileCodec.importBatch(
+            (array, schema) -> {
+              channel[0] = nextWriteGroup(route, array, schema);
+              return channel[0] >= 0;
+            });
+    return root == null ? null : new tech.streamfusion.operator.ArrowBatch(root, channel[0]);
+  }
+
+  private static native long beginWriteRoute(String options, long array, long schema)
+      throws IOException;
+
+  private static native int nextWriteGroup(long route, long array, long schema);
+
+  static native void closeWriteRoute(long route);
+
   private static native String nativeBuildVersion();
 
-  private static native long openWriter(String options, long schema) throws IOException;
+  private static native long openWriter(String options, long schema, HudiStorageIO storage)
+      throws IOException;
 
   private static native boolean writerCanWrite(long handle);
 
@@ -213,7 +339,8 @@ final class HudiRs {
 
   private static native void abortWriter(long handle);
 
-  private static native long openReader(String options, long schema) throws IOException;
+  private static native long openReader(
+      String options, long schema, long result, HudiStorageIO input) throws IOException;
 
   private static native boolean readNext(long handle, long array, long schema);
 

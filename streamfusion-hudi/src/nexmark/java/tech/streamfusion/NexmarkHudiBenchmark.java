@@ -22,12 +22,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIfEnvironmentVariable;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.testcontainers.containers.KafkaContainer;
+import org.testcontainers.utility.DockerImageName;
+import tech.streamfusion.compat.FlinkTestContexts;
 import tech.streamfusion.planner.NativePlanner;
 
-/** The shared Nexmark queries and event corpus, with four-partition Hudi tables at both ends. */
+/** The shared Nexmark queries and event corpus, with a four-partition Hudi sink. */
 @EnabledIfEnvironmentVariable(named = "SF_HUDI_BENCH", matches = "true")
 class NexmarkHudiBenchmark {
   private static final int PARALLELISM = 4;
+  private static final boolean KAFKA_SOURCE =
+      "kafka".equals(System.getenv().getOrDefault("SF_HUDI_SOURCE", "hudi"));
+  private RecoveryExecutionMetrics metrics;
+  private String brokers;
+  private int taskManagers;
   private static final long ROWS =
       Long.parseLong(System.getenv().getOrDefault("SF_ROWS", "2000000"));
   private static final int WARMUPS =
@@ -67,8 +75,33 @@ class NexmarkHudiBenchmark {
         System.getProperty("java.library.path").contains("release"),
         "Use release native libraries and -Pbench");
     report();
-    try {
-      seed();
+    try (var kafka =
+            KAFKA_SOURCE
+                ? new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"))
+                : null;
+        var retained = KAFKA_SOURCE ? RecoveryExecutionMetrics.countersOnly() : null) {
+      if (kafka == null) {
+        seed();
+      } else {
+        metrics = retained;
+        kafka.start();
+        brokers = kafka.getBootstrapServers();
+        NexmarkKafkaBenchmark.produce(brokers, "nexmark", "json", ROWS, PARALLELISM);
+        verifyKafkaFixture();
+        var resources = new Configuration();
+        resources.setString("restart-strategy.type", "none");
+        resources.set(TaskManagerOptions.MANAGED_MEMORY_SIZE, MemorySize.ofMebiBytes(256));
+        metrics.setAsContext(resources, PARALLELISM, 1024L * 1024 * 1024, PARALLELISM, 1);
+        long registrationDeadline =
+            System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
+        do {
+          taskManagers = metrics.registeredTaskManagers();
+          if (taskManagers == PARALLELISM) break;
+          Thread.sleep(50);
+        } while (System.nanoTime() < registrationDeadline);
+        assertEquals(PARALLELISM, taskManagers);
+        report();
+      }
       for (String backend :
           System.getenv().getOrDefault("SF_HUDI_BACKENDS", "memory,rocksdb").split(",")) {
         assertTrue(List.of("memory", "rocksdb").contains(backend));
@@ -77,7 +110,11 @@ class NexmarkHudiBenchmark {
           boolean miniBatch = Boolean.parseBoolean(setting);
           for (var query : NexmarkMatrixBenchmark.selectQueries()) {
             for (int trial = -WARMUPS; trial < RUNS; trial++) {
-              List<String> engines = new ArrayList<>(List.of("stock", "previous", "native"));
+              List<String> engines =
+                  new ArrayList<>(
+                      KAFKA_SOURCE
+                          ? List.of("stock", "native")
+                          : List.of("stock", "previous", "native"));
               if (!query.label.equals("q7"))
                 java.util.Collections.rotate(engines, Math.floorMod(trial, engines.size()));
               var results = new LinkedHashMap<String, Result>();
@@ -97,7 +134,8 @@ class NexmarkHudiBenchmark {
                             miniBatch,
                             query.label.equals("q4")
                                 && backend.equals("rocksdb")
-                                && trial == -WARMUPS));
+                                && trial == -WARMUPS,
+                            trial < 0 ? null : query.label + "-" + engine + "-" + trial));
                   } catch (org.apache.flink.table.planner.codegen.CodeGenException failure) {
                     if (!engine.equals("stock")
                         || !query.label.equals("q7")
@@ -127,8 +165,8 @@ class NexmarkHudiBenchmark {
                   }
                 }
                 if (baselineRejected) break;
-                for (String engine : List.of("previous", "native")) {
-                  if (!query.label.equals("q12"))
+                for (String engine : engines) {
+                  if (!engine.equals("stock") && !query.label.equals("q12"))
                     results
                         .get("stock")
                         .rows
@@ -144,6 +182,10 @@ class NexmarkHudiBenchmark {
                     observation.put("mini_batch", miniBatch);
                     observation.put("trial", trial);
                     observation.put("milliseconds", result.milliseconds);
+                    observation.put(
+                        "input_records_per_second", ROWS * 1000.0 / result.milliseconds);
+                    observation.put("native_kafka_batches", result.nativeKafkaBatches);
+                    observation.put("native_hudi_writer", result.nativeSink);
                     observation.put("wall_milliseconds", result.wallMilliseconds);
                     observation.put("started_at_utc", result.startedAt);
                     observation.put("output_rows", result.outputRows);
@@ -188,14 +230,18 @@ class NexmarkHudiBenchmark {
                             .reloadActiveTimeline();
                     details.put(
                         "timeline",
-                        timeline.getInstantsAsStream()
+                        timeline
+                            .getInstantsAsStream()
                             .map(Object::toString)
                             .collect(Collectors.toList()));
                     var commits = new LinkedHashMap<String, Long>();
                     details.put("committed_rows_by_instant", commits);
                     for (var instant :
-                        timeline.getCommitsTimeline().filterCompletedInstants()
-                            .getInstantsAsStream().collect(Collectors.toList())) {
+                        timeline
+                            .getCommitsTimeline()
+                            .filterCompletedInstants()
+                            .getInstantsAsStream()
+                            .collect(Collectors.toList())) {
                       commits.put(
                           instant.requestedTime(),
                           timeline.readCommitMetadata(instant).fetchTotalRecordsWritten());
@@ -220,6 +266,7 @@ class NexmarkHudiBenchmark {
       status = "failed";
       throw failure;
     } finally {
+      if (KAFKA_SOURCE) FlinkTestContexts.clearForRemoteSubmission();
       report();
     }
   }
@@ -227,6 +274,7 @@ class NexmarkHudiBenchmark {
   @Test
   @EnabledIfEnvironmentVariable(named = "SF_HUDI_PROFILE", matches = "true")
   void profileNativePipeline() throws Exception {
+    assertFalse(KAFKA_SOURCE, "The native pipeline profile uses Hudi input");
     assertTrue(
         System.getProperty("java.library.path").contains("release"), "Use release libraries");
     var queries = NexmarkMatrixBenchmark.selectQueries();
@@ -304,7 +352,7 @@ class NexmarkHudiBenchmark {
         + "','write.operation'='"
         + (updating ? "upsert" : "insert")
         + "','write.tasks'='4','read.tasks'='4','read.source-v2.enabled'='true','metadata.enabled'='false',"
-        + "'hoodie.allow.empty.commit'='true','hoodie.populate.meta.fields'='"
+        + "'cdc.enabled'='false','hoodie.allow.empty.commit'='true','hoodie.populate.meta.fields'='"
         + metadata
         + "','hoodie.parquet.block.size'='8388608',"
         + "'hoodie.parquet.page.size'='1048576','hoodie.parquet.compression.codec'='snappy'"
@@ -324,6 +372,28 @@ class NexmarkHudiBenchmark {
         + ",'hoodie.datasource.write.recordkey.field'='dateTime','hoodie.parquet.max.file.size'='1073741824',"
         + "'write.insert.partitioner.class.name'='org.apache.hudi.sink.partitioner.GroupedInsertPartitioner',"
         + "'write.insert.partitioner.default_parallelism_per_partition'='1')";
+  }
+
+  private void verifyKafkaFixture() throws Exception {
+    try (var admin =
+        org.apache.kafka.clients.admin.Admin.create(
+            Map.of(
+                org.apache.kafka.clients.admin.AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                brokers))) {
+      var topic = admin.describeTopics(List.of("nexmark")).allTopicNames().get().get("nexmark");
+      assertEquals(PARALLELISM, topic.partitions().size());
+      var requested =
+          new LinkedHashMap<
+              org.apache.kafka.common.TopicPartition, org.apache.kafka.clients.admin.OffsetSpec>();
+      for (var partition : topic.partitions()) {
+        requested.put(
+            new org.apache.kafka.common.TopicPartition("nexmark", partition.partition()),
+            org.apache.kafka.clients.admin.OffsetSpec.latest());
+      }
+      var offsets = admin.listOffsets(requested).all().get();
+      assertEquals(ROWS, offsets.values().stream().mapToLong(v -> v.offset()).sum());
+    }
+    inputBids = NexmarkKafkaBenchmark.bidCount(ROWS);
   }
 
   private void seed() throws Exception {
@@ -362,9 +432,33 @@ class NexmarkHudiBenchmark {
       boolean miniBatch,
       boolean verifyBackend)
       throws Exception {
+    return run(query, engine, backend, miniBatch, verifyBackend, null);
+  }
+
+  private Result run(
+      NexmarkMatrixBenchmark.Query query,
+      String engine,
+      String backend,
+      boolean miniBatch,
+      boolean verifyBackend,
+      String profile)
+      throws Exception {
     var tables = environment(engine, backend, miniBatch);
-    tables.executeSql(sourceDdl());
-    tables.executeSql("CREATE TEMPORARY VIEW src AS SELECT * FROM events");
+    if (KAFKA_SOURCE) {
+      tables.executeSql(
+          "CREATE TABLE src ("
+              + NexmarkKafkaBenchmark.SCHEMA
+              + ", rowtime AS TO_TIMESTAMP_LTZ(`dateTime`,3), WATERMARK FOR rowtime AS"
+              + " rowtime - INTERVAL '4' SECOND) WITH ('connector'='kafka','topic'='nexmark',"
+              + "'properties.bootstrap.servers'='"
+              + brokers
+              + "','properties.group.id'='nexmark-hudi',"
+              + "'properties.max.poll.records'='8192','scan.startup.mode'='earliest-offset',"
+              + "'scan.bounded.mode'='latest-offset','format'='json')");
+    } else {
+      tables.executeSql(sourceDdl());
+      tables.executeSql("CREATE TEMPORARY VIEW src AS SELECT * FROM events");
+    }
     NexmarkMatrixBenchmark.registerEventViews(tables);
     NexmarkMatrixBenchmark.runSetup(tables, query);
     String original =
@@ -385,7 +479,7 @@ class NexmarkHudiBenchmark {
               + ",sf_partition INT"
               + (key == null ? "" : ",PRIMARY KEY(" + key + ",sf_partition) NOT ENFORCED")
               + ") PARTITIONED BY(sf_partition) WITH ("
-              + options(target, key != null, key != null)
+              + options(target, key != null, true)
               + (key == null
                   ? ",'hoodie.datasource.write.recordkey.field'='" + columns.get(0) + "'"
                   : "")
@@ -402,12 +496,20 @@ class NexmarkHudiBenchmark {
               + ")";
       var scan = engine.equals("stock") ? null : NativePlanner.install(tables);
       String plan = tables.explainSql(insert);
+      boolean nativeSink = plan.contains("NativeHudiSink");
+      boolean supportedOutput = schema.getColumnDataTypes().stream().noneMatch(type ->
+          type.getLogicalType() instanceof org.apache.flink.table.types.logical.DecimalType
+              && ((org.apache.flink.table.types.logical.DecimalType) type.getLogicalType()).getPrecision() <= 18);
       if (engine.equals("native")) {
-        assertTrue(plan.contains("NativeHudiSource"), plan + "\n" + scan.explainSummary());
-        assertTrue(plan.contains("NativeHudiSink"), plan + "\n" + scan.explainSummary());
-        assertFalse(plan.contains("RowDataToArrow"), plan);
-        assertFalse(plan.contains("ArrowToRow"), plan);
-        if (List.of("q3", "q4", "q9", "q18", "q19", "q20", "q23").contains(query.label))
+        String expectedSource = KAFKA_SOURCE ? "NativeKafkaDecode" : "NativeHudiSource";
+        assertTrue(plan.contains(expectedSource), plan + "\n" + scan.explainSummary());
+        assertEquals(supportedOutput, nativeSink, plan + "\n" + scan.explainSummary());
+        if (nativeSink) {
+          assertFalse(plan.contains("RowDataToArrow"), plan);
+          assertFalse(plan.contains("ArrowToRow"), plan);
+        }
+        if (!KAFKA_SOURCE
+            && List.of("q3", "q4", "q9", "q18", "q19", "q20", "q23").contains(query.label))
           assertTrue(plan.contains("watermarkGranularity=[batch]"), plan);
       }
       var opened = new java.util.concurrent.atomic.AtomicBoolean();
@@ -428,14 +530,28 @@ class NexmarkHudiBenchmark {
         System.out.printf("[hudi-profile] execute %s engine=%s%n", query.label, engine);
       double milliseconds;
       double wallMilliseconds;
+      long nativeKafkaBatches = 0;
       var startedAt = java.time.Instant.now();
       long start = System.nanoTime();
       try {
-        tables.executeSql(insert).await();
-        awaitCommits(target);
-        milliseconds = (System.nanoTime() - start) / 1e6;
-        wallMilliseconds =
-            java.time.Duration.between(startedAt, java.time.Instant.now()).toNanos() / 1e6;
+        org.apache.flink.table.api.TableResult submitted;
+        try (var sampling = BenchmarkJobProfile.open(profile)) {
+          start = System.nanoTime();
+          startedAt = java.time.Instant.now();
+          submitted = tables.executeSql(insert);
+          submitted.await();
+          awaitCommits(target);
+          milliseconds = (System.nanoTime() - start) / 1e6;
+          wallMilliseconds =
+              java.time.Duration.between(startedAt, java.time.Instant.now()).toNanos() / 1e6;
+        }
+        if (KAFKA_SOURCE) {
+          String job = submitted.getJobClient().orElseThrow().getJobID().toString();
+          nativeKafkaBatches = metrics.counterValue(job, "numRecordsOut", "Source: NativeSource");
+          if (engine.equals("native"))
+            assertTrue(nativeKafkaBatches > 0, "Native Kafka did no work");
+          else assertEquals(0, nativeKafkaBatches);
+        }
         assertTrue(
             Math.abs(wallMilliseconds - milliseconds) < 1000,
             "Host clock gap: prevent system sleep before measuring; wall="
@@ -505,7 +621,7 @@ class NexmarkHudiBenchmark {
           if (ROWS >= 1000)
             assertEquals(4, partitions.size(), "q0 must populate all four sink partitions");
         }
-        verifyEncoding(target, engine.equals("native"), outputRows);
+        verifyEncoding(target, nativeSink, outputRows);
         success = true;
         return new Result(
             milliseconds,
@@ -514,7 +630,8 @@ class NexmarkHudiBenchmark {
             output,
             target,
             outputRows,
-            partitions);
+            partitions,
+            nativeKafkaBatches, nativeSink);
       } finally {
         if (!success) {
           output.close();
@@ -664,6 +781,11 @@ class NexmarkHudiBenchmark {
     data.put("rows", ROWS);
     data.put("input_bids", inputBids);
     data.put("parallelism", PARALLELISM);
+    data.put("source", KAFKA_SOURCE ? "kafka-json" : "hudi-cow");
+    if (KAFKA_SOURCE) {
+      data.put("task_managers", taskManagers);
+      data.put("slots_per_task_manager", 1);
+    }
     data.put("source_partitions", 4);
     data.put("sink_partition_modulus", 4);
     data.put("checkpoint_ms", 1000);
@@ -702,6 +824,8 @@ class NexmarkHudiBenchmark {
     final Path target;
     final long outputRows;
     final List<Integer> partitions;
+    final long nativeKafkaBatches;
+    final boolean nativeSink;
 
     Result(
         double milliseconds,
@@ -710,7 +834,9 @@ class NexmarkHudiBenchmark {
         SortedOutput rows,
         Path target,
         long outputRows,
-        java.util.Set<Integer> partitions) {
+        java.util.Set<Integer> partitions,
+        long nativeKafkaBatches,
+        boolean nativeSink) {
       this.milliseconds = milliseconds;
       this.wallMilliseconds = wallMilliseconds;
       this.startedAt = startedAt;
@@ -718,6 +844,8 @@ class NexmarkHudiBenchmark {
       this.target = target;
       this.outputRows = outputRows;
       this.partitions = partitions.stream().sorted().collect(Collectors.toList());
+      this.nativeKafkaBatches = nativeKafkaBatches;
+      this.nativeSink = nativeSink;
     }
 
     public void close() throws Exception {

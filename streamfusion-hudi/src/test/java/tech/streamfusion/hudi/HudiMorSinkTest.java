@@ -444,7 +444,8 @@ class HudiMorSinkTest {
     assertTrue(
         writeAndReadStock(conf, changes).equals(actual),
         "Native results must match stock under cross-bucket memory preemption");
-    verifyNativeLogBlocks(conf, false, 5);
+    // Arrow batches stage the four bucket payloads without allocating per-row buffer pages.
+    verifyNativeLogBlocks(conf, false, 4);
   }
 
   @Test

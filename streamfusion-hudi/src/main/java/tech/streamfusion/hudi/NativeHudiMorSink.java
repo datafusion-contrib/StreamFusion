@@ -25,9 +25,10 @@ public final class NativeHudiMorSink {
 
   public static void validate(HoodieTableSink table, RowType type) {
     var conf = table.getConf();
+    var effective = HudiWriteAdmission.validateFormat(table, type);
     boolean mor = "MERGE_ON_READ".equals(conf.get(FlinkOptions.TABLE_TYPE));
     String operation = conf.get(FlinkOptions.OPERATION);
-    if (!HudiRs.supportsStorage(conf.get(FlinkOptions.PATH))
+    if (!HudiRs.isLoaded()
         || !Set.of("MERGE_ON_READ", "COPY_ON_WRITE").contains(conf.get(FlinkOptions.TABLE_TYPE))
         || (mor
             ? !Set.of("upsert", "delete").contains(operation)
@@ -35,25 +36,21 @@ public final class NativeHudiMorSink {
                 .contains(operation))
         || !"BUCKET".equals(conf.get(FlinkOptions.INDEX_TYPE))
         || !"SIMPLE".equals(conf.get(FlinkOptions.BUCKET_INDEX_ENGINE_TYPE))
+        || conf.getOptional(FlinkOptions.BUCKET_INDEX_PARTITION_EXPRESSIONS).isPresent()
         || conf.getOptional(FlinkOptions.WRITE_TASKS).orElse(-1) <= 0
         || conf.get(FlinkOptions.METADATA_ENABLED)
-        || conf.get(FlinkOptions.CDC_ENABLED)
-        || conf.get(FlinkOptions.CHANGELOG_ENABLED)
         || conf.get(FlinkOptions.COMPACTION_SCHEDULE_ENABLED)
         || conf.get(FlinkOptions.COMPACTION_ASYNC_ENABLED)
         || conf.get(FlinkOptions.CLUSTERING_SCHEDULE_ENABLED)
         || conf.get(FlinkOptions.CLUSTERING_ASYNC_ENABLED)
         || OptionsResolver.isManagedMemoryBufferEnabled(conf)
         || conf.get(FlinkOptions.WRITE_RATE_LIMIT) != 0
-        || (mor
-            && !"parquet".equalsIgnoreCase(conf.toMap().get("hoodie.logfile.data.block.format")))
         || !Double.isFinite(conf.get(FlinkOptions.WRITE_BATCH_SIZE))
         || conf.get(FlinkOptions.WRITE_BATCH_SIZE) <= 0
         || OptionsResolver.getWriteBufferSizeInBytes(conf) <= 0)
       throw new IllegalArgumentException(
-          "Staged Hudi writes require local SIMPLE bucket writers, Parquet files, "
+          "Staged Hudi writes require fixed-size SIMPLE bucket writers, Parquet files, "
               + "no metadata table, changelog storage or rewrite services");
-    var effective = HudiWriteAdmission.validateFormat(table, type);
     for (var field : type.getFields()) HudiTypes.validate(field.getType(), false);
     if (effective.getWriteVersion().versionCode() != 9
         || effective.getMarkersType() != MarkerType.DIRECT
@@ -138,7 +135,6 @@ public final class NativeHudiMorSink {
       }
     }
     Native.liveNativeHandles();
-    HudiRowBufferControl.validate();
   }
 
   private static boolean standardPayload(String payload) {

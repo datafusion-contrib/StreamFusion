@@ -102,6 +102,17 @@ final class HudiTpcdsBenchmark extends TpcdsBenchmark {
   }
 
   @Override
+  boolean supportsNativeOutput(RowType type) {
+    return type.getChildren().stream().noneMatch(HudiTpcdsBenchmark::smallDecimal);
+  }
+
+  private static boolean smallDecimal(org.apache.flink.table.types.logical.LogicalType type) {
+    return type instanceof org.apache.flink.table.types.logical.DecimalType
+        && ((org.apache.flink.table.types.logical.DecimalType) type).getPrecision() <= 18
+        || type.getChildren().stream().anyMatch(HudiTpcdsBenchmark::smallDecimal);
+  }
+
+  @Override
   void writeFixture(
       TableEnvironment loader, String name, Path path, RowType type, Iterable<List<String>> rows)
       throws Exception {

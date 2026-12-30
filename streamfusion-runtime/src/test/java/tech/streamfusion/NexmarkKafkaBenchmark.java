@@ -278,6 +278,10 @@ class NexmarkKafkaBenchmark {
     }
   }
 
+  static long bidCount(long rows) {
+    return (rows / BLOCK) * (BLOCK - 4) + Math.max(0, rows % BLOCK - 4);
+  }
+
   /** One wide event as JSON, the inactive structs null — the Nexmark person/auction/bid mix. */
   static String event(long i) {
     long block = i / BLOCK;

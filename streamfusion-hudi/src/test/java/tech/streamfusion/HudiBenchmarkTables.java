@@ -52,6 +52,6 @@ final class HudiBenchmarkTables {
         + "'read.source-v2.enabled'='true','write.buffer.type'='NONE','metadata.enabled'='false',"
         + "'write.insert.deduplicate'='false','hoodie.datasource.write.recordkey.field'='"
         + recordKey
-        + "','hoodie.populate.meta.fields'='false','hoodie.parquet.compression.codec'='snappy')";
+        + "','hoodie.populate.meta.fields'='true','cdc.enabled'='false','hoodie.parquet.compression.codec'='snappy')";
   }
 }

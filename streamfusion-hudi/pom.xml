@@ -26,7 +26,7 @@
             <groupId>tech.streamfusion</groupId>
             <artifactId>streamfusion-parquet${streamfusion.artifact.suffix}</artifactId>
             <version>${project.version}</version>
-            <scope>provided</scope>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.apache.hudi</groupId>
@@ -243,6 +243,18 @@
         <profile>
             <id>hudi-nexmark</id>
             <dependencies>
+                <dependency>
+                    <groupId>tech.streamfusion</groupId>
+                    <artifactId>streamfusion-kafka${streamfusion.artifact.suffix}</artifactId>
+                    <version>${project.version}</version>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>tech.streamfusion</groupId>
+                    <artifactId>streamfusion-json${streamfusion.artifact.suffix}</artifactId>
+                    <version>${project.version}</version>
+                    <scope>test</scope>
+                </dependency>
                 <dependency>
                     <groupId>tech.streamfusion</groupId>
                     <artifactId>streamfusion-core${streamfusion.artifact.suffix}</artifactId>

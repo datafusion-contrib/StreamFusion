@@ -70,6 +70,10 @@ abstract class TpcdsBenchmark {
     return "INSERT INTO " + name + " " + sql;
   }
 
+  boolean supportsNativeOutput(RowType type) {
+    return true;
+  }
+
   abstract Map<String, Object> inspect(Path path, boolean nativeWriter) throws Exception;
 
   @Test
@@ -633,12 +637,12 @@ abstract class TpcdsBenchmark {
       String insert = resultInsert(name, input, storageType);
       String outputPlan = env.explainSql(insert);
       boolean nativeSink = outputPlan.contains("NativeConnectorSink");
-      assertEquals(nativeRun, nativeSink, outputPlan);
+      assertEquals(nativeRun && supportsNativeOutput(storageType), nativeSink, outputPlan);
       String jobId;
       long runtime;
       long elapsed;
-      try (var recording =
-          Boolean.getBoolean("sf.tpcds.profile")
+      try (var sampling = BenchmarkJobProfile.open(trial < 0 ? null : name);
+          var recording = Boolean.getBoolean("sf.tpcds.profile")
               ? new Recording(jdk.jfr.Configuration.getConfiguration("profile"))
               : null) {
         if (recording != null) recording.start();
@@ -680,7 +684,8 @@ abstract class TpcdsBenchmark {
       }
       readback.getJobClient().orElseThrow().getJobExecutionResult().get();
       rows.sort(String::compareTo);
-      var observed = inspect(path, nativeRun);
+      var observed = inspect(path, nativeSink);
+      observed.put("nativeWriter", nativeSink);
       assertEquals((long) rows.size(), ((Number) observed.get("rows")).longValue());
       observed.put(
           "engine",

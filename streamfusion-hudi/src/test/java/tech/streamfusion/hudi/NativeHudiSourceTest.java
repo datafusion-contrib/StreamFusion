@@ -454,7 +454,7 @@ class NativeHudiSourceTest {
                 "metadata.enabled",
                 "false",
                 "hoodie.populate.meta.fields",
-                "false",
+                "true",
                 "partitionpath.field",
                 "",
                 "read.source-v2.enabled",
@@ -500,7 +500,7 @@ class NativeHudiSourceTest {
             + " PRIMARY KEY(id) NOT ENFORCED) WITH ('connector'='hudi','path'='"
             + path
             + "','table.type'='COPY_ON_WRITE','metadata.enabled'='false',"
-            + "'hoodie.populate.meta.fields'='false','read.source-v2.enabled'='true')");
+            + "'hoodie.populate.meta.fields'='true','read.source-v2.enabled'='true')");
     var expected = new ArrayList<String>();
     var actual = new ArrayList<String>();
     try (var rows = sql.executeSql("SELECT name, id, n, active FROM h").collect()) {
@@ -541,7 +541,7 @@ class NativeHudiSourceTest {
             + " PRIMARY KEY(id) NOT ENFORCED) WITH ('connector'='hudi','path'='"
             + path
             + "','table.type'='COPY_ON_WRITE','write.operation'='insert','write.tasks'='1',"
-            + "'metadata.enabled'='false','hoodie.populate.meta.fields'='false',"
+            + "'metadata.enabled'='false','hoodie.populate.meta.fields'='true',"
             + "'read.source-v2.enabled'='true')");
     tech.streamfusion.planner.NativePlanner.install(sql);
     String query = "INSERT INTO native_output SELECT name, id, n, active FROM h";
@@ -564,10 +564,16 @@ class NativeHudiSourceTest {
     java.util.Collections.sort(expected);
     assertEquals(expected, actual);
     sql.getConfig().getConfiguration().setString("streamfusion.native.enabled", "true");
+    sql.executeSql(
+        "CREATE TABLE metadata_free (name STRING,id BIGINT,n INT,active BOOLEAN,"
+            + "PRIMARY KEY(id) NOT ENFORCED) WITH ('connector'='hudi','path'='"
+            + temporary.resolve("metadata-free").toUri()
+            + "','write.operation'='insert','write.tasks'='1','metadata.enabled'='false',"
+            + "'hoodie.populate.meta.fields'='false')");
     assertFalse(
-        sql.explainSql("INSERT INTO h SELECT id,name,n,active FROM native_output")
+        sql.explainSql("INSERT INTO metadata_free SELECT name,id,n,active FROM native_output")
             .contains("NativeHudiSink"),
-        "metadata-bearing sink must stay stock");
+        "Metadata-free writes use stock Flink");
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -599,12 +605,13 @@ class NativeHudiSourceTest {
                 "metadata.enabled",
                 "false",
                 "hoodie.populate.meta.fields",
-                "false",
+                "true",
                 "partitionpath.field",
                 "",
                 "read.source-v2.enabled",
                 "true"));
     conf.set(FlinkOptions.TABLE_NAME, "recovered");
+    conf.setString("hoodie.logfile.data.block.format", "parquet");
     conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
     conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
     conf.set(FlinkOptions.RECORD_KEY_FIELD, "id");
@@ -627,7 +634,7 @@ class NativeHudiSourceTest {
             + path
             + "','table.type'='"
             + mode
-            + "','metadata.enabled'='false','hoodie.populate.meta.fields'='false','read.source-v2.enabled'='true')");
+            + "','metadata.enabled'='false','hoodie.populate.meta.fields'='true','read.source-v2.enabled'='true')");
     var ids = new java.util.TreeSet<Long>();
     int count = 0;
     try (var rows = read.executeSql("SELECT id FROM recovered").collect()) {
@@ -750,7 +757,7 @@ class NativeHudiSourceTest {
                 "metadata.enabled",
                 "false",
                 "hoodie.populate.meta.fields",
-                "false",
+                "true",
                 "partitionpath.field",
                 ""));
     conf.set(FlinkOptions.TABLE_NAME, "target");
@@ -765,7 +772,7 @@ class NativeHudiSourceTest {
     assertDoesNotThrow(() -> NativeHudiAppendSink.validate(table, OUTPUT));
     for (var setting :
         List.of(
-            Map.entry("hoodie.populate.meta.fields", "true"),
+            Map.entry("hoodie.populate.meta.fields", "false"),
             Map.entry("hoodie.metadata.enable", "true"),
             Map.entry("write.ignore.failed", "true"),
             Map.entry("hoodie.table.base.file.format", "ORC"),
@@ -797,7 +804,7 @@ class NativeHudiSourceTest {
             + path
             + "','table.type'='COPY_ON_WRITE',"
             + "'write.operation'='insert','write.tasks'='1','metadata.enabled'='false',"
-            + "'hoodie.populate.meta.fields'='false')");
+            + "'hoodie.populate.meta.fields'='true')");
     if (nativeMode) tech.streamfusion.planner.NativePlanner.install(sql);
     String query = "INSERT INTO target SELECT CAST('value' AS STRING),CAST(NULL AS BIGINT)";
     assertEquals(nativeMode, sql.explainSql(query).contains("NativeHudiSink"));
