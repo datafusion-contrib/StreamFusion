@@ -36,6 +36,10 @@ The store now follows Flink's write path with the batching advantage kept:
   paths can still copy into the pinnable slice. Keys need not be sorted, and results retain input
   order. The default column family receives the same translated Flink options as before,
   including its block cache, compression, write buffers, and TTL filter.
+- **Incremental bundle accounting.** Inserting, replacing or hydrating an entry updates
+  the working-set byte total. An in-place mutation can change the allocation behind its
+  borrowed value. The store remeasures that entry on the next accounting check or before
+  lending a different entry. A memory check remeasures at most one entry, regardless of bundle size.
 - **Columns directly from aggregate state.** The group codec builds integer and floating-point
   Arrow columns directly from accumulator iterators, and restores each group directly from the
   decoded columns. This removes the per-group scalar vectors, their row-to-column transpose,

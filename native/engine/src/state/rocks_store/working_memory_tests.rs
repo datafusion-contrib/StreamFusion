@@ -52,6 +52,56 @@ fn fixture() -> (RecordBatch, ByteKey) {
 }
 
 #[test]
+fn working_set_accounts_for_mutations_and_replacements() {
+    let codec = BytesCodec {
+        decoded: Arc::default(),
+    };
+    let mut working = WorkingSet::default();
+    for key in [b"a", b"b"] {
+        working.put(
+            &codec,
+            ByteKey::from(key.as_slice()),
+            Slot::Present {
+                state: Vec::new(),
+                dirty: false,
+            },
+        );
+    }
+    let initial = working.resident_bytes(&codec);
+    let (first, _) = working.present_mut(&codec, b"a", |_| true).unwrap();
+    *first = vec![1; 32];
+    let (first, _) = working.present_mut(&codec, b"a", |_| true).unwrap();
+    *first = vec![1; 64];
+    let (second, _) = working.present_mut(&codec, b"b", |_| true).unwrap();
+    *second = vec![2; 128];
+    assert_eq!(working.resident_bytes(&codec), initial + 64 + 128);
+    assert_eq!(working.resident_bytes(&codec), initial + 64 + 128);
+
+    working.put(
+        &codec,
+        ByteKey::from(b"a".as_slice()),
+        Slot::Absent { dirty: true },
+    );
+    assert_eq!(working.resident_bytes(&codec), initial + 128);
+    let slot = working.put_slot(
+        &codec,
+        ByteKey::from(b"a".as_slice()),
+        Slot::Present {
+            state: vec![3; 16],
+            dirty: true,
+        },
+        true,
+    );
+    let Slot::Present { state, .. } = slot else {
+        unreachable!()
+    };
+    *state = vec![4; 256];
+    assert_eq!(working.resident_bytes(&codec), initial + 128 + 256);
+    working.clear();
+    assert_eq!(working.resident_bytes(&codec), 0);
+}
+
+#[test]
 fn hydration_denial_precedes_decode_and_releases_with_the_store() {
     let directory = tempfile::tempdir().unwrap();
     let decoded = Arc::new(AtomicUsize::new(0));

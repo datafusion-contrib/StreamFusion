@@ -57,7 +57,7 @@ fn canonical_import_merges_chunks_without_expiring_or_refreshing_either_store_la
                 );
             }
             store.end_bundle().unwrap();
-            assert!(store.inner.working.is_empty());
+            assert!(store.inner.working.slots.is_empty());
         }
         other.prepare_canonical_import(&key_column).unwrap();
         other
@@ -73,7 +73,7 @@ fn canonical_import_merges_chunks_without_expiring_or_refreshing_either_store_la
             .unwrap();
         other.end_bundle().unwrap();
         assert_eq!(capture(&mut store), expected);
-        assert!(store.inner.working.is_empty());
+        assert!(store.inner.working.slots.is_empty());
         assert_eq!(capture(&mut other).len(), 1);
         store.prepare_canonical_import(&key_column).unwrap();
         let duplicate = store.import_canonical_row(
@@ -121,7 +121,7 @@ fn direct_record_scan_also_reads_legacy_buckets_and_does_not_hydrate_them() {
     legacy.set_clock(10_000);
     let expected = BTreeMap::from([((owner.clone(), b"legacy-row".to_vec()), (3, 2, 1500))]);
     assert_eq!(capture(&mut legacy), expected);
-    assert!(legacy.inner.working.is_empty());
+    assert!(legacy.inner.working.slots.is_empty());
     assert!(capture(&mut other).is_empty());
     let keys = BinaryArray::from_iter_values([owner.as_slice()]);
     legacy.prepare_canonical_import(&keys).unwrap();
