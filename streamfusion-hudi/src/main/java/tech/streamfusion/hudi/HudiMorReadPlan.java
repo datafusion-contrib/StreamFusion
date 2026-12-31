@@ -3,7 +3,6 @@ package tech.streamfusion.hudi;
 import java.util.List;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.HoodieRecord;
-import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.configuration.FlinkOptions;
@@ -11,7 +10,7 @@ import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.table.HoodieTableSource;
 import org.apache.hudi.util.HoodieSchemaConverter;
 
-/** Verified physical schemas and merge policies for the Java Hudi Arrow reader. */
+/** Verified physical schemas and merge policies for the hudi-rs Arrow reader. */
 final class HudiMorReadPlan {
   private HudiMorReadPlan() {}
 
@@ -19,7 +18,7 @@ final class HudiMorReadPlan {
       HoodieTableSource source, org.apache.flink.table.types.logical.RowType output) {
     var conf = source.getConf();
     var table = source.getMetaClient().getTableConfig();
-    if (!HudiRs.supportsStorage(conf.get(FlinkOptions.PATH))
+    if (!HudiRs.isLoaded()
         || !HudiRs.supportsArrowTypes(output)
         || table.getPartialUpdateMode().isPresent()
         || !java.util.Set.of("EVENT_TIME_ORDERING", "COMMIT_TIME_ORDERING")
@@ -27,7 +26,8 @@ final class HudiMorReadPlan {
         || !java.util.Set.of(
                 FlinkOptions.REALTIME_PAYLOAD_COMBINE, FlinkOptions.REALTIME_SKIP_MERGE)
             .contains(conf.get(FlinkOptions.MERGE_TYPE))) {
-      throw new IllegalArgumentException("Hudi native changelogs require local full-row splits");
+      throw new IllegalArgumentException(
+          "Hudi native changelogs require a native reader and full-row splits");
     }
     if (!conf.get(FlinkOptions.CDC_ENABLED)
         && !"avro"
@@ -78,7 +78,9 @@ final class HudiMorReadPlan {
       var schema = new TableSchemaResolver(source.getMetaClient()).getTableSchema();
       var physical =
           HoodieSchemaConverter.convertToRowType(HoodieSchemaUtils.removeMetadataFields(schema));
-      validatePhysicalSchema(schema, physical);
+      if (schema.getField(HoodieRecord.OPERATION_METADATA_FIELD).isPresent())
+        throw new IllegalArgumentException(
+            "Stored MOR intermediate operations require the changelog reader");
       NativeHudiSource.validateProjection(physical, output);
       for (String ordering : table.getOrderingFields()) {
         int field = physical.getFieldNames().indexOf(ordering);
@@ -89,66 +91,19 @@ final class HudiMorReadPlan {
                 .contains(physical.getTypeAt(field).getTypeRoot()))
           throw new IllegalArgumentException("MOR ordering requires a verified integer field");
       }
-      var storage = source.getMetaClient().getStorage();
-      var splits =
-          boundedSplits == null
-              ? source.buildHoodieSplits(source.getMetaClient(), conf)
-              : boundedSplits;
+      var meta = source.getMetaClient();
+      var splits = boundedSplits == null ? source.buildHoodieSplits(meta, conf) : boundedSplits;
+      var bases = new java.util.LinkedHashSet<String>();
+      var logs = new java.util.LinkedHashSet<String>();
       for (var split : splits) {
-        if (split.getBasePath().isPresent()) {
-          var base =
-              HudiTypes.fileSchema(
-                  storage, new org.apache.hudi.storage.StoragePath(split.getBasePath().get()));
-          if (base.getFieldNames().contains(HoodieRecord.OPERATION_METADATA_FIELD))
-            throw new IllegalArgumentException(
-                "Stored MOR intermediate operations require the stock reader");
-          NativeHudiSource.validateProjection(base, physical);
-        }
-        for (String path : split.getLogPaths().orElse(java.util.List.of())) {
-          try (var reader =
-              org.apache.hudi.common.table.log.HoodieLogFormat.newReader(
-                  storage,
-                  new org.apache.hudi.common.model.HoodieLogFile(
-                      new org.apache.hudi.storage.StoragePath(path)),
-                  schema)) {
-            while (reader.hasNext()) {
-              var block = reader.next();
-              switch (block.getBlockType()) {
-                case PARQUET_DATA_BLOCK:
-                  if (((org.apache.hudi.common.table.log.block.HoodieDataBlock) block)
-                      .containsPartialUpdates())
-                    throw new IllegalArgumentException(
-                        "Partial MOR log records require the stock reader");
-                  var header =
-                      block
-                          .getLogBlockHeader()
-                          .get(
-                              org.apache.hudi.common.table.log.block.HoodieLogBlock
-                                  .HeaderMetadataType.SCHEMA);
-                  validatePhysicalSchema(HoodieSchema.parse(header), physical);
-                  break;
-                case DELETE_BLOCK:
-                case COMMAND_BLOCK:
-                  break;
-                default:
-                  throw new IllegalArgumentException(
-                      "MOR log block is not admitted: " + block.getBlockType());
-              }
-            }
-          }
-        }
+        split.getBasePath().ifPresent(bases::add);
+        split.getLogPaths().ifPresent(logs::addAll);
       }
+      HudiRs.validateFiles(meta, physical, List.copyOf(bases), List.copyOf(logs), false, true);
       return schema.toString();
     } catch (Exception failure) {
-      throw new IllegalArgumentException("MOR file/schema admission failed", failure);
-    }
-  }
-
-  private static void validatePhysicalSchema(
-      HoodieSchema schema, org.apache.flink.table.types.logical.RowType physical) {
-    if (schema.getField(HoodieRecord.OPERATION_METADATA_FIELD).isPresent())
       throw new IllegalArgumentException(
-          "Stored MOR intermediate operations require the stock reader");
-    NativeHudiSource.validateProjection(HoodieSchemaConverter.convertToRowType(schema), physical);
+          "Hudi MOR admission failed: " + failure.getMessage(), failure);
+    }
   }
 }

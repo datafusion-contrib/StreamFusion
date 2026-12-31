@@ -57,11 +57,11 @@ class HudiSuiteEvidenceTest(unittest.TestCase):
     def test_missing_or_duplicate_execution_evidence_fails(self):
         observation = {
             "junit_id": "fixture-id", "junit_status": "SUCCESSFUL", "display_name": "fixture",
-            "native_work": {"HudiParquetReader": 2},
+            "native_work": {"HudiRsReader": 2},
             "plans": [{"fallback_reasons": ["Unsupported source contract"]}],
         }
         work, reasons, invocations = suite.evidence([observation], {"Fixture#test": "passed"})
-        self.assertEqual(work, {"HudiParquetReader": 2})
+        self.assertEqual(work, {"HudiRsReader": 2})
         self.assertEqual(reasons, {"Unsupported source contract": 1})
         self.assertEqual(invocations["fixture-id"]["native_work"], work)
         with self.assertRaisesRegex(AssertionError, "Missing upstream"):

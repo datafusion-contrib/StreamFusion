@@ -254,6 +254,12 @@ public final class NativeExecution {
     if (type.getName().startsWith("tech.streamfusion.operator.NativeProcessTableFunctionFactory$")) {
       return "NativeProcessTableFunctionOperator";
     }
+    if (type.getName().equals("tech.streamfusion.hudi.HudiRs$Reader")) {
+      return "HudiRsReader";
+    }
+    if (type.getName().equals("tech.streamfusion.hudi.HudiRs$Writer")) {
+      return "HudiRsWriter";
+    }
     return type.getName().equals("tech.streamfusion.operator.NativeAliasedFilterOperator")
             || type.getName().equals("tech.streamfusion.operator.AdaptiveTextCalcOperator")
             || type.getName().equals("tech.streamfusion.operator.NativeBoundedProjectionCalcOperator")

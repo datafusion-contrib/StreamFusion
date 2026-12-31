@@ -9,7 +9,7 @@ import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import tech.streamfusion.compat.FlinkStreamOperator;
 import tech.streamfusion.operator.ArrowBatch;
 
-/** Shares the same completed-checkpoint failure boundary between reader and writer tests. */
+/** Injects a downstream failure after Flink checkpoints the Hudi reader. */
 final class HudiCheckpointFailure extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch>, CheckpointListener {
   private final String marker;

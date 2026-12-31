@@ -305,7 +305,7 @@ impl RocksJoinStore {
     fn commit_imported_buckets(&mut self) -> Result<(), DataFusionError> {
         let db = self.inner.db.clone();
         let mut writes = FlinkWriteBatch::new(&db, self.inner.write_batch_size);
-        for (key, slot) in &self.inner.working {
+        for (key, slot) in &self.inner.working.slots {
             match slot {
                 Slot::Present { state, dirty: true } => {
                     let prefix = self.prefix(&key.0);
@@ -333,7 +333,7 @@ impl RocksJoinStore {
             }
         }
         writes.finish()?;
-        self.inner.working = ahash::HashMap::default();
+        self.inner.working = WorkingSet::default();
         Ok(())
     }
 
@@ -496,7 +496,8 @@ impl RocksJoinStore {
                 self.inner.decode_value(&value)?.unwrap_or_default()
             };
             if !state.is_empty() {
-                self.inner.working.insert(
+                self.inner.working.put(
+                    &self.inner.codec,
                     key.clone(),
                     Slot::Present {
                         state,
@@ -510,7 +511,7 @@ impl RocksJoinStore {
     }
 
     pub(crate) fn finish_canonical_scan(&mut self) {
-        self.inner.working = ahash::HashMap::default();
+        self.inner.working = WorkingSet::default();
         self.work_bound = 0;
         if let Some(memory) = &self.work_memory {
             memory.try_resize(0).expect("release JOIN canonical memory");
