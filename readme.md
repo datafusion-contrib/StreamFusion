@@ -13,12 +13,16 @@ Data is handled as arrow batches internally, with Flink's existing code managing
 state, and communication. StreamFusion produces byte-identical results to stock Flink for
 deterministic queries. We verify correctness with our own unit tests and upstream Flink SQL tests.
 
-StreamFusion accelerates both batch and streaming workloads, and can achieve 2x better
+StreamFusion accelerates both batch and streaming workloads, and can achieve **2x** better
 performance than stock Flink on Nexmark benchmarks for streaming or TPC-DS for batch.
 
 Just throw the appropriate StreamFusion jars on the Flink classpath, set your configuration
 flags to enable it, and get started! See our [documentation](https://streamfusion.tech/) for
 more details.
+
+## Production users
+
+We are actively working toward a production deployment at a $100 billion Chinese company.
 
 ## Supported connectors
 
