@@ -27,7 +27,15 @@ identity: Flink's binary keys include nested RowKind bytes, reserved padding and
 owned payload. The binary-row sidecar composes with byte-backed nested strings rather than
 replacing that string schema. Generic ROWs keep their existing field/cache representation;
 the sidecar copies bytes only when the input already has a binary ROW representation.
-Payload selection is field-local: only actual ROW columns opt into that carrier. A flat
+Payload selection is field-local: only actual ROW columns needed by a downstream hash key opt
+into a newly inserted watermark carrier. The captured input distributions drive that demand
+back through direct/nested projections, exchanges, watermarks, mini-batch assigners and unions.
+Ordinary ROW payloads retain their declared schema: attaching key sidecars to a numeric-keyed
+Temporal or Interval Join would otherwise change its expected nested Arrow types. A shared
+fresh watermark with ROW-key demand keeps the stock assigner until every consumer's physical
+representation is verified ([shared-ingress follow-up](https://github.com/datafusion-contrib/StreamFusion/issues/780));
+the key consumer retains its own preserving transpose. Already
+columnar watermark inputs retain their existing representation unchanged. A flat
 CHAR/VARCHAR sibling keeps its original Utf8 layout unless byte transport was explicitly
 requested for that column. A row envelope with no ROW-valued fields does not enable binary-row
 transport. Ordinary and reloaded temporal-join controls cover physical and computed time inputs.

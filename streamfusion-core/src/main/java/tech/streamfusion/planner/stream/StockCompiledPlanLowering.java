@@ -104,6 +104,7 @@ final class StockCompiledPlanLowering {
   private final Map<Integer, String> stockUids = new HashMap<>();
   private final Map<Integer, ExecNode<?>> stockNodes = new HashMap<>();
   private final Map<Integer, Integer> consumerCounts = new HashMap<>();
+  private final Map<Integer, BitSet> rowIdentityInputs = new HashMap<>();
   private final Map<Integer, Transformation<?>> stockTransformations = new HashMap<>();
   private final Map<ExecNode<?>, ExecNode<?>> lowered = new IdentityHashMap<>();
   private final Map<ExecNode<?>, StockBinding> bindings = new IdentityHashMap<>();
@@ -188,6 +189,7 @@ final class StockCompiledPlanLowering {
       retainStringComparisonInputs(copy.getRootNodes());
       Set<ExecNode<?>> candidates = Collections.newSetFromMap(new IdentityHashMap<>());
       collectOrdinaryNodes(copy.getRootNodes(), candidates);
+      retainRowKeyInputs(candidates);
       for (var node : candidates)
         if (node instanceof StreamExecGroupAggregate) serializedJsonRankGroup(node);
       // Captured stock producers give string extrema the original caches through their transpose.
@@ -4356,6 +4358,54 @@ final class StockCompiledPlanLowering {
         planner.getTypeFactory().createFieldTypeFromLogicalType(output), new BitSet());
   }
 
+  private void retainRowKeyInputs(Set<ExecNode<?>> nodes) throws IOException {
+    // ROW sidecars change Arrow types, so only identity-sensitive key paths request them.
+    for (var node : nodes) {
+      for (int input = 0; input < node.getInputEdges().size(); input++) {
+        var source = node.getInputEdges().get(input).getSource();
+        var type = (RowType) source.getOutputType();
+        var distribution = node.getInputProperties().get(input).getRequiredDistribution();
+        while (distribution instanceof InputProperty.KeepInputAsIsDistribution) {
+          distribution =
+              ((InputProperty.KeepInputAsIsDistribution) distribution).getInputDistribution();
+        }
+        if (!(distribution instanceof InputProperty.HashDistribution)) continue;
+        var columns = new BitSet();
+        for (int key : ((InputProperty.HashDistribution) distribution).getKeys()) {
+          if (type.getTypeAt(key).is(LogicalTypeRoot.ROW)) columns.set(key);
+        }
+        retainRowKeyInput(source, columns);
+      }
+    }
+  }
+
+  private void retainRowKeyInput(ExecNode<?> node, BitSet columns) throws IOException {
+    var retained = rowIdentityInputs.computeIfAbsent(node.getId(), ignored -> new BitSet());
+    var added = (BitSet) columns.clone();
+    added.andNot(retained);
+    if (added.isEmpty()) return;
+    retained.or(added);
+    if (node instanceof StreamExecCalc) {
+      var projections = reader.forType(RexNode[].class).<RexNode[]>readValue(
+          definitions.get(node.getId()).path("projection"));
+      var inputs = new BitSet();
+      for (int column : added.stream().toArray()) {
+        var expression = projections[column];
+        while (expression instanceof org.apache.calcite.rex.RexFieldAccess) {
+          expression = ((org.apache.calcite.rex.RexFieldAccess) expression).getReferenceExpr();
+        }
+        int input = ExpressionPlanning.projectedInput(expression);
+        if (input >= 0) inputs.set(input);
+      }
+      retainRowKeyInput(node.getInputEdges().get(0).getSource(), inputs);
+    } else if (node instanceof StreamExecExchange
+        || node instanceof StreamExecWatermarkAssigner
+        || node instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecMiniBatchAssigner
+        || node instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecUnion) {
+      for (var edge : node.getInputEdges()) retainRowKeyInput(edge.getSource(), added);
+    }
+  }
+
   private ExecNode<?> lowerWatermark(ExecNode<?> stock) throws IOException {
     var config = new Configuration(planner.getTableConfig().getConfiguration());
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
@@ -4372,10 +4422,15 @@ final class StockCompiledPlanLowering {
         rex, time, false, planner.getTypeFactory().createFieldTypeFromLogicalType(type));
     if (expression == null || HostStringInputs.observesRepresentedInput(rex, byteStringsAt(input)::get))
       return stock;
+    int[] rowColumns = rowIdentityInputs.getOrDefault(stock.getId(), new BitSet()).stream()
+        .filter(index -> type.getTypeAt(index).is(LogicalTypeRoot.ROW)).toArray();
+    if (!(input instanceof ArrowToRowDataExecNode) && rowColumns.length > 0
+        && consumerCounts.getOrDefault(stock.getId(), 0) > 1) {
+      recordFallback("watermark: shared ROW-key representation needs a verified consumer contract");
+      return stock;
+    }
     var entry = arrowInput(input, config, type, true);
     if (entry instanceof RowDataToArrowExecNode) {
-      int[] rowColumns = java.util.stream.IntStream.range(0, type.getFieldCount())
-          .filter(index -> type.getTypeAt(index).is(LogicalTypeRoot.ROW)).toArray();
       if (rowColumns.length > 0) {
         var transpose = (RowDataToArrowExecNode) entry;
         transpose.withBinaryRowKeys(rowColumns);

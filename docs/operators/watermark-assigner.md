@@ -59,6 +59,17 @@ the source-edge transpose when needed. The assigner can forward byte-backed STRI
 through an admitted native pipeline because the watermark reads only the rowtime column.
 The whole query still has to satisfy the [all-or-nothing island rule](index.md#the-all-or-nothing-island).
 
+Stock compiled-plan lowering preserves original binary ROW bytes at a fresh watermark ingress
+only for fields needed by downstream hash keys. The demand follows value-preserving projections,
+exchanges, mini-batch assigners, unions and watermarks. This retains nested RowKinds and padding
+used by stock keyed state while leaving ordinary nested Join payloads on their declared Arrow
+schema. Existing columnar inputs retain their physical representation. When a fresh watermark
+ingress is shared and has ROW-key demand, the stock assigner remains until all consumers have a
+verified representation contract; downstream native key consumers keep their preserving
+transposes. Shared-ingress certification is tracked in
+[#780](https://github.com/datafusion-contrib/StreamFusion/issues/780).
+See [compiled Calc and temporal boundaries](calc-filter.md) for the input proof.
+
 Watermarks pushed into a source use the same expression admission and candidate evaluation. Source
 generators start at `Long.MIN_VALUE` and ignore NULL candidates, matching Flink's pushed generator.
 The maximum candidate is separate from the batch's event timestamp and remains available after
