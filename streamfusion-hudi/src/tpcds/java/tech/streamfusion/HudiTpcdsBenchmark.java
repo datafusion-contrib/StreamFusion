@@ -51,6 +51,11 @@ final class HudiTpcdsBenchmark extends TpcdsBenchmark {
   }
 
   @Override
+  AutoCloseable profileJob(String name) throws Exception {
+    return BenchmarkJobProfile.open(name);
+  }
+
+  @Override
   String ddl(String name, String fields, Path path) {
     return HudiBenchmarkTables.ddl(
         name,

@@ -74,6 +74,10 @@ abstract class TpcdsBenchmark {
     return true;
   }
 
+  AutoCloseable profileJob(String name) throws Exception {
+    return null;
+  }
+
   abstract Map<String, Object> inspect(Path path, boolean nativeWriter) throws Exception;
 
   @Test
@@ -641,7 +645,7 @@ abstract class TpcdsBenchmark {
       String jobId;
       long runtime;
       long elapsed;
-      try (var sampling = BenchmarkJobProfile.open(trial < 0 ? null : name);
+      try (var sampling = profileJob(trial < 0 ? null : name);
           var recording = Boolean.getBoolean("sf.tpcds.profile")
               ? new Recording(jdk.jfr.Configuration.getConfiguration("profile"))
               : null) {
