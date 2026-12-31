@@ -1,0 +1,64 @@
+{
+  "date": "2026-12-31",
+  "source_commit": "3444e9b48604285b6efa2da5ba81decb0e22dca6",
+  "previous_pr_commit": "d0770b6bae9a2a5f13e3102e95dd521b298088c4",
+  "flink": "2.2.1",
+  "jdk": 17,
+  "platform": "macOS ARM64",
+  "parallelism": 1,
+  "managed_memory_mib": 128,
+  "profile": "release",
+  "allocator": "mimalloc",
+  "state_backend": "memory",
+  "native_library_sha256": "a6401c3c714983067d5d6e5588a7677449357d425a390ecfe220558e683045e6",
+  "native_binary_changed": false,
+  "warmup_pairs": 2,
+  "measured_pairs": 3,
+  "profiled_timing": false,
+  "change": "Preserve authoritative binary ROW payloads at temporal boundaries while retaining byte-backed nested strings",
+  "complete_job_boundaries": [
+    "JSON decode",
+    "JNI",
+    "state",
+    "row source transpose",
+    "row sink transpose"
+  ],
+  "execution_evidence": "Both native Calcs consume every source row; native watermark and window consume records",
+  "observations": [
+    {
+      "scenario": "nested-time-window",
+      "rows": 100000,
+      "keys": 64,
+      "stock_net_millis": [
+        110,
+        118,
+        124
+      ],
+      "native_net_millis": [
+        169,
+        164,
+        157
+      ]
+    },
+    {
+      "scenario": "nested-time-window",
+      "rows": 1000000,
+      "keys": 1024,
+      "stock_net_millis": [
+        829,
+        842,
+        847
+      ],
+      "native_net_millis": [
+        831,
+        776,
+        777
+      ]
+    }
+  ],
+  "limitations": [
+    "Short job remains slower than paired stock",
+    "Stock controls vary across JVM cohorts; do not attribute cross-cohort differences to the representation correction",
+    "Cardinalities differ; these points do not establish a rows-only startup cost model"
+  ]
+}

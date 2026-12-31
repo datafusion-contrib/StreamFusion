@@ -807,6 +807,12 @@ Tests that compare every intermediate update use ordered inputs and count-trigge
 processing-time markers. Independent file scheduling or clock-driven flushes can change the number
 of valid intermediate updates, even at parallelism one. The TTL fixtures assert the exact changelog
 with retention enabled and disabled, including the unchanged `-U`/`+U` pair emitted only with TTL.
+The retracting-extrema and JSON representation controls use `1000000 d` as their test-only
+mini-batch latency. A one-hour interval still crosses an aligned processing-time epoch at an
+hour boundary and can split the two engines' bundles differently. A released-Flink operator
+harness advances a controlled clock across that boundary, proving that the count-only interval
+emits no intermediate time marker. Production timer behavior and separate timer/recovery
+tests are unchanged; exact changelog and native-work assertions remain required.
 
 **Distinct aggregates ride the split natively** in the default (no-split) plan: the local's bundle
 set travels as a trailing view column — its distinct `(value, count)` entries as a list of
@@ -2758,6 +2764,35 @@ retains the source's original UTF-16 cache where the Flink plan observes it. The
 path uses a separate serialized operator type to materialize local STRING partials before the
 global merge, matching Flink's exchange. Arbitrary byte-backed aggregate values and unsupported
 retracting shapes retain their existing admission checks.
+
+Single-phase retracting STRING MIN/MAX and COUNT(DISTINCT) can also consume that decoder
+through numeric-key native rank, field-only projections and exchanges. This graph uses
+Flink's serialized-row comparison contract rather than the source's optional Java cache.
+The producer proof stops at computed string projections, nested character fields, unsupported
+aggregate kinds and non-JSON unverified sources. It does not relax general malformed-byte
+aggregate admission. Runtime comparisons cover NULL/empty/duplicate text and Unicode;
+the same rank/aggregate state chain is checked across repeated heap and RocksDB recovery.
+
+The JSON local/global representation control uses size-triggered bundles of both one and two
+rows, with the count-only timer interval described above. Those sizes exercise different stock binary/Java-cache extrema
+orders explicitly; both require exact native equality. This keeps the representation check
+independent of incidental wall-clock timer firings and does not replace timer/recovery coverage.
+
+Ordinary INSERT and reloaded stock plans bind this composition to Flink's released
+`accState` and per-aggregate extrema `MapView`s, alongside the shared DISTINCT view. This
+binding is limited to the flat filesystem JSON decoder, integer-keyed append-only rank with
+integer sort fields, field-only projections, real stock exchanges, and single-phase,
+non-expiring aggregation. Rank's balanced updates keep every live extrema membership positive;
+the existing Rust string multiset is reused. Canonical import validates each stock extrema's
+selected value, cardinality and positive counts before modifying either engine. Export restores
+the released nested accumulator headers and exact map descriptors. Arbitrary signed extrema
+views, independent TTL, general retracting producers and local/global partials are not admitted
+by this proof.
+
+The [complete-job comparison](../benchmarks/json-string-consumers.md) records a 1.75x
+million-row rank/STRING aggregate gain over paired stock Flink. Its subsequent rowtime-binding
+follow-up removes the nested-time/window regression at a million rows; short-job costs remain
+visible rather than being described as a universal speedup.
 
 ## Character grouping keys
 

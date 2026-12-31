@@ -230,8 +230,9 @@ class CanonicalRegularJoinPlanTest {
       assertEquals(
           1,
           graph.getStreamNodes().stream()
-              .filter(node -> node.getOperatorName().startsWith("WatermarkAssigner["))
-              .count());
+              .filter(node -> node.getOperatorName().contains("NativeWatermarkAssigner"))
+              .count(),
+          graph.getStreamingPlanAsJSON());
     } else {
       assertTrue(
           graph.getStreamNodes().stream()

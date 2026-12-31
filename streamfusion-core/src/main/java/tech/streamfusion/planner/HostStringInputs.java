@@ -29,6 +29,26 @@ import org.apache.flink.table.types.logical.LogicalTypeFamily;
 public final class HostStringInputs {
   private HostStringInputs() {}
 
+  /** Whether an expression observes a represented value rather than a non-character ROW child. */
+  public static boolean observesRepresentedInput(
+      RexNode expression, java.util.function.IntPredicate represented) {
+    if (expression instanceof RexInputRef)
+      return represented.test(((RexInputRef) expression).getIndex());
+    if (expression instanceof RexFieldAccess) {
+      RexNode parent = expression;
+      while (parent instanceof RexFieldAccess)
+        parent = ((RexFieldAccess) parent).getReferenceExpr();
+      return observesRepresentedInput(parent, represented)
+          && (!(parent instanceof RexInputRef)
+              || expression.getType().isStruct()
+              || expression.getType().getComponentType() != null
+              || expression.getType().getKeyType() != null
+              || JsonStringIdentity.containsCharacter(expression.getType()));
+    }
+    return expression instanceof RexCall && ((RexCall) expression).getOperands().stream()
+        .anyMatch(operand -> observesRepresentedInput(operand, represented));
+  }
+
   /** Whether this producer guarantees that all of its string bytes can enter Arrow Utf8. */
   public static boolean guaranteesUtf8(RelNode input) {
     if (!JsonStringIdentity.containsCharacter(input.getRowType())) return true;

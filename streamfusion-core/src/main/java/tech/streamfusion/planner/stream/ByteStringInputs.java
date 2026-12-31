@@ -76,6 +76,8 @@ final class ByteStringInputs {
     KEY_EXCHANGE,
     JSON_EXTREMA_EXCHANGE,
     JSON_EXTREMA_ROWS,
+    JSON_SERIALIZED_EXCHANGE,
+    JSON_SERIALIZED_ROWS,
     SERIALIZED_EXCHANGE,
     SERIALIZED_ROWS
   }
@@ -96,6 +98,11 @@ final class ByteStringInputs {
         var verified = transpose.withVerifiedJsonText();
         if (ingress == Ingress.JSON_EXTREMA_EXCHANGE) verified = verified.withStringCaches();
         return new Prepared(verified, new BitSet());
+      }
+      if (ingress == Ingress.JSON_SERIALIZED_ROWS
+          && HostStringInputs.isFilesystemJson(transpose.getInput())
+          && stringColumns(transpose).equals(scalarStrings(transpose))) {
+        return new Prepared(transpose.withVerifiedJsonText(), new BitSet());
       }
       BitSet columns = stringColumns(transpose);
       if (columns.isEmpty()) return decline(node, rejection);
@@ -119,14 +126,19 @@ final class ByteStringInputs {
     boolean topN = node instanceof StreamPhysicalNativeColumnarTopN;
     boolean join = node instanceof StreamPhysicalNativeColumnarUpdatingJoin;
     var sideStrings = join ? new BitSet[node.getInputs().size()] : null;
-    boolean exchange = (ingress == Ingress.KEY_EXCHANGE || ingress == Ingress.SERIALIZED_EXCHANGE)
+    boolean exchange = (ingress == Ingress.KEY_EXCHANGE || ingress == Ingress.SERIALIZED_EXCHANGE
+        || ingress == Ingress.JSON_SERIALIZED_EXCHANGE)
         && node instanceof StreamPhysicalNativeColumnarExchange;
     boolean forwardsSchema =
         union || exchange || node instanceof StreamPhysicalNativeWatermarkAssigner
             || node instanceof StreamPhysicalNativeMiniBatchAssigner
             || node instanceof StreamPhysicalNativeDropUpdateBefore;
     Ingress upstream = Ingress.ORDINARY;
-    if (join || topN) {
+    if (group && ((StreamPhysicalNativeColumnarGroupAggregate) node).usesSerializedTextValues()) {
+      upstream = Ingress.JSON_SERIALIZED_EXCHANGE;
+    } else if (topN && ingress == Ingress.JSON_SERIALIZED_ROWS) {
+      upstream = Ingress.JSON_SERIALIZED_EXCHANGE;
+    } else if (join || topN) {
       upstream = Ingress.SERIALIZED_EXCHANGE;
     } else if (group && ((StreamPhysicalNativeColumnarGroupAggregate) node).usesJsonTextExtrema()) {
       upstream = Ingress.JSON_EXTREMA_EXCHANGE;
@@ -135,6 +147,11 @@ final class ByteStringInputs {
     } else if (ingress == Ingress.JSON_EXTREMA_EXCHANGE
         && node instanceof StreamPhysicalNativeColumnarExchange) {
       upstream = Ingress.JSON_EXTREMA_ROWS;
+    } else if (ingress == Ingress.JSON_SERIALIZED_EXCHANGE && exchange
+        || ingress == Ingress.JSON_SERIALIZED_ROWS && (forwardsSchema
+            || node instanceof StreamPhysicalNativeCalc
+                && ((StreamPhysicalNativeCalc) node).projectsInputFields())) {
+      upstream = Ingress.JSON_SERIALIZED_ROWS;
     } else if (ingress == Ingress.SERIALIZED_EXCHANGE && exchange
         || ingress == Ingress.SERIALIZED_ROWS && (forwardsSchema
             || node instanceof StreamPhysicalNativeCalc

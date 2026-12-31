@@ -23,7 +23,8 @@ projection forwards the input row kinds. A Calc that builds projected rows
 drops the Arrow row-kind vector and uses the default insert kind.
 
 A row source with character fields normally requires a producer that guarantees valid UTF-8.
-Final case conversion and its verified CONCAT compositions can use byte-preserving scalar ingress.
+Final UPPER/LOWER/REVERSE projections and their verified CONCAT compositions can use
+byte-preserving scalar ingress, including combinations over runtime Values and JSON rows.
 The transpose retains any original Java UTF-16 cache for the expression and the row exit can
 consume the represented result. Datagen's hexadecimal and decimal strings also qualify for case conversion and
 STRING extrema through direct projections. Terminal LIMIT, full ORDER BY and finite sorted LIMIT can carry raw
@@ -38,6 +39,13 @@ Flink's join retains serialized rows, so JSON's Java-text-derived bytes use the 
 carriage without preserving the source's optional Java cache. Character join keys, nested text,
 filters and computed projections retain their independent admission checks. This is a scoped
 consumer contract and does not declare all filesystem JSON sources safe for arbitrary expressions.
+
+The same released JSON source can feed batch GROUP BY/DISTINCT and analytic rank/OVER chains
+whose intervening nodes are direct projections, exchanges, sorts and verified aggregates.
+Grouping keys and sorted analytic inputs follow Flink's binary-row materialization, so this
+path does not carry the decoder's optional Java cache into the consumer. Scalar expressions,
+filters, character join keys and nested text retain their own guards. Aggregate signatures,
+state layouts and ordering still have to pass their normal independent checks.
 
 Terminal scalar JSON_VALUE programs can carry represented results to the row sink when the
 program needs Flink's generated evaluation for mixed literal paths and shared parser semantics.

@@ -209,14 +209,14 @@ final class StockGroupAggregateSpec {
                     == org.apache.flink.table.planner.functions.aggfunctions.MaxAggFunction
                         .LongMaxAggFunction.class);
     boolean mappedMin =
-        !typed
-            && retracting
+        retracting
+            && (!typed || declaration.valueType() == 3)
             && function
                 == org.apache.flink.table.runtime.functions.aggregate.MinWithRetractAggFunction
                     .class;
     boolean mappedMax =
-        !typed
-            && retracting
+        retracting
+            && (!typed || declaration.valueType() == 3)
             && function
                 == org.apache.flink.table.runtime.functions.aggregate.MaxWithRetractAggFunction
                     .class;
@@ -231,7 +231,7 @@ final class StockGroupAggregateSpec {
     int kind =
         min || max
             ? min ? GroupAggregateKind.MIN_APPEND : GroupAggregateKind.MAX_APPEND
-            : mappedMin || mappedMax
+            : (mappedMin || mappedMax) && !typed
                 ? mappedMin
                     ? GroupAggregateKind.MIN_MAPPED_PARTIAL
                     : GroupAggregateKind.MAX_MAPPED_PARTIAL

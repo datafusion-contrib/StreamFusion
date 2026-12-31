@@ -139,6 +139,7 @@ nav:
       - benchmarks.md
       - Evidence and experiment index: benchmarks/evidence.md
       - Batch scalar comparisons: benchmarks/batch-scalars.md
+      - JSON STRING consumers: benchmarks/json-string-consumers.md
       - Batch sort comparisons: benchmarks/batch-sort-groundwork.md
       - Batch aggregate comparisons: benchmarks/batch-aggregates.md
       - Batch grouped aggregates: benchmarks/batch-grouped-aggregates.md

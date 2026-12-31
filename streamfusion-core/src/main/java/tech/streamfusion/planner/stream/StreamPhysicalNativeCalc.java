@@ -9,6 +9,7 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelWriter;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexProgram;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.type.SqlTypeFamily;
@@ -20,6 +21,7 @@ import tech.streamfusion.operator.NativeUdf;
 import tech.streamfusion.planner.ColumnarInput;
 import tech.streamfusion.planner.ColumnarOutput;
 import tech.streamfusion.planner.ExpressionPlanning;
+import tech.streamfusion.planner.HostStringInputs;
 import tech.streamfusion.planner.JsonStringIdentity;
 import tech.streamfusion.planner.JvmFunctionConversions;
 import tech.streamfusion.planner.NativeCalcExecNode;
@@ -200,7 +202,9 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
   BitSet representedPassthrough(BitSet input) {
     if (udfBinding != null && !udfBinding.isEmpty()
         || conditionRoot >= 0 && ByteStringInputs.readsRepresentedInput(
-            conditionRoot, kinds, payload, childCounts, input)) return null;
+            conditionRoot, kinds, payload, childCounts, input)
+            && (sourceProgram == null || readsRepresentedText(
+                sourceProgram.expandLocalRef(sourceProgram.getCondition()), input))) return null;
     var output = new BitSet();
     for (int column = 0; column < projectionRoots.length; column++) {
       int root = projectionRoots[column];
@@ -212,10 +216,18 @@ public class StreamPhysicalNativeCalc extends StreamPhysicalNativeSingleRel
         if (input.get(payload[leaf]) && JsonStringIdentity.containsCharacter(
             outputRowType.getFieldList().get(column).getType())) output.set(column);
       } else if (ByteStringInputs.readsRepresentedInput(root, kinds, payload, childCounts, input)) {
-        return null;
+        if (sourceProgram == null || readsRepresentedText(sourceProgram.expandLocalRef(
+            sourceProgram.getProjectList().get(column)), input)) return null;
       }
     }
     return output;
+  }
+
+  private boolean readsRepresentedText(RexNode expression, BitSet input) {
+    return HostStringInputs.observesRepresentedInput(expression, column -> {
+      int physical = originalInputMapping == null ? column : originalInputMapping[column];
+      return physical >= 0 && input.get(physical);
+    });
   }
 
   StreamPhysicalNativeCalc withAdaptiveText(

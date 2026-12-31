@@ -57,6 +57,28 @@ class CanonicalNestedJoinPlanTest {
             ? planner.translatePlan(planner.loadPlan(PlanReference.fromJsonString(portable)))
             : CanonicalRegularJoinPlanTest.translate(planner, query);
     var graph = CanonicalRegularJoinPlanTest.graph(planner, table, transformations);
+    if (compiled && (family.equals("IntervalJoin") || family.equals("TemporalJoin"))) {
+      assertEquals(2, graph.getStreamNodes().stream()
+          .filter(node -> node.getOperatorName().contains("NativeWatermarkAssigner")).count(),
+          graph.getStreamingPlanAsJSON());
+      int payloadInputs = 0;
+      for (var node : graph.getStreamNodes()) {
+        if (!(node.getOperatorFactory() instanceof SimpleOperatorFactory)) continue;
+        var input = ((SimpleOperatorFactory<?>) node.getOperatorFactory()).getOperator();
+        if (!(input instanceof tech.streamfusion.operator.RowDataToArrowOperator)) continue;
+        var encoded = (byte[]) GroupAggregateStockTestFixture.field(input, "arrowSchema");
+        var schema = org.apache.arrow.vector.types.pojo.Schema.deserializeMessage(
+            java.nio.ByteBuffer.wrap(encoded));
+        for (var field : schema.getFields()) {
+          if (!field.getName().equals("p")) continue;
+          payloadInputs++;
+          var physical = new org.apache.arrow.vector.types.pojo.Schema(java.util.List.of(field)).toJson();
+          assertFalse(physical.contains("streamfusion.nested-row-binary"), physical);
+          assertFalse(physical.contains("streamfusion.nested-string"), physical);
+        }
+      }
+      assertEquals(2, payloadInputs, graph.getStreamingPlanAsJSON());
+    }
     var owners =
         graph.getStreamNodes().stream()
             .filter(

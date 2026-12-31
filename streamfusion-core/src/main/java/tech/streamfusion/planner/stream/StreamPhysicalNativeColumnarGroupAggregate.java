@@ -100,6 +100,23 @@ public class StreamPhysicalNativeColumnarGroupAggregate extends StreamPhysicalNa
             getInput().getRowType().getFieldList().get(key).getType()));
   }
 
+  boolean usesSerializedTextValues() {
+    if (mergesLocalPartials || !(getInput() instanceof StreamPhysicalNativeColumnarExchange))
+      return false;
+    boolean text = false;
+    for (int i = 0; i < aggregateKinds.length; i++) {
+      if (valueTypes[i] != 3) continue;
+      int kind = aggregateKinds[i];
+      if (kind != GroupAggregateKind.MIN && kind != GroupAggregateKind.MAX
+          && kind != GroupAggregateKind.COUNT && kind != GroupAggregateKind.COUNT_DISTINCT)
+        return false;
+      text = true;
+    }
+    return text && java.util.Arrays.stream(keyColumns).noneMatch(key ->
+        org.apache.calcite.sql.type.SqlTypeFamily.CHARACTER.contains(
+            getInput().getRowType().getFieldList().get(key).getType()));
+  }
+
   boolean hasCollectionResults() {
     for (int encoded : aggregateKinds) {
       int kind = baseKind(encoded);

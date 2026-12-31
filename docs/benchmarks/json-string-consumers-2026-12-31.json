@@ -1,0 +1,49 @@
+{
+  "date": "2026-12-31",
+  "baseline_pr_commit": "5b927e0d3e64fc4374faa51fc439ae05c4ea17a7",
+  "flink": "2.2.1",
+  "jdk": 17,
+  "platform": "macOS ARM64",
+  "parallelism": 1,
+  "managed_memory_mib": 128,
+  "profile": "release",
+  "allocator": "mimalloc",
+  "state_backend": "memory",
+  "warmup_pairs": 2,
+  "measured_pairs": 3,
+  "change": "Restore captured rowtime metadata over identical physical timestamp fields; remove interior row/Arrow conversions",
+  "native_binary_changed": false,
+  "profiled_timing": false,
+  "observations": [
+    {
+      "scenario": "nested-time-window",
+      "rows": 100000,
+      "keys": 64,
+      "stock_net_millis": [
+        147,
+        129,
+        129
+      ],
+      "native_net_millis": [
+        167,
+        164,
+        171
+      ]
+    },
+    {
+      "scenario": "nested-time-window",
+      "rows": 1000000,
+      "keys": 1024,
+      "stock_net_millis": [
+        1177,
+        1070,
+        1069
+      ],
+      "native_net_millis": [
+        779,
+        798,
+        813
+      ]
+    }
+  ]
+}

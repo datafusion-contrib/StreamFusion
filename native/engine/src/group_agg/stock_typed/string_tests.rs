@@ -34,6 +34,120 @@ fn frames(owner: &GroupAggregator) -> Vec<RecordBatch> {
     frames
 }
 
+fn retracting_owner() -> GroupAggregator {
+    let mut owner = GroupAggregator::new(vec![1, 2, 7], vec![3; 3], vec![1; 3], vec![0], true);
+    owner.configure_typed(&[1, 2, 7], false).unwrap();
+    owner
+}
+
+fn change(value: Option<&str>, kind: i8) -> RecordBatch {
+    let batch = input(vec![value]);
+    let mut fields = batch.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new(ROW_KIND_COLUMN, DataType::Int8, false)));
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(Int8Array::from(vec![kind])));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+#[test]
+fn rank_string_extrema_and_distinct_transfer_then_retract_selected_values() {
+    let mut source = retracting_owner();
+    for value in [
+        Some(""),
+        Some(""),
+        Some("\u{e000}"),
+        Some("\u{1f600}"),
+        None,
+    ] {
+        source.update(&change(value, 0), 0).unwrap();
+    }
+    let headers = frames(&source);
+    let mut entries = Vec::new();
+    for slot in 0..3 {
+        source
+            .visit_typed(Some(slot), |frame| {
+                entries.push((slot, frame));
+                Ok(())
+            })
+            .unwrap();
+    }
+    let mut target = retracting_owner().with_memory_budget(8 << 20).unwrap();
+    for header in &headers {
+        target.transfer_typed_headers(header, true).unwrap();
+    }
+    for (slot, frame) in &entries {
+        target.transfer_typed_entries(*slot, frame, true).unwrap();
+    }
+    assert_eq!(target.store.iter().count(), 0);
+    for header in &headers {
+        target.transfer_typed_headers(header, false).unwrap();
+    }
+    for (slot, frame) in &entries {
+        target.transfer_typed_entries(*slot, frame, false).unwrap();
+    }
+    assert_eq!(frames(&source), frames(&target));
+    for (value, kind) in [
+        (Some(""), 1),
+        (Some(""), 1),
+        (Some("\u{1f600}"), 3),
+        (Some("z"), 2),
+        (Some("\u{e000}"), 3),
+        (None, 3),
+        (Some("z"), 3),
+        (Some("again"), 0),
+    ] {
+        let batch = change(value, kind);
+        assert_eq!(
+            source.update(&batch, 1).unwrap(),
+            target.update(&batch, 1).unwrap()
+        );
+        assert_eq!(frames(&source), frames(&target));
+    }
+}
+
+#[test]
+fn rank_extrema_declines_null_or_nonpositive_membership_and_ttl() {
+    let mut owner = retracting_owner();
+    for (value, count) in [(None, 1), (Some("x"), 0), (Some("x"), -1)] {
+        let frame = entries(
+            &DataType::Utf8,
+            &[(
+                ByteKey(vec![0; 16].into()),
+                ScalarValue::Utf8(value.map(str::to_owned)),
+                count,
+            )],
+        )
+        .unwrap();
+        assert!(owner.transfer_typed_entries(0, &frame, true).is_err());
+        assert_eq!(owner.store.iter().count(), 0);
+    }
+    let mut expiring =
+        GroupAggregator::new(vec![1], vec![3], vec![1], vec![0], true).with_state_ttl(1000);
+    assert!(expiring.configure_typed(&[1], false).is_err());
+}
+
+#[test]
+fn serialized_extrema_headers_keep_the_selected_value_without_hydrated_membership() {
+    let mut source = retracting_owner();
+    source.update(&change(Some("\u{1f600}"), 0), 0).unwrap();
+    let original = frames(&source);
+    let mut header_only = retracting_owner();
+    for frame in &original {
+        header_only.transfer_typed_headers(frame, false).unwrap();
+    }
+    let groups = header_only.store.iter().collect::<Vec<_>>();
+    let retained = headers(
+        &header_only.kinds,
+        &header_only.state_types,
+        false,
+        false,
+        true,
+        &groups,
+    )
+    .unwrap();
+    assert_eq!(original, vec![retained]);
+}
+
 #[test]
 fn string_running_selection_uses_binary_utf8_order_and_ignores_nulls() {
     let mut native = owner();

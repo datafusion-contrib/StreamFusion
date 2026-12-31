@@ -21,7 +21,8 @@ class BatchJsonStringIngressSqlTest {
   @TempDir Path files;
 
   @ParameterizedTest
-  @ValueSource(strings = {"sort", "limit", "inner", "left", "full", "nullSafe", "mixedNull", "merge", "broadcast"})
+  @ValueSource(strings = {"sort", "limit", "inner", "left", "full", "nullSafe", "mixedNull", "merge", "broadcast",
+    "group", "distinct", "sortGroup", "over"})
   void jsonStringsReachVerifiedConsumersWithNativeWork(String shape) throws Exception {
     Files.writeString(files.resolve("input.json"),
         "{\"a\":1,\"b\":11,\"c\":\"beta\"}\n"
@@ -31,19 +32,32 @@ class BatchJsonStringIngressSqlTest {
         + "{\"a\":5,\"b\":15,\"c\":\"\\uE000\"}\n"
         + "{\"a\":6,\"b\":16,\"c\":\"\\uD83D\\uDE00\"}\n"
         + "{\"a\":7,\"b\":17,\"c\":\"\\uD800\"}\n"
+        + "{\"a\":7,\"b\":20,\"c\":\"beta\"}\n"
         + "{\"a\":null,\"b\":18,\"c\":\"?\"}\n"
         + "{\"a\":null,\"b\":19,\"c\":\"\\uFFFD\"}\n");
     String query;
     boolean ordered = shape.equals("sort") || shape.equals("limit");
-    if (ordered) {
+    String operator;
+    if (shape.equals("group") || shape.equals("sortGroup")) {
+      query = "SELECT c,COUNT(*),SUM(b) FROM src GROUP BY c";
+      operator = "NativeAggregate";
+    } else if (shape.equals("distinct")) {
+      query = "SELECT DISTINCT c FROM src";
+      operator = "NativeAggregate";
+    } else if (shape.equals("over")) {
+      query = "SELECT a,c,ROW_NUMBER() OVER (PARTITION BY a ORDER BY b) FROM src";
+      operator = "NativeWindow";
+    } else if (ordered) {
       query = "SELECT a,b,c FROM src ORDER BY c NULLS FIRST,b DESC"
           + (shape.equals("limit") ? " LIMIT 20" : "");
+      operator = "NativeSort";
     } else {
       String join = shape.equals("left") ? "LEFT JOIN"
           : shape.equals("full") ? "FULL JOIN" : "JOIN";
       query = "SELECT l.a,l.c,r.c FROM src l " + join + " src r ON l.a"
           + (shape.equals("nullSafe") ? " IS NOT DISTINCT FROM " : "=") + "r.a"
           + (shape.equals("mixedNull") ? " AND l.b IS NOT DISTINCT FROM r.b" : "");
+      operator = "NativeJoin";
     }
     try (var metrics = new RecoveryExecutionMetrics()) {
       var config = new Configuration();
@@ -53,6 +67,7 @@ class BatchJsonStringIngressSqlTest {
       config.setString("table.optimizer.join.broadcast-threshold", "-1");
       if (shape.equals("merge"))
         config.setString("table.exec.disabled-operators", "HashJoin,NestedLoopJoin");
+      if (shape.equals("sortGroup")) config.setString("table.exec.disabled-operators", "HashAgg");
       if (shape.equals("broadcast"))
         config.setString("table.optimizer.join.broadcast-threshold", "10485760");
       metrics.setAsContext(config, 2, 128L << 20);
@@ -60,7 +75,6 @@ class BatchJsonStringIngressSqlTest {
       var nativeTable = environment(config, true);
       var expected = collect(stock.executeSql(query), ordered);
       String plan = nativeTable.explainSql(query);
-      String operator = ordered ? "NativeSort" : "NativeJoin";
       assertTrue(plan.contains(operator), plan);
       var result = nativeTable.executeSql(query);
       String job = result.getJobClient().orElseThrow().getJobID().toString();

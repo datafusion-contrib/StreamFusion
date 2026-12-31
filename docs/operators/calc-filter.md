@@ -7,6 +7,52 @@ Java string caches through Arrow to the row exit. The projection combines the en
 validity with the child's validity. Additional operations on the projected value require a consumer
 that supports its represented STRING schema.
 
+Numeric and temporal field reads can also carry a represented ROW through a Calc and native
+watermark assignment before the final projection. The proof follows each referenced field:
+a CASE over timestamp children does not observe their STRING siblings. Original nested bytes
+and caches remain intact; they are neither declared UTF-8 nor decoded merely because the ROW
+contains them. Character-consuming expressions and callbacks retain their existing admission
+checks. Computed rowtime still follows Flink's NULL failure contract, and unused malformed text
+is covered through heap/RocksDB window recovery.
+
+The same field observation proof applies to ordinary INSERT and reloaded stock compiled plans.
+The compiled path reuses the columnar watermark assigner with per-record emission boundaries,
+and retains the idle-source timeout guard. Local JSON file sinks verify the INSERT results as
+well as consumed Calc/watermark/window work; a SELECT-only plan is not sufficient evidence for
+these routes.
+
+Retained ROW values also carry their existing binary-row payload through a preserving Calc
+or a newly inserted watermark transpose. Valid UTF-8 alone does not establish ROW key
+identity: Flink's binary keys include nested RowKind bytes, reserved padding and the complete
+owned payload. The binary-row sidecar composes with byte-backed nested strings rather than
+replacing that string schema. Generic ROWs keep their existing field/cache representation;
+the sidecar copies bytes only when the input already has a binary ROW representation.
+Payload selection is field-local: only actual ROW columns needed by a downstream hash key opt
+into a newly inserted watermark carrier. The captured input distributions drive that demand
+back through direct/nested projections, exchanges, watermarks, mini-batch assigners and unions.
+Ordinary ROW payloads retain their declared schema: attaching key sidecars to a numeric-keyed
+Temporal or Interval Join would otherwise change its expected nested Arrow types. A shared
+fresh watermark with ROW-key demand keeps the stock assigner until every consumer's physical
+representation is verified ([shared-ingress follow-up](https://github.com/datafusion-contrib/StreamFusion/issues/780));
+the key consumer retains its own preserving transpose. Already
+columnar watermark inputs retain their existing representation unchanged. A flat
+CHAR/VARCHAR sibling keeps its original Utf8 layout unless byte transport was explicitly
+requested for that column. A row envelope with no ROW-valued fields does not enable binary-row
+transport. Ordinary and reloaded temporal-join controls cover physical and computed time inputs.
+
+Watermark lowering starts at an already verified columnar entry or a producer with a proven
+UTF-8 contract. Otherwise the stock row assigner remains in place so that a later verified
+consumer can choose its preserving transpose without creating an unverified Utf8 boundary.
+
+Captured stock Calc expressions can retain a rowtime indicator over an ordinary physical
+timestamp input. Runtime lowering restores that metadata only when timestamp precision,
+nullability and time-zone family match exactly. Different physical types, processing-time
+indicators and inconsistent references remain guarded. This keeps the post-watermark Calc in
+the same columnar chain without changing values, source bytes/caches or watermark boundaries.
+The [complete-job comparison](../benchmarks/json-string-consumers.md#rowtime-binding-follow-up)
+records the removed interior row/Arrow round trip, the million-row gain and the remaining
+short-job overhead. INSERT regressions require both Calcs to consume every source row.
+
 This page describes streaming expression coverage. [Batch SQL](batch.md) reuses
 the encoder with batch-specific type and plan-shape compatibility checks.
 
