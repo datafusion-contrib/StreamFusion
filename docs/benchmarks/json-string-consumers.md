@@ -96,3 +96,27 @@ recordings of measured stock/native jobs after warmup. This is an opt-in local d
 Profiled output uses the distinct `json-consumers-profile` marker and must not be added to the
 unprofiled timing cohort. The follow-up observations are in
 `json-string-consumers-2026-12-31.json`; the earlier file remains unchanged.
+
+## Row Payload Preservation Follow-Up
+
+The subsequent correctness correction retains existing binary ROW payloads through native
+temporal boundaries, including their nested row kinds and padding. Byte-backed nested strings
+keep their own representation too. Generic rows do not acquire a synthetic binary payload.
+This preserves the state keys used by clean-stock handoffs without restoring an interior host
+Calc. The native library, SQL, input generator, resources and measurement method are unchanged.
+
+The unprofiled follow-up on source `3444e9b48` retains both perimeter conversions and requires
+both native Calcs, the watermark and the window to consume input. Two alternating warmup
+pairs precede three measured pairs for each size:
+
+| Rows / Keys | Paired Stock Trials (ms) | Native Trials (ms) | Stock Median | Native Median |
+| --- | --- | --- | ---: | ---: |
+| 100,000 / 64 | 110, 118, 124 | 169, 164, 157 | 118 | 164 |
+| 1,000,000 / 1,024 | 829, 842, 847 | 831, 776, 777 | 842 | 777 |
+
+The million-row median is about 1.08x faster than paired stock in this cohort. The short job
+still loses. Earlier observations, including the 1.34x rowtime-binding cohort, remain published;
+stock runtimes vary across the separate JVM cohorts, so those ratios must not be treated as an
+isolated effect of adding ROW payload preservation. No universal latency improvement is claimed.
+The [structured observations](json-string-consumer-boundaries-2026-12-31.json) record the exact
+source and native-library hash, execution boundaries, trials and limitations.

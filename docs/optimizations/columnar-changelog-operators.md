@@ -23,11 +23,17 @@ conflicting references and real type differences guarded. The timestamp buffers,
 transport and watermark emission boundaries do not change. Require consumed work in both
 pre-watermark and post-watermark Calcs to prevent the extra boundary from returning.
 
-The [complete-job follow-up](../benchmarks/json-string-consumers.md#rowtime-binding-follow-up)
-reduces the million-row nested-time/window median from 1,455 ms to 798 ms, versus paired stock
+The [initial complete-job follow-up](../benchmarks/json-string-consumers.md#rowtime-binding-follow-up)
+reduced the million-row nested-time/window median from 1,455 ms to 798 ms, versus paired stock
 1,070 ms: 1.82x over the preceding native route and 1.34x over stock. Both perimeter conversions
 remain included. The 100,000-row job still loses to stock, 167 ms versus 129 ms; the measurement
 does not establish a latency win for short jobs.
+
+The [subsequent ROW-payload correctness follow-up](../benchmarks/json-string-consumers.md#row-payload-preservation-follow-up)
+retains authoritative binary ROW bytes as well as nested strings without reintroducing the
+interior host boundary. Its separate cohort records 777 ms versus paired stock 842 ms at a
+million rows (about 1.08x), and 164 ms versus stock 118 ms for the short job. Keep both cohorts:
+the stock controls differ across JVM runs, so their ratios do not isolate a sidecar cost or gain.
 
 ## Stateless changelog filtering
 
