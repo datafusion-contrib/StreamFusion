@@ -27,6 +27,10 @@ identity: Flink's binary keys include nested RowKind bytes, reserved padding and
 owned payload. The binary-row sidecar composes with byte-backed nested strings rather than
 replacing that string schema. Generic ROWs keep their existing field/cache representation;
 the sidecar copies bytes only when the input already has a binary ROW representation.
+Payload selection is field-local: only actual ROW columns opt into that carrier. A flat
+CHAR/VARCHAR sibling keeps its original Utf8 layout unless byte transport was explicitly
+requested for that column. A row envelope with no ROW-valued fields does not enable binary-row
+transport. Ordinary and reloaded temporal-join controls cover physical and computed time inputs.
 
 Watermark lowering starts at an already verified columnar entry or a producer with a proven
 UTF-8 contract. Otherwise the stock row assigner remains in place so that a later verified

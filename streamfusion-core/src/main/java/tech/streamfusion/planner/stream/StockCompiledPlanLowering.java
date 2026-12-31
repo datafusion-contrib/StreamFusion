@@ -4373,10 +4373,14 @@ final class StockCompiledPlanLowering {
     if (expression == null || HostStringInputs.observesRepresentedInput(rex, byteStringsAt(input)::get))
       return stock;
     var entry = arrowInput(input, config, type, true);
-    if (entry instanceof RowDataToArrowExecNode && containsRow(type)) {
-      var transpose = (RowDataToArrowExecNode) entry;
-      transpose.withBinaryRowKeys();
-      transpose.preserveStringCaches();
+    if (entry instanceof RowDataToArrowExecNode) {
+      int[] rowColumns = java.util.stream.IntStream.range(0, type.getFieldCount())
+          .filter(index -> type.getTypeAt(index).is(LogicalTypeRoot.ROW)).toArray();
+      if (rowColumns.length > 0) {
+        var transpose = (RowDataToArrowExecNode) entry;
+        transpose.withBinaryRowKeys(rowColumns);
+        transpose.preserveStringCaches();
+      }
     }
     var owner = new NativeWatermarkAssignerExecNode(config, InputProperty.DEFAULT,
         (RowType) stock.getOutputType(), "NativeWatermarkAssigner", time, expression);

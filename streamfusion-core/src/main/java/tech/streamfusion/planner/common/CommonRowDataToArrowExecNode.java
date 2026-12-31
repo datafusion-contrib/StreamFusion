@@ -224,8 +224,7 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
     return (Transformation<RowData>) getInputEdges().get(0).translateToPlan(planner);
   }
 
-  private Transformation<ArrowBatch> ordinaryTranspose(
-      Transformation<RowData> input, ExecNodeConfig config) {
+  byte[] inputSchema() {
     byte[] schema = arrowSchema();
     if (binaryRowKeys) {
       var binary = binaryRowKeyColumns == null
@@ -234,6 +233,11 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
       schema = tech.streamfusion.arrow.ByteStringTransport.inputSchema(
           binary, byteStringColumns.stream().toArray()).serializeAsMessage();
     }
+    return schema;
+  }
+
+  private Transformation<ArrowBatch> ordinaryTranspose(
+      Transformation<RowData> input, ExecNodeConfig config) {
     return ExecNodeUtil.createOneInputTransformation(
         SynchronousArrowInput.forTranspose(input, sourceType == null ? rowType : sourceType),
         createTransformationMeta(TRANSFORMATION, config),
@@ -243,7 +247,7 @@ public class CommonRowDataToArrowExecNode extends ExecNodeBase<ArrowBatch>
             carryRowKind,
             sourceType,
             preserveStringCaches,
-            schema,
+            inputSchema(),
             config.get(org.apache.flink.configuration.ExecutionOptions.RUNTIME_MODE)
                 == org.apache.flink.api.common.RuntimeExecutionMode.BATCH),
         ArrowBatchTypeInformation.INSTANCE,
