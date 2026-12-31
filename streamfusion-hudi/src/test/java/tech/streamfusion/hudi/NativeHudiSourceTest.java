@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceReaderContext;
@@ -20,6 +21,9 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.catalog.ResolvedSchema;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
@@ -37,6 +41,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.operator.ArrowBatch;
+import tech.streamfusion.operator.ArrowBatchTypeInformation;
+import tech.streamfusion.operator.NativeAllocator;
+import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 import tech.streamfusion.parquet.NativeParquet;
 
@@ -583,12 +590,19 @@ class NativeHudiSourceTest {
     env.enableCheckpointing(100);
     env.setRestartStrategy(
         org.apache.flink.api.common.restartstrategy.RestartStrategies.fixedDelayRestart(1, 0));
-    String failed = temporary.resolve("failed-once").toString();
+    Path failed = temporary.resolve("failed-once");
     var input =
-        env.addSource(
-            new RecoveringArrowSource(failed),
-            "recoverable-input",
-            tech.streamfusion.operator.ArrowBatchTypeInformation.INSTANCE);
+        env.addSource(new HudiRecoverySource(failed, 50, 25), "recoverable-input", Types.LONG)
+            .map(
+                batch -> {
+                  var rows = new ArrayList<RowData>(20);
+                  for (long id = batch * 20; id < (batch + 1) * 20; id++) {
+                    rows.add(GenericRowData.of(StringData.fromString("value-" + id), id));
+                  }
+                  return new ArrowBatch(
+                      RowDataArrowConverter.write(rows, OUTPUT, NativeAllocator.SHARED));
+                },
+                ArrowBatchTypeInformation.INSTANCE);
     var schema =
         ResolvedSchema.of(
             Column.physical("name", DataTypes.STRING()), Column.physical("id", DataTypes.BIGINT()));
@@ -625,7 +639,7 @@ class NativeHudiSourceTest {
         new org.apache.flink.table.runtime.connector.sink.SinkRuntimeProviderContext(false));
     var execution = env.execute("recover native append");
     assertEquals(1, execution.<Integer>getAccumulatorResult("recoveredAttempt"));
-    assertTrue(java.nio.file.Files.exists(Path.of(failed)));
+    assertTrue(java.nio.file.Files.exists(failed));
     var readEnv = StreamExecutionEnvironment.createLocalEnvironment(1, memoryConfiguration());
     var read = StreamTableEnvironment.create(readEnv);
     read.executeSql(
@@ -664,82 +678,6 @@ class NativeHudiSourceTest {
       assertTrue(
           footer.getFileMetaData().getCreatedBy().contains("parquet-rs"),
           storagePath + ": " + footer.getFileMetaData().getCreatedBy());
-    }
-  }
-
-  private static final class RecoveringArrowSource
-      extends org.apache.flink.streaming.api.functions.source.RichParallelSourceFunction<ArrowBatch>
-      implements org.apache.flink.streaming.api.checkpoint.CheckpointedFunction,
-          org.apache.flink.api.common.state.CheckpointListener {
-    private final String marker;
-    private volatile boolean running = true;
-    private volatile boolean checkpointComplete;
-    private int next;
-    private transient org.apache.flink.api.common.state.ListState<Integer> state;
-
-    RecoveringArrowSource(String marker) {
-      this.marker = marker;
-    }
-
-    @Override
-    public void initializeState(
-        org.apache.flink.runtime.state.FunctionInitializationContext context) throws Exception {
-      state =
-          context
-              .getOperatorStateStore()
-              .getListState(
-                  new org.apache.flink.api.common.state.ListStateDescriptor<>(
-                      "offset", Integer.class));
-      for (int restored : state.get()) next = restored;
-    }
-
-    @Override
-    public void snapshotState(org.apache.flink.runtime.state.FunctionSnapshotContext context)
-        throws Exception {
-      state.update(List.of(next));
-    }
-
-    @Override
-    public void notifyCheckpointComplete(long checkpoint) {
-      checkpointComplete = true;
-    }
-
-    @Override
-    public void cancel() {
-      running = false;
-    }
-
-    @Override
-    public void run(SourceContext<ArrowBatch> context) throws Exception {
-      getRuntimeContext()
-          .getIntCounter("recoveredAttempt")
-          .add(getRuntimeContext().getAttemptNumber());
-      while (running && next < 1000) {
-        synchronized (context.getCheckpointLock()) {
-          if (checkpointComplete && !java.nio.file.Files.exists(Path.of(marker))) {
-            java.nio.file.Files.createFile(Path.of(marker));
-            throw new RuntimeException("failure after a completed Hudi checkpoint");
-          }
-          var rows = new ArrayList<org.apache.flink.table.data.RowData>();
-          int end = Math.min(next + 17, 1000);
-          for (int i = next; i < end; i++)
-            rows.add(
-                org.apache.flink.table.data.GenericRowData.of(
-                    org.apache.flink.table.data.StringData.fromString("value-" + i), (long) i));
-          var root =
-              tech.streamfusion.operator.RowDataArrowConverter.write(
-                  rows, OUTPUT, tech.streamfusion.operator.NativeAllocator.SHARED);
-          var batch = new ArrowBatch(root);
-          try {
-            context.collect(batch);
-          } catch (RuntimeException | Error failure) {
-            batch.root().close();
-            throw failure;
-          }
-          next = end;
-        }
-        Thread.sleep(20);
-      }
     }
   }
 

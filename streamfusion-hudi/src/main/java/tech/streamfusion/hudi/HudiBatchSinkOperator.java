@@ -73,6 +73,7 @@ final class HudiBatchSinkOperator extends AbstractWriteOperator<ArrowBatch> {
     private final RowType type;
     private final boolean bucketed;
     private final boolean overwrite;
+    private final boolean waitForPreviousCommit;
     private transient HudiRsStager stager;
     private transient Map<Pair<String, Integer>, Pending> pending;
     private transient Map<String, Map<Integer, String>> catalog;
@@ -91,6 +92,7 @@ final class HudiBatchSinkOperator extends AbstractWriteOperator<ArrowBatch> {
       this.type = type;
       this.bucketed = bucketed;
       this.overwrite = bucketed && OptionsResolver.isInsertOverwrite(conf);
+      this.waitForPreviousCommit = bucketed && OptionsResolver.isBlockingInstantGeneration(conf);
     }
 
     @Override
@@ -137,7 +139,7 @@ final class HudiBatchSinkOperator extends AbstractWriteOperator<ArrowBatch> {
           active = null;
         }
         if (pendingInstant == null) {
-          awaitRestoredCommit();
+          awaitPreviousCommits();
           pendingInstant = instantToWrite(true);
         }
         if (active == null) {
@@ -199,13 +201,15 @@ final class HudiBatchSinkOperator extends AbstractWriteOperator<ArrowBatch> {
       return ids;
     }
 
-    private void awaitRestoredCommit() {
-      if (!recovering || !bucketed) return;
+    private void awaitPreviousCommits() {
+      if (!bucketed || checkpointId < 0 || (!recovering && !waitForPreviousCommit)) return;
+      // A COW rewrite needs the preceding checkpoint's base files. The coordinator can
+      // have an inflight instant before it receives the metadata that activates its commit guard.
       var wait =
           TimeWait.builder()
               .timeout(config.get(FlinkOptions.WRITE_COMMIT_ACK_TIMEOUT))
               .interval(50)
-              .action("restored Hudi commits before bucket bootstrap")
+              .action("previous Hudi commits before opening a file-group writer")
               .build();
       while (correspondent.requestInflightInstants().keySet().stream()
           .anyMatch(id -> id < checkpointId)) {
@@ -248,6 +252,7 @@ final class HudiBatchSinkOperator extends AbstractWriteOperator<ArrowBatch> {
 
     private void flush(boolean endInput) {
       try {
+        if (pendingInstant == null && waitForPreviousCommit) awaitPreviousCommits();
         currentInstant = pendingInstant == null ? instantToWrite(false) : pendingInstant;
         for (var group : List.copyOf(pending.keySet())) finish(group);
         StreamerUtil.validateWriteStatus(config, currentInstant, completed);
