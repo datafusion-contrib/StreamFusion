@@ -211,7 +211,7 @@ class FlinkStatefulStringIngressSqlTest {
       config.setString("table.exec.mini-batch.enabled", Boolean.toString(miniBatch));
       config.setString("table.exec.mini-batch.size", Integer.toString(bundleRows));
       // Keep this representation control size-triggered; timed flushes can change stock cache order.
-      config.setString("table.exec.mini-batch.allow-latency", "1 h");
+      config.setString("table.exec.mini-batch.allow-latency", "1000000 d");
       Map<String, Map<List<Object>, Long>> expected = new java.util.HashMap<>();
       for (boolean enabled : List.of(false, true)) {
         var env = metrics.environment(config, 1, 128L << 20);

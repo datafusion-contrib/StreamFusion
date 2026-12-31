@@ -8,11 +8,21 @@ import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.api.watermark.Watermark;
+import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.api.config.ExecutionConfigOptions;
 import org.apache.flink.table.connector.ChangelogMode;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.runtime.operators.wmassigners.ProcTimeMiniBatchAssignerOperator;
+import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
+import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -20,6 +30,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 class FlinkRetractingExtremaPartialsSqlHarnessTest {
+  private static final String COUNT_TRIGGER_LATENCY = "1000000 d";
   private static final org.apache.flink.api.common.typeinfo.TypeInformation<Row> INPUT_TYPE =
       Types.ROW_NAMED(
           new String[] {"k", "raw_value", "selected"}, Types.INT, Types.STRING, Types.BOOLEAN);
@@ -29,6 +40,32 @@ class FlinkRetractingExtremaPartialsSqlHarnessTest {
           .column("raw_value", DataTypes.STRING())
           .column("selected", DataTypes.BOOLEAN())
           .build();
+
+  @org.junit.jupiter.api.Test
+  void countTriggeredFixturesDoNotCrossProcessingTimeEpochs() throws Exception {
+    var config = new Configuration();
+    var option = ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ALLOW_LATENCY;
+    config.setString(option.key(), COUNT_TRIGGER_LATENCY);
+    long hour = 3_600_000L;
+    for (long interval : new long[] {hour, config.get(option).toMillis()}) {
+      var operator = new ProcTimeMiniBatchAssignerOperator(interval);
+      try (var harness = new OneInputStreamOperatorTestHarness<RowData, RowData>(operator)) {
+        harness.setup(new RowDataSerializer(RowType.of(new IntType())));
+        harness.open();
+        harness.setProcessingTime(3 * hour - 1);
+        harness.processElement(new StreamRecord<>(GenericRowData.of(1)));
+        harness.setProcessingTime(3 * hour);
+        harness.processElement(new StreamRecord<>(GenericRowData.of(2)));
+        assertEquals(interval == hour ? 2L : 0L,
+            harness.getOutput().stream()
+                .filter(value -> value instanceof Watermark)
+                .count());
+        assertEquals(2L, harness.getOutput().stream()
+            .filter(value -> value instanceof StreamRecord)
+            .count());
+      }
+    }
+  }
 
   static Stream<Arguments> fixtures() {
     return Stream.of(
@@ -178,7 +215,7 @@ class FlinkRetractingExtremaPartialsSqlHarnessTest {
     table.getConfig().set("table.optimizer.agg-phase-strategy", "TWO_PHASE");
     table.getConfig().set("table.exec.mini-batch.enabled", "true");
     table.getConfig().set("table.exec.mini-batch.size", Integer.toString(bundle));
-    table.getConfig().set("table.exec.mini-batch.allow-latency", "1 h");
+    table.getConfig().set("table.exec.mini-batch.allow-latency", COUNT_TRIGGER_LATENCY);
     table.getConfig().set("streamfusion.transpose.batchRows", "7");
     return table;
   }

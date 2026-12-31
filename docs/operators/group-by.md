@@ -807,6 +807,12 @@ Tests that compare every intermediate update use ordered inputs and count-trigge
 processing-time markers. Independent file scheduling or clock-driven flushes can change the number
 of valid intermediate updates, even at parallelism one. The TTL fixtures assert the exact changelog
 with retention enabled and disabled, including the unchanged `-U`/`+U` pair emitted only with TTL.
+The retracting-extrema and JSON representation controls use `1000000 d` as their test-only
+mini-batch latency. A one-hour interval still crosses an aligned processing-time epoch at an
+hour boundary and can split the two engines' bundles differently. A released-Flink operator
+harness advances a controlled clock across that boundary, proving that the count-only interval
+emits no intermediate time marker. Production timer behavior and separate timer/recovery
+tests are unchanged; exact changelog and native-work assertions remain required.
 
 **Distinct aggregates ride the split natively** in the default (no-split) plan: the local's bundle
 set travels as a trailing view column — its distinct `(value, count)` entries as a list of
@@ -2768,7 +2774,7 @@ aggregate admission. Runtime comparisons cover NULL/empty/duplicate text and Uni
 the same rank/aggregate state chain is checked across repeated heap and RocksDB recovery.
 
 The JSON local/global representation control uses size-triggered bundles of both one and two
-rows, with a long timer interval. Those sizes exercise different stock binary/Java-cache extrema
+rows, with the count-only timer interval described above. Those sizes exercise different stock binary/Java-cache extrema
 orders explicitly; both require exact native equality. This keeps the representation check
 independent of incidental wall-clock timer firings and does not replace timer/recovery coverage.
 
