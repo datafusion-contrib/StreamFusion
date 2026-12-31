@@ -61,11 +61,11 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
             && !partial)
         || options.sortEngine() != CoreOptions.SortEngine.LOSER_TREE
         || split.deletionFiles().isPresent()
+        || !PaimonRustReader.supports(table, split.dataFiles())
         || split.dataFiles().stream()
             .anyMatch(
                 f ->
                     f.schemaId() != table.schema().id()
-                        || !PaimonRustReader.supports(table, f)
                         || f.minSequenceNumber() < 0
                         || f.maxSequenceNumber() < f.minSequenceNumber()
                         || f.rowCount() - 1 > f.maxSequenceNumber() - f.minSequenceNumber()

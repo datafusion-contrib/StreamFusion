@@ -21,9 +21,21 @@ serves native compaction, so first-row rewrites preserve those stored values as 
 negative epochs follow the same lossless timestamp boundary. The reader's internal table schema
 and read projection use the same storage widths, including primary keys omitted from the output;
 snapshot merge therefore retains compatible key and interleaved-batch layouts. This descriptor
-does not modify the persisted table schema. A separate ORC boundary for runtime
-TIMESTAMP(6) values containing extra sub-microsecond digits remains tracked in
-[#771](https://github.com/datafusion-contrib/StreamFusion/issues/771).
+does not modify the persisted table schema. Noncompact ORC TIMESTAMP/TIMESTAMP_LTZ values
+request nanosecond precision before the released reader casts file columns. This retains the
+sub-microsecond remainder that the Java ORC path accepts even at declared precision 4, 5 or 6.
+Compact precision 0-3 retains its millisecond representation; Parquet-only reads retain their
+released millisecond/microsecond/nanosecond widths and timestamp range.
+
+A mixed ORC/Parquet split shares one read schema, including native snapshot merge and primary-key
+compaction. If ORC requires widening a precision 4-6 column, every selected file must prove that
+column's timestamp bounds fit the existing native nanosecond range, or prove it is all NULL.
+Unknown or wide mixed selections retain Java before reading; a wide Parquet-only selection
+continues to read natively. Append compaction opens files individually and chooses each file's
+read width independently. `PaimonRuntimeTimestampReadTest` compares both timestamp components
+against the released reader, covering residual and microsecond-aligned fractions, NULLs, negative
+epochs, mixed-format snapshot merges, source offsets, wide Parquet controls and stock readback
+of native first-row compaction. The focused suite covers both supported Flink/Paimon lines.
 
 Both file formats share the same Java lifecycle, native routing and merge paths. ORC's physical
 encoding options and UTC timestamp restrictions are detailed on the [ORC page](orc.md).

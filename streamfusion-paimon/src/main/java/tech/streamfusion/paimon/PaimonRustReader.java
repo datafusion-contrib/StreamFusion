@@ -56,13 +56,40 @@ final class PaimonRustReader implements AutoCloseable {
                 && timestampsInRange(table, file)));
   }
 
+  static boolean supports(FileStoreTable table, List<DataFileMeta> files) {
+    if (!files.stream().allMatch(file -> supports(table, file))) return false;
+    // A merge uses one read schema. Widening ORC fractions also widens Parquet in that split.
+    return !hasOrc(files)
+        || !needsNanoseconds(LogicalTypeConversion.toLogicalType(table.rowType()))
+        || files.stream().allMatch(file -> timestampsInRange(table, file, true));
+  }
+
+  private static boolean hasOrc(List<DataFileMeta> files) {
+    return files.stream().anyMatch(file -> file.fileFormat().equals("orc"));
+  }
+
+  private static boolean needsNanoseconds(LogicalType type) {
+    if (type.is(LogicalTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
+        || type.is(LogicalTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)) {
+      int precision = LogicalTypeChecks.getPrecision(type);
+      return precision > 3 && precision < 7;
+    }
+    return type.getChildren().stream().anyMatch(PaimonRustReader::needsNanoseconds);
+  }
+
   private static boolean timestampsInRange(FileStoreTable table, DataFileMeta file) {
+    return timestampsInRange(table, file, false);
+  }
+
+  private static boolean timestampsInRange(
+      FileStoreTable table, DataFileMeta file, boolean widenedOnly) {
     var fields = table.rowType().getFields();
     var stats = file.valueStats();
     var names = file.valueStatsCols();
     for (int field = 0; field < fields.size(); field++) {
       var type = LogicalTypeConversion.toLogicalType(fields.get(field).type());
       if (!hasTimestamp(type)) continue;
+      if (widenedOnly && !needsNanoseconds(type)) continue;
       if (!type.getChildren().isEmpty()) return false;
       int index = names == null ? field : names.indexOf(fields.get(field).name());
       if (index < 0 || index >= stats.minValues().getFieldCount()) return false;
@@ -187,8 +214,9 @@ final class PaimonRustReader implements AutoCloseable {
       boolean dropDelete) {
     Map<String, Object> value = new LinkedHashMap<>();
     Map<String, Object> schema = JsonSerdeUtil.fromJson(table.schema().toString(), Map.class);
+    boolean orc = hasOrc(split.dataFiles());
     List<DataField> storageFields = table.rowType().getFields().stream()
-        .map(PaimonRustReader::runtimeReadField).collect(Collectors.toList());
+        .map(field -> runtimeReadField(field, orc)).collect(Collectors.toList());
     // Snapshot merging derives its retained/key layout from the table, including omitted keys.
     schema.put("fields", storageFields);
     schema.putIfAbsent("timeMillis", 0L);
@@ -218,35 +246,40 @@ final class PaimonRustReader implements AutoCloseable {
     return JsonSerdeUtil.toJson(value);
   }
 
-  private static DataField runtimeReadField(DataField field) {
-    return field.newType(runtimeReadType(field.type()));
+  private static DataField runtimeReadField(DataField field, boolean orc) {
+    return field.newType(runtimeReadType(field.type(), orc));
   }
 
-  private static DataType runtimeReadType(DataType type) {
+  private static DataType runtimeReadType(DataType type, boolean orc) {
     // Flink's compact timestamp storage retains milliseconds even at logical precision zero.
     // Request that storage width before paimon-rust casts the decoded file to its read type.
     switch (type.getTypeRoot()) {
       case TIMESTAMP_WITHOUT_TIME_ZONE:
         return new TimestampType(type.isNullable(),
-            Math.max(3, ((TimestampType) type).getPrecision()));
+            readPrecision(((TimestampType) type).getPrecision(), orc));
       case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
         return new LocalZonedTimestampType(type.isNullable(),
-            Math.max(3, ((LocalZonedTimestampType) type).getPrecision()));
+            readPrecision(((LocalZonedTimestampType) type).getPrecision(), orc));
       case ARRAY:
-        return new ArrayType(type.isNullable(), runtimeReadType(((ArrayType) type).getElementType()));
+        return new ArrayType(type.isNullable(), runtimeReadType(((ArrayType) type).getElementType(), orc));
       case MAP:
         var map = (MapType) type;
         return new MapType(type.isNullable(),
-            runtimeReadType(map.getKeyType()), runtimeReadType(map.getValueType()));
+            runtimeReadType(map.getKeyType(), orc), runtimeReadType(map.getValueType(), orc));
       case MULTISET:
-        return new MultisetType(type.isNullable(), runtimeReadType(((MultisetType) type).getElementType()));
+        return new MultisetType(type.isNullable(), runtimeReadType(((MultisetType) type).getElementType(), orc));
       case ROW:
         return new org.apache.paimon.types.RowType(type.isNullable(),
             ((org.apache.paimon.types.RowType) type).getFields().stream()
-                .map(PaimonRustReader::runtimeReadField).collect(Collectors.toList()));
+                .map(field -> runtimeReadField(field, orc)).collect(Collectors.toList()));
       default:
         return type;
     }
+  }
+
+  private static int readPrecision(int declared, boolean orc) {
+    // Noncompact ORC values retain all nanos, even when their declared precision is 4-6.
+    return orc && declared > 3 ? 9 : Math.max(3, declared);
   }
 
   private static Map<String, Object> file(DataFileMeta file, DataSplit split) {
