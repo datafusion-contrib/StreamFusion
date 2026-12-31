@@ -2767,6 +2767,11 @@ aggregate kinds and non-JSON unverified sources. It does not relax general malfo
 aggregate admission. Runtime comparisons cover NULL/empty/duplicate text and Unicode;
 the same rank/aggregate state chain is checked across repeated heap and RocksDB recovery.
 
+The JSON local/global representation control uses size-triggered bundles of both one and two
+rows, with a long timer interval. Those sizes exercise different stock binary/Java-cache extrema
+orders explicitly; both require exact native equality. This keeps the representation check
+independent of incidental wall-clock timer firings and does not replace timer/recovery coverage.
+
 Ordinary INSERT and reloaded stock plans bind this composition to Flink's released
 `accState` and per-aggregate extrema `MapView`s, alongside the shared DISTINCT view. This
 binding is limited to the flat filesystem JSON decoder, integer-keyed append-only rank with

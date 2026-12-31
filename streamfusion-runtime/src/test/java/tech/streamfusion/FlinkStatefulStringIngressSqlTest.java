@@ -195,8 +195,8 @@ class FlinkStatefulStringIngressSqlTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"ONE_PHASE,false", "TWO_PHASE,true"})
-  void jsonSourcesKeepRawStringsAndNestedNullsAtTheRowSink(String phase, boolean miniBatch)
+  @CsvSource({"ONE_PHASE,false,2", "TWO_PHASE,true,1", "TWO_PHASE,true,2"})
+  void jsonSourcesKeepRawStringsAndNestedNullsAtTheRowSink(String phase, boolean miniBatch, int bundleRows)
       throws Exception {
     Files.writeString(files.resolve("nested.json"),
         "{\"k\":1,\"s\":\"😀\",\"p\":{\"s\":\"\\uD800\"}}\n"
@@ -209,14 +209,15 @@ class FlinkStatefulStringIngressSqlTest {
       config.setString("table.exec.resource.default-parallelism", "1");
       config.setString("table.optimizer.agg-phase-strategy", phase);
       config.setString("table.exec.mini-batch.enabled", Boolean.toString(miniBatch));
-      config.setString("table.exec.mini-batch.size", "2");
-      config.setString("table.exec.mini-batch.allow-latency", "100 ms");
+      config.setString("table.exec.mini-batch.size", Integer.toString(bundleRows));
+      // Keep this representation control size-triggered; timed flushes can change stock cache order.
+      config.setString("table.exec.mini-batch.allow-latency", "1 h");
       Map<String, Map<List<Object>, Long>> expected = new java.util.HashMap<>();
       for (boolean enabled : List.of(false, true)) {
         var env = metrics.environment(config, 1, 128L << 20);
         var table = NativePlannerTestEnvironment.create(env);
         table.getConfig().set("streamfusion.native.enabled", Boolean.toString(enabled));
-        table.getConfig().set("streamfusion.transpose.batchRows", "2");
+        table.getConfig().set("streamfusion.transpose.batchRows", Integer.toString(bundleRows));
         table.executeSql("CREATE TABLE src(k INT,s STRING,p ROW<s STRING>) WITH"
             + " ('connector'='filesystem','format'='json','path'='" + files.toUri() + "')");
         table.executeSql("CREATE TABLE text_results(k INT,s STRING) WITH"
@@ -244,7 +245,15 @@ class FlinkStatefulStringIngressSqlTest {
             if (miniBatch && sql.contains("GROUP BY"))
               assertTrue(metrics.recordsIn(job.getJobID().toString(),
                   "NativeColumnarLocalGroupAggExecNode") > 0, metrics.taskNames("").toString());
-          } else expected.put(sql, collapse(rows));
+          } else {
+            var result = collapse(rows);
+            if (miniBatch && sql.contains("GROUP BY")) {
+              String unicodeOrder = bundleRows == 1 ? "1:7oCA:8J+YgA==" : "1:8J+YgA==:7oCA";
+              assertEquals(1L, result.get(List.of(unicodeOrder)),
+                  "The two controlled bundle sizes must cover binary and Java-cache extrema order");
+            }
+            expected.put(sql, result);
+          }
         }
       }
     } finally {
