@@ -232,6 +232,12 @@ requires the table-function operator to consume input in every backend invocatio
 
 ### Synchronous built-in string table functions
 
+Captured-plan input certification follows value-preserving native watermark assignment as
+well as verified Calcs back to the row transpose. Each traversed node must retain its single
+consumer; no shared producer is mutated to obtain a different string representation. This
+keeps a reloaded cumulative-window pipeline native after its computed-time Calc and watermark
+become native, while preserving the existing signature and producer/consumer checks.
+
 StreamFusion admits synchronous Flink `TABLE` built-ins with a runtime implementation that
 specializes to a `BuiltInTableFunction`. The verified streaming shape is INNER or LEFT with
 `ON TRUE`, scalar rows and one or more character column or literal arguments. Each argument and

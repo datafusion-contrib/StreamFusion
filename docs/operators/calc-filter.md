@@ -21,6 +21,13 @@ and retains the idle-source timeout guard. Local JSON file sinks verify the INSE
 well as consumed Calc/watermark/window work; a SELECT-only plan is not sufficient evidence for
 these routes.
 
+Retained ROW values also carry their existing binary-row payload through a preserving Calc
+or a newly inserted watermark transpose. Valid UTF-8 alone does not establish ROW key
+identity: Flink's binary keys include nested RowKind bytes, reserved padding and the complete
+owned payload. The binary-row sidecar composes with byte-backed nested strings rather than
+replacing that string schema. Generic ROWs keep their existing field/cache representation;
+the sidecar copies bytes only when the input already has a binary ROW representation.
+
 Watermark lowering starts at an already verified columnar entry or a producer with a proven
 UTF-8 contract. Otherwise the stock row assigner remains in place so that a later verified
 consumer can choose its preserving transpose without creating an unverified Utf8 boundary.

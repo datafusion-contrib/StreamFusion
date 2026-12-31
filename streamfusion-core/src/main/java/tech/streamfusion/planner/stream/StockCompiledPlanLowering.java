@@ -4306,9 +4306,10 @@ final class StockCompiledPlanLowering {
 
   private boolean preserveBuiltinInputStrings(ExecNode<?> producer) throws IOException {
     var calcs = new ArrayList<ExecNode<?>>();
-    while (stringPreservingCalcs.containsKey(producer)) {
+    while (stringPreservingCalcs.containsKey(producer)
+        || producer instanceof NativeWatermarkAssignerExecNode) {
       if (consumerCounts.getOrDefault(bindings.get(producer).originalId, 0) != 1) return false;
-      calcs.add(producer);
+      if (stringPreservingCalcs.containsKey(producer)) calcs.add(producer);
       producer = producer.getInputEdges().get(0).getSource();
     }
     if (!(producer instanceof RowDataToArrowExecNode)) return false;
@@ -4372,6 +4373,11 @@ final class StockCompiledPlanLowering {
     if (expression == null || HostStringInputs.observesRepresentedInput(rex, byteStringsAt(input)::get))
       return stock;
     var entry = arrowInput(input, config, type, true);
+    if (entry instanceof RowDataToArrowExecNode && containsRow(type)) {
+      var transpose = (RowDataToArrowExecNode) entry;
+      transpose.withBinaryRowKeys();
+      transpose.preserveStringCaches();
+    }
     var owner = new NativeWatermarkAssignerExecNode(config, InputProperty.DEFAULT,
         (RowType) stock.getOutputType(), "NativeWatermarkAssigner", time, expression);
     connect(entry, owner);
@@ -4480,6 +4486,7 @@ final class StockCompiledPlanLowering {
           config, InputProperty.DEFAULT, inputType, "RowDataToArrow", true, null,
           true, 1024, false, true);
       transpose.withByteStringColumns(nestedStrings.stream().toArray());
+      if (!nestedOutputs.isEmpty()) transpose.withBinaryRowKeys(nestedStrings.stream().toArray());
       verifiedStringIngress.add(transpose);
       connect(input, transpose);
       entry = transpose;

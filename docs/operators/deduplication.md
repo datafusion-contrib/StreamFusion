@@ -241,6 +241,11 @@ watermark-buffered function retains its pending/timer contract.
 
 Processing-time keep-last uses the existing stock-compatible binary-row comparison for represented
 ROW payloads. It retains their original nested bytes rather than comparing reconstructed fields.
+Upstream Calc and watermark boundaries retain those bytes too. A watermark transpose must not
+reconstruct a padded binary ROW merely because the source guarantees valid UTF-8; doing so
+changes the key used to find imported stock state. The temporal boundary uses the existing
+binary-row sidecar, alongside nested string/cache transport. The clean-worker ROW-key matrix
+keeps exact committed-changelog comparison across the native/stock switches.
 The scalar path retains its existing byte comparison. New direct, planner and clean-stock job
 controls cover both directions, original TTL ages, nested timestamp/decimal keys, all nested row
 kinds, padding, NULLs, bundles, native checkpoint recovery, no-input returns and rescaling.
