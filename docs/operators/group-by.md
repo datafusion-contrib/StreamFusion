@@ -2784,8 +2784,9 @@ views, independent TTL, general retracting producers and local/global partials a
 by this proof.
 
 The [complete-job comparison](../benchmarks/json-string-consumers.md) records a 1.75x
-million-row rank/STRING aggregate gain over paired stock Flink, alongside a separate
-nested-time/window regression that remains unfinished performance work.
+million-row rank/STRING aggregate gain over paired stock Flink. Its subsequent rowtime-binding
+follow-up removes the nested-time/window regression at a million rows; short-job costs remain
+visible rather than being described as a universal speedup.
 
 ## Character grouping keys
 

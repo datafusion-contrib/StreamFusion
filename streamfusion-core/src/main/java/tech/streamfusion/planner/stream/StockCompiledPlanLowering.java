@@ -4429,24 +4429,10 @@ final class StockCompiledPlanLowering {
     var cluster =
         FlinkRelOptClusterFactory.create(
             new VolcanoPlanner(RelOptCostImpl.FACTORY, planner.getFlinkContext()), builder);
-    var inputRelType = planner.getTypeFactory().createFieldTypeFromLogicalType(inputType);
+    var inputRelType = StockCalcInputType.restore(
+        planner.getTypeFactory(), inputType, projections, condition);
+    if (inputRelType == null) return stock;
     var outputRelType = planner.getTypeFactory().createFieldTypeFromLogicalType(outputType);
-    boolean[] matchingInputs = {true};
-    var inputCheck =
-        new org.apache.calcite.rex.RexVisitorImpl<Void>(true) {
-          @Override
-          public Void visitInputRef(org.apache.calcite.rex.RexInputRef reference) {
-            if (reference.getIndex() >= inputRelType.getFieldCount()
-                || !reference
-                    .getType()
-                    .equals(inputRelType.getFieldList().get(reference.getIndex()).getType()))
-              matchingInputs[0] = false;
-            return null;
-          }
-        };
-    for (var projection : projections) projection.accept(inputCheck);
-    if (condition != null) condition.accept(inputCheck);
-    if (!matchingInputs[0]) return stock;
     if (!representedNested && !inheritedBytes.isEmpty()
         && inputType.getChildren().stream().anyMatch(LogicalTypeChecks::isTimeAttribute)
         && (condition != null

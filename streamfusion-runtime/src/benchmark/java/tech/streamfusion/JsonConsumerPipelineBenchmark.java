@@ -91,8 +91,24 @@ class JsonConsumerPipelineBenchmark {
             String sql = "INSERT INTO out_rows " + query;
             var scan = tech.streamfusion.planner.NativePlanner.install(table);
             String plan = table.explainSql(sql);
-            var client = table.executeSql(sql).getJobClient().orElseThrow();
-            long millis = client.getJobExecutionResult().get().getNetRuntime();
+            String profiles = System.getProperty("json.consumers.profileDirectory");
+            org.apache.flink.core.execution.JobClient client;
+            long millis;
+            try (var recording =
+                profiles != null && trial >= warmups
+                    ? new jdk.jfr.Recording(jdk.jfr.Configuration.getConfiguration("profile"))
+                    : null) {
+              if (recording != null) recording.start();
+              client = table.executeSql(sql).getJobClient().orElseThrow();
+              millis = client.getJobExecutionResult().get().getNetRuntime();
+              if (recording != null) {
+                recording.stop();
+                Path output = Files.createDirectories(Path.of(profiles));
+                recording.dump(
+                    output.resolve(
+                        scenario + "-" + (enabled ? "native" : "stock") + "-" + trial + ".jfr"));
+              }
+            }
             if (enabled && !Boolean.getBoolean("json.consumers.previousRoute")) {
               assertTrue(plan.contains("RowDataToArrow") && plan.contains("ArrowToRowData"), plan);
               assertTrue(
@@ -108,6 +124,16 @@ class JsonConsumerPipelineBenchmark {
               if (scenario.equals("rank-aggregate"))
                 assertTrue(
                     metrics.recordsIn(client.getJobID().toString(), "NativeColumnarTopN") > 0);
+              else {
+                assertEquals(
+                    2L * count,
+                    metrics.recordsIn(client.getJobID().toString(), "NativeCalc"),
+                    () ->
+                        "Both time/projection Calcs must stay columnar: " + metrics.taskNames(""));
+                assertEquals(
+                    count,
+                    metrics.recordsIn(client.getJobID().toString(), "NativeWatermarkAssigner"));
+              }
             } else if (enabled) {
               assertEquals(0, metrics.recordsIn(client.getJobID().toString(), "NativeCalc"), plan);
               assertEquals(
@@ -129,7 +155,10 @@ class JsonConsumerPipelineBenchmark {
       }
       System.out.printf(
           Locale.ROOT,
-          "[json-consumers] scenario=%s rows=%d keys=%d stockNetMillis=%s nativeNetMillis=%s%n",
+          (System.getProperty("json.consumers.profileDirectory") == null
+                  ? "[json-consumers]"
+                  : "[json-consumers-profile]")
+              + " scenario=%s rows=%d keys=%d stockNetMillis=%s nativeNetMillis=%s%n",
           scenario,
           count,
           keys,

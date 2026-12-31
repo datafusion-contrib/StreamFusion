@@ -32,13 +32,15 @@ stock Calc/watermark/projection. The baseline harness requires those actual rout
 `-Djson.consumers.previousRoute=true`; it does not assert that both jobs are entirely stock.
 The candidate requires consumed native aggregate work, native rank work where applicable,
 and both transposes in its plan. Correctness/recovery tests separately verify Calc/watermark work.
+The follow-up harness also requires exactly two Calc input rows per source row in the nested
+scenario, so an intervening host projection cannot be mistaken for full native execution.
 
 The previous binary is optimized with mimalloc and without the RocksDB feature; the candidate
 binary also includes RocksDB support. Both measurements use the memory backend. The unused
 feature difference and separate JVM cohorts limit fine-grained previous/candidate comparisons.
 The stock/candidate pairs use the same candidate binary and runtime configuration.
 
-## Observations
+## Initial Observations
 
 All durations are milliseconds. The two stock medians are retained because the previous and
 candidate cohorts run in separate JVMs; small-job startup/JIT variation must remain visible.
@@ -55,15 +57,42 @@ The million-row rank composition is 1.75x faster than its paired stock median. I
 trials are 1,017-1,051 ms, versus stock 1,774-1,878 ms. The short rank jobs show substantial
 between-JVM variation and are not evidence of the same sustained gain.
 
-The nested-time/window composition is slower: 1,455 ms versus 1,067 ms at a million rows,
+The initial nested-time/window composition was slower: 1,455 ms versus 1,067 ms at a million rows,
 and 244 ms versus 148 ms at 100,000 rows. It also loses to the previous partial-native route.
-This path is correctness-verified groundwork, **not completed acceleration work**. Its
-performance admission requires optimization or explicit maintainer acceptance of the measured
-tradeoff under the repository's performance policy. Do not use these results to claim
-that native nested-field propagation is faster than Flink.
+Those measurements are retained; the following section records the resolved cause and the
+new complete-job observations instead of deleting the unfavorable cohort.
 
-The next investigation should profile the full worker, including nested row/Arrow conversion,
-STRING bytes/cache materialization, intermediate Calc output, watermark handling and window
-state. Unused nested text is a pruning hypothesis, not a measured root cause. Any pruning must
-prove that no consumer observes those bytes, Java caches, parent validity or rowtime failures;
-it must also preserve sharing, checkpoint/recovery and observable STRING-output controls.
+## Rowtime Binding Follow-Up
+
+On 2026-12-31, a local JFR diagnostic of the unchanged three-million-row workload exposed
+an interior host projection: native Calc -> native watermark -> ArrowToRowData -> stock Calc
+-> RowDataToArrow -> native window. The source task sampled nested row getters and RowData
+copying in this retained segment. Runtime counters had previously proved that *a* Calc ran
+natively, but did not require both Calcs. Profiling results are not used as timing trials.
+
+The retained Calc's captured reference was `TIMESTAMP(3) *ROWTIME*`; its physical ExecNode
+input was `TIMESTAMP(3)`. Restoring this indicator only over an identical physical timestamp
+removes the false type rejection and both interior transposes. String values and caches remain
+fully transported; no unobserved STRING payload is discarded. Tests preserve precision,
+nullability, timezone and processing-time rejection controls, NULL-rowtime failures, file result
+comparisons, recovery and exact consumed work in both Calcs.
+
+The repeated unprofiled follow-up uses the same SQL, data generator, optimized native binary,
+resources, warmups and measured pair count as the initial candidate. It changes Java planning
+only and retains both perimeter conversions, JSON decode, JNI, state and sink costs.
+
+| Rows / Keys | Paired Stock Trials (ms) | Native Trials (ms) | Stock Median | Native Median |
+| --- | --- | --- | ---: | ---: |
+| 100,000 / 64 | 147, 129, 129 | 167, 164, 171 | 129 | 167 |
+| 1,000,000 / 1,024 | 1,177, 1,070, 1,069 | 779, 798, 813 | 1,070 | 798 |
+
+The million-row median is 1.34x faster than paired stock and 1.82x faster than the initial
+native route. The 100,000-row job still has higher net latency than stock; no claim is made
+that every input size benefits. Both small and larger observations remain published. The
+cardinalities differ, so these two points must not be fitted as a rows-only startup-cost model.
+
+Set `json.consumers.profileDirectory` to an external local output directory to collect JFR
+recordings of measured stock/native jobs after warmup. This is an opt-in local diagnostic.
+Profiled output uses the distinct `json-consumers-profile` marker and must not be added to the
+unprofiled timing cohort. The follow-up observations are in
+`json-string-consumers-2026-12-31.json`; the earlier file remains unchanged.

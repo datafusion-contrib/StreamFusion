@@ -1,13 +1,33 @@
 # All native operators are columnar; changelog operators converted
 
-**Applies to:** GROUP BY aggregate, updating join, Top-N
+**Applies to:** GROUP BY aggregate, updating join, Top-N, compatible Calc/watermark chains
 
 A row-fed native operator forces a transpose on every batch even inside an all-native chain, so
 Arrow-in/Arrow-out is the standing rule and the row-fed GROUP BY / updating join / Top-N variants
 were deleted once columnar ones existed.
 
-The whole-query all-or-nothing gate then guarantees no interior row↔Arrow round-trip ever survives
-planning: a query accelerates as one columnar island or runs as stock Flink.
+The relational planner builds columnar islands. Captured stock-plan lowering can retain host
+operators when their contracts are unverified, so its actual runtime boundaries must also be
+checked; a native-looking relational plan alone does not prove an uninterrupted columnar chain.
+
+## Restore rowtime binding without a row round trip
+
+Stock ExecNodes describe physical timestamp fields, while their captured Rex references can
+still carry the rowtime indicator. Comparing those two types literally kept the projection
+after a native watermark on Flink, with Arrow-to-row and row-to-Arrow conversions around it.
+JFR showed row getters and RowData copying in this retained host segment.
+
+Restore the captured indicator in the expression input schema only when its ordinary timestamp
+matches the physical field in precision, nullability and time-zone family. Keep processing-time,
+conflicting references and real type differences guarded. The timestamp buffers, string/cache
+transport and watermark emission boundaries do not change. Require consumed work in both
+pre-watermark and post-watermark Calcs to prevent the extra boundary from returning.
+
+The [complete-job follow-up](../benchmarks/json-string-consumers.md#rowtime-binding-follow-up)
+reduces the million-row nested-time/window median from 1,455 ms to 798 ms, versus paired stock
+1,070 ms: 1.82x over the preceding native route and 1.34x over stock. Both perimeter conversions
+remain included. The 100,000-row job still loses to stock, 167 ms versus 129 ms; the measurement
+does not establish a latency win for short jobs.
 
 ## Stateless changelog filtering
 

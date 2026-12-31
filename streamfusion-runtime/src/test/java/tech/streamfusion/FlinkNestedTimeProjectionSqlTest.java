@@ -133,6 +133,9 @@ class FlinkNestedTimeProjectionSqlTest {
           String job = result.getJobClient().orElseThrow().getJobID().toString();
           for (String operator : List.of("NativeCalc", "NativeWatermarkAssigner"))
             assertTrue(metrics.recordsIn(job, operator) > 0, () -> metrics.taskNames(job).toString());
+          assertEquals(6, metrics.recordsIn(job, "NativeCalc"),
+              () -> "Both pre-watermark and post-watermark Calcs must consume all three source rows: "
+                  + metrics.taskNames(job));
           if (window) assertTrue(metrics.recordsIn(job, "NativeColumnarWindowAgg") > 0);
         } else expected = rows;
       }

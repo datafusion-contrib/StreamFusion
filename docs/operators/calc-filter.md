@@ -25,9 +25,14 @@ Watermark lowering starts at an already verified columnar entry or a producer wi
 UTF-8 contract. Otherwise the stock row assigner remains in place so that a later verified
 consumer can choose its preserving transpose without creating an unverified Utf8 boundary.
 
-The [complete nested-time/window measurement](../benchmarks/json-string-consumers.md)
-records a remaining throughput regression despite result and recovery parity. This broader
-composition is unfinished performance work; native coverage is not a speedup claim.
+Captured stock Calc expressions can retain a rowtime indicator over an ordinary physical
+timestamp input. Runtime lowering restores that metadata only when timestamp precision,
+nullability and time-zone family match exactly. Different physical types, processing-time
+indicators and inconsistent references remain guarded. This keeps the post-watermark Calc in
+the same columnar chain without changing values, source bytes/caches or watermark boundaries.
+The [complete-job comparison](../benchmarks/json-string-consumers.md#rowtime-binding-follow-up)
+records the removed interior row/Arrow round trip, the million-row gain and the remaining
+short-job overhead. INSERT regressions require both Calcs to consume every source row.
 
 This page describes streaming expression coverage. [Batch SQL](batch.md) reuses
 the encoder with batch-specific type and plan-shape compatibility checks.
