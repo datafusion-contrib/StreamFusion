@@ -1,9 +1,20 @@
 package tech.streamfusion.planner.batch;
 
+import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import org.apache.calcite.rel.RelNode;
+import org.apache.flink.api.dag.Transformation;
+import org.apache.flink.core.fs.Path;
+import org.apache.flink.runtime.util.EnvironmentInformation;
+import org.apache.flink.streaming.api.operators.OutputFormatOperatorFactory;
+import org.apache.flink.streaming.api.transformations.LegacySinkTransformation;
+import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.delegation.PlannerFactory;
 import org.apache.flink.table.planner.delegation.BatchPlanner;
+import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeGraph;
 import org.apache.flink.table.planner.plan.optimize.BatchCommonSubGraphBasedOptimizer;
 import org.apache.flink.table.planner.plan.optimize.Optimizer;
 import org.apache.flink.table.planner.utils.JavaScalaConversionUtil;
@@ -73,6 +84,44 @@ public final class NativeBatchPlanner extends BatchPlanner {
       for (var edge : node.getInputEdges()) pending.add(edge.getSource());
     }
     return false;
+  }
+
+  @Override
+  public List<Transformation<?>> translateToPlan(ExecNodeGraph graph) {
+    var transformations = super.translateToPlan(graph);
+    if (transformations.size() > 1 && EnvironmentInformation.getVersion().startsWith("1.18.")) {
+      isolateFilesystemStaging(transformations);
+    }
+    return transformations;
+  }
+
+  private static void isolateFilesystemStaging(List<Transformation<?>> transformations) {
+    Set<Path> stagingDirectories = new HashSet<>();
+    for (var transformation : transformations) {
+      if (!(transformation instanceof LegacySinkTransformation<?>)) continue;
+      var factory = ((LegacySinkTransformation<?>) transformation).getOperatorFactory();
+      if (!(factory instanceof OutputFormatOperatorFactory<?, ?>)) continue;
+      var format = ((OutputFormatOperatorFactory<?, ?>) factory).getOutputFormat();
+      if (!format.getClass().getName()
+          .equals("org.apache.flink.connector.file.table.FileSystemOutputFormat")) continue;
+
+      // Flink 1.18 allocates staging paths by millisecond, and each sink deletes its path at commit.
+      try {
+        var field = format.getClass().getDeclaredField("tmpPath");
+        field.setAccessible(true);
+        var path = (Path) field.get(format);
+        if (!stagingDirectories.add(path)) {
+          var isolated = new Path(path.getParent(), path.getName() + "-" + UUID.randomUUID());
+          var filesystem = isolated.getFileSystem();
+          if (!filesystem.mkdirs(isolated) && !filesystem.exists(isolated)) {
+            throw new IOException("Cannot create filesystem sink staging directory " + isolated);
+          }
+          field.set(format, isolated);
+        }
+      } catch (ReflectiveOperationException | IOException e) {
+        throw new TableException("Cannot isolate Flink filesystem sink staging directories", e);
+      }
+    }
   }
 
   @Override
