@@ -18,3 +18,18 @@ performance than stock Flink on Nexmark benchmarks for streaming or TPC-DS for b
 Just throw the appropriate StreamFusion jars on the Flink classpath, set your configuration
 flags to enable it, and get started! See our [documentation](https://streamfusion.tech/) for
 more details.
+
+## Supported connectors
+
+StreamFusion works with any existing Flink source or sink. Native acceleration is available for
+the following connectors.
+
+- Kafka
+- Iceberg
+- Paimon
+- Doris
+- Fluss
+- Delta Lake
+- Hudi
+- Parquet
+- ORC
