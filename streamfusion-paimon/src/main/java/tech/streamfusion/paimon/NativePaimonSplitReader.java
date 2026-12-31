@@ -216,10 +216,9 @@ public final class NativePaimonSplitReader
                     && data.dataFiles().stream().allMatch(f -> f.deleteRowCount().isPresent())))
             && !PaimonVersion.hasBeforeFiles(data)
             && data.deletionFiles().isEmpty()
+            && PaimonRustReader.supports(table, data.dataFiles())
             && data.dataFiles().stream()
-                .allMatch(
-                    f ->
-                        f.schemaId() == table.schema().id() && PaimonRustReader.supports(table, f));
+                .allMatch(f -> f.schemaId() == table.schema().id());
     if (!eligible) return false;
     for (DataFileMeta file : data.dataFiles()) {
       if (file.fileFormat().equals("orc")) {

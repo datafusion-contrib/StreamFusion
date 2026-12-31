@@ -252,6 +252,8 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
     for (var section : sections) {
       if (section.size() > Math.min(256, options.sortSpillThreshold())) return "sorted-run-count";
       if (PaimonReadPreflight.overlappingSequences(section)) return "overlapping-sequences";
+      if (!PaimonRustReader.supports(table, section.stream()
+          .flatMap(run -> run.files().stream()).collect(Collectors.toList()))) return "input-format";
       for (var run : section)
         for (var file : run.files()) {
           if (nestedFieldMerge && (outputFormat.equals("orc") || file.fileFormat().equals("orc")))
@@ -259,7 +261,6 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
           // The public value reducer is a snapshot reader; retain stock delete-state semantics.
           if (options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
               && file.deleteRowCount().orElse(1L) != 0) return "merge-retracts";
-          if (!PaimonRustReader.supports(table, file)) return "input-format";
           if (file.schemaId() != table.schema().id()) return "schema-evolution";
           if (file.minSequenceNumber() < 0
               || file.maxSequenceNumber() < file.minSequenceNumber()
