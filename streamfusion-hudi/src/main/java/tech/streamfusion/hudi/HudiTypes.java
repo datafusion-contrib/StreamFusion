@@ -14,13 +14,7 @@ import org.apache.flink.table.types.logical.TimeType;
 import org.apache.flink.table.types.logical.VarBinaryType;
 import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
-import org.apache.hadoop.conf.Configuration;
-import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.io.storage.row.parquet.ParquetSchemaConverter;
-import org.apache.hudi.storage.HoodieStorage;
-import org.apache.hudi.storage.StoragePath;
-import org.apache.hudi.util.HoodieSchemaConverter;
-import org.apache.parquet.avro.HoodieAvroParquetSchemaConverter;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 import tech.streamfusion.arrow.ArrowConversion;
@@ -84,19 +78,6 @@ final class HudiTypes {
         new FieldType(
             field.isNullable(), field.getType(), field.getFieldType().getDictionary(), metadata),
         children);
-  }
-
-  static RowType fileSchema(HoodieStorage storage, StoragePath path) {
-    try {
-      var configuration = new Configuration(storage.getConf().unwrapAs(Configuration.class));
-      configuration.setBoolean("parquet.avro.add-list-element-records", false);
-      var schema =
-          HoodieAvroParquetSchemaConverter.getAvroSchemaConverter(configuration)
-              .convert(new ParquetUtils().readMessageType(storage, path));
-      return HoodieSchemaConverter.convertToRowType(schema);
-    } catch (RuntimeException failure) {
-      throw new IllegalArgumentException("Cannot verify Hudi Parquet schema: " + path, failure);
-    }
   }
 
   static boolean compatible(LogicalType requested, LogicalType stored) {

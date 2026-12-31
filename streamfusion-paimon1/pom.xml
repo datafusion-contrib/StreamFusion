@@ -338,7 +338,10 @@
                 <executions>
                     <execution><id>paimon-tpcds-tests</id><phase>generate-test-sources</phase>
                         <goals><goal>add-test-source</goal></goals>
-                        <configuration><sources><source>${project.basedir}/../streamfusion-paimon/src/tpcds/java</source></sources></configuration>
+                        <configuration><sources>
+                            <source>${project.basedir}/../streamfusion-paimon/src/tpcds/java</source>
+                            <source>${project.basedir}/../streamfusion-test-utils/src/tpcds/java</source>
+                        </sources></configuration>
                     </execution>
                     <execution><id>paimon-tpcds-queries</id><phase>generate-test-resources</phase>
                         <goals><goal>add-test-resource</goal></goals>

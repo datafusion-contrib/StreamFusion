@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import org.apache.flink.api.common.functions.MapFunction;
+import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.MemorySize;
 import org.apache.flink.configuration.TaskManagerOptions;
@@ -444,7 +445,8 @@ class HudiMorSinkTest {
     assertTrue(
         writeAndReadStock(conf, changes).equals(actual),
         "Native results must match stock under cross-bucket memory preemption");
-    verifyNativeLogBlocks(conf, false, 5);
+    // Arrow batches stage the four bucket payloads without allocating per-row buffer pages.
+    verifyNativeLogBlocks(conf, false, 4);
   }
 
   @Test
@@ -517,8 +519,17 @@ class HudiMorSinkTest {
       env.setRestartStrategy(
           org.apache.flink.api.common.restartstrategy.RestartStrategies.fixedDelayRestart(1, 0));
     }
+    long batchCount = (changes.size() - 1L) / batchRows + 1;
+    var source =
+        recover
+            ? env.addSource(
+                new HudiRecoverySource(
+                    temporary.resolve("sink-failed-once"), batchCount, batchCount * 3 / 4),
+                "recoverable-input",
+                Types.LONG)
+            : env.fromSequence(0, batchCount - 1);
     var input =
-        env.fromSequence(0, (changes.size() - 1) / batchRows)
+        source
             .map(
                 (MapFunction<Long, ArrowBatch>)
                     batch -> {
@@ -539,16 +550,9 @@ class HudiMorSinkTest {
                           RowDataArrowConverter.write(values, TYPE, NativeAllocator.SHARED, true));
                     })
             .returns(ArrowBatchTypeInformation.INSTANCE);
-    org.apache.flink.streaming.api.datastream.DataStream<ArrowBatch> batches = input;
-    assertEquals(parallelism, batches.getParallelism());
-    if (recover)
-      batches =
-          input.transform(
-              "fail-after-committed-checkpoint",
-              ArrowBatchTypeInformation.INSTANCE,
-              new HudiCheckpointFailure(temporary.resolve("sink-failed-once").toString()));
+    assertEquals(parallelism, input.getParallelism());
     NativeHudiMorSink.append(
-        batches,
+        input,
         new HoodieTableSink(conf, SCHEMA),
         TYPE,
         new org.apache.flink.table.runtime.connector.sink.SinkRuntimeProviderContext(true));

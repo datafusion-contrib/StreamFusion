@@ -31,12 +31,34 @@ public final class RecoveryExecutionMetrics implements AutoCloseable {
   }
 
   public void setAsContext(Configuration config, int parallelism, long budget) {
-    environment(config, parallelism, budget);
+    setAsContext(config, parallelism, budget, 1, 8);
+  }
+
+  public void setAsContext(
+      Configuration config,
+      int parallelism,
+      long budget,
+      int taskManagers,
+      int slotsPerTaskManager) {
+    environment(config, parallelism, budget, taskManagers, slotsPerTaskManager);
     tech.streamfusion.compat.FlinkTestContexts.setForLocalTests(
         cluster.getMiniCluster(), parallelism);
   }
 
+  public int registeredTaskManagers() throws Exception {
+    return cluster.getMiniCluster().getResourceOverview().get().getNumberTaskManagers();
+  }
+
   public TestStreamEnvironment environment(Configuration jobConfig, int parallelism, long budget) {
+    return environment(jobConfig, parallelism, budget, 1, 8);
+  }
+
+  private TestStreamEnvironment environment(
+      Configuration jobConfig,
+      int parallelism,
+      long budget,
+      int taskManagers,
+      int slotsPerTaskManager) {
     if (cluster == null) {
       long started = CiFixtureTimings.start();
       Configuration config = reporter.addToConfiguration(new Configuration(jobConfig));
@@ -47,8 +69,8 @@ public final class RecoveryExecutionMetrics implements AutoCloseable {
           new MiniClusterResource(
               new MiniClusterResourceConfiguration.Builder()
                   .setConfiguration(config)
-                  .setNumberTaskManagers(1)
-                  .setNumberSlotsPerTaskManager(8)
+                  .setNumberTaskManagers(taskManagers)
+                  .setNumberSlotsPerTaskManager(slotsPerTaskManager)
                   .build());
       try {
         cluster.before();

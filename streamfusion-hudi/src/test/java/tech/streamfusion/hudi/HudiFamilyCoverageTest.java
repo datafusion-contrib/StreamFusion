@@ -4,6 +4,10 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.amazonaws.auth.AWSStaticCredentialsProvider;
+import com.amazonaws.auth.BasicAWSCredentials;
+import com.amazonaws.client.builder.AwsClientBuilder;
+import com.amazonaws.services.s3.AmazonS3ClientBuilder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -19,10 +23,12 @@ import org.apache.flink.table.api.TableEnvironment;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.util.StreamerUtil;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.testcontainers.containers.MinIOContainer;
 import tech.streamfusion.NativePlannerTestEnvironment;
 
 class HudiFamilyCoverageTest {
@@ -110,6 +116,103 @@ class HudiFamilyCoverageTest {
             expected,
             streaming ? takeRows(sql, statement, expected.size()) : query(sql, statement),
             () -> mode + ", continuous=" + streaming + ", native=" + nativeExecution);
+      }
+    }
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named = "SF_HUDI_S3_TEST", matches = "true")
+  void javaS3StorageFeedsNativeReadsAndWrites() throws Exception {
+    try (var minio =
+        new MinIOContainer(
+            System.getProperty("sf.hudi.s3.image", "minio/minio:RELEASE.2024-05-10T01-41-38Z"))) {
+      minio.start();
+      var credentials =
+          new AWSStaticCredentialsProvider(
+              new BasicAWSCredentials(minio.getUserName(), minio.getPassword()));
+      var s3 =
+          AmazonS3ClientBuilder.standard()
+              .withCredentials(credentials)
+              .withEndpointConfiguration(
+                  new AwsClientBuilder.EndpointConfiguration(minio.getS3URL(), "us-east-1"))
+              .withPathStyleAccessEnabled(true)
+              .build();
+      try {
+        s3.createBucket("streamfusion-hudi");
+      } finally {
+        s3.shutdown();
+      }
+      var options =
+          Map.of(
+              "hadoop.fs.s3a.endpoint", minio.getS3URL(),
+              "hadoop.fs.s3a.access.key", minio.getUserName(),
+              "hadoop.fs.s3a.secret.key", minio.getPassword(),
+              "hadoop.fs.s3a.path.style.access", "true",
+              "hadoop.fs.s3a.connection.ssl.enabled", "false",
+              "hadoop.fs.s3a.impl.disable.cache", "true",
+              "hadoop.fs.s3a.aws.credentials.provider",
+                  "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+              "write.operation", "upsert",
+              "cdc.enabled", "true",
+              "cdc.supplemental.logging.mode", "DATA_BEFORE_AFTER");
+      var path = "s3a://streamfusion-hudi/tables/changes";
+      var writer = environment(false, false);
+      writer.executeSql(ddl("target", path, "COPY_ON_WRITE", options));
+      await(writer, "INSERT INTO target VALUES (1,'old',10),(2,'two',30)");
+      await(writer, "INSERT INTO target VALUES (1,'new',20)");
+      var latest = lastCompletion(path, options);
+      var cdc = new java.util.HashMap<>(options);
+      cdc.put("hoodie.datasource.query.type", "incremental");
+      cdc.put("read.start-commit", latest);
+      cdc.put("read.end-commit", latest);
+      var nativeSql = environment(false, true);
+      nativeSql.executeSql(ddl("changes", path, "COPY_ON_WRITE", cdc));
+      var changelog = "SELECT id+10,payload,ts FROM changes";
+      assertPlan(nativeSql, changelog, "NativeHudiSource");
+      assertEquals(List.of("+U[11, new, 20]", "-U[11, old, 10]"), query(nativeSql, changelog));
+
+      var dimension = new java.util.HashMap<>(options);
+      dimension.remove("cdc.enabled");
+      dimension.remove("cdc.supplemental.logging.mode");
+      var dimensionPath = "s3a://streamfusion-hudi/tables/dimension";
+      writer.executeSql(ddl("dimension", dimensionPath, "COPY_ON_WRITE", dimension));
+      await(writer, "INSERT INTO dimension VALUES (1,'new',20),(2,'two',30)");
+      nativeSql.executeSql(ddl("dimension", dimensionPath, "COPY_ON_WRITE", dimension));
+      nativeSql.executeSql(
+          "CREATE TEMPORARY VIEW probe AS SELECT CAST(k AS BIGINT) AS id,"
+              + " PROCTIME() AS pt FROM (VALUES (1),(3)) AS probes(k)");
+      String lookup =
+          "SELECT p.id,d.payload FROM probe p LEFT JOIN dimension"
+              + " FOR SYSTEM_TIME AS OF p.pt AS d ON p.id = d.id";
+      assertPlan(nativeSql, lookup, "Hudi Arrow lookup");
+      assertEquals(List.of("+I[1, new]", "+I[3, null]"), query(nativeSql, lookup));
+
+      for (String mode : List.of("COPY_ON_WRITE", "MERGE_ON_READ")) {
+        var writeOptions = new java.util.HashMap<>(dimension);
+        writeOptions.put("write.operation", mode.equals("COPY_ON_WRITE") ? "insert" : "upsert");
+        if (mode.equals("MERGE_ON_READ")) {
+          writeOptions.put("index.type", "BUCKET");
+          writeOptions.put("hoodie.bucket.index.num.buckets", "2");
+        }
+        var target = "s3a://streamfusion-hudi/tables/native-" + mode;
+        String table = "native_" + mode.toLowerCase(java.util.Locale.ROOT);
+        nativeSql.executeSql(ddl(table, target, mode, writeOptions));
+        String insert = "INSERT INTO " + table + " VALUES (1,'old',10),(2,'two',30)";
+        assertPlan(nativeSql, insert, "NativeHudiSink");
+        await(nativeSql, insert);
+        String next = "INSERT INTO " + table + " VALUES (1,'new',20)";
+        assertPlan(nativeSql, next, "NativeHudiSink");
+        await(nativeSql, next);
+        org.junit.jupiter.api.Assertions.assertNotNull(lastCompletion(target, writeOptions));
+        writer.executeSql(ddl(table, target, mode, writeOptions));
+        var select = "SELECT id+10,payload,ts FROM " + table;
+        assertPlan(nativeSql, select, "NativeHudiSource");
+        var expected =
+            mode.equals("COPY_ON_WRITE")
+                ? List.of("+I[11, new, 20]", "+I[11, old, 10]", "+I[12, two, 30]")
+                : List.of("+I[11, new, 20]", "+I[12, two, 30]");
+        assertEquals(expected, query(writer, select));
+        assertEquals(expected, query(nativeSql, select));
       }
     }
   }
@@ -281,7 +384,7 @@ class HudiFamilyCoverageTest {
             "write.buffer.type",
             "NONE",
             "hoodie.populate.meta.fields",
-            "false");
+            "true");
     nativeSql.executeSql(ddl("target", path, mode, options));
     String insert = "INSERT INTO target VALUES (1,'append',10),(2,'more',20)";
     assertPlan(nativeSql, insert, batch ? "NativeConnectorSink" : "NativeHudiSink");
@@ -427,11 +530,15 @@ class HudiFamilyCoverageTest {
   }
 
   private static String ddl(String name, Path path, String mode, Map<String, String> extra) {
+    return ddl(name, path.toUri().toString(), mode, extra);
+  }
+
+  private static String ddl(String name, String path, String mode, Map<String, String> extra) {
     var options =
         new java.util.TreeMap<>(
             Map.ofEntries(
                 Map.entry("connector", "hudi"),
-                Map.entry("path", path.toUri().toString()),
+                Map.entry("path", path),
                 Map.entry("table.type", mode),
                 Map.entry("read.source-v2.enabled", "true"),
                 Map.entry("metadata.enabled", "false"),
@@ -453,7 +560,12 @@ class HudiFamilyCoverageTest {
   }
 
   private static String lastCompletion(Path path) {
-    var conf = Configuration.fromMap(Map.of("path", path.toUri().toString()));
+    return lastCompletion(path.toUri().toString(), Map.of());
+  }
+
+  private static String lastCompletion(String path, Map<String, String> options) {
+    var conf = Configuration.fromMap(options);
+    conf.setString("path", path);
     var meta = StreamerUtil.metaClientForReader(conf, HadoopConfigurations.getHadoopConf(conf));
     return meta.getCommitsTimeline()
         .filterCompletedInstants()

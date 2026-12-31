@@ -3,6 +3,7 @@ package tech.streamfusion.planner.batch;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Optional;
 import org.apache.calcite.rel.RelNode;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
@@ -24,6 +25,9 @@ import tech.streamfusion.planner.common.SourceReusePolicy;
 final class BatchConnectorPlans {
   private final List<NativePlannerExtension> providers;
   private final ReadableConfig config;
+  private final IdentityHashMap<
+          BatchPhysicalTableSourceScan, Optional<NativePlannerExtension.BatchSource>>
+      sources = new IdentityHashMap<>();
   private final IdentityHashMap<RelNode, RelNode> rewritten = new IdentityHashMap<>();
 
   BatchConnectorPlans(ReadableConfig config, ClassLoader loader) {
@@ -33,12 +37,23 @@ final class BatchConnectorPlans {
 
   /** Proves the input representation for generated string evaluation, independently of cost. */
   boolean hasNativeUtf8Source(RelNode node) {
-    if (!(node instanceof BatchPhysicalTableSourceScan)) return false;
-    for (var provider : providers) {
-      var producer = provider.planBatchSource((BatchPhysicalTableSourceScan) node, config);
-      if (producer != null) return producer.guaranteesUtf8Strings();
-    }
-    return false;
+    return node instanceof BatchPhysicalTableSourceScan
+        && source((BatchPhysicalTableSourceScan) node)
+            .map(NativePlannerExtension.BatchSource::guaranteesUtf8Strings)
+            .orElse(false);
+  }
+
+  private Optional<NativePlannerExtension.BatchSource> source(BatchPhysicalTableSourceScan scan) {
+    // String admission and connector lowering share the same validated scan contract.
+    return sources.computeIfAbsent(
+        scan,
+        candidate -> {
+          for (var provider : providers) {
+            var source = provider.planBatchSource(candidate, config);
+            if (source != null) return Optional.of(source);
+          }
+          return Optional.empty();
+        });
   }
 
   List<RelNode> lower(List<RelNode> roots) {
@@ -59,13 +74,11 @@ final class BatchConnectorPlans {
     var known = rewritten.get(node);
     if (known != null) return known;
     if (node instanceof BatchPhysicalTableSourceScan) {
-      for (var provider : providers) {
-        var source = provider.planBatchSource((BatchPhysicalTableSourceScan) node, config);
-        if (source != null) {
-          var result = new BatchPhysicalNativeConnectorSource(node, source);
-          rewritten.put(node, result);
-          return result;
-        }
+      var source = source((BatchPhysicalTableSourceScan) node);
+      if (source.isPresent()) {
+        var result = new BatchPhysicalNativeConnectorSource(node, source.get());
+        rewritten.put(node, result);
+        return result;
       }
     }
     if (node instanceof BatchPhysicalRowDataToArrow
@@ -130,8 +143,7 @@ final class BatchConnectorPlans {
     RelNode candidate = node instanceof BatchPhysicalArrowToRowData ? node.getInput(0) : node;
     while (candidate instanceof BatchPhysicalNativeLimit
         || candidate instanceof BatchPhysicalNativeSort
-        || candidate instanceof BatchPhysicalNativeExchange)
-      candidate = candidate.getInput(0);
+        || candidate instanceof BatchPhysicalNativeExchange) candidate = candidate.getInput(0);
     return candidate instanceof BatchPhysicalNativeCalc
             && ((BatchPhysicalNativeCalc) candidate).requiresRowSink()
         || candidate instanceof BatchPhysicalRowDataToArrow

@@ -58,6 +58,9 @@ class NexmarkKafkaBenchmark {
   private static final int BLOCK = 50;
   private static final String[] STATES = {"OR", "ID", "CA", "WA", "NY", "TX"};
 
+  private static final List<String> KNOWN_BID_CHANNELS =
+      List.of("apple", "google", "facebook", "baidu");
+
   static final String SCHEMA =
       "event_type INT,"
           + " person ROW<id BIGINT, name STRING, emailAddress STRING, creditCard STRING, city STRING,"
@@ -278,6 +281,35 @@ class NexmarkKafkaBenchmark {
     }
   }
 
+  static long bidCount(long rows) {
+    return (rows / BLOCK) * (BLOCK - 4) + Math.max(0, rows % BLOCK - 4);
+  }
+
+  private static String bidChannel(int position) {
+    int channel = position % 8;
+    return channel < KNOWN_BID_CHANNELS.size() ? KNOWN_BID_CHANNELS.get(channel) : "ch-" + channel;
+  }
+
+  private static String bidUrl(int position, long auctionId) {
+    String url = "https://n.test/" + auctionId;
+    int channel = position % 8;
+    // Exercise Q21's URL extraction for unknown channels, including keys followed by another
+    // parameter.
+    if (channel == 4 || channel == 5) {
+      return url + "?source=nexmark&channel_id=" + (100 + channel) + "&campaign=bid";
+    }
+    return url;
+  }
+
+  static long q21BidCount(long rows) {
+    long completeBlocks = rows / BLOCK;
+    return completeBlocks * q21BidsInBlock(BLOCK) + q21BidsInBlock((int) (rows % BLOCK));
+  }
+
+  private static long q21BidsInBlock(int rows) {
+    return Math.max(0, rows / 8 * 6 + Math.min(rows % 8, 6) - 4);
+  }
+
   /** One wide event as JSON, the inactive structs null — the Nexmark person/auction/bid mix. */
   static String event(long i) {
     long block = i / BLOCK;
@@ -302,9 +334,9 @@ class NexmarkKafkaBenchmark {
     long auctionId = block * 3 + (pos % 3);
     return String.format(
         "{\"event_type\":2,\"person\":null,\"auction\":null,\"bid\":{\"auction\":%d,\"bidder\":%d,"
-            + "\"price\":%d,\"channel\":\"ch-%d\",\"url\":\"https://n.test/%d\",\"dateTime\":%d,"
+            + "\"price\":%d,\"channel\":\"%s\",\"url\":\"%s\",\"dateTime\":%d,"
             + "\"extra\":\"x\"},\"dateTime\":%d}",
-        auctionId, pos, (i % 1000) + 1, pos % 8, auctionId, ts, ts);
+        auctionId, pos, (i % 1000) + 1, bidChannel(pos), bidUrl(pos, auctionId), ts, ts);
   }
 
   /** The same wide event as a protobuf {@link NexmarkEvent}; the inactive nested messages stay unset. */
@@ -351,8 +383,8 @@ class NexmarkKafkaBenchmark {
                 .setAuction(auctionId)
                 .setBidder(pos)
                 .setPrice((i % 1000) + 1)
-                .setChannel("ch-" + (pos % 8))
-                .setUrl("https://n.test/" + auctionId)
+                .setChannel(bidChannel(pos))
+                .setUrl(bidUrl(pos, auctionId))
                 .setDateTime(ts)
                 .setExtra("x"))
         .build();
@@ -397,8 +429,8 @@ class NexmarkKafkaBenchmark {
       bid.put("auction", auctionId);
       bid.put("bidder", (long) pos);
       bid.put("price", (i % 1000) + 1);
-      bid.put("channel", "ch-" + (pos % 8));
-      bid.put("url", "https://n.test/" + auctionId);
+      bid.put("channel", bidChannel(pos));
+      bid.put("url", bidUrl(pos, auctionId));
       bid.put("dateTime", ts);
       bid.put("extra", "x");
       row.put("bid", bid);

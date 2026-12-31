@@ -494,23 +494,18 @@ public final class StreamFusionSuiteAgent {
                         Advice.to(ReportNativeMemoryState.class)
                             .on(named("initializeState").and(takesArguments(1))))
                     .visit(Advice.to(BindNativeExecution.class).on(named("open"))))
-        .type(
-            namedOneOf(
-                "tech.streamfusion.hudi.HudiAppendOperator",
-                "tech.streamfusion.hudi.HudiMorOperator"))
-        .transform(
-            (builder, type, classLoader, module, protectionDomain) ->
-                builder
-                    .visit(Advice.to(BindNativeExecution.class).on(named("open")))
-                    .visit(
-                        Advice.to(RecordNativeElement.class)
-                            .on(named("processElement").and(not(isBridge())))))
-        .type(named("tech.streamfusion.hudi.HudiParquetReader"))
+        .type(named("tech.streamfusion.hudi.HudiRs$Writer"))
         .transform(
             (builder, type, classLoader, module, protectionDomain) ->
                 builder
                     .visit(Advice.to(BindNativeExecution.class).on(isConstructor()))
-                    .visit(Advice.to(RecordDorisArrowRead.class).on(named("next"))))
+                    .visit(Advice.to(RecordNativeBatch.class).on(named("write"))))
+        .type(named("tech.streamfusion.hudi.HudiRs$Reader"))
+        .transform(
+            (builder, type, classLoader, module, protectionDomain) ->
+                builder
+                    .visit(Advice.to(BindNativeExecution.class).on(isConstructor()))
+                    .visit(Advice.to(RecordArrowRead.class).on(named("next"))))
         .type(named(NATIVE_PARQUET_WRITER_FACTORY))
         .transform(
             (builder, type, classLoader, module, protectionDomain) ->
@@ -570,7 +565,7 @@ public final class StreamFusionSuiteAgent {
             (builder, type, classLoader, module, protectionDomain) ->
                 builder
                     .visit(Advice.to(BindNativeExecution.class).on(isConstructor()))
-                    .visit(Advice.to(RecordDorisArrowRead.class).on(named("readBatch"))))
+                    .visit(Advice.to(RecordArrowRead.class).on(named("readBatch"))))
         .type(named("tech.streamfusion.delta.NativeDeltaParquetHandler$NativeFile"))
         .transform(
             (builder, type, classLoader, module, protectionDomain) ->
@@ -1111,7 +1106,7 @@ public final class StreamFusionSuiteAgent {
     }
   }
 
-  public static final class RecordDorisArrowRead {
+  public static final class RecordArrowRead {
     @Advice.OnMethodExit
     static void exit(@Advice.This Object reader, @Advice.Return Object root)
         throws ReflectiveOperationException {

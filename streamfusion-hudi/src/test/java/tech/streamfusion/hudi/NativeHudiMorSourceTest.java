@@ -194,86 +194,6 @@ class NativeHudiMorSourceTest {
     assertEquals(expected, resumed);
   }
 
-  @Test
-  void hudiSpillsOnlyLocationsAndPreservesTheArrowPayload() throws Exception {
-    var table = fixture("parquet");
-    var meta = table.getMetaClient();
-    TaskOffHeapMemory.initialize(memory());
-    String text = "é".repeat(32768);
-    var root =
-        tech.streamfusion.operator.RowDataArrowConverter.write(
-            List.of(
-                org.apache.flink.table.data.GenericRowData.of(
-                    1L, org.apache.flink.table.data.StringData.fromString(text), 2L)),
-            OUTPUT,
-            tech.streamfusion.operator.NativeAllocator.SHARED);
-    try (var context =
-        new HudiArrowReadContext(
-            meta, org.apache.hudi.common.util.Option.empty(), 2, 8L << 20, null, null)) {
-      var input = context.retain(root, OUTPUT);
-      var cursor = new HudiAppendIOFactory.Cursor(input.batch, input.batch.vectors);
-      cursor.setRowId(0);
-      cursor.setRowKind(RowKind.UPDATE_AFTER);
-      assertSame(
-          cursor,
-          context
-              .getRecordContext()
-              .toBinaryRow(
-                  HoodieSchemaConverter.convertToSchema((RowType) OUTPUT.copy(false)), cursor));
-      var projectedType =
-          RowType.of(
-              new org.apache.flink.table.types.logical.LogicalType[] {
-                new org.apache.flink.table.types.logical.VarCharType(Integer.MAX_VALUE),
-                new org.apache.flink.table.types.logical.BigIntType()
-              },
-              new String[] {"name", "id"});
-      var projected =
-          context
-              .getRecordContext()
-              .projectRecord(
-                  HoodieSchemaConverter.convertToSchema((RowType) OUTPUT.copy(false)),
-                  HoodieSchemaConverter.convertToSchema((RowType) projectedType.copy(false)),
-                  Map.of())
-              .apply(cursor);
-      assertSame(input.batch, ((HudiAppendIOFactory.Cursor) projected).batch);
-      var record =
-          new org.apache.hudi.common.table.read.BufferedRecord<org.apache.flink.table.data.RowData>(
-              "1",
-              2L,
-              projected,
-              context
-                  .getRecordContext()
-                  .encodeSchema(
-                      HoodieSchemaConverter.convertToSchema((RowType) projectedType.copy(false))),
-              org.apache.hudi.common.model.HoodieOperation.UPDATE_AFTER);
-      var codec = context.getRecordSerializer();
-      assertTrue(codec.serialize(record).length < 2048, "spill bytes contain only control fields");
-      try (var spill =
-          new org.apache.hudi.common.util.collection.ExternalSpillableMap<
-              String,
-              org.apache.hudi.common.table.read.BufferedRecord<
-                  org.apache.flink.table.data.RowData>>(
-              1,
-              temporary.toString(),
-              new org.apache.hudi.common.util.DefaultSizeEstimator<>(),
-              context.getRecordSizeEstimator(),
-              org.apache.hudi.common.util.collection.ExternalSpillableMap.DiskMapType.BITCASK,
-              codec,
-              false,
-              "Arrow row-location regression")) {
-        spill.put("1", record);
-        assertTrue(spill.getDiskBasedMapNumEntries() > 0);
-        var restored = spill.get("1");
-        var view = (HudiAppendIOFactory.Cursor) restored.getRecord();
-        assertSame(input.batch, view.batch);
-        assertEquals(text, view.getString(0).toString());
-        assertEquals(1L, view.getLong(1));
-        assertEquals(RowKind.UPDATE_AFTER, view.getRowKind());
-        assertEquals(record.getHoodieOperation(), restored.getHoodieOperation());
-      }
-    }
-  }
-
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   @SuppressWarnings("unchecked")
@@ -896,7 +816,7 @@ class NativeHudiMorSourceTest {
                 "metadata.enabled",
                 "false",
                 "hoodie.populate.meta.fields",
-                "false",
+                "true",
                 "partitionpath.field",
                 "",
                 "read.source-v2.enabled",
@@ -920,7 +840,7 @@ class NativeHudiMorSourceTest {
             + " WITH ('connector'='hudi','path'='"
             + path
             + "','table.type'='COPY_ON_WRITE',"
-            + "'metadata.enabled'='false','hoodie.populate.meta.fields'='false','read.source-v2.enabled'='true')");
+            + "'metadata.enabled'='false','hoodie.populate.meta.fields'='true','read.source-v2.enabled'='true')");
     try (var rows =
         read.executeSql("SELECT COUNT(*),COUNT(DISTINCT id),SUM(id) FROM recovered").collect()) {
       Row row = null;

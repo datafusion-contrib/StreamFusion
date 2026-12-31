@@ -628,3 +628,54 @@ SF_PARQUET_SPLIT_BENCHMARK=true mvn -pl streamfusion-runtime -am test -Pbench \
   "-Dsf.extraJvmArgs=-Djava.io.tmpdir=$sf_parquet_work -Dsf.parquet.benchmark.directory=$sf_parquet_work -Dsf.parquet.benchmark.rows=8000000"
 cp "$sf_parquet_work/report.json" parquet-split-report.json
 ```
+
+## Hudi input and output
+
+`HudiTpchBenchmark` uses the same 22 SQL queries and stock-created Hudi 1.2.1
+copy-on-write inputs with Snappy Parquet. Each trial times SQL submission through
+the final Hudi output commit, including I/O, compute and conversions. The
+benchmark reads back each committed result using stock Hudi and compares SQL
+types and row multiplicities outside the timed interval. Result tables use a
+constant Hudi record key with deduplication disabled, so queries that return
+NULLs or repeated rows retain their result semantics. The report records
+job-specific native compute and source rows, entry transposes and the sink
+file encoders.
+
+At SF1, StreamFusion ran all 22 queries with native Hudi reads, SQL compute and
+Parquet output. Results and declared types matched stock Hudi in every trial.
+All 22 medians improved, with a **2.40× geometric-mean speedup** and individual
+speedups of 1.32× to 19.44×. The sum of per-query medians fell from 102.63 s to
+28.19 s.
+
+| Query | Stock Flink | StreamFusion | Speedup |
+| --- | ---: | ---: | ---: |
+| Q1 | 7.57 s | 1.73 s | 4.37× |
+| Q2 | 8.85 s | 1.81 s | 4.90× |
+| Q6 | 3.23 s | 1.01 s | 3.20× |
+| Q9 | 26.46 s | 1.36 s | 19.44× |
+
+The release comparison used Flink 1.18.1, Hudi 1.2.1, hudi-rs 0.8.0-rc.2 and
+Temurin 17 on a shared Apple M4. Both engines used parallelism two, an 8 GiB heap
+and 1 GiB managed memory, with three warmups and seven alternating measured
+trials per query. The native memory budget was 512 MiB. This was a local
+warm-cache batch run. [Per-query trials and execution evidence](results/hudi-tpch-sf1-20261229.json).
+
+A separate Q6 run rotated stock Flink, the previous native reader settings and
+the released hudi-rs path in one JVM. The profile found 32 MiB Hadoop reads
+triggered by seeks for small Parquet ranges. Median times were 724 ms for stock
+Flink, 1,957 ms with the previous native reader settings and 448 ms with the
+released hudi-rs reader. Q6's projected DATE and DECIMAL columns now use that
+reader directly on local files.
+
+```sh
+sf_hudi_work=$(mktemp -d "${TMPDIR:-/tmp}/streamfusion-hudi-tpch.XXXXXX")
+trap 'rm -rf "$sf_hudi_work"' EXIT
+SF_TPCH=true mvn -pl streamfusion-hudi -am test \
+  -Phudi,flink-1.18,tpch,bench -Dtest=HudiTpchBenchmark \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  "-Dsf.extraJvmArgs=-Djava.io.tmpdir=$sf_hudi_work" \
+  "-Dsf.tpch.directory=$sf_hudi_work" -Dsf.tpch.scale=1 -Dsf.tpch.mode=compare
+```
+
+The report is `report-hudi-compare.json` in the working directory. For a shorter
+correctness run, use `sf.tpch.scale=0.01` and `sf.tpch.mode=verify`.

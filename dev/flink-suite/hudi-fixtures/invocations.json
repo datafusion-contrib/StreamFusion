@@ -728,7 +728,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi Parquet writer option is not admitted: hoodie.parquet.small.file.limit",
         "Hudi source ability is not admitted: ReadingMetadataSpec"
       ]
     },
@@ -737,7 +737,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source ability is not admitted: ReadingMetadataSpec"
       ]
     },
@@ -762,7 +762,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -772,7 +772,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -782,7 +782,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -792,7 +792,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -806,7 +806,7 @@
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[method:testAppendWriteWithClusteringBatchRead()]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Only unbuffered Hudi append without metadata fields or asynchronous rewrites is admitted",
+        "Hudi sink: Native Hudi writes require explicit record-key fields",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -917,7 +917,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -946,21 +946,21 @@
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[method:testStreamWriteAndReadWithUpgrade()]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[method:testStreamWriteBatchReadOptimized()]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[method:testStreamWriteWithCleaning()]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services"
+        "Hudi sink: Hudi effective write settings are not admitted"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[method:testUpdateWithDefaultHoodieRecordPayload()]": {
@@ -974,7 +974,7 @@
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[method:testWriteLocalIndex()]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -998,7 +998,7 @@
       "native_work": {},
       "fallback_reasons": [
         "Calc: Flink string ordering depends on its Java or serialized representation",
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1006,35 +1006,35 @@
       "native_work": {},
       "fallback_reasons": [
         "Calc: Flink string ordering depends on its Java or serialized representation",
-        "Hudi sink: Only unbuffered Hudi append without metadata fields or asynchronous rewrites is admitted",
+        "Hudi sink: Native Hudi writes require explicit record-key fields",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testAppendWriteReadSkippingClustering(boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Only unbuffered Hudi append without metadata fields or asynchronous rewrites is admitted",
+        "Hudi sink: Native Hudi writes require explicit record-key fields",
         "columnar source requires a columnar consumer"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testAppendWriteReadSkippingClustering(boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Only unbuffered Hudi append without metadata fields or asynchronous rewrites is admitted",
+        "Hudi sink: Native Hudi writes require explicit record-key fields",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testAppendWriteWithManagedMemory(org.apache.hudi.sink.buffer.BufferType)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Only unbuffered Hudi append without metadata fields or asynchronous rewrites is admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testAppendWriteWithManagedMemory(org.apache.hudi.sink.buffer.BufferType)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Only unbuffered Hudi append without metadata fields or asynchronous rewrites is admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1128,12 +1128,11 @@
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testBatchReadWithLimitAndFilter(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#2]": {
       "native_work": {
-        "HudiParquetReader": 1,
+        "HudiRsReader": 1,
+        "NativeBatchLimitOperator": 1,
         "NativeCalcOperator": 1
       },
-      "fallback_reasons": [
-        "batch: row source STRING has no verified UTF-8 or byte representation"
-      ]
+      "fallback_reasons": []
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testBatchReadWithLimitAndFilter(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#3]": {
       "native_work": {
@@ -1172,7 +1171,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1181,7 +1180,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1206,7 +1205,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1215,7 +1214,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1553,7 +1552,7 @@
         "NativeLookupJoinOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1563,7 +1562,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1573,7 +1572,8 @@
         "NativeLookupJoinOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1583,7 +1583,8 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1593,7 +1594,7 @@
         "NativeLookupJoinOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1603,7 +1604,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1613,7 +1614,8 @@
         "NativeLookupJoinOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1623,7 +1625,8 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1632,7 +1635,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query",
         "row source STRING has no verified UTF-8 or byte representation"
       ]
@@ -1642,7 +1645,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query",
         "row source STRING has no verified UTF-8 or byte representation"
       ]
@@ -1652,7 +1655,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query",
         "row source STRING has no verified UTF-8 or byte representation"
       ]
@@ -1662,7 +1665,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query",
         "row source STRING has no verified UTF-8 or byte representation"
       ]
@@ -1672,7 +1675,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query",
         "row source STRING has no verified UTF-8 or byte representation"
       ]
@@ -1682,7 +1685,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query",
         "row source STRING has no verified UTF-8 or byte representation"
       ]
@@ -1692,7 +1695,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query",
         "row source STRING has no verified UTF-8 or byte representation"
       ]
@@ -1702,7 +1705,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query",
         "row source STRING has no verified UTF-8 or byte representation"
       ]
@@ -1712,7 +1715,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1721,7 +1724,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -1901,7 +1904,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -1911,7 +1914,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -1921,7 +1924,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -1931,7 +1934,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -1941,7 +1944,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -1951,7 +1954,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source ability is not admitted: ReadingMetadataSpec",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
@@ -2027,28 +2030,28 @@
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testRowDataWriteModeWithParquetLogFormat(java.lang.String)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testRowDataWriteModeWithParquetLogFormat(java.lang.String)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamReadAppendData(org.apache.hudi.common.model.HoodieTableType)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamReadAppendData(org.apache.hudi.common.model.HoodieTableType)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2121,7 +2124,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi supplemental CDC and stored row-kind writes use stock Flink",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2130,7 +2133,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi supplemental CDC and stored row-kind writes use stock Flink",
         "Hudi source: Hudi source option is not admitted: read.streaming.skip_compaction"
       ]
     },
@@ -2139,7 +2142,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi supplemental CDC and stored row-kind writes use stock Flink",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2148,7 +2151,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi supplemental CDC and stored row-kind writes use stock Flink",
         "Hudi source: Hudi source option is not admitted: read.streaming.skip_compaction"
       ]
     },
@@ -2157,7 +2160,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi supplemental CDC and stored row-kind writes use stock Flink",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2166,21 +2169,21 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi supplemental CDC and stored row-kind writes use stock Flink",
         "Hudi source: Hudi source option is not admitted: read.streaming.skip_compaction"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamReadMorTableWithBucketIndex(boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamReadMorTableWithBucketIndex(boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2199,98 +2202,98 @@
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamReadMorTableWithCompactionPlan(boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
-        "Hudi source: MOR file/schema admission failed"
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
+        "Hudi source: Hudi MOR admission failed: MOR ordering requires a verified integer field"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamReadMorTableWithCompactionPlan(boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndRead(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndRead(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Hudi source option is not admitted: read.streaming.skip_compaction"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndRead(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#3]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndRead(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#4]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Hudi source option is not admitted: read.streaming.skip_compaction"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndReadFromSpecifiedCommit(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndReadFromSpecifiedCommit(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Hudi source option is not admitted: read.streaming.skip_compaction"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndReadFromSpecifiedCommit(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#3]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndReadFromSpecifiedCommit(org.apache.hudi.common.model.HoodieTableType, boolean)]/[test-template-invocation:#4]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Hudi source option is not admitted: read.streaming.skip_compaction"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndReadWithMiniBatches(org.apache.hudi.common.model.HoodieTableType)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteAndReadWithMiniBatches(org.apache.hudi.common.model.HoodieTableType)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteBatchRead(boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "columnar source requires a columnar consumer"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteBatchRead(boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2299,7 +2302,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "columnar source requires a columnar consumer"
       ]
     },
@@ -2308,35 +2311,35 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteReadSkippingCompaction(boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
-        "Hudi source: MOR file/schema admission failed"
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
+        "Hudi source: Hudi MOR admission failed: MOR ordering requires a verified integer field"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteReadSkippingCompaction(boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteWithManagedMemory(org.apache.hudi.common.model.HoodieTableType)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testStreamWriteWithManagedMemory(org.apache.hudi.common.model.HoodieTableType)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2400,7 +2403,7 @@
       },
       "fallback_reasons": [
         "Calc: Flink string ordering depends on its Java or serialized representation",
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2410,21 +2413,21 @@
       },
       "fallback_reasons": [
         "Calc: Flink string ordering depends on its Java or serialized representation",
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteAndReadDebeziumJson(org.apache.hudi.table.ITTestHoodieDataSource$ExecMode)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteAndReadDebeziumJson(org.apache.hudi.table.ITTestHoodieDataSource$ExecMode)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2433,7 +2436,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2442,7 +2445,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2527,14 +2530,14 @@
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteAndReadWithTimestampMicros(org.apache.hudi.table.ITTestHoodieDataSource$ExecMode)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi sink schema conversion is not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteAndReadWithTimestampMicros(org.apache.hudi.table.ITTestHoodieDataSource$ExecMode)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi sink schema conversion is not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2562,7 +2565,7 @@
       },
       "fallback_reasons": [
         "Calc: Flink string ordering depends on its Java or serialized representation",
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2572,56 +2575,60 @@
       },
       "fallback_reasons": [
         "Calc: Flink string ordering depends on its Java or serialized representation",
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteGlobalIndex(java.lang.String, boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteGlobalIndex(java.lang.String, boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteGlobalIndex(java.lang.String, boolean)]/[test-template-invocation:#3]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteMultipleCommitWithDifferentLogBlockType(java.lang.String, boolean)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteMultipleCommitWithDifferentLogBlockType(java.lang.String, boolean)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteMultipleCommitWithDifferentLogBlockType(java.lang.String, boolean)]/[test-template-invocation:#3]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteMultipleCommitWithDifferentLogBlockType(java.lang.String, boolean)]/[test-template-invocation:#4]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2646,7 +2653,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi MOR writes require hoodie.logfile.data.block.format=parquet",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2655,7 +2662,7 @@
         "NativeCalcOperator": 1
       },
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Hudi effective write settings are not admitted",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
@@ -2738,14 +2745,14 @@
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteWithoutMetaColumns(org.apache.hudi.common.model.HoodieTableType, org.apache.hudi.common.model.WriteOperationType)]/[test-template-invocation:#1]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi writes require hoodie.populate.meta.fields=true",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },
     "[engine:junit-jupiter]/[class:org.apache.hudi.table.ITTestHoodieDataSource]/[test-template:testWriteWithoutMetaColumns(org.apache.hudi.common.model.HoodieTableType, org.apache.hudi.common.model.WriteOperationType)]/[test-template-invocation:#2]": {
       "native_work": {},
       "fallback_reasons": [
-        "Hudi sink: Staged Hudi writes require local SIMPLE bucket writers, Parquet files, no metadata table, changelog storage or rewrite services",
+        "Hudi sink: Native Hudi writes require hoodie.populate.meta.fields=true",
         "Hudi source: Unsupported Hudi Parquet Source V2 query"
       ]
     },

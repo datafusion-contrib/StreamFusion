@@ -70,49 +70,32 @@ final class HudiSinkGraph {
         var replacement = OneInputTransformation.class.getDeclaredField("operatorFactory");
         replacement.setAccessible(true);
         var conf = copied.getConf();
-        switch (mode) {
-          case APPEND:
-            replacement.set(
-                operator, WriteOperatorFactory.instance(conf, new HudiAppendOperator(conf, type)));
-            break;
-          case BULK:
-            replacement.set(
-                operator,
-                WriteOperatorFactory.instance(conf, new HudiBulkInsertOperator(conf, type)));
-            break;
-          case BUCKET:
-            replacement.set(
-                operator, WriteOperatorFactory.instance(conf, new HudiMorOperator(conf, type)));
-            break;
-        }
-        if (mode == Mode.BUCKET) {
-          var edge = OneInputTransformation.class.getDeclaredField("input");
-          edge.setAccessible(true);
-          int writers = operator.getParallelism();
-          if (writers == 1) {
-            edge.set(
-                operator,
-                (input.getParallelism() == 1 ? input : input.global()).getTransformation());
-          } else {
-            var routed =
-                input.transform(
-                    "hudi-bucket-routing",
-                    tech.streamfusion.operator.ArrowBatchTypeInformation.INSTANCE,
-                    new HudiBucketRouter(copied.getConf(), type, writers));
-            edge.set(
-                operator,
-                routed
-                    .partitionCustom(
-                        (Integer channel, int channels) -> {
-                          if (channel < 0 || channel >= channels)
-                            throw new IllegalArgumentException(
-                                "Invalid Hudi writer channel " + channel);
-                          return channel;
-                        },
-                        ArrowBatch::keyGroup)
-                    .getTransformation());
-          }
-        }
+        replacement.set(
+            operator,
+            mode == Mode.BULK
+                ? WriteOperatorFactory.instance(conf, new HudiBulkInsertOperator(conf, type))
+                : WriteOperatorFactory.instance(
+                    conf, new HudiBatchSinkOperator(conf, type, mode == Mode.BUCKET)));
+        var edge = OneInputTransformation.class.getDeclaredField("input");
+        edge.setAccessible(true);
+        int writers = operator.getParallelism();
+        var routed =
+            input.transform(
+                "hudi-batch-routing",
+                tech.streamfusion.operator.ArrowBatchTypeInformation.INSTANCE,
+                new HudiBucketRouter(copied.getConf(), type, writers, mode == Mode.BUCKET));
+        edge.set(
+            operator,
+            routed
+                .partitionCustom(
+                    (Integer channel, int channels) -> {
+                      if (channel < 0 || channel >= channels)
+                        throw new IllegalArgumentException(
+                            "Invalid Hudi writer channel " + channel);
+                      return channel;
+                    },
+                    ArrowBatch::keyGroup)
+                .getTransformation());
       } catch (ReflectiveOperationException failure) {
         throw new IllegalArgumentException("Unsupported released Hudi writer topology", failure);
       }

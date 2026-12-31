@@ -39,7 +39,7 @@ public final class NativeHudiLookup implements LookupTableSource {
         || table.getMetaClient().getTableType() != HoodieTableType.COPY_ON_WRITE
         || !FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(conf.get(FlinkOptions.QUERY_TYPE))
         || conf.get(FlinkOptions.READ_AS_STREAMING)
-        || !HudiRs.supportsStorage(conf.get(FlinkOptions.PATH))
+        || !HudiRs.isLoaded()
         || !HudiRs.supportsArrowTypes(output)) return null;
     try {
       NativeHudiSource.validate(table, output);
@@ -119,7 +119,7 @@ public final class NativeHudiLookup implements LookupTableSource {
       reader =
           new HudiRs.Reader(
               Map.of(
-                  "baseUri", meta.getBasePath().toUri().toASCIIString(),
+                  "baseUri", HudiRs.baseUri(meta.getStorage(), meta.getBasePath()),
                   "options", HudiRs.options(meta.getTableConfig()),
                   "baseFile",
                       HudiRs.relative(
@@ -128,7 +128,10 @@ public final class NativeHudiLookup implements LookupTableSource {
                   "projection", output.getFieldNames(),
                   "rows", 4096,
                   "readOptimized", true),
-              HudiTypes.encoderSchema(output));
+              HudiTypes.encoderSchema(output),
+              ArrowConversion.toArrowSchema(output),
+              meta.getStorage(),
+              meta.getBasePath());
     }
 
     @Override
@@ -153,7 +156,7 @@ public final class NativeHudiLookup implements LookupTableSource {
     }
 
     @Override
-    public void close() {
+    public void close() throws IOException {
       try {
         closeBatch();
       } finally {

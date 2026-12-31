@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceReaderContext;
@@ -20,6 +21,9 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.catalog.ResolvedSchema;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
@@ -37,6 +41,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.operator.ArrowBatch;
+import tech.streamfusion.operator.ArrowBatchTypeInformation;
+import tech.streamfusion.operator.NativeAllocator;
+import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 import tech.streamfusion.parquet.NativeParquet;
 
@@ -454,7 +461,7 @@ class NativeHudiSourceTest {
                 "metadata.enabled",
                 "false",
                 "hoodie.populate.meta.fields",
-                "false",
+                "true",
                 "partitionpath.field",
                 "",
                 "read.source-v2.enabled",
@@ -500,7 +507,7 @@ class NativeHudiSourceTest {
             + " PRIMARY KEY(id) NOT ENFORCED) WITH ('connector'='hudi','path'='"
             + path
             + "','table.type'='COPY_ON_WRITE','metadata.enabled'='false',"
-            + "'hoodie.populate.meta.fields'='false','read.source-v2.enabled'='true')");
+            + "'hoodie.populate.meta.fields'='true','read.source-v2.enabled'='true')");
     var expected = new ArrayList<String>();
     var actual = new ArrayList<String>();
     try (var rows = sql.executeSql("SELECT name, id, n, active FROM h").collect()) {
@@ -535,13 +542,13 @@ class NativeHudiSourceTest {
   @Test
   void sqlAppendsStayColumnarAndRetainStockFallback() throws Exception {
     fixture(103, true);
-    String path = temporary.resolve("sql-output").toUri().toString();
+    String path = temporary.resolve("sql-output").toAbsolutePath().toString();
     sql.executeSql(
         "CREATE TABLE native_output (name STRING, id BIGINT, n INT, active BOOLEAN,"
             + " PRIMARY KEY(id) NOT ENFORCED) WITH ('connector'='hudi','path'='"
             + path
             + "','table.type'='COPY_ON_WRITE','write.operation'='insert','write.tasks'='1',"
-            + "'metadata.enabled'='false','hoodie.populate.meta.fields'='false',"
+            + "'metadata.enabled'='false','hoodie.populate.meta.fields'='true',"
             + "'read.source-v2.enabled'='true')");
     tech.streamfusion.planner.NativePlanner.install(sql);
     String query = "INSERT INTO native_output SELECT name, id, n, active FROM h";
@@ -564,10 +571,16 @@ class NativeHudiSourceTest {
     java.util.Collections.sort(expected);
     assertEquals(expected, actual);
     sql.getConfig().getConfiguration().setString("streamfusion.native.enabled", "true");
+    sql.executeSql(
+        "CREATE TABLE metadata_free (name STRING,id BIGINT,n INT,active BOOLEAN,"
+            + "PRIMARY KEY(id) NOT ENFORCED) WITH ('connector'='hudi','path'='"
+            + temporary.resolve("metadata-free").toUri()
+            + "','write.operation'='insert','write.tasks'='1','metadata.enabled'='false',"
+            + "'hoodie.populate.meta.fields'='false')");
     assertFalse(
-        sql.explainSql("INSERT INTO h SELECT id,name,n,active FROM native_output")
+        sql.explainSql("INSERT INTO metadata_free SELECT name,id,n,active FROM native_output")
             .contains("NativeHudiSink"),
-        "metadata-bearing sink must stay stock");
+        "Metadata-free writes use stock Flink");
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -577,12 +590,19 @@ class NativeHudiSourceTest {
     env.enableCheckpointing(100);
     env.setRestartStrategy(
         org.apache.flink.api.common.restartstrategy.RestartStrategies.fixedDelayRestart(1, 0));
-    String failed = temporary.resolve("failed-once").toString();
+    Path failed = temporary.resolve("failed-once");
     var input =
-        env.addSource(
-            new RecoveringArrowSource(failed),
-            "recoverable-input",
-            tech.streamfusion.operator.ArrowBatchTypeInformation.INSTANCE);
+        env.addSource(new HudiRecoverySource(failed, 50, 25), "recoverable-input", Types.LONG)
+            .map(
+                batch -> {
+                  var rows = new ArrayList<RowData>(20);
+                  for (long id = batch * 20; id < (batch + 1) * 20; id++) {
+                    rows.add(GenericRowData.of(StringData.fromString("value-" + id), id));
+                  }
+                  return new ArrowBatch(
+                      RowDataArrowConverter.write(rows, OUTPUT, NativeAllocator.SHARED));
+                },
+                ArrowBatchTypeInformation.INSTANCE);
     var schema =
         ResolvedSchema.of(
             Column.physical("name", DataTypes.STRING()), Column.physical("id", DataTypes.BIGINT()));
@@ -599,12 +619,13 @@ class NativeHudiSourceTest {
                 "metadata.enabled",
                 "false",
                 "hoodie.populate.meta.fields",
-                "false",
+                "true",
                 "partitionpath.field",
                 "",
                 "read.source-v2.enabled",
                 "true"));
     conf.set(FlinkOptions.TABLE_NAME, "recovered");
+    conf.setString("hoodie.logfile.data.block.format", "parquet");
     conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
     conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
     conf.set(FlinkOptions.RECORD_KEY_FIELD, "id");
@@ -618,7 +639,7 @@ class NativeHudiSourceTest {
         new org.apache.flink.table.runtime.connector.sink.SinkRuntimeProviderContext(false));
     var execution = env.execute("recover native append");
     assertEquals(1, execution.<Integer>getAccumulatorResult("recoveredAttempt"));
-    assertTrue(java.nio.file.Files.exists(Path.of(failed)));
+    assertTrue(java.nio.file.Files.exists(failed));
     var readEnv = StreamExecutionEnvironment.createLocalEnvironment(1, memoryConfiguration());
     var read = StreamTableEnvironment.create(readEnv);
     read.executeSql(
@@ -627,7 +648,7 @@ class NativeHudiSourceTest {
             + path
             + "','table.type'='"
             + mode
-            + "','metadata.enabled'='false','hoodie.populate.meta.fields'='false','read.source-v2.enabled'='true')");
+            + "','metadata.enabled'='false','hoodie.populate.meta.fields'='true','read.source-v2.enabled'='true')");
     var ids = new java.util.TreeSet<Long>();
     int count = 0;
     try (var rows = read.executeSql("SELECT id FROM recovered").collect()) {
@@ -660,82 +681,6 @@ class NativeHudiSourceTest {
     }
   }
 
-  private static final class RecoveringArrowSource
-      extends org.apache.flink.streaming.api.functions.source.RichParallelSourceFunction<ArrowBatch>
-      implements org.apache.flink.streaming.api.checkpoint.CheckpointedFunction,
-          org.apache.flink.api.common.state.CheckpointListener {
-    private final String marker;
-    private volatile boolean running = true;
-    private volatile boolean checkpointComplete;
-    private int next;
-    private transient org.apache.flink.api.common.state.ListState<Integer> state;
-
-    RecoveringArrowSource(String marker) {
-      this.marker = marker;
-    }
-
-    @Override
-    public void initializeState(
-        org.apache.flink.runtime.state.FunctionInitializationContext context) throws Exception {
-      state =
-          context
-              .getOperatorStateStore()
-              .getListState(
-                  new org.apache.flink.api.common.state.ListStateDescriptor<>(
-                      "offset", Integer.class));
-      for (int restored : state.get()) next = restored;
-    }
-
-    @Override
-    public void snapshotState(org.apache.flink.runtime.state.FunctionSnapshotContext context)
-        throws Exception {
-      state.update(List.of(next));
-    }
-
-    @Override
-    public void notifyCheckpointComplete(long checkpoint) {
-      checkpointComplete = true;
-    }
-
-    @Override
-    public void cancel() {
-      running = false;
-    }
-
-    @Override
-    public void run(SourceContext<ArrowBatch> context) throws Exception {
-      getRuntimeContext()
-          .getIntCounter("recoveredAttempt")
-          .add(getRuntimeContext().getAttemptNumber());
-      while (running && next < 1000) {
-        synchronized (context.getCheckpointLock()) {
-          if (checkpointComplete && !java.nio.file.Files.exists(Path.of(marker))) {
-            java.nio.file.Files.createFile(Path.of(marker));
-            throw new RuntimeException("failure after a completed Hudi checkpoint");
-          }
-          var rows = new ArrayList<org.apache.flink.table.data.RowData>();
-          int end = Math.min(next + 17, 1000);
-          for (int i = next; i < end; i++)
-            rows.add(
-                org.apache.flink.table.data.GenericRowData.of(
-                    org.apache.flink.table.data.StringData.fromString("value-" + i), (long) i));
-          var root =
-              tech.streamfusion.operator.RowDataArrowConverter.write(
-                  rows, OUTPUT, tech.streamfusion.operator.NativeAllocator.SHARED);
-          var batch = new ArrowBatch(root);
-          try {
-            context.collect(batch);
-          } catch (RuntimeException | Error failure) {
-            batch.root().close();
-            throw failure;
-          }
-          next = end;
-        }
-        Thread.sleep(20);
-      }
-    }
-  }
-
   @Test
   void appendAdmissionRejectsUnverifiedFileAndFailurePolicies() throws Exception {
     var conf =
@@ -750,7 +695,7 @@ class NativeHudiSourceTest {
                 "metadata.enabled",
                 "false",
                 "hoodie.populate.meta.fields",
-                "false",
+                "true",
                 "partitionpath.field",
                 ""));
     conf.set(FlinkOptions.TABLE_NAME, "target");
@@ -765,7 +710,7 @@ class NativeHudiSourceTest {
     assertDoesNotThrow(() -> NativeHudiAppendSink.validate(table, OUTPUT));
     for (var setting :
         List.of(
-            Map.entry("hoodie.populate.meta.fields", "true"),
+            Map.entry("hoodie.populate.meta.fields", "false"),
             Map.entry("hoodie.metadata.enable", "true"),
             Map.entry("write.ignore.failed", "true"),
             Map.entry("hoodie.table.base.file.format", "ORC"),
@@ -797,7 +742,7 @@ class NativeHudiSourceTest {
             + path
             + "','table.type'='COPY_ON_WRITE',"
             + "'write.operation'='insert','write.tasks'='1','metadata.enabled'='false',"
-            + "'hoodie.populate.meta.fields'='false')");
+            + "'hoodie.populate.meta.fields'='true')");
     if (nativeMode) tech.streamfusion.planner.NativePlanner.install(sql);
     String query = "INSERT INTO target SELECT CAST('value' AS STRING),CAST(NULL AS BIGINT)";
     assertEquals(nativeMode, sql.explainSql(query).contains("NativeHudiSink"));

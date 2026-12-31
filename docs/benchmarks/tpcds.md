@@ -1,4 +1,4 @@
-# TPC-DS with Paimon input and output
+# TPC-DS batch workload
 
 The opt-in TPC-DS harness imports all 103 SQL variants for the 99 templates from
 Apache Flink release 2.2.1. It runs the SQL unchanged against 24 Paimon input tables
@@ -90,6 +90,62 @@ supported Flink lines and the legacy Paimon adapter. These checks require native
 source and compute planning; they do not execute the full suite. SQL operator tests
 cover runtime edge cases separately. SF1 verification and repeated comparisons
 add exact committed results, actual compute counters and output encoder checks.
+
+## Hudi input and output
+
+`HudiTpcdsBenchmark` uses the same 103 SQL variants, data generator, catalog
+statistics and result checks. Stock Flink writes the 24 SF1 COPY_ON_WRITE
+tables using Snappy Parquet. Views expose the original TPC-DS columns while
+the physical tables carry the Hudi record key. Both engines append each
+query's result to a Hudi table with record-key deduplication disabled.
+Fixed-width and bounded character results use Hudi's unbounded string storage.
+The stock readback restores the query's declared character types before comparison.
+
+The timed interval spans SQL submission through the final Hudi commit. Stock
+Hudi reads back the result outside timing. The comparison checks declared SQL
+types and row multiplicity, actual native Hudi source rows and compute,
+and the Rust Parquet footer on each native output file.
+
+The SF1 verification at parallelism two completed all 103 variants with native
+Hudi reads, compute and writes. Stock Flink read back the same declared types
+and row multisets. All 112 native output files had Rust Parquet footers. The
+eight variants that previously used stock output for small DECIMAL columns
+(Q12, Q20, Q37, Q65, Q78, Q81, Q82 and Q98) used fixed-length Parquet byte
+arrays with their original precision and scale.
+
+```sh
+sf_hudi_ds_work=$(mktemp -d "${TMPDIR:-/tmp}/streamfusion-hudi-tpcds.XXXXXX")
+trap 'rm -rf "$sf_hudi_ds_work"' EXIT
+SF_TPCDS=true mvn -pl streamfusion-hudi -am test \
+  -Phudi,flink-1.18,tpcds,bench -Dtest=HudiTpcdsBenchmark \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  "-Dsf.extraJvmArgs=-Djava.io.tmpdir=$sf_hudi_ds_work" \
+  "-Dsf.tpcds.directory=$sf_hudi_ds_work" \
+  -Dsf.tpcds.scale=1 -Dsf.tpcds.mode=compare -Dsf.tpcds.requireSpeedup=true
+```
+
+`sf.tpcds.requireSpeedup` requires a lower StreamFusion median for every
+selected variant and retains timings for any losses in the report.
+Use `sf.tpcds.mode=verify` with `sf.tpcds.profile=true` to record the timed
+interval separately for each engine and query.
+
+### Reviewed Hudi footer comparison
+
+The StreamFusion build at `1e101a69a7` uses the reviewed hudi-rs footer change
+on the pinned `0.8.0-rc.2` compatibility revision `b7d8a2d`.
+[hudi-rs PR #1761](https://github.com/apache/hudi-rs/pull/1761)
+
+The local comparison used Apple M4, macOS 15.3.1, JDK 17.0.17, Flink 1.18.1
+and Hudi 1.2.1. Both engines ran SF1 at parallelism two with one warmup
+and three measured trials per variant.
+
+The sum of the 103 per-query median runtimes through Hudi commit was
+**150.89 s** for stock Flink and **77.24 s** for
+StreamFusion (**1.95×**). StreamFusion was faster on
+101 variants. The remaining variants were Q5 (1.175 s stock, 1.266 s StreamFusion) and Q90 (0.400 s stock, 0.406 s StreamFusion).
+All variants used native Hudi reads, compute and writes, and stock readback
+matched the types and row multisets. The per-query table includes all three
+measured trials for each engine. [TPC-DS results](results/hudi-tpcds-c9c3e04.csv)
 
 ## Native LZ4 matched comparison, 2026-11-15
 

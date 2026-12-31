@@ -17,6 +17,7 @@ public final class NativeHudiAppendSink {
 
   public static void validate(HoodieTableSink table, RowType type) {
     var conf = table.getConf();
+    var effective = HudiWriteAdmission.validateFormat(table, type);
     if (!OptionsResolver.isAppendMode(conf)
         || !java.util.Set.of("COPY_ON_WRITE", "MERGE_ON_READ")
             .contains(conf.get(FlinkOptions.TABLE_TYPE))
@@ -26,17 +27,24 @@ public final class NativeHudiAppendSink {
         || conf.get(FlinkOptions.METADATA_ENABLED)
         || conf.get(FlinkOptions.INDEX_TYPE).contains("BLOOM")
         || conf.toMap().getOrDefault("hoodie.index.type", "").contains("BLOOM")
-        || Boolean.parseBoolean(conf.toMap().getOrDefault("hoodie.populate.meta.fields", "true"))
+        || !HudiRs.isLoaded()
         || OptionsResolver.getInsertPartitioner(conf).isPresent()
         || !"NONE".equalsIgnoreCase(AppendWriteFunctions.resolveBufferType(conf)))
       throw new IllegalArgumentException(
-          "Only unbuffered Hudi append without metadata fields or asynchronous rewrites is"
+          "Only unbuffered Hudi append with metadata fields and standard Parquet output is"
               + " admitted");
-    HudiWriteAdmission.validateFormat(table, type);
+    if (effective.getWriteVersion().versionCode() != 9
+        || effective.getMarkersType() != MarkerType.DIRECT
+        || effective.allowOperationMetadataField()
+        || !effective.getWriteConcurrencyMode().name().equals("SINGLE_WRITER")) {
+      throw new IllegalArgumentException("Hudi append requires standard version-9 write metadata");
+    }
     var hadoop = org.apache.hudi.configuration.HadoopConfigurations.getHadoopConf(conf);
     if (org.apache.hudi.util.StreamerUtil.tableExists(conf.get(FlinkOptions.PATH), hadoop)) {
       var actual = org.apache.hudi.util.StreamerUtil.createMetaClient(conf);
-      if (actual.getTableConfig().populateMetaFields()
+      if (!actual.getTableConfig().populateMetaFields()
+          || actual.getTableConfig().getTableVersion().versionCode() != 9
+          || actual.getTableConfig().isCDCEnabled()
           || actual.getTableConfig().shouldDropPartitionColumns()
           || !actual.getTableType().name().equals(conf.get(FlinkOptions.TABLE_TYPE))
           || actual.getTableConfig().getBaseFileFormat()
@@ -56,21 +64,19 @@ public final class NativeHudiAppendSink {
 
   public static Plan planBulk(HoodieTableSink table, RowType type) {
     var conf = table.getConf();
+    var effective = HudiWriteAdmission.validateFormat(table, type);
     if (!OptionsResolver.isBulkInsertOperation(conf)
-        || !HudiRs.supportsStorage(conf.get(FlinkOptions.PATH))
+        || !HudiRs.isLoaded()
         || !java.util.Set.of("COPY_ON_WRITE", "MERGE_ON_READ")
             .contains(conf.get(FlinkOptions.TABLE_TYPE))
         || !"FLINK_STATE".equals(conf.get(FlinkOptions.INDEX_TYPE))
         || !FlinkOptions.isDefaultValueDefined(conf, FlinkOptions.PARTITION_PATH_FIELD)
         || conf.getOptional(FlinkOptions.WRITE_TASKS).orElse(-1) <= 0
         || conf.get(FlinkOptions.METADATA_ENABLED)
-        || conf.get(FlinkOptions.CDC_ENABLED)
-        || conf.get(FlinkOptions.CHANGELOG_ENABLED)
         || OptionsResolver.isManagedMemoryBufferEnabled(conf)) {
       throw new IllegalArgumentException(
-          "Hudi bulk insert requires an unpartitioned local FLINK_STATE table");
+          "Hudi bulk insert requires an unpartitioned FLINK_STATE table");
     }
-    var effective = HudiWriteAdmission.validateFormat(table, type);
     if (effective.getWriteVersion().versionCode() != 9
         || effective.getMarkersType() != MarkerType.DIRECT
         || !effective.populateMetaFields()
@@ -134,5 +140,4 @@ public final class NativeHudiAppendSink {
       DynamicTableSink.Context context) {
     return plan(table, type).append(input, context);
   }
-
 }

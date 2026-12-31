@@ -363,6 +363,126 @@ enum Slot<V> {
     Absent { dirty: bool },
 }
 
+struct WorkingSet<V> {
+    slots: ahash::HashMap<ByteKey, Slot<V>>,
+    bytes: std::cell::Cell<usize>,
+    pending_key: Vec<u8>,
+    pending_bytes: std::cell::Cell<Option<usize>>,
+}
+
+impl<V> Default for WorkingSet<V> {
+    fn default() -> Self {
+        Self {
+            slots: ahash::HashMap::default(),
+            bytes: std::cell::Cell::new(0),
+            pending_key: Vec::new(),
+            pending_bytes: std::cell::Cell::new(None),
+        }
+    }
+}
+
+impl<V> WorkingSet<V> {
+    const SLOT_OVERHEAD: usize = std::mem::size_of::<Slot<V>>() + GROUP_ENTRY_OVERHEAD;
+
+    fn value_bytes(codec: &impl RocksStateCodec<Value = V>, slot: &Slot<V>) -> usize {
+        match slot {
+            Slot::Present { state, .. } => codec.resident_bytes(state) - std::mem::size_of::<V>(),
+            Slot::Absent { .. } => 0,
+        }
+    }
+
+    fn adjust_bytes(&self, before: usize, after: usize) {
+        self.bytes.set(self.bytes.get() - before + after);
+    }
+
+    fn refresh_accounting(&self, codec: &impl RocksStateCodec<Value = V>) {
+        // A point mutation borrows the entire store. Only its last borrowed value can have
+        // changed since the counter was updated.
+        if let Some(before) = self.pending_bytes.take() {
+            let slot = &self.slots[self.pending_key.as_slice()];
+            self.adjust_bytes(before, Self::value_bytes(codec, slot));
+        }
+    }
+
+    fn resident_bytes(&self, codec: &impl RocksStateCodec<Value = V>) -> usize {
+        self.refresh_accounting(codec);
+        self.bytes.get() + self.pending_key.capacity()
+    }
+
+    fn put(&mut self, codec: &impl RocksStateCodec<Value = V>, key: ByteKey, slot: Slot<V>) {
+        self.put_slot(codec, key, slot, false);
+    }
+
+    fn put_slot(
+        &mut self,
+        codec: &impl RocksStateCodec<Value = V>,
+        key: ByteKey,
+        slot: Slot<V>,
+        borrow: bool,
+    ) -> &mut Slot<V> {
+        use std::collections::hash_map::Entry;
+
+        self.refresh_accounting(codec);
+        let bytes = self.bytes.get();
+        let after = Self::value_bytes(codec, &slot);
+        if borrow {
+            self.pending_key.clear();
+            self.pending_key.extend_from_slice(&key.0);
+            self.pending_bytes.set(Some(after));
+        }
+        match self.slots.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let before = Self::value_bytes(codec, entry.get());
+                self.bytes.set(bytes - before + after);
+                entry.insert(slot);
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => {
+                self.bytes
+                    .set(bytes + Self::SLOT_OVERHEAD + byte_key_bytes(&entry.key().0) + after);
+                entry.insert(slot)
+            }
+        }
+    }
+
+    fn present_mut(
+        &mut self,
+        codec: &impl RocksStateCodec<Value = V>,
+        key: &[u8],
+        admit: impl FnOnce(&V) -> bool,
+    ) -> Option<(&mut V, &mut bool)> {
+        let same_pending = self.pending_bytes.get().is_some() && self.pending_key == key;
+        if !same_pending {
+            self.refresh_accounting(codec);
+        }
+        let Slot::Present { state, dirty } = self.slots.get_mut(key)? else {
+            return None;
+        };
+        if !admit(state) {
+            return None;
+        }
+        if !same_pending {
+            self.pending_key.clear();
+            self.pending_key.extend_from_slice(key);
+            self.pending_bytes
+                .set(Some(codec.resident_bytes(state) - std::mem::size_of::<V>()));
+        }
+        Some((state, dirty))
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.reset_accounting();
+    }
+
+    fn reset_accounting(&mut self) {
+        debug_assert!(self.slots.is_empty());
+        self.pending_bytes.set(None);
+        self.pending_key = Vec::new();
+        self.bytes.set(0);
+    }
+}
+
 /// Flink's write-batch size is a memory bound, not a semantic transaction boundary. Apply the
 /// same cap while restoring or committing buffered native state, with WAL disabled on every
 /// physical write just like Flink's `RocksDBWriteBatchWrapper`.
@@ -485,7 +605,7 @@ pub(crate) struct RocksStore<C: RocksStateCodec> {
     clock: Arc<StateClock>,
     generation: i64,
     write_batch_size: usize,
-    working: ahash::HashMap<ByteKey, Slot<C::Value>>,
+    working: WorkingSet<C::Value>,
     bundle_open: bool,
     footprint: isize,
     memory: Option<StateMemory>,
@@ -603,7 +723,7 @@ fn multi_get_pinned<'db>(
 impl<C: RocksStateCodec> RocksStore<C> {
     fn require_hydrated(&self, key: &[u8]) {
         assert!(
-            !self.bundle_open || self.working.contains_key(key),
+            !self.bundle_open || self.working.slots.contains_key(key),
             "RocksDB point access requires batch hydration"
         );
     }
@@ -660,7 +780,7 @@ impl<C: RocksStateCodec> RocksStore<C> {
             .map_or([0; 4], |cache| cache.stats())
     }
 
-    const SLOT_OVERHEAD: usize = std::mem::size_of::<Slot<C::Value>>() + GROUP_ENTRY_OVERHEAD;
+    const SLOT_OVERHEAD: usize = WorkingSet::<C::Value>::SLOT_OVERHEAD;
 
     pub(crate) fn create(config: RocksStoreConfig, codec: C) -> Result<Self, DataFusionError> {
         Self::open_db(config, codec)
@@ -750,8 +870,10 @@ impl<C: RocksStateCodec> RocksStore<C> {
     ) -> Result<RocksCheckpointManifest, DataFusionError> {
         first.write_dirty()?;
         first.working.clear();
+        first.reserve_working(0)?;
         second.write_dirty()?;
         second.working.clear();
+        second.reserve_working(0)?;
         if snapshot_dir.is_empty() {
             return Ok(RocksCheckpointManifest::absent());
         }
@@ -871,7 +993,7 @@ impl<C: RocksStateCodec> RocksStore<C> {
             clock: Arc::clone(&opened.clock),
             generation: 0,
             write_batch_size: opened.write_batch_size,
-            working: ahash::HashMap::default(),
+            working: WorkingSet::default(),
             bundle_open: false,
             footprint: 0,
             memory: None,
@@ -885,13 +1007,13 @@ impl<C: RocksStateCodec> RocksStore<C> {
         self.clock.store(now_ms, Ordering::Relaxed);
     }
     pub(crate) fn staging_bytes(&self) -> usize {
-        self.working.len() * Self::SLOT_OVERHEAD
+        self.working.slots.len() * Self::SLOT_OVERHEAD
     }
     pub(crate) fn staged_keys(&self) -> usize {
-        self.working.len()
+        self.working.slots.len()
     }
     pub(crate) fn metric_entry_count(&self) -> usize {
-        self.working.len()
+        self.working.slots.len()
     }
 
     fn db_key(&self, key: &[u8]) -> Vec<u8> {
@@ -963,7 +1085,10 @@ impl<C: RocksStateCodec> RocksStore<C> {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             for (row, (&owner, &count)) in owners.iter().zip(&counts).enumerate() {
                 let element = ScalarValue::try_from_array(&columns[0], row)?;
-                if let Some(Slot::Present { state, .. }) = self.working.get_mut(&*keys[owner].0) {
+                if let Some((state, _)) =
+                    self.working
+                        .present_mut(&self.codec, &keys[owner].0, |_| true)
+                {
                     self.codec.restore_multiset_entry_at(
                         state,
                         position,
@@ -1038,7 +1163,7 @@ impl<C: RocksStateCodec> RocksStore<C> {
                     continue;
                 }
                 let key = encoder.encode(row as usize);
-                if !matches!(self.working.get(key), Some(Slot::Present { .. }))
+                if !matches!(self.working.slots.get(key), Some(Slot::Present { .. }))
                     || self.removed_multiset_keys.contains(key)
                 {
                     continue;
@@ -1063,7 +1188,9 @@ impl<C: RocksStateCodec> RocksStore<C> {
                             self.codec.multiset_has_timestamps(position),
                         )?;
                         let element = ScalarValue::try_from_array(&elements, *index)?;
-                        if let Some(Slot::Present { state, .. }) = self.working.get_mut(&*key.0) {
+                        if let Some((state, _)) =
+                            self.working.present_mut(&self.codec, &key.0, |_| true)
+                        {
                             self.codec.restore_multiset_entry_at(
                                 state, position, element, count, written,
                             );
@@ -1088,8 +1215,11 @@ impl<C: RocksStateCodec> RocksStore<C> {
         let tables = self.multisets.len();
         let mut scalars: Vec<Vec<ScalarValue>> = vec![Vec::new(); tables];
         let mut entries: Vec<Vec<(ByteKey, Option<CompanionValue>)>> = vec![Vec::new(); tables];
-        for (key, slot) in self.working.iter_mut() {
+        self.working.refresh_accounting(&self.codec);
+        let mut resident = self.working.bytes.get();
+        for (key, slot) in &mut self.working.slots {
             if let Slot::Present { state, dirty: true } = slot {
+                let before = self.codec.resident_bytes(state);
                 for position in 0..tables {
                     for (element, count) in self.codec.drain_multiset_changes(state, position) {
                         let written = self
@@ -1101,8 +1231,10 @@ impl<C: RocksStateCodec> RocksStore<C> {
                         entries[position].push((key.clone(), value));
                     }
                 }
+                resident = resident + self.codec.resident_bytes(state) - before;
             }
         }
+        self.working.bytes.set(resident);
         let mut ops = Vec::new();
         for (position, table) in self.multisets.iter().enumerate() {
             let scalars = std::mem::take(&mut scalars[position]);
@@ -1143,7 +1275,7 @@ impl<C: RocksStateCodec> RocksStore<C> {
         let mut keys = Vec::new();
         let mut states = Vec::new();
         let mut deletes = Vec::new();
-        for (key, slot) in &self.working {
+        for (key, slot) in &self.working.slots {
             match slot {
                 Slot::Present { state, dirty: true } => {
                     keys.push(key);
@@ -1333,7 +1465,8 @@ impl<C: RocksStateCodec> RocksStore<C> {
             }
             if let Some(state) = self.decode_value(&value)? {
                 let key = ByteKey::from(&db_key[prefix..]);
-                self.working.insert(
+                self.working.put(
+                    &self.codec,
                     key.clone(),
                     Slot::Present {
                         state,
@@ -1396,7 +1529,7 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
                 ));
             }
             let key = ByteKey::from(bytes);
-            if !self.working.contains_key(&key) && !seen.contains(&key) {
+            if !self.working.slots.contains_key(&key) && !seen.contains(&key) {
                 pending_bytes = pending_bytes.saturating_add(Self::SLOT_OVERHEAD + 4 * key.len());
                 self.reserve_bytes(resident.saturating_add(pending_bytes))?;
                 seen.insert(key.clone());
@@ -1405,7 +1538,8 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
                     .as_mut()
                     .and_then(|cache| cache.take(&key.0))
                 {
-                    self.working.insert(
+                    self.working.put(
+                        &self.codec,
                         key,
                         Slot::Present {
                             state: value,
@@ -1435,7 +1569,8 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
                     hit_values.push(bytes.as_ref());
                 }
                 Ok(None) => {
-                    self.working.insert(key, Slot::Absent { dirty: false });
+                    self.working
+                        .put(&self.codec, key, Slot::Absent { dirty: false });
                 }
                 Err(error) => return Err(re(error.clone())),
             }
@@ -1451,7 +1586,8 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
         for (key, state) in hit_keys.into_iter().zip(decoded) {
             let mut state = state.expect("raw canonical hydration never expires a row");
             self.codec.arm_multisets(&mut state);
-            self.working.insert(
+            self.working.put(
+                &self.codec,
                 key,
                 Slot::Present {
                     state,
@@ -1475,68 +1611,62 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
     }
     fn contains(&self, key: &[u8]) -> bool {
         self.require_hydrated(key);
-        matches!(self.working.get(key), Some(Slot::Present { .. }))
+        matches!(self.working.slots.get(key), Some(Slot::Present { .. }))
     }
     fn get(&self, key: &[u8]) -> Option<&C::Value> {
         self.require_hydrated(key);
-        match self.working.get(key) {
+        match self.working.slots.get(key) {
             Some(Slot::Present { state, .. }) => Some(state),
             _ => None,
         }
     }
     fn get_mut(&mut self, key: &[u8]) -> Option<&mut C::Value> {
-        self.require_hydrated(key);
-        match self.working.get_mut(key) {
-            Some(Slot::Present { state, dirty }) => {
-                *dirty = true;
-                Some(state)
-            }
-            _ => None,
-        }
+        self.get_mut_if(key, |_| true)
     }
+
     fn get_mut_if<F: FnOnce(&C::Value) -> bool>(
         &mut self,
         key: &[u8],
         admit: F,
     ) -> Option<&mut C::Value> {
         self.require_hydrated(key);
-        match self.working.get_mut(key) {
-            Some(Slot::Present { state, dirty }) => {
-                if admit(state) {
-                    *dirty = true;
-                    Some(state)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+        self.working
+            .present_mut(&self.codec, key, admit)
+            .map(|(state, dirty)| {
+                *dirty = true;
+                state
+            })
     }
+
     fn insert(&mut self, key: ByteKey, mut value: C::Value) -> &mut C::Value {
         self.codec.arm_multisets(&mut value);
-        match self
-            .working
-            .entry(key)
-            .insert_entry(Slot::Present {
+        match self.working.put_slot(
+            &self.codec,
+            key,
+            Slot::Present {
                 state: value,
                 dirty: true,
-            })
-            .into_mut()
-        {
+            },
+            true,
+        ) {
             Slot::Present { state, .. } => state,
-            _ => unreachable!(),
+            Slot::Absent { .. } => unreachable!(),
         }
     }
+
     fn remove(&mut self, key: &[u8]) {
         if !self.multisets.is_empty() {
             self.removed_multiset_keys.insert(ByteKey::from(key));
         }
-        self.working
-            .insert(ByteKey::from(key), Slot::Absent { dirty: true });
+        self.working.put(
+            &self.codec,
+            ByteKey::from(key),
+            Slot::Absent { dirty: true },
+        );
     }
     fn resolve_multiset_extremes(&mut self, key: &[u8]) -> Result<(), DataFusionError> {
         for position in 0..self.multisets.len() {
-            let stale = match self.working.get(key) {
+            let stale = match self.working.slots.get(key) {
                 Some(Slot::Present { state, .. }) => {
                     self.codec.multiset_extreme_stale(state, position)
                 }
@@ -1576,7 +1706,7 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
                 }
                 Ok(None)
             };
-            if let Some(Slot::Present { state, .. }) = self.working.get_mut(key) {
+            if let Some((state, _)) = self.working.present_mut(&self.codec, key, |_| true) {
                 self.codec
                     .resolve_multiset_extreme(state, position, &mut committed)?;
             }
@@ -1598,7 +1728,7 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
         let mut pending_bytes = 0usize;
         for row in 0..batch.num_rows() {
             let key = ByteKey::from(encoder.encode(row));
-            if !self.working.contains_key(&key) && !seen.contains(&key) {
+            if !self.working.slots.contains_key(&key) && !seen.contains(&key) {
                 pending_bytes = pending_bytes.saturating_add(Self::SLOT_OVERHEAD + 4 * key.len());
                 self.reserve_bytes(resident.saturating_add(pending_bytes))?;
                 seen.insert(key.clone());
@@ -1607,7 +1737,8 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
                     .as_mut()
                     .and_then(|cache| cache.take(&key.0))
                 {
-                    self.working.insert(
+                    self.working.put(
+                        &self.codec,
                         key,
                         Slot::Present {
                             state: value,
@@ -1644,7 +1775,7 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
                         purge.push(key.clone());
                     }
                     self.working
-                        .insert(key.clone(), Slot::Absent { dirty: false });
+                        .put(&self.codec, key.clone(), Slot::Absent { dirty: false });
                 }
                 Err(error) => return Err(re(error.clone())),
             }
@@ -1679,12 +1810,12 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
                     Slot::Absent { dirty: true }
                 }
             };
-            self.working.insert(key, slot);
+            self.working.put(&self.codec, key, slot);
         }
         if !self.multisets.is_empty() {
             self.purge_multisets(&purge)?;
             for key in &hydrate {
-                if let Some(Slot::Present { state, .. }) = self.working.get_mut(&*key.0) {
+                if let Some((state, _)) = self.working.present_mut(&self.codec, &key.0, |_| true) {
                     self.codec.arm_multisets(state);
                 }
             }
@@ -1696,7 +1827,8 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
     fn end_bundle(&mut self) -> Result<(), DataFusionError> {
         self.write_dirty()?;
         if let Some(cache) = &mut self.decoded_cache {
-            cache.complete(&mut self.working, &self.codec);
+            cache.complete(&mut self.working.slots, &self.codec);
+            self.working.reset_accounting();
         } else {
             self.working.clear();
         }
@@ -1709,20 +1841,7 @@ impl<C: RocksStateCodec> KeyedStateStore<C::Value> for RocksStore<C> {
         std::mem::take(&mut self.footprint)
     }
     fn resident_bytes(&self) -> Option<usize> {
-        Some(
-            self.working
-                .iter()
-                .map(|(key, slot)| {
-                    let value = match slot {
-                        Slot::Present { state, .. } => {
-                            self.codec.resident_bytes(state) - std::mem::size_of::<C::Value>()
-                        }
-                        Slot::Absent { .. } => 0,
-                    };
-                    byte_key_bytes(&key.0) + Self::SLOT_OVERHEAD + value
-                })
-                .sum(),
-        )
+        Some(self.working.resident_bytes(&self.codec))
     }
 }
 
